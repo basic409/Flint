@@ -68,6 +68,17 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "win-release"
+          cache-on-failure: true
+
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -138,6 +149,16 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Check toolchain
+        run: |
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "unix-release-${{ matrix.arch_label }}"
+          cache-on-failure: true
 
       - name: Package headless daemon + CLI archive
         run: |

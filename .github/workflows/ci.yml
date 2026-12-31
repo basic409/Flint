@@ -3,7 +3,15 @@ name: CI
 "on":
   push:
     branches: [main]
+    paths-ignore:
+      - "**/*.md"
+      - ".coderabbit.yaml"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - ".coderabbit.yaml"
+      - "LICENSE"
 
 permissions:
   contents: read
@@ -19,8 +27,8 @@ env:
   MSBUILDDISABLENODEREUSE: "1"
 
 jobs:
-  windows-full:
-    name: Windows x64 (Rust, Dart protocol, Flutter Desktop, NSIS)
+  windows-test:
+    name: Windows x64 (Rust, Protocol, Flutter Tests)
     runs-on: windows-latest
     defaults:
       run:
@@ -30,12 +38,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ env.FLUTTER_VERSION }}
-          channel: stable
-          cache: true
-
       # rustup reads rust-toolchain.toml, including rustfmt and clippy.
       - name: Check toolchain and Git support
         run: |
@@ -43,6 +45,17 @@ jobs:
           rustc --version
           cargo --version
           git --no-lazy-fetch --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "win-test"
+          cache-on-failure: true
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
 
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -56,7 +69,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --workspace --locked --exclude flint-daemon
           # Serialize daemon integration tests on 4-vCPU Windows runners to avoid
-          # concurrent SQLite synchronous=FULL fsync stalls and cold PowerShell timeouts.
+          # concurrent SQLite synchronous=FULL fsync stalls.
           cargo test --locked -p flint-daemon -- --test-threads=1
 
       - name: Check generated Dart bindings
@@ -72,6 +85,34 @@ jobs:
           dart format --output=none --set-exit-if-changed lib test
           flutter analyze --no-pub
           flutter test --no-pub -r compact
+
+  windows-package:
+    name: Windows x64 (Release Build, ZIP, NSIS)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check toolchain
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "win-release"
+          cache-on-failure: true
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
 
       - name: Build release binaries, Flutter Windows and portable archive
         run: ./scripts/package-release.ps1 -Version ci-smoke
@@ -116,6 +157,11 @@ jobs:
           rustc --version
           cargo --version
           git --no-lazy-fetch --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "unix-${{ matrix.os }}"
+          cache-on-failure: true
 
       # The Linux daemon test starts its own bus and disposable login collection.
       - name: Install Secret Service integration test dependencies
