@@ -133,13 +133,87 @@ fn run_job(
 }
 
 #[cfg(windows)]
+fn simplify_drive_path(path: &Path) -> Option<PathBuf> {
+    let raw = path.to_str()?;
+    let stripped = raw.strip_prefix(r"\\?\")?;
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
+        Some(PathBuf::from(stripped))
+    } else {
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn windows_shell_location(
+    cwd: &Path,
+    deadline: Instant,
+    cancellation: &NativeToolCancellationToken,
+) -> Result<String, NativeToolError> {
+    let image = fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot\System32\cmd.exe")
+        .map_err(|_| NativeToolError::InvalidInput("Windows Shell is unavailable."))?;
+    let work_dir = simplify_drive_path(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let mut command = Command::new(image);
+    command.args(["/D", "/U", "/C", "cd"]);
+    let (exit, _elapsed, stdout, _stderr) =
+        run_job_raw(command, &work_dir, deadline, cancellation, 16 * 1024)?;
+    if exit != 0 {
+        return Err(NativeToolError::InvalidInput(
+            "Workspace location check failed.",
+        ));
+    }
+    let (pairs, rem) = stdout.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(NativeToolError::InvalidInput(
+            "Workspace location check failed.",
+        ));
+    }
+    let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
+    let decoded = String::from_utf16(&units)
+        .map_err(|_| NativeToolError::InvalidInput("Workspace location check failed."))?;
+    let text = decoded.trim_start_matches('\u{feff}').trim();
+    if text.is_empty() {
+        return Err(NativeToolError::InvalidInput(
+            "Workspace location check failed.",
+        ));
+    }
+    Ok(text.to_owned())
+}
+
+#[cfg(windows)]
 fn run_job(
-    mut command: Command,
+    command: Command,
     cwd: &Path,
     deadline: Instant,
     cancellation: &NativeToolCancellationToken,
     limit: usize,
 ) -> Result<String, NativeToolError> {
+    let (exit, elapsed, stdout, stderr) = run_job_raw(command, cwd, deadline, cancellation, limit)?;
+    let mut remaining = limit;
+    let mut truncated = false;
+    let mut render = |bytes: &[u8]| {
+        let text = String::from_utf8_lossy(bytes);
+        let end = text.floor_char_boundary(remaining.min(text.len()));
+        truncated |= end < text.len();
+        remaining -= end;
+        text[..end].to_owned()
+    };
+    let out = render(&stdout);
+    let err = render(&stderr);
+    let marker = if truncated { "\n[truncated]" } else { "" };
+    Ok(format!(
+        "exit_code={exit} elapsed_ms={elapsed}\nstdout:\n{out}\nstderr:\n{err}{marker}"
+    ))
+}
+
+#[cfg(windows)]
+fn run_job_raw(
+    mut command: Command,
+    cwd: &Path,
+    deadline: Instant,
+    cancellation: &NativeToolCancellationToken,
+    limit: usize,
+) -> Result<(i32, u128, Vec<u8>, Vec<u8>), NativeToolError> {
     use process_wrap::std::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
@@ -204,22 +278,7 @@ fn run_job(
     let exit = status
         .code()
         .ok_or_else(|| io::Error::other("missing process exit code"))?;
-    let elapsed = started.elapsed().as_millis();
-    let mut remaining = limit;
-    let mut truncated = false;
-    let mut render = |bytes: &[u8]| {
-        let text = String::from_utf8_lossy(bytes);
-        let end = text.floor_char_boundary(remaining.min(text.len()));
-        truncated |= end < text.len();
-        remaining -= end;
-        text[..end].to_owned()
-    };
-    let out = render(&stdout);
-    let err = render(&stderr);
-    let marker = if truncated { "\n[truncated]" } else { "" };
-    Ok(format!(
-        "exit_code={exit} elapsed_ms={elapsed}\nstdout:\n{out}\nstderr:\n{err}{marker}"
-    ))
+    Ok((exit, started.elapsed().as_millis(), stdout, stderr))
 }
 
 #[cfg(windows)]
@@ -361,6 +420,22 @@ mod tests {
         terminated?;
         assert!(!status.success());
         observe(&path, false)?;
+        Ok(())
+    }
+
+    #[test]
+    fn windows_shell_location_handles_verbatim_unicode_path() -> Test {
+        let temp = tempfile::tempdir()?;
+        let work = temp.path().join("工作区");
+        fs::create_dir(&work)?;
+        let canonical = fs::canonicalize(&work)?;
+        let output = windows_shell_location(
+            &canonical,
+            Instant::now() + Duration::from_secs(5),
+            &NativeToolCancellationToken::default(),
+        )?;
+        assert_eq!(fs::canonicalize(Path::new(&output))?, canonical);
+        assert!(output.ends_with("工作区"));
         Ok(())
     }
 }

@@ -692,7 +692,6 @@ impl NativeTools {
         context: &NativeToolContext<'_>,
         operation: &str,
     ) -> Result<NativeToolResult, NativeToolError> {
-        use crate::stop_hook::{CheckCommand, run_process};
         if operation != "location" {
             return Ok(NativeToolResult::Denied {
                 reason: PermissionReason::UnknownImpact,
@@ -715,73 +714,56 @@ impl NativeTools {
             });
         }
         #[cfg(windows)]
-        let (mut command, location) = {
-            let root = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or(NativeToolError::InvalidInput(
-                    "Windows Shell is unavailable.",
-                ))?;
-            let host = root
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe");
-            let request = CheckCommand::new(
-                "windows-shell-location",
-                host.to_string_lossy(),
-                vec![
-                    "-NoProfile".into(),
-                    "-NonInteractive".into(),
-                    "-Command".into(),
-                    concat!(
-                        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); ",
-                        "(Get-Location).Path"
-                    )
-                    .into(),
-                ],
-            );
-            let mut command = std::process::Command::new(host);
-            command.env_clear().env("SystemRoot", root);
-            (command, request)
-        };
+        {
+            let deadline = context
+                .deadline
+                .min(Instant::now() + std::time::Duration::from_secs(15));
+            let output = shell::windows_shell_location(
+                &self.workspace_root,
+                deadline,
+                &context.cancellation,
+            )?;
+            Ok(NativeToolResult::Completed {
+                output,
+                snapshot_id: None,
+            })
+        }
         #[cfg(not(windows))]
-        let (mut command, location) = {
+        {
+            use crate::stop_hook::{CheckCommand, run_process};
             // The wire name predates Unix support. No shell or caller-supplied
             // arguments are needed to report the physical working directory.
             let mut command = std::process::Command::new("/bin/pwd");
-            command.env_clear();
-            (
+            command.env_clear().current_dir(&self.workspace_root);
+            let location = CheckCommand::new("workspace-location", "/bin/pwd", vec!["-P".into()]);
+            let result = run_process(
                 command,
-                CheckCommand::new("workspace-location", "/bin/pwd", vec!["-P".into()]),
+                &location,
+                context
+                    .deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(std::time::Duration::from_secs(15)),
+                &context.cancellation,
             )
-        };
-        command.current_dir(&self.workspace_root);
-        let result = run_process(
-            command,
-            &location,
-            context
-                .deadline
-                .saturating_duration_since(Instant::now())
-                .min(std::time::Duration::from_secs(15)),
-            &context.cancellation,
-        )
-        .map_err(|_| NativeToolError::InvalidInput("Workspace location query could not start."))?;
-        if result.cancelled {
-            return Err(NativeToolError::Cancelled);
+            .map_err(|_| {
+                NativeToolError::InvalidInput("Workspace location query could not start.")
+            })?;
+            if result.cancelled {
+                return Err(NativeToolError::Cancelled);
+            }
+            if result.timed_out {
+                return Err(NativeToolError::TimedOut);
+            }
+            if result.exit_code != Some(0) {
+                return Err(NativeToolError::InvalidInput(
+                    "Workspace location check failed.",
+                ));
+            }
+            Ok(NativeToolResult::Completed {
+                output: result.summary,
+                snapshot_id: None,
+            })
         }
-        if result.timed_out {
-            return Err(NativeToolError::TimedOut);
-        }
-        if result.exit_code != Some(0) {
-            return Err(NativeToolError::InvalidInput(
-                "Workspace location check failed.",
-            ));
-        }
-        Ok(NativeToolResult::Completed {
-            output: result.summary,
-            snapshot_id: None,
-        })
     }
 
     pub fn apply_patch(
