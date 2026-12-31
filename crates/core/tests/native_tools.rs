@@ -34,7 +34,7 @@ fn context<'a>(
         can_intercept_effects: true,
         approval_request_id,
         now_ms,
-        deadline: Instant::now() + Duration::from_secs(5),
+        deadline: Instant::now() + Duration::from_secs(30),
         cancellation: NativeToolCancellationToken::default(),
     }
 }
