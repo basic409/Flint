@@ -966,7 +966,14 @@ fn legacy_plan_limits_delegation_to_approved_paths_and_keeps_planner_read_only()
         })?;
         let worker = thread::spawn(move || {
             let create = calls(&[("create_file", json!({"path":"allowed.txt","text":"ok"}))]);
+            let inspect = calls(&[(
+                "delegate_task",
+                json!({"description":"inspect","read_only":true,"paths":[]}),
+            )]);
             if scenario != "early" {
+                if scenario == "approved" {
+                    respond(&listener, &inspect);
+                }
                 let first = respond(
                     &listener,
                     &calls(&[(
@@ -978,6 +985,13 @@ fn legacy_plan_limits_delegation_to_approved_paths_and_keeps_planner_read_only()
                 );
                 assert!(has_tool(&first, "propose_plan"));
                 assert!(!has_tool(&first, "create_file"));
+                if scenario == "approved" {
+                    assert!(
+                        first["messages"]
+                            .to_string()
+                            .contains("plan approval first")
+                    );
+                }
             }
             if scenario == "direct" {
                 respond(&listener, &create);
@@ -1002,6 +1016,23 @@ fn legacy_plan_limits_delegation_to_approved_paths_and_keeps_planner_read_only()
                 if scenario == "approved" {
                     assert_eq!(respond(&listener, &create)["model"], "local");
                     assert_eq!(respond(&listener, &full_body())["model"], "local");
+                    let review = respond(&listener, &inspect);
+                    assert_eq!(review["model"], "planner");
+                    let check = respond(
+                        &listener,
+                        &calls(&[("read_file", json!({"path":"allowed.txt"}))]),
+                    );
+                    assert_eq!(check["model"], "local");
+                    assert!(!has_tool(&check, "write_file"));
+                    let result = respond(&listener, &full_body());
+                    assert_eq!(
+                        result["messages"]
+                            .as_array()
+                            .expect("messages")
+                            .last()
+                            .expect("read")["content"],
+                        "ok"
+                    );
                     assert_eq!(respond(&listener, &full_body())["model"], "planner");
                 }
             }
@@ -1203,6 +1234,220 @@ fn cancellation_closes_delegated_approval_and_preserves_file() -> Test {
     assert_eq!(fs::read_to_string(root.join("keep.txt"))?, "original");
     drop(client);
     server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn read_only_delegation_checks_the_workspace_without_claiming_write_paths() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    fs::write(root.join("README.md"), "local evidence")?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&model("p", "planner", true))?;
+    client.command(&route(Some(reference("p", "planner"))))?;
+    let worker = thread::spawn(move || {
+        let delegate = |args| calls(&[("delegate_task", args)]);
+        let initial = respond(
+            &listener,
+            &delegate(json!({"description":"write","paths":[]})),
+        );
+        let schema = &initial["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .find(|t| t["function"]["name"] == "delegate_task")
+            .expect("delegate")["function"]["parameters"];
+        assert_eq!(schema["properties"]["read_only"]["type"], "boolean");
+        assert_eq!(schema["properties"]["paths"]["minItems"], 0);
+        let check = json!({"description":"inspect README","read_only":true,"paths":[]});
+        let corrected = respond(&listener, &delegate(check));
+        assert_eq!(corrected["model"], "planner");
+        assert!(corrected["messages"].to_string().contains("Error:"));
+        let child = respond(
+            &listener,
+            &calls(&[
+                ("read_file", json!({"path":"README.md"})),
+                #[cfg(windows)]
+                (
+                    "run_workspace_command",
+                    json!({"program":"where","args":[".:README.md"]}),
+                ),
+            ]),
+        );
+        assert_eq!(child["model"], "local");
+        assert!(has_tool(&child, "read_file"));
+        #[cfg(windows)]
+        assert!(has_tool(&child, "run_workspace_command"));
+        for name in [
+            "write_file",
+            "apply_patch",
+            "create_file",
+            "replace_in_file",
+            "delete_file",
+            "browser_inspect",
+        ] {
+            assert!(!has_tool(&child, name), "{name}");
+        }
+        let result = respond(&listener, &full_body());
+        assert!(result["messages"].to_string().contains("local evidence"));
+        #[cfg(windows)]
+        assert!(result["messages"].to_string().contains("exit_code=0"));
+        let review = respond(
+            &listener,
+            &delegate(json!({
+                "description":"edit instead","paths":["README.md"],"retry_of":"step-1"
+            })),
+        );
+        assert_eq!(review["model"], "planner");
+        assert!(!review["messages"].to_string().contains("local evidence"));
+        let report: Value = serde_json::from_str(
+            review["messages"]
+                .as_array()
+                .expect("messages")
+                .last()
+                .expect("report")["content"]
+                .as_str()
+                .expect("summary"),
+        )
+        .expect("report JSON");
+        assert_eq!(report["workspace_verified"], true);
+        assert_eq!(report["changed_files"], json!([]));
+        assert_eq!(report["summary"], "你好");
+        let refused = respond(&listener, &full_body());
+        assert_eq!(refused["model"], "planner");
+        assert!(refused["messages"].to_string().contains("same exact paths"));
+    });
+    client.command(&orchestrate(&session, "check", "inspect"))?;
+    let mut cursor = SessionCursor {
+        session_id: session,
+        after: None,
+    };
+    #[cfg(windows)]
+    {
+        let mut ticket = None;
+        workflow(&mut client, &mut cursor, |event| {
+            if let Payload::ApprovalRequested {
+                operation,
+                request_id,
+                ..
+            } = event
+            {
+                assert_eq!(operation, "run_workspace_command");
+                ticket = Some(request_id);
+                return true;
+            }
+            false
+        })?;
+        client.command(&Command::Control {
+            session_id: cursor.session_id.clone(),
+            command: BackendControl::Reply {
+                task_id: "check".into(),
+                request_id: ticket.ok_or("missing command approval")?,
+                approved: true,
+            },
+        })?;
+    }
+    workflow(&mut client, &mut cursor, |event| {
+        assert!(!matches!(
+            event,
+            Payload::CheckpointSaved { .. } | Payload::ApprovalRequested { .. }
+        ));
+        completed(event)
+    })?;
+    worker.join().expect("provider");
+    assert_eq!(fs::read(root.join("README.md"))?, b"local evidence");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
+    for mode in [AgentMode::SandboxAuto, AgentMode::FullAuto] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("project");
+        fs::create_dir(&root)?;
+        fs::write(root.join("note.txt"), "original\n")?;
+        let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+        let mut client = LocalHistoryClient::connect(server.endpoint())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let session = workspace(&mut client, &root, &listener)?;
+        client.command(&model("p", "planner", true))?;
+        client.command(&route(Some(reference("p", "planner"))))?;
+        let worker = thread::spawn(move || {
+            let delegate = |paths| {
+                calls(&[(
+                    "delegate_task",
+                    json!({
+                        "description":"inspect","read_only":true,"paths":paths
+                    }),
+                )])
+            };
+            respond(&listener, &delegate(json!(["note.txt"])));
+            let rejected = respond(&listener, &delegate(json!([])));
+            assert_eq!(rejected["model"], "planner");
+            assert!(rejected["messages"].to_string().contains("Error:"));
+            let edits = [
+                ("write_file", json!({"path":"new.txt","content":"new"})),
+                (
+                    "apply_patch",
+                    json!({"path":"note.txt","patch":"@@ -1 +1 @@\n-original\n+changed\n"}),
+                ),
+                ("delete_file", json!({"path":"note.txt"})),
+            ];
+            let child = respond(&listener, &calls(&edits));
+            assert_eq!(child["model"], "local");
+            let results = respond(&listener, &full_body());
+            let errors = results["messages"]
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .collect::<Vec<_>>();
+            assert_eq!(errors.len(), edits.len());
+            for error in errors {
+                assert_eq!(
+                    error["content"],
+                    "Error: This work mode does not authorize this edit."
+                );
+            }
+            let review = respond(&listener, &full_body());
+            assert_eq!(review["model"], "planner");
+            assert_eq!(review["max_tokens"], 1024);
+        });
+        client.command(&Command::Send {
+            session_id: session.clone(),
+            turn_id: "check".into(),
+            role: ModelRole::Planner,
+            prompt: "inspect".into(),
+            mode: Some(mode),
+        })?;
+        let mut cursor = SessionCursor {
+            session_id: session,
+            after: None,
+        };
+        workflow(&mut client, &mut cursor, |event| {
+            assert!(!matches!(
+                event,
+                Payload::CheckpointSaved { .. } | Payload::ApprovalRequested { .. }
+            ));
+            matches!(
+                event,
+                Payload::TaskStateChanged {
+                    state: TaskState::Failed
+                }
+            )
+        })?;
+        worker.join().expect("provider");
+        assert!(!root.join("new.txt").exists());
+        assert_eq!(fs::read(root.join("note.txt"))?, b"original\n");
+        drop(client);
+        server.shutdown()?;
+    }
     Ok(())
 }
 

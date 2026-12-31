@@ -305,11 +305,17 @@ struct Shell {
     operation: String,
 }
 
+struct ToolAccess<'a> {
+    scope: &'a [PathBuf],
+    delegated: bool,
+    plan_approved: bool,
+}
+
 fn decode<'a, T: Deserialize<'a>>(args: &'a Value) -> Option<T> {
     T::deserialize(args).ok()
 }
 
-fn definitions(route: &AskConfig, mode: AgentMode) -> ToolConversation {
+fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConversation {
     let mut tools = ToolConversation::with_input_capacity(route.format, route.input_capacity());
     let path = json!({"type":"string"});
     let schema = |properties, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
@@ -352,7 +358,8 @@ fn definitions(route: &AskConfig, mode: AgentMode) -> ToolConversation {
         "List declaration line numbers, kinds, names and nesting levels in a workspace-relative Rust, Dart, TS/JS, Python, C/C++ or Markdown file. Use read_lines for details.",
         schema(json!({"path":path,"max_symbols":{"type":"integer","minimum":1,"maximum":500,"default":200}}), &["path"]),
     );
-    if mode != AgentMode::Ask && route.role == ModelRole::Executor {
+    let executor = mode != AgentMode::Ask && route.role == ModelRole::Executor;
+    if executor && !read_only {
         tools.define(
             "apply_patch",
             "Apply a unified diff with matching context to one existing UTF-8 file.",
@@ -373,7 +380,15 @@ fn definitions(route: &AskConfig, mode: AgentMode) -> ToolConversation {
             "Replace an exact substring including line endings. Match count must equal expected_replacements (default 1).",
             schema(json!({"path":path,"old_text":path,"new_text":path,"expected_replacements":{"type":"integer","minimum":1,"maximum":4096}}), &["path", "old_text", "new_text"]),
         );
-        #[cfg(windows)]
+        web::define(&mut tools);
+        tools.define(
+            "delete_file",
+            "Request one-shot permission to delete one regular workspace file.",
+            schema(json!({"path":path}), &["path"]),
+        );
+    }
+    #[cfg(windows)]
+    if executor {
         tools.define(
             "run_workspace_command",
             "Run a fixed read-only Windows where query in a workspace directory.",
@@ -383,12 +398,6 @@ fn definitions(route: &AskConfig, mode: AgentMode) -> ToolConversation {
                 "cwd_rel":path,"timeout_ms":{"type":"integer","minimum":1,"maximum":120000},
                 "max_output_bytes":{"type":"integer","minimum":1,"maximum":262144}
             }), &["program", "args"]),
-        );
-        web::define(&mut tools);
-        tools.define(
-            "delete_file",
-            "Request one-shot permission to delete one regular workspace file.",
-            schema(json!({"path":path}), &["path"]),
         );
     }
     tools.define(
@@ -513,7 +522,7 @@ impl Turn<'_> {
         let mut work: Option<orchestration::Work> = None;
         let mut review: Option<orchestration::Review> = None;
         let mut assignments = 0;
-        let mut conversation = definitions(self.config, self.task.mode);
+        let mut conversation = definitions(self.config, self.task.mode, false);
         peers.discover(self, deadline)?;
         if self.config.role == ModelRole::Executor {
             peers.define(&mut conversation);
@@ -966,7 +975,9 @@ impl Turn<'_> {
                     &mut assignments,
                     assignment,
                 )?);
-                if let Some(child) = &mut work {
+                if let Some(child) = &mut work
+                    && !child.step.read_only()
+                {
                     peers.define(&mut child.step.transcript);
                 }
                 continue;
@@ -976,9 +987,10 @@ impl Turn<'_> {
             for call in &round.calls {
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
-                let peer = peers
-                    .find(&call.name)
-                    .filter(|_| delegated || self.config.role == ModelRole::Executor);
+                let peer = peers.find(&call.name).filter(|_| match &work {
+                    Some(child) => !child.step.read_only(),
+                    None => self.config.role == ModelRole::Executor,
+                });
                 let tool_name = if peer.is_some() {
                     call.name.to_owned()
                 } else {
@@ -1045,7 +1057,11 @@ impl Turn<'_> {
                         &mut audit,
                         &id,
                         call,
-                        (edit_scope, delegated),
+                        ToolAccess {
+                            scope: edit_scope,
+                            delegated,
+                            plan_approved: !edit_scope.is_empty() || (delegated && plan.is_some()),
+                        },
                         &runtime,
                     )?
                 };
@@ -1128,7 +1144,7 @@ impl Turn<'_> {
         audit: &mut History,
         id: &str,
         call: &ModelCall,
-        (scope, delegated): (&[PathBuf], bool),
+        access: ToolAccess<'_>,
         runtime: &tokio::runtime::Runtime,
     ) -> Result<(bool, String)> {
         let deadline = self.allowance.deadline;
@@ -1139,16 +1155,19 @@ impl Turn<'_> {
             return Err(ByokError::Incomplete.into());
         }
         let task = self.task;
-        let mode = if delegated {
-            if task.mode == AgentMode::FullAuto {
-                AgentMode::FullAuto
-            } else {
-                AgentMode::Plan
-            }
-        } else if self.config.role == ModelRole::Planner {
-            AgentMode::Ask
-        } else {
-            task.mode
+        let ToolAccess {
+            scope,
+            delegated,
+            plan_approved,
+        } = access;
+        // An empty delegation has no edit authority, even in FullAuto.
+        // Only the fixed read-only command uses the parent's approval policy.
+        let mode = match (delegated, scope.is_empty()) {
+            (true, true) if call.name == "run_workspace_command" => task.mode,
+            (true, true) => AgentMode::Ask,
+            (true, false) if task.mode != AgentMode::FullAuto => AgentMode::Plan,
+            (false, _) if self.config.role == ModelRole::Planner => AgentMode::Ask,
+            _ => task.mode,
         };
         let cancellation = self.cancellation.native().clone();
         let context = |now| NativeToolContext {
@@ -1157,7 +1176,7 @@ impl Turn<'_> {
             turn_id: &task.turn_id,
             call_id: id,
             mode,
-            plan_approved: !scope.is_empty(),
+            plan_approved,
             approved_plan_scope: scope,
             can_intercept_effects: true,
             approval_request_id: None,
@@ -1201,7 +1220,7 @@ impl Turn<'_> {
                 Some(request)
             }
             "run_workspace_command"
-                if mode == AgentMode::Ask || (mode == AgentMode::Plan && scope.is_empty()) =>
+                if mode == AgentMode::Ask || (mode == AgentMode::Plan && !plan_approved) =>
             {
                 return Ok((false, "Command requires an authorized executor.".into()));
             }
