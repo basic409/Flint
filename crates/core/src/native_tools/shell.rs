@@ -135,13 +135,15 @@ fn run_job(
 #[cfg(windows)]
 fn simplify_drive_path(path: &Path) -> Option<PathBuf> {
     let raw = path.to_str()?;
-    let stripped = raw.strip_prefix(r"\\?\")?;
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(raw);
     let bytes = stripped.as_bytes();
     if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\' {
-        Some(PathBuf::from(stripped))
-    } else {
-        None
+        let candidate = PathBuf::from(stripped);
+        if same_file::is_same_file(&candidate, path).unwrap_or(false) {
+            return Some(candidate);
+        }
     }
+    None
 }
 
 #[cfg(windows)]
@@ -152,11 +154,22 @@ pub(super) fn windows_shell_location(
 ) -> Result<String, NativeToolError> {
     let image = fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot\System32\cmd.exe")
         .map_err(|_| NativeToolError::InvalidInput("Windows Shell is unavailable."))?;
-    let work_dir = simplify_drive_path(cwd).unwrap_or_else(|| cwd.to_path_buf());
+    let work_dir = simplify_drive_path(cwd).ok_or(NativeToolError::InvalidInput(
+        "Workspace location check failed.",
+    ))?;
     let mut command = Command::new(image);
     command.args(["/D", "/U", "/C", "cd"]);
     let (exit, _elapsed, stdout, _stderr) =
-        run_job_raw(command, &work_dir, deadline, cancellation, 16 * 1024)?;
+        match run_job_raw(command, &work_dir, deadline, cancellation, 16 * 1024) {
+            Ok(output) => output,
+            Err(NativeToolError::Cancelled) => return Err(NativeToolError::Cancelled),
+            Err(NativeToolError::TimedOut) => return Err(NativeToolError::TimedOut),
+            Err(_) => {
+                return Err(NativeToolError::InvalidInput(
+                    "Workspace location query could not start.",
+                ));
+            }
+        };
     if exit != 0 {
         return Err(NativeToolError::InvalidInput(
             "Workspace location check failed.",
@@ -171,13 +184,15 @@ pub(super) fn windows_shell_location(
     let units: Vec<u16> = pairs.iter().map(|&pair| u16::from_le_bytes(pair)).collect();
     let decoded = String::from_utf16(&units)
         .map_err(|_| NativeToolError::InvalidInput("Workspace location check failed."))?;
-    let text = decoded.trim_start_matches('\u{feff}').trim();
-    if text.is_empty() {
+    let text = decoded
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
+    if text.is_empty() || !same_file::is_same_file(Path::new(text), cwd).unwrap_or(false) {
         return Err(NativeToolError::InvalidInput(
             "Workspace location check failed.",
         ));
     }
-    Ok(text.to_owned())
+    Ok(crate::stop_hook::redact_line(text))
 }
 
 #[cfg(windows)]
@@ -426,7 +441,7 @@ mod tests {
     #[test]
     fn windows_shell_location_handles_verbatim_unicode_path() -> Test {
         let temp = tempfile::tempdir()?;
-        let work = temp.path().join("工作区");
+        let work = temp.path().join("工作区\u{3000}");
         fs::create_dir(&work)?;
         let canonical = fs::canonicalize(&work)?;
         let output = windows_shell_location(
@@ -435,7 +450,16 @@ mod tests {
             &NativeToolCancellationToken::default(),
         )?;
         assert_eq!(fs::canonicalize(Path::new(&output))?, canonical);
-        assert!(output.ends_with("工作区"));
+        assert!(output.ends_with("工作区\u{3000}"));
+
+        let sensitive = temp.path().join("secret_workspace");
+        fs::create_dir(&sensitive)?;
+        let redacted = windows_shell_location(
+            &fs::canonicalize(&sensitive)?,
+            Instant::now() + Duration::from_secs(5),
+            &NativeToolCancellationToken::default(),
+        )?;
+        assert_eq!(redacted, "[redacted sensitive output]");
         Ok(())
     }
 }

@@ -30,7 +30,7 @@ $StageDir = Join-Path $DistDir $BundleName
 $ZipPath = Join-Path $DistDir "$BundleName.zip"
 $SumsPath = Join-Path $DistDir 'SHA256SUMS.txt'
 $Runtime = @(
-    'flint.exe', 'flint_pipe.dll', 'flutter_windows.dll', 'native_assets.json',
+    'flint.exe', 'flint_pipe.dll', 'flutter_windows.dll',
     'data/app.so', 'data/icudtl.dat', 'data/flutter_assets/AssetManifest.bin'
 )
 $Documents = @('LICENSE', 'README.md', 'SECURITY.md')
@@ -187,9 +187,13 @@ Assert-ReleaseFiles $RepoRoot $Documents
 # Ship runtime files only. Ignore import libraries, debug symbols and a stale daemon in the runner.
 $inputs = [ordered]@{
     'flint.exe' = Join-Path $DesktopRelease 'flint.exe'
-    'native_assets.json' = Join-Path $DesktopRelease 'native_assets.json'
     'flint-daemon.exe' = Join-Path $RustRelease 'flint-daemon.exe'
     'bin/flint.exe' = Join-Path $RustRelease 'flint.exe'
+}
+$nativeAssets = Join-Path $DesktopRelease 'native_assets.json'
+if ((Test-Path -LiteralPath $nativeAssets -PathType Leaf) -and (Get-Item -LiteralPath $nativeAssets).Length -gt 0) {
+    Assert-PlainPath $nativeAssets
+    $inputs.Add('native_assets.json', $nativeAssets)
 }
 foreach ($doc in $Documents) { $inputs.Add($doc, (Join-Path $RepoRoot $doc)) }
 $data = Join-Path $DesktopRelease 'data'
