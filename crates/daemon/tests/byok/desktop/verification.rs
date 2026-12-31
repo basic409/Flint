@@ -402,7 +402,7 @@ fn compiler_and_test_failures_repair_under_fresh_approvals_before_final_review()
         respond(&listener, &full_body());
         let review = respond(&listener, &full_body());
         assert_eq!(review["model"], "planner");
-        assert_eq!(review["max_tokens"], 1024);
+        assert_eq!(review["max_tokens"], 4096);
         let last = review["messages"]
             .as_array()
             .expect("messages")

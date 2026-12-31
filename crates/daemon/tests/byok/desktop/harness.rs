@@ -1207,6 +1207,62 @@ fn cancellation_closes_delegated_approval_and_preserves_file() -> Test {
 }
 
 #[test]
+fn planner_restores_the_original_reply_limit_after_a_failed_review_and_repair() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    fs::write(root.join("note.txt"), "draft\n")?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let mut planner = model("p", "planner", true);
+    if let Command::SaveModel { model } = &mut planner {
+        model.context_limit = Some(24_576);
+    }
+    client.command(&planner)?;
+    client.command(&route(Some(reference("p", "planner"))))?;
+    let worker = thread::spawn(move || {
+        let delegate = |args| calls(&[("delegate_task", args)]);
+        let patch = |old: &str| {
+            calls(&[(
+                "apply_patch",
+                json!({
+                    "path":"note.txt","patch":format!("@@ -1 +1 @@\n-{old}\n+done\n")
+                }),
+            )])
+        };
+        let mut task = json!({"description":"update note","paths":["note.txt"]});
+        let initial = respond(&listener, &delegate(task.clone()));
+        assert_eq!(initial["max_tokens"], 12_288);
+        respond(&listener, &patch("stale"));
+        respond(&listener, &full_body());
+        task["retry_of"] = json!("step-1");
+        let correction = respond(&listener, &delegate(task));
+        assert_eq!(correction["model"], "planner");
+        assert_eq!(correction["max_tokens"], 1024);
+        let retry = respond(&listener, &patch("draft"));
+        assert_eq!(retry["model"], "local");
+        assert_eq!(retry["max_tokens"], 4096);
+        respond(&listener, &full_body());
+        let final_request = respond(&listener, &full_body());
+        assert_eq!(final_request["model"], "planner");
+        assert_eq!(final_request["max_tokens"], initial["max_tokens"]);
+    });
+    client.command(&orchestrate(&session, "repair", "update note"))?;
+    let mut cursor = SessionCursor {
+        session_id: session,
+        after: None,
+    };
+    workflow(&mut client, &mut cursor, completed)?;
+    worker.join().expect("provider");
+    assert_eq!(fs::read(root.join("note.txt"))?, b"done\n");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn planner_delegates_to_session_model_and_reviews_only_a_scoped_report() -> Test {
     use flint_protocol::{ReasoningEffort, StepState};
     let temp = tempfile::tempdir()?;
@@ -1434,7 +1490,8 @@ fn delegation_keeps_warm_prefixes_and_limits_cold_replays() -> Test {
             assert!(!messages(&other).contains("recheck"));
             assert!(!messages(&other).contains("data.txt"));
             assert!(!messages(&last).contains(&"c".repeat(64)));
-            assert!(last["max_tokens"].as_u64().expect("review limit") <= 1024);
+            assert_eq!(first["max_tokens"], 4096);
+            assert_eq!(last["max_tokens"], first["max_tokens"]);
             for body in [&first, &start] {
                 let tools = body["tools"].as_array().expect("tools");
                 assert!(
