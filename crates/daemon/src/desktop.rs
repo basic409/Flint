@@ -1539,6 +1539,25 @@ impl Desktop {
                     direct: crate::worktree::git_marker(&root).ok().map(|git| !git),
                 })
             }
+            DesktopCommand::GetWorkspaceRuntimeEnv { workspace_id } => {
+                workspace::root(db, workspace_id)?;
+                let env = db
+                    .workspace_runtime_env(workspace_id)
+                    .map_err(unavailable)?;
+                flint_core::validate_workspace_runtime_env(&env)
+                    .map_err(|_| rejected("工作区运行环境配置无效"))?;
+                Ok(DesktopReply::WorkspaceRuntimeEnv { workspace_id, env })
+            }
+            DesktopCommand::SetWorkspaceRuntimeEnv { workspace_id, env } => {
+                let root = workspace::root(db, workspace_id)?;
+                flint_core::validate_workspace_runtime_env(&env)
+                    .map_err(|_| rejected("发行版名或 Docker 镜像名无效"))?;
+                flint_core::validate_workspace_runtime_path(&env, dunce::simplified(&root))
+                    .map_err(|_| rejected("当前工作区路径不支持所选运行环境"))?;
+                db.set_workspace_runtime_env(workspace_id, &env)
+                    .map_err(unavailable)?;
+                Ok(DesktopReply::WorkspaceRuntimeEnv { workspace_id, env })
+            }
             DesktopCommand::Create { workspace_id } => {
                 if let Some(id) = workspace_id {
                     workspace::root(db, id)?;

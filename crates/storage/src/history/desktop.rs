@@ -3,6 +3,7 @@ use super::HistoryError;
 use super::{History, Result, WorktreeRecord};
 use flint_protocol::{
     AgentMode, ChatSession, DesktopSettings, ModelRef, ReasoningEffort, WireU64, Workspace,
+    WorkspaceRuntimeEnv,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -142,6 +143,9 @@ impl History {
                 id TEXT PRIMARY KEY, workspace_id INTEGER REFERENCES desktop_workspaces(id) ON DELETE CASCADE,
                 data TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32),
                 approval TEXT UNIQUE NOT NULL REFERENCES permission_requests(request_id)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_workspace_runtime_env (
+                workspace_id INTEGER PRIMARY KEY REFERENCES desktop_workspaces(id) ON DELETE CASCADE,
+                data TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_settings (id INTEGER PRIMARY KEY CHECK (id=1), data TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_secrets (provider_id TEXT PRIMARY KEY, protected BLOB NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_choices (
@@ -528,6 +532,41 @@ impl History {
         )?)
     }
 
+    pub fn workspace_runtime_env(&self, id: u32) -> Result<WorkspaceRuntimeEnv> {
+        // New and pre-migration workspaces both default to native until configured.
+        let data: Option<String> = self
+            .db
+            .query_row(
+                "SELECT env.data FROM desktop_workspaces AS w
+                 LEFT JOIN desktop_workspace_runtime_env AS env ON env.workspace_id=w.id
+                 WHERE w.id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(HistoryError::Invalid("unknown workspace"))?;
+        match data {
+            Some(data) => serde_json::from_str(&data)
+                .map_err(|_| HistoryError::Invalid("invalid workspace runtime environment")),
+            None => Ok(WorkspaceRuntimeEnv::default()),
+        }
+    }
+
+    pub fn set_workspace_runtime_env(&self, id: u32, env: &WorkspaceRuntimeEnv) -> Result<()> {
+        let data = serde_json::to_string(env)
+            .map_err(|_| HistoryError::Invalid("invalid runtime environment"))?;
+        if self.db.execute(
+            "INSERT INTO desktop_workspace_runtime_env(workspace_id,data)
+             SELECT id,?2 FROM desktop_workspaces WHERE id=?1
+             ON CONFLICT(workspace_id) DO UPDATE SET data=excluded.data",
+            params![id, data],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("unknown workspace"));
+        }
+        Ok(())
+    }
+
     pub fn chat_mode(&self, id: u32) -> Result<Option<AgentMode>> {
         let value: Option<String> =
             self.db
@@ -883,6 +922,53 @@ mod tests {
         assert!(db.cli_adapter(1).is_err());
         db.register_cli_adapter(1, "review", [1; 32], CliAdapter::Review)?;
         assert!(!db.chat_uses_cli(1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_runtime_environment_is_idempotent_and_survives_restart() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.add_workspace("fixture", "fixture")?;
+        assert_eq!(db.workspace_runtime_env(1)?, WorkspaceRuntimeEnv::Native);
+        let env = WorkspaceRuntimeEnv::Docker {
+            image: "ubuntu:24.04".into(),
+            network_disabled: true,
+            read_only_rootfs: true,
+        };
+        db.set_workspace_runtime_env(1, &env)?;
+        db.set_workspace_runtime_env(1, &env)?;
+        assert_eq!(db.workspace_runtime_env(1)?, env);
+        drop(db);
+
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        assert_eq!(db.workspace_runtime_env(1)?, env);
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_runtime_environment_migrates_and_is_isolated() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.add_workspace("fixture", "fixture")?;
+        db.db
+            .execute("DROP TABLE desktop_workspace_runtime_env", [])?;
+        db.init_desktop()?;
+        assert_eq!(db.workspace_runtime_env(1)?, WorkspaceRuntimeEnv::Native);
+        let env = WorkspaceRuntimeEnv::Wsl2 {
+            distro: "Ubuntu".into(),
+        };
+        assert!(db.workspace_runtime_env(2).is_err());
+        assert!(db.set_workspace_runtime_env(2, &env).is_err());
+        db.add_workspace("other", "other")?;
+        db.set_workspace_runtime_env(2, &env)?;
+        db.add_workspace("other", "other")?;
+        db.init_desktop()?;
+        assert_eq!(db.workspace_runtime_env(2)?, env);
+        assert_eq!(db.workspace_runtime_env(1)?, WorkspaceRuntimeEnv::Native);
         Ok(())
     }
 }

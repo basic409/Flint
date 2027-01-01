@@ -1,7 +1,7 @@
 use super::Result;
 use serde_derive_internals::{
     ast::{Container, Data, Field, Style, Variant},
-    attr::TagType,
+    attr::{Default as SerdeDefault, TagType},
 };
 use std::fmt::Write;
 use syn::{GenericArgument, PathArguments, Type};
@@ -223,11 +223,25 @@ fn record(
         }
         write!(params, "this.{ident},")?;
         write!(keys, "'{key}',")?;
-        write!(
-            decode,
-            "{ident}: {},",
-            codec.decode(&format!("json['{key}']"))
-        )?;
+        let value = codec.decode(&format!("json['{key}']"));
+        let default = match (&codec, field.attrs.default()) {
+            (Codec::Primitive("bool", _), SerdeDefault::Default) => Some(false),
+            (Codec::Primitive("bool", _), SerdeDefault::Path(path))
+                if path.path.is_ident("default_network_disabled") =>
+            {
+                Some(true)
+            }
+            _ => None,
+        };
+        if let Some(default) = default {
+            // Like Serde, only default missing fields. Explicit null is invalid.
+            write!(
+                decode,
+                "{ident}: json.containsKey('{key}') ? {value} : {default},"
+            )?;
+        } else {
+            write!(decode, "{ident}: {value},")?;
+        }
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
     if fields.is_empty() {

@@ -8,6 +8,7 @@ import '../ipc/history_pipe.dart';
 import 'desktop_shortcuts.dart';
 import 'markdown.dart';
 import 'primitives.dart';
+import 'runtime_env_panel.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
@@ -24,6 +25,7 @@ class FlintSettings extends StatefulWidget {
     this.hideToTray = true,
     this.onToggleHideToTray,
     this.workspaces = const [],
+    this.workspaceId,
     this.reviewCommand,
     this.updates,
     this.showUpdates = false,
@@ -40,6 +42,7 @@ class FlintSettings extends StatefulWidget {
   final bool hideToTray;
   final VoidCallback? onToggleHideToTray;
   final List<Workspace> workspaces;
+  final int? workspaceId;
   final Future<DesktopReply> Function(DesktopCommand)? reviewCommand;
   final Future<DesktopReply> Function(DesktopCommand) onCommand;
   final ValueChanged<DesktopSettings> onSettingsUpdated;
@@ -50,6 +53,9 @@ class FlintSettings extends StatefulWidget {
 }
 
 class _FlintSettingsState extends State<FlintSettings> {
+  static const _runtimeSection = 5;
+  static const _updatesSection = 6;
+
   static const _sections = [
     (
       label: '厂商与密钥',
@@ -76,6 +82,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       label: '常规与快捷键',
       icon: FlintGlyph.settings,
       keywords: 'general theme shortcut tray 常规 主题 快捷键 托盘 后台 关闭 退出',
+    ),
+    (
+      label: '工作区运行环境',
+      icon: FlintGlyph.terminal,
+      keywords: 'workspace runtime native wsl2 docker 工作区 运行环境 容器 发行版',
     ),
     (
       label: '应用更新',
@@ -179,7 +190,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void initState() {
     super.initState();
-    if (widget.showUpdates && widget.updates != null) _section = 5;
+    if (widget.showUpdates && widget.updates != null) {
+      _section = _updatesSection;
+    }
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _syncShortcutControllers(widget.settings.shortcuts);
@@ -611,7 +624,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           final q = value.text.trim().toLowerCase();
                           final visible = <int>[
                             for (var i = 0; i < _sections.length; i++)
-                              if ((i != 5 ||
+                              if ((i != _updatesSection ||
                                       widget.updates != null && q.isNotEmpty) &&
                                   (q.isEmpty ||
                                       _sections[i].label.toLowerCase().contains(
@@ -635,7 +648,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              itemHeight: 38,
+                              itemHeight: 32,
                               fontSize: 14,
                               onChanged: (pos) {
                                 final next = visible[pos];
@@ -668,14 +681,14 @@ class _FlintSettingsState extends State<FlintSettings> {
                               icon: FlintGlyph.download,
                               label: '应用更新',
                               tooltip: updates.hint ?? '检查更新',
-                              selected: _section == 5,
+                              selected: _section == _updatesSection,
                               tonal: updates.hint != null,
                               expand: true,
                               height: 38,
                               alignment: Alignment.centerLeft,
                               onPressed: () => setState(() {
                                 _sectionDir = 1;
-                                _section = 5;
+                                _section = _updatesSection;
                               }),
                             ),
                           ),
@@ -745,7 +758,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                               1 => _buildModelsSection(p),
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
-                              5 => _buildUpdatesSection(p, widget.updates!),
+                              _runtimeSection => _buildRuntimeEnvSection(),
+                              _updatesSection => _buildUpdatesSection(
+                                p,
+                                widget.updates!,
+                              ),
                               _ => _buildGeneralSection(p),
                             },
                           ),
@@ -2491,6 +2508,24 @@ class _FlintSettingsState extends State<FlintSettings> {
             ],
           ),
         ),
+      ],
+    );
+  }
+
+  Widget _buildRuntimeEnvSection() {
+    final workspace = widget.workspaceId == null
+        ? null
+        : widget.workspaces
+              .where((item) => item.workspaceId == widget.workspaceId)
+              .firstOrNull;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      children: [
+        const _SectionHeader(
+          title: '工作区运行环境',
+          subtitle: '为当前工作区保存环境配置。现有本机工具和验证程序仍在本机运行。',
+        ),
+        RuntimeEnvPanel(workspace: workspace, onCommand: widget.onCommand),
       ],
     );
   }

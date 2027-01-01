@@ -123,6 +123,27 @@ impl Default for DesktopSettings {
     }
 }
 
+fn default_network_disabled() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum WorkspaceRuntimeEnv {
+    #[default]
+    Native,
+    Wsl2 {
+        distro: String,
+    },
+    Docker {
+        image: String,
+        #[serde(default = "default_network_disabled")]
+        network_disabled: bool,
+        #[serde(default)]
+        read_only_rootfs: bool,
+    },
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum ExportFormat {
     Markdown,
@@ -264,6 +285,13 @@ pub enum DesktopCommand {
     },
     WorkspaceStatus {
         workspace_id: u32,
+    },
+    GetWorkspaceRuntimeEnv {
+        workspace_id: u32,
+    },
+    SetWorkspaceRuntimeEnv {
+        workspace_id: u32,
+        env: WorkspaceRuntimeEnv,
     },
     SaveProvider {
         provider: ProviderConfig,
@@ -616,6 +644,10 @@ pub enum DesktopReply {
         branch: Option<String>,
         /// True only for standalone, non-Git project directories.
         direct: Option<bool>,
+    },
+    WorkspaceRuntimeEnv {
+        workspace_id: u32,
+        env: WorkspaceRuntimeEnv,
     },
     Created {
         session: ChatSession,
