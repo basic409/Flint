@@ -86,8 +86,7 @@ class FlintSidebar extends StatefulWidget {
   onRenameWorkspace;
   final void Function(ChatSession session, bool pinned)? onPinSession;
   final void Function(ChatSession session, bool archived)? onArchiveSession;
-  final void Function(ChatSession session, ExportFormat format)?
-  onExportSession;
+  final ValueChanged<ChatSession>? onExportSession;
   final ValueChanged<ChatSession>? onRequestDeleteSession;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
   final VoidCallback onOpenSettings;
@@ -210,8 +209,7 @@ class FlintSidebarState extends State<FlintSidebar>
     }
     if (oldWidget.archivedExpanded != widget.archivedExpanded &&
         !_isSelectedSessionVisible()) {
-      _hasPill = false;
-      _pillAlpha.reverse();
+      _hidePill();
     }
   }
 
@@ -348,6 +346,15 @@ class FlintSidebarState extends State<FlintSidebar>
     return false;
   }
 
+  void _hidePill() {
+    _hasPill = false;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _pillAlpha.value = 0;
+    } else {
+      _pillAlpha.reverse();
+    }
+  }
+
   void _toggleGroup(int? workspaceId) {
     setState(() {
       if (_collapsed.contains(workspaceId)) {
@@ -357,8 +364,7 @@ class FlintSidebarState extends State<FlintSidebar>
       }
     });
     if (!_isSelectedSessionVisible()) {
-      _hasPill = false;
-      _pillAlpha.reverse();
+      _hidePill();
     } else {
       _scheduleMeasure(animate: false);
     }
@@ -382,8 +388,7 @@ class FlintSidebarState extends State<FlintSidebar>
   void _syncGlidingPill({required bool animate}) {
     if (!_isSelectedSessionVisible()) {
       if (_hasPill || _pillAlpha.value > 0) {
-        _hasPill = false;
-        _pillAlpha.reverse();
+        _hidePill();
       }
       return;
     }
@@ -399,8 +404,7 @@ class FlintSidebarState extends State<FlintSidebar>
         !tileBox.attached ||
         tileBox.size.height < 8) {
       if (_hasPill || _pillAlpha.value > 0) {
-        _hasPill = false;
-        _pillAlpha.reverse();
+        _hidePill();
       }
       return;
     }
@@ -476,16 +480,9 @@ class FlintSidebarState extends State<FlintSidebar>
     if (widget.onExportSession != null) {
       items.add(
         _ActionItem(
-          label: '导出 Markdown',
+          label: '导出会话',
           icon: FlintGlyph.download,
-          onTap: () => widget.onExportSession!(s, ExportFormat.markdown),
-        ),
-      );
-      items.add(
-        _ActionItem(
-          label: '导出 JSON',
-          icon: FlintGlyph.copy,
-          onTap: () => widget.onExportSession!(s, ExportFormat.json),
+          onTap: () => widget.onExportSession!(s),
         ),
       );
     }
@@ -934,21 +931,23 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
     vsync: this,
     duration: const Duration(milliseconds: 145),
     reverseDuration: const Duration(milliseconds: 105),
-  )..forward();
+  );
   late final CurvedAnimation _curved = CurvedAnimation(
     parent: _anim,
     curve: FlintMotion.easeOut,
     reverseCurve: FlintMotion.easeExit,
   );
-  final _focus = FocusNode();
+  final _focus = FocusScopeNode();
   bool _closing = false;
 
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _focus.requestFocus();
-    });
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _anim.value = 1;
+    } else if (_anim.isDismissed && !_closing) {
+      _anim.forward();
+    }
   }
 
   @override
@@ -962,7 +961,7 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
   void _close([VoidCallback? after]) {
     if (_closing) return;
     _closing = true;
-    _focus.unfocus();
+    _focus.unfocus(disposition: UnfocusDisposition.previouslyFocusedChild);
     if (MediaQuery.disableAnimationsOf(context)) {
       widget.onDismiss();
       after?.call();
@@ -993,11 +992,19 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
                 : widget.anchor.dy.clamp(8.0, screen.height - 48.0))
             .toDouble();
 
-    return Focus(
-      focusNode: _focus,
+    return FocusScope(
+      node: _focus,
       onKeyEvent: (_, event) {
-        if (event is KeyDownEvent &&
-            event.logicalKey == LogicalKeyboardKey.escape) {
+        if (event is KeyUpEvent) return KeyEventResult.ignored;
+        if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+          _focus.focusedChild?.nextFocus();
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+          _focus.focusedChild?.previousFocus();
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.escape) {
           _close();
           return KeyEventResult.handled;
         }
@@ -1042,6 +1049,7 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
                         for (final item in widget.items)
                           _ActionMenuRow(
                             item: item,
+                            autofocus: item == widget.items.first,
                             onTap: () => _close(item.onTap),
                           ),
                       ],
@@ -1058,7 +1066,13 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
 }
 
 class _ActionMenuRow extends StatelessWidget {
-  const _ActionMenuRow({required this.item, required this.onTap});
+  const _ActionMenuRow({
+    required this.item,
+    required this.onTap,
+    required this.autofocus,
+  });
+
+  final bool autofocus;
 
   final _ActionItem item;
   final VoidCallback onTap;
@@ -1067,9 +1081,10 @@ class _ActionMenuRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final fg = item.danger ? p.dangerFg : p.fg;
-    return SizedBox(
+    final row = SizedBox(
       height: 32,
       child: TextButton(
+        autofocus: autofocus,
         onPressed: onTap,
         style: ButtonStyle(
           animationDuration: FlintMotion.instant,
@@ -1082,9 +1097,7 @@ class _ActionMenuRow extends StatelessWidget {
           overlayColor: const WidgetStatePropertyAll(Colors.transparent),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
             final pressed = states.contains(WidgetState.pressed);
-            if (!pressed &&
-                !states.contains(WidgetState.hovered) &&
-                !(isKeyboardFocus && states.contains(WidgetState.focused))) {
+            if (!pressed && !states.contains(WidgetState.hovered)) {
               return Colors.transparent;
             }
             if (item.danger) return p.dangerBg;
@@ -1112,6 +1125,7 @@ class _ActionMenuRow extends StatelessWidget {
         ),
       ),
     );
+    return FlintFocusRing(radius: 7, child: row);
   }
 }
 
@@ -1123,7 +1137,7 @@ class _NewSessionButton extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return SizedBox(
+    final button = SizedBox(
       height: 38,
       child: TextButton(
         onPressed: onPressed,
@@ -1175,7 +1189,73 @@ class _NewSessionButton extends StatelessWidget {
         ),
       ),
     );
+    return FlintFocusRing(radius: 10, child: button);
   }
+}
+
+/// One tab stop per row. Menus are also reachable without hovering.
+class _SidebarAction extends StatelessWidget {
+  const _SidebarAction({
+    required this.onTap,
+    required this.child,
+    this.onMenu,
+    this.expanded,
+    this.selected,
+  });
+
+  final VoidCallback onTap;
+  final Widget child;
+  final ValueChanged<Offset>? onMenu;
+  final bool? expanded;
+  final bool? selected;
+
+  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final keyboard = HardwareKeyboard.instance;
+    bool matches(LogicalKeyboardKey key) =>
+        SingleActivator(key).accepts(event, keyboard);
+    if (matches(LogicalKeyboardKey.enter) ||
+        matches(LogicalKeyboardKey.numpadEnter) ||
+        matches(LogicalKeyboardKey.space) ||
+        expanded == true && matches(LogicalKeyboardKey.arrowLeft) ||
+        expanded == false && matches(LogicalKeyboardKey.arrowRight)) {
+      onTap();
+      return KeyEventResult.handled;
+    }
+    if (onMenu != null &&
+        (matches(LogicalKeyboardKey.contextMenu) ||
+            const SingleActivator(
+              LogicalKeyboardKey.f10,
+              shift: true,
+            ).accepts(event, keyboard))) {
+      final box = node.context!.findRenderObject()! as RenderBox;
+      onMenu!(box.localToGlobal(Offset(12, box.size.height)));
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    selected: selected,
+    expanded: expanded,
+    hint: onMenu == null ? null : '按 Shift+F10 打开操作菜单',
+    child: FlintFocusRing(
+      radius: expanded == null ? 9 : 7,
+      child: Focus(
+        onKeyEvent: _onKey,
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          onSecondaryTapUp: onMenu == null
+              ? null
+              : (d) => onMenu!(d.globalPosition),
+          child: child,
+        ),
+      ),
+    ),
+  );
 }
 
 class _WorkspaceGroup extends StatefulWidget {
@@ -1245,6 +1325,12 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
       context: context,
       anchor: anchor,
       items: [
+        if (widget.onNewSession case final create?)
+          _ActionItem(
+            label: '在此项目新建对话',
+            icon: FlintGlyph.plus,
+            onTap: () => create(ws),
+          ),
         if (widget.onRenameWorkspace case final edit?)
           _ActionItem(
             label: '设置工作区别名',
@@ -1284,12 +1370,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
             cursor: SystemMouseCursors.click,
             onEnter: (_) => setState(() => _hovered = true),
             onExit: (_) => setState(() => _hovered = false),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
+            child: _SidebarAction(
+              expanded: widget.expanded,
               onTap: widget.onToggle,
-              onSecondaryTapUp: hasMenu
-                  ? (d) => _openWorkspaceMenu(d.globalPosition)
-                  : null,
+              onMenu: hasMenu || canCreate ? _openWorkspaceMenu : null,
               child: Container(
                 height: 32,
                 clipBehavior: Clip.antiAlias,
@@ -1307,7 +1391,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                         children: [
                           AnimatedRotation(
                             turns: widget.expanded ? 0.25 : 0.0,
-                            duration: FlintMotion.fast,
+                            duration: FlintMotion.resolve(
+                              context,
+                              FlintMotion.fast,
+                            ),
                             curve: FlintMotion.easeOut,
                             child: FlintIcon(
                               FlintGlyph.chevronRight,
@@ -1359,22 +1446,14 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                           ignoring: !_hovered,
                           child: AnimatedOpacity(
                             opacity: _hovered ? 1.0 : 0.0,
-                            duration: FlintMotion.fast,
+                            duration: FlintMotion.resolve(
+                              context,
+                              FlintMotion.fast,
+                            ),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.stretch,
                               children: [
-                                Container(
-                                  width: 18,
-                                  decoration: BoxDecoration(
-                                    gradient: LinearGradient(
-                                      colors: [
-                                        p.hover.withValues(alpha: 0.0),
-                                        p.hover,
-                                      ],
-                                    ),
-                                  ),
-                                ),
                                 ColoredBox(
                                   color: p.hover,
                                   child: Padding(
@@ -1519,8 +1598,8 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
             cursor: SystemMouseCursors.click,
             onEnter: (_) => setState(() => _hovered = true),
             onExit: (_) => setState(() => _hovered = false),
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
+            child: _SidebarAction(
+              expanded: widget.expanded,
               onTap: widget.onToggle,
               child: Container(
                 height: 32,
@@ -1534,7 +1613,7 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
                   children: [
                     AnimatedRotation(
                       turns: widget.expanded ? 0.25 : 0.0,
-                      duration: FlintMotion.fast,
+                      duration: FlintMotion.resolve(context, FlintMotion.fast),
                       curve: FlintMotion.easeOut,
                       child: FlintIcon(
                         FlintGlyph.chevronRight,
@@ -1673,7 +1752,6 @@ class _SessionTile extends StatefulWidget {
 
 class _SessionTileState extends State<_SessionTile> {
   bool _hovered = false;
-  bool _focused = false;
 
   void _openMenu(Offset anchor) {
     if (widget.actions.isEmpty) return;
@@ -1730,166 +1808,139 @@ class _SessionTileState extends State<_SessionTile> {
 
     final hasActions = widget.actions.isNotEmpty;
     final overlayBg = widget.selected ? p.accentSurface : p.hover;
-    // Pointer entry must also work immediately after touch or pen input.
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: FocusableActionDetector(
-        onShowFocusHighlight: (focused) => setState(() => _focused = focused),
-        actions: {
-          ActivateIntent: CallbackAction<ActivateIntent>(
-            onInvoke: (_) {
-              widget.onTap();
-              return null;
-            },
+      child: _SidebarAction(
+        selected: widget.selected,
+        onTap: widget.onTap,
+        onMenu: hasActions ? _openMenu : null,
+        child: Container(
+          height: 38,
+          clipBehavior: Clip.antiAlias,
+          decoration: BoxDecoration(
+            color: !widget.selected && _hovered ? p.hover : null,
+            borderRadius: BorderRadius.circular(9),
           ),
-        },
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: widget.onTap,
-          onSecondaryTapUp: hasActions
-              ? (d) => _openMenu(d.globalPosition)
-              : null,
-          child: Container(
-            height: 38,
-            clipBehavior: Clip.antiAlias,
-            decoration: BoxDecoration(
-              color: !widget.selected && (_hovered || _focused)
-                  ? p.hover
-                  : null,
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Stack(
-              fit: StackFit.expand,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.only(left: 16, right: 8),
-                  child: Row(
-                    children: [
-                      if (widget.session.pinned == true)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: FlintIcon(
-                            FlintGlyph.pin,
-                            size: 12,
-                            color: p.muted,
-                          ),
-                        ),
-                      Expanded(
-                        child: Text(
-                          widget.session.label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(
-                            size: 14,
-                            weight: widget.selected
-                                ? FontWeight.w600
-                                : FontWeight.w500,
-                            color: widget.selected
-                                ? p.accent
-                                : _hovered || _focused
-                                ? p.fg
-                                : p.muted,
-                          ),
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              Padding(
+                padding: const EdgeInsets.only(left: 16, right: 8),
+                child: Row(
+                  children: [
+                    if (widget.session.pinned == true)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: FlintIcon(
+                          FlintGlyph.pin,
+                          size: 12,
+                          color: p.muted,
                         ),
                       ),
-                      if (widget.pending || widget.running)
-                        Padding(
-                          padding: const EdgeInsets.only(left: 6, right: 2),
-                          child: widget.pending
-                              ? Container(
-                                  width: 7,
-                                  height: 7,
-                                  decoration: BoxDecoration(
-                                    color: p.dangerFg,
-                                    shape: BoxShape.circle,
-                                  ),
-                                )
-                              : FlintSpinner(
-                                  size: 12,
-                                  strokeWidth: 1.5,
-                                  color: p.fg,
-                                ),
+                    Expanded(
+                      child: Text(
+                        widget.session.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 14,
+                          weight: widget.selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: widget.selected
+                              ? p.accent
+                              : _hovered
+                              ? p.fg
+                              : p.muted,
                         ),
-                    ],
-                  ),
-                ),
-                // Full-height clipped overlay stays flush with the row's rounded
-                // edge and stays hidden while the gliding pill is in flight.
-                if (hasActions)
-                  Positioned(
-                    right: 0,
-                    top: 0,
-                    bottom: 0,
-                    child: ValueListenableBuilder<bool>(
-                      valueListenable: widget.pillMoving,
-                      builder: (context, moving, child) {
-                        final visible =
-                            _hovered && !(widget.selected && moving);
-                        return IgnorePointer(
-                          ignoring: !visible,
-                          child: AnimatedOpacity(
-                            opacity: visible ? 1.0 : 0.0,
-                            duration: FlintMotion.fast,
-                            child: child,
-                          ),
-                        );
-                      },
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Container(
-                            width: 20,
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                colors: [
-                                  overlayBg.withValues(alpha: 0.0),
-                                  overlayBg,
-                                ],
-                              ),
-                            ),
-                          ),
-                          ColoredBox(
-                            color: overlayBg,
-                            child: Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                crossAxisAlignment: CrossAxisAlignment.center,
-                                spacing: 2,
-                                children: [
-                                  if (widget.onQuickArchiveOrRestore != null)
-                                    _MiniIconAction(
-                                      key: ValueKey(
-                                        'session-quick-archive-${widget.session.sessionId}',
-                                      ),
-                                      glyph: widget.archived
-                                          ? FlintGlyph.refresh
-                                          : FlintGlyph.archive,
-                                      tooltip: widget.archived
-                                          ? '快捷恢复'
-                                          : '快捷归档',
-                                      onTap: widget.onQuickArchiveOrRestore!,
-                                    ),
-                                  _MiniMenuTrigger(
-                                    key: ValueKey(
-                                      'session-menu-${widget.session.sessionId}',
-                                    ),
-                                    tooltip: '会话操作',
-                                    onOpen: _openMenu,
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
                       ),
                     ),
+                    if (widget.pending || widget.running)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6, right: 2),
+                        child: widget.pending
+                            ? Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: p.dangerFg,
+                                  shape: BoxShape.circle,
+                                ),
+                              )
+                            : FlintSpinner(
+                                size: 12,
+                                strokeWidth: 1.5,
+                                color: p.fg,
+                              ),
+                      ),
+                  ],
+                ),
+              ),
+              // Full-height clipped overlay stays flush with the row's rounded
+              // edge and stays hidden while the gliding pill is in flight.
+              if (hasActions)
+                Positioned(
+                  right: 0,
+                  top: 0,
+                  bottom: 0,
+                  child: ValueListenableBuilder<bool>(
+                    valueListenable: widget.pillMoving,
+                    builder: (context, moving, child) {
+                      final visible = _hovered && !(widget.selected && moving);
+                      return IgnorePointer(
+                        ignoring: !visible,
+                        child: AnimatedOpacity(
+                          opacity: visible ? 1.0 : 0.0,
+                          duration: FlintMotion.resolve(
+                            context,
+                            FlintMotion.fast,
+                          ),
+                          child: child,
+                        ),
+                      );
+                    },
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        ColoredBox(
+                          color: overlayBg,
+                          child: Padding(
+                            padding: const EdgeInsets.only(right: 6),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.center,
+                              spacing: 2,
+                              children: [
+                                if (widget.onQuickArchiveOrRestore != null)
+                                  _MiniIconAction(
+                                    key: ValueKey(
+                                      'session-quick-archive-${widget.session.sessionId}',
+                                    ),
+                                    glyph: widget.archived
+                                        ? FlintGlyph.refresh
+                                        : FlintGlyph.archive,
+                                    tooltip: widget.archived ? '快捷恢复' : '快捷归档',
+                                    onTap: widget.onQuickArchiveOrRestore!,
+                                  ),
+                                _MiniMenuTrigger(
+                                  key: ValueKey(
+                                    'session-menu-${widget.session.sessionId}',
+                                  ),
+                                  tooltip: '会话操作',
+                                  onOpen: _openMenu,
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
-              ],
-            ),
+                ),
+            ],
           ),
         ),
       ),

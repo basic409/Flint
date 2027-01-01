@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/gestures.dart' show GestureBinding;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -643,7 +644,97 @@ class _FlintIconPainter extends CustomPainter {
       old.progress != progress;
 }
 
-/// Borderless, single-click tactile desktop button. Zero sticky mouse focus.
+// Flutter's traditional highlight mode includes mouse clicks on desktop.
+// Observe navigation before traversal and clear it even on a click elsewhere.
+class _NavigationMode extends ValueNotifier<bool> {
+  _NavigationMode() : super(false);
+
+  KeyEventResult _key(KeyEvent event) {
+    if (event is! KeyUpEvent &&
+        !event.synthesized &&
+        const [
+          LogicalKeyboardKey.tab,
+          LogicalKeyboardKey.arrowUp,
+          LogicalKeyboardKey.arrowDown,
+          LogicalKeyboardKey.arrowLeft,
+          LogicalKeyboardKey.arrowRight,
+        ].contains(event.logicalKey)) {
+      value = true;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _pointer(PointerEvent event) {
+    if (event is PointerDownEvent) value = false;
+  }
+
+  @override
+  void addListener(VoidCallback listener) {
+    if (!hasListeners) {
+      FocusManager.instance.addEarlyKeyEventHandler(_key);
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_pointer);
+    }
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!hasListeners) {
+      FocusManager.instance.removeEarlyKeyEventHandler(_key);
+      GestureBinding.instance.pointerRouter.removeGlobalRoute(_pointer);
+      value = false;
+    }
+  }
+}
+
+/// Paint over the control without changing its size or adding a tab stop.
+class FlintFocusRing extends StatelessWidget {
+  const FlintFocusRing({
+    super.key,
+    required this.child,
+    this.radius = 8,
+    this.circular = false,
+    this.inverse = false,
+    this.focusNode,
+  });
+
+  static final _navigation = _NavigationMode();
+  final Widget child;
+  final double radius;
+  final bool circular;
+  final bool inverse;
+  final FocusNode? focusNode;
+
+  @override
+  Widget build(BuildContext context) {
+    final ring = ListenableBuilder(
+      listenable: focusNode == null
+          ? _navigation
+          : Listenable.merge([_navigation, focusNode]),
+      child: child,
+      builder: (context, child) {
+        final visible =
+            _navigation.value &&
+            (focusNode?.hasPrimaryFocus ?? Focus.of(context).hasFocus);
+        final p = FlintPalette.of(context);
+        return DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            shape: circular ? BoxShape.circle : BoxShape.rectangle,
+            borderRadius: circular ? null : BorderRadius.circular(radius),
+            border: visible ? Border.all(color: inverse ? p.bg : p.fg) : null,
+          ),
+          child: child,
+        );
+      },
+    );
+    if (focusNode != null) return ring;
+    return Focus(canRequestFocus: false, includeSemantics: false, child: ring);
+  }
+}
+
+/// Single-click tactile desktop button with keyboard-only focus feedback.
 class FlintButton extends StatefulWidget {
   const FlintButton({
     super.key,
@@ -664,7 +755,7 @@ class FlintButton extends StatefulWidget {
     this.iconSize = 16,
     this.expand = false,
     this.alignment = Alignment.center,
-  });
+  }) : assert(label != null || (tooltip != null && tooltip != ''));
 
   final VoidCallback? onPressed;
   final String? label;
@@ -905,7 +996,7 @@ class _FlintButtonState extends State<FlintButton>
             : EdgeInsets.symmetric(horizontal: widget.height > 32 ? 12 : 9));
 
     final child = iconOnly
-        ? _animatedGlyph(widget.icon!)
+        ? Semantics(label: widget.tooltip, child: _animatedGlyph(widget.icon!))
         : Row(
             mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
             mainAxisAlignment: widget.alignment == Alignment.centerLeft
@@ -962,13 +1053,18 @@ class _FlintButtonState extends State<FlintButton>
       child: child,
     );
 
-    if (widget.tooltip != null || (iconOnly && widget.label != null)) {
-      button = Tooltip(message: widget.tooltip ?? widget.label!, child: button);
+    if (widget.tooltip case final message?) {
+      button = Tooltip(message: message, child: button);
     }
 
     return AnimatedBuilder(
       animation: _scale,
-      child: button,
+      child: FlintFocusRing(
+        focusNode: widget.focusNode,
+        circular: widget.circular,
+        inverse: widget.primary && !widget.danger,
+        child: button,
+      ),
       builder: (context, child) => Transform.scale(
         scale: _scale.value,
         transformHitTests: false,
@@ -1558,7 +1654,10 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                     SizedBox(
                       width: width(i),
                       height: widget.itemHeight,
-                      child: _buildTabItem(p, i),
+                      child: FlintFocusRing(
+                        radius: widget.vertical ? 9 : 7,
+                        child: _buildTabItem(p, i),
+                      ),
                     ),
                   ],
                 ],
@@ -1691,7 +1790,7 @@ class _FlintSwitchState extends State<FlintSwitch>
         : widget.value
         ? p.onAccent
         : p.bg;
-    return Semantics(
+    final toggle = Semantics(
       toggled: widget.value,
       child: SizedBox(
         width: 36,
@@ -1741,6 +1840,7 @@ class _FlintSwitchState extends State<FlintSwitch>
         ),
       ),
     );
+    return FlintFocusRing(radius: 10, inverse: true, child: toggle);
   }
 }
 
@@ -1783,7 +1883,7 @@ class FlintField extends StatelessWidget {
     final listenable = clearable
         ? Listenable.merge([focusNode, controller])
         : focusNode;
-    return ListenableBuilder(
+    final field = ListenableBuilder(
       listenable: listenable,
       builder: (context, _) {
         final showClear = clearable && enabled && controller.text.isNotEmpty;
@@ -1840,30 +1940,15 @@ class FlintField extends StatelessWidget {
               suffixIcon: showClear
                   ? Padding(
                       padding: const EdgeInsets.only(right: 4),
-                      child: Tooltip(
-                        message: '清空搜索',
-                        waitDuration: const Duration(milliseconds: 500),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              controller.clear();
-                              focusNode.requestFocus();
-                            },
-                            child: SizedBox(
-                              width: 24,
-                              height: 24,
-                              child: Center(
-                                child: FlintIcon(
-                                  FlintGlyph.close,
-                                  size: 12,
-                                  color: p.muted,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
+                      child: FlintButton(
+                        tooltip: '清空搜索',
+                        icon: FlintGlyph.close,
+                        iconSize: 12,
+                        height: 24,
+                        onPressed: () {
+                          controller.clear();
+                          focusNode.requestFocus();
+                        },
                       ),
                     )
                   : null,
@@ -1878,6 +1963,7 @@ class FlintField extends StatelessWidget {
         );
       },
     );
+    return FlintFocusRing(radius: radius, focusNode: focusNode, child: field);
   }
 }
 
@@ -2431,7 +2517,9 @@ Future<bool> showFlintConfirmDialog({
     barrierDismissible: true,
     barrierLabel: cancelLabel,
     barrierColor: Colors.black.withValues(alpha: dark ? 0.52 : 0.26),
-    transitionDuration: const Duration(milliseconds: 150),
+    transitionDuration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 150),
     pageBuilder: (dialogContext, _, _) {
       final p = FlintPalette.of(dialogContext);
       return Center(

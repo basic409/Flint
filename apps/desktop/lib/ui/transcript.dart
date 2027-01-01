@@ -117,6 +117,7 @@ class FlintTranscript extends StatefulWidget {
     this.onOpenFilePreview,
     this.onQuoteSelection,
     this.onRetry,
+    this.onReload,
   });
 
   final SessionController session;
@@ -126,6 +127,7 @@ class FlintTranscript extends StatefulWidget {
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
   final ValueChanged<String>? onQuoteSelection;
   final ValueChanged<String>? onRetry;
+  final VoidCallback? onReload;
 
   @override
   State<FlintTranscript> createState() => _FlintTranscriptState();
@@ -326,6 +328,40 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     _followBottom();
   }
 
+  Widget _emptyState(FlintPalette p, SessionController session) {
+    final (message, retry) = switch (session.status) {
+      SessionStatus.connecting => ('正在加载会话…', null),
+      SessionStatus.reconnecting => ('连接已断开，正在重新连接…', null),
+      SessionStatus.online when !session.pageFailed => ('暂无消息', null),
+      SessionStatus.online => ('历史记录加载失败', session.older),
+      _ => ('会话加载失败，请重试。', widget.onReload),
+    };
+    return Padding(
+      padding: EdgeInsets.only(bottom: widget.bottomPadding),
+      child: Center(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 12,
+            children: [
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  message,
+                  textAlign: TextAlign.center,
+                  style: FlintText.style(size: 14, height: 1.5, color: p.fg),
+                ),
+              ),
+              if (retry != null)
+                FlintButton(label: '重试', tonal: true, onPressed: retry),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
@@ -334,6 +370,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       builder: (context, _) {
         final session = widget.session;
         final count = session.length;
+        if (count == 0) return _emptyState(p, session);
         return LayoutBuilder(
           builder: (context, viewport) {
             final entries = <_RulerEntry>[
@@ -458,15 +495,22 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                               if (session.pageFailed && index == 0) {
                                 return Padding(
                                   padding: const EdgeInsets.only(bottom: 16),
-                                  child: Row(
-                                    mainAxisAlignment: MainAxisAlignment.center,
+                                  child: Wrap(
+                                    alignment: WrapAlignment.center,
+                                    crossAxisAlignment:
+                                        WrapCrossAlignment.center,
                                     spacing: 10,
+                                    runSpacing: 6,
                                     children: [
-                                      Text(
-                                        '历史记录加载失败',
-                                        style: FlintText.style(
-                                          size: 13,
-                                          color: p.muted,
+                                      Semantics(
+                                        liveRegion: true,
+                                        child: Text(
+                                          '历史记录加载失败',
+                                          textAlign: TextAlign.center,
+                                          style: FlintText.style(
+                                            size: 13,
+                                            color: p.fg,
+                                          ),
                                         ),
                                       ),
                                       FlintButton(
@@ -534,30 +578,31 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                     ),
                   ),
                 Positioned(
-                  right: 28,
-                  bottom: math.max(20.0, widget.bottomPadding - 12),
+                  right: math.min(28.0, math.max(0.0, viewport.maxWidth - 36)),
+                  bottom: math.min(
+                    math.max(20.0, widget.bottomPadding - 12),
+                    math.max(0.0, viewport.maxHeight - 36),
+                  ),
                   child: ValueListenableBuilder(
                     valueListenable: _jump,
-                    builder: (context, state, _) => IgnorePointer(
-                      ignoring: state == _JumpState.hidden,
-                      child: AnimatedSwitcher(
-                        duration: MediaQuery.disableAnimationsOf(context)
-                            ? Duration.zero
-                            : FlintMotion.fast,
+                    builder: (context, state, _) {
+                      final button = state == _JumpState.hidden
+                          ? null
+                          : _JumpButton(
+                              unread: state == _JumpState.unread,
+                              onPressed: _returnToBottom,
+                            );
+                      if (MediaQuery.disableAnimationsOf(context)) {
+                        return button ?? const SizedBox.shrink();
+                      }
+                      return AnimatedSwitcher(
+                        duration: FlintMotion.fast,
                         switchInCurve: FlintMotion.easeOut,
-                        transitionBuilder: (child, animation) =>
-                            FadeTransition(opacity: animation, child: child),
                         layoutBuilder: (currentChild, previousChildren) =>
                             currentChild ?? const SizedBox.shrink(),
-                        child: state == _JumpState.hidden
-                            ? null
-                            : _JumpButton(
-                                key: ValueKey(state),
-                                unread: state == _JumpState.unread,
-                                onPressed: _returnToBottom,
-                              ),
-                      ),
-                    ),
+                        child: button,
+                      );
+                    },
                   ),
                 ),
               ],
@@ -759,7 +804,7 @@ class _UserTurnRulerState extends State<_UserTurnRuler> {
 }
 
 class _JumpButton extends StatelessWidget {
-  const _JumpButton({super.key, required this.unread, required this.onPressed});
+  const _JumpButton({required this.unread, required this.onPressed});
 
   final bool unread;
   final VoidCallback onPressed;
@@ -768,10 +813,10 @@ class _JumpButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return DecoratedBox(
-      position: DecorationPosition.foreground,
       decoration: BoxDecoration(
         shape: BoxShape.circle,
-        border: Border.all(color: p.muted.withValues(alpha: 0.35)),
+        color: p.elevated,
+        border: Border.all(color: p.muted),
       ),
       child: Stack(
         children: [
@@ -779,7 +824,6 @@ class _JumpButton extends StatelessWidget {
             icon: FlintGlyph.arrowDown,
             tooltip: '回到底部',
             circular: true,
-            tonal: true,
             height: 36,
             iconSize: 16,
             onPressed: onPressed,
@@ -791,6 +835,7 @@ class _JumpButton extends StatelessWidget {
               child: IgnorePointer(
                 child: Semantics(
                   label: '有新消息',
+                  liveRegion: true,
                   child: _PulseDot(color: p.fg),
                 ),
               ),
@@ -875,7 +920,7 @@ class _UserBubbleState extends State<_UserBubble> {
       return '${lines.take(5).join('\n')}…';
     }
     if (widget.text.length > 260) {
-      return '${widget.text.substring(0, 260)}…';
+      return '${widget.text.characters.take(260)}…';
     }
     return widget.text;
   }
@@ -917,8 +962,14 @@ class _UserBubbleState extends State<_UserBubble> {
                     spacing: 6,
                     children: [
                       AnimatedSize(
-                        duration: FlintMotion.accordionOpen,
-                        reverseDuration: FlintMotion.accordionClose,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.accordionOpen,
+                        ),
+                        reverseDuration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.accordionClose,
+                        ),
                         curve: FlintMotion.easeOut,
                         alignment: Alignment.topLeft,
                         child: Text(
@@ -944,7 +995,7 @@ class _UserBubbleState extends State<_UserBubble> {
               SelectionContainer.disabled(
                 child: AnimatedOpacity(
                   opacity: _hovered || _copied ? 1.0 : 0.0,
-                  duration: FlintMotion.fast,
+                  duration: FlintMotion.resolve(context, FlintMotion.fast),
                   child: _QuietLink(
                     icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
                     label: _copied ? '已复制' : '复制',
@@ -1388,7 +1439,7 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
                 behavior: HitTestBehavior.opaque,
                 onTap: () => setState(() => _userExpanded = !_expanded),
                 child: AnimatedContainer(
-                  duration: FlintMotion.fast,
+                  duration: FlintMotion.resolve(context, FlintMotion.fast),
                   curve: FlintMotion.easeOut,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -1423,7 +1474,10 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
                       ),
                       AnimatedRotation(
                         turns: _expanded ? 0.25 : 0.0,
-                        duration: FlintMotion.fast,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
                         curve: FlintMotion.easeOut,
                         child: FlintIcon(
                           FlintGlyph.chevronRight,
@@ -1635,7 +1689,10 @@ class _ThinkingStageState extends State<_ThinkingStage> {
             child: TextButton(
               onPressed: _toggle,
               style: ButtonStyle(
-                animationDuration: FlintMotion.fast,
+                animationDuration: FlintMotion.resolve(
+                  context,
+                  FlintMotion.fast,
+                ),
                 mouseCursor: const WidgetStatePropertyAll(
                   SystemMouseCursors.click,
                 ),
@@ -1682,7 +1739,7 @@ class _ThinkingStageState extends State<_ThinkingStage> {
                       ),
                     AnimatedRotation(
                       turns: _expanded ? 0.25 : 0.0,
-                      duration: FlintMotion.fast,
+                      duration: FlintMotion.resolve(context, FlintMotion.fast),
                       curve: FlintMotion.easeOut,
                       child: const FlintIcon(FlintGlyph.chevronRight, size: 13),
                     ),
@@ -1818,7 +1875,7 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
               behavior: HitTestBehavior.opaque,
               onTap: _toggle,
               child: AnimatedContainer(
-                duration: FlintMotion.fast,
+                duration: FlintMotion.resolve(context, FlintMotion.fast),
                 curve: FlintMotion.easeOut,
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 decoration: BoxDecoration(
@@ -1843,7 +1900,7 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
                     ),
                     AnimatedRotation(
                       turns: _expanded ? 0.25 : 0.0,
-                      duration: FlintMotion.fast,
+                      duration: FlintMotion.resolve(context, FlintMotion.fast),
                       curve: FlintMotion.easeOut,
                       child: FlintIcon(
                         FlintGlyph.chevronRight,
@@ -2017,7 +2074,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
               behavior: HitTestBehavior.opaque,
               onTap: hasDetails ? () => _toggle(artifact) : null,
               child: AnimatedContainer(
-                duration: FlintMotion.fast,
+                duration: FlintMotion.resolve(context, FlintMotion.fast),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 decoration: BoxDecoration(
                   color: _hovered && hasDetails
@@ -2107,7 +2164,10 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                     if (hasDetails)
                       AnimatedRotation(
                         turns: _expanded ? 0.25 : 0.0,
-                        duration: FlintMotion.fast,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
                         curve: FlintMotion.easeOut,
                         child: FlintIcon(
                           FlintGlyph.chevronRight,
@@ -2291,7 +2351,7 @@ class _HistoryArtifactsGroupState extends State<_HistoryArtifactsGroup> {
                 behavior: HitTestBehavior.opaque,
                 onTap: () => setState(() => _expanded = !_expanded),
                 child: AnimatedContainer(
-                  duration: FlintMotion.fast,
+                  duration: FlintMotion.resolve(context, FlintMotion.fast),
                   curve: FlintMotion.easeOut,
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -2318,7 +2378,10 @@ class _HistoryArtifactsGroupState extends State<_HistoryArtifactsGroup> {
                       ),
                       AnimatedRotation(
                         turns: _expanded ? 0.25 : 0.0,
-                        duration: FlintMotion.fast,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
                         curve: FlintMotion.easeOut,
                         child: FlintIcon(
                           FlintGlyph.chevronRight,
@@ -2456,7 +2519,7 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
               behavior: HitTestBehavior.opaque,
               onTap: _toggle,
               child: AnimatedContainer(
-                duration: FlintMotion.fast,
+                duration: FlintMotion.resolve(context, FlintMotion.fast),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
@@ -2548,7 +2611,7 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
                       ),
                     AnimatedRotation(
                       turns: _expanded ? 0.25 : 0.0,
-                      duration: FlintMotion.fast,
+                      duration: FlintMotion.resolve(context, FlintMotion.fast),
                       curve: FlintMotion.easeOut,
                       child: FlintIcon(
                         FlintGlyph.chevronRight,
@@ -3058,7 +3121,7 @@ class _PulseDotState extends State<_PulseDot>
     super.didChangeDependencies();
     if (MediaQuery.disableAnimationsOf(context)) {
       _ctrl.stop();
-      _ctrl.value = 0.7;
+      _ctrl.value = 1;
     } else if (!_ctrl.isAnimating) {
       _ctrl.repeat(reverse: true);
     }
@@ -3614,7 +3677,7 @@ class _CliArgumentsState extends State<_CliArguments> {
           ],
         ),
         AnimatedContainer(
-          duration: FlintMotion.accordionOpen,
+          duration: FlintMotion.resolve(context, FlintMotion.accordionOpen),
           curve: FlintMotion.easeOut,
           constraints: BoxConstraints(maxHeight: _expanded ? 320 : 112),
           padding: const EdgeInsets.all(8),
@@ -4000,7 +4063,10 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
                       ),
                       AnimatedRotation(
                         turns: expanded ? 0.25 : 0.0,
-                        duration: FlintMotion.fast,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
                         curve: FlintMotion.easeOut,
                         child: FlintIcon(
                           FlintGlyph.chevronRight,
@@ -4179,7 +4245,7 @@ class _PlanStepRowState extends State<_PlanStepRow> {
           if (hasDetail)
             AnimatedRotation(
               turns: widget.expanded ? 0.25 : 0.0,
-              duration: FlintMotion.fast,
+              duration: FlintMotion.resolve(context, FlintMotion.fast),
               curve: FlintMotion.easeOut,
               child: FlintIcon(
                 FlintGlyph.chevronRight,

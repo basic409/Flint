@@ -81,6 +81,9 @@ abstract final class FlintText {
 
 /// Shared motion vocabulary — zero artificial bounce, distinct timing per role.
 abstract final class FlintMotion {
+  static Duration resolve(BuildContext context, Duration duration) =>
+      MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
+
   static const Duration instant = Duration.zero;
   static const Duration fast = Duration(milliseconds: 120);
   static const Duration normal = Duration(milliseconds: 190);
