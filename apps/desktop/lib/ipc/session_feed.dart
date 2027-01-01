@@ -6,9 +6,13 @@ import 'history_pipe.dart';
 /// Keep one cursor per bound session. The consumer owns acknowledgement:
 /// throwing or pausing in accept leaves that event eligible for redelivery.
 final class SessionFeed {
-  SessionFeed(this.endpoint, SessionCursor cursor) : _cursor = cursor;
+  SessionFeed(this.endpoint, SessionCursor cursor, {this.openPipe})
+    : _cursor = cursor;
 
   final String endpoint;
+  final HistoryPipeOpener? openPipe;
+  Future<HistoryPipe> connect() =>
+      openPipe?.call() ?? HistoryPipe.connect(endpoint);
   SessionCursor _cursor;
   SessionCursor get cursor => _cursor;
   HistoryPipe? _active;
@@ -42,7 +46,7 @@ final class SessionFeed {
     try {
       while (!_stopped.isCompleted) {
         try {
-          final pipe = await HistoryPipe.connect(endpoint);
+          final pipe = await connect();
           _active = pipe;
           if (_stopped.isCompleted) break;
           await sync(pipe);

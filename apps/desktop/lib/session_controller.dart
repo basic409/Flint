@@ -1478,7 +1478,7 @@ final class SessionController extends ChangeNotifier {
     }
     _paging = true;
     try {
-      final pipe = _reader ??= await HistoryPipe.connect(feed.endpoint);
+      final pipe = _reader ??= await feed.connect();
       if (_closed) return;
       final page = await pipe.page(feed.cursor.sessionId, before: before);
       if (_closed || _before != before) return;
@@ -1762,9 +1762,9 @@ final class SessionController extends ChangeNotifier {
       after: after,
     );
     final TerminalBatch? result;
-    if (command == HistoryPipe.command) {
+    if (feed.openPipe != null || command == HistoryPipe.command) {
       // A dedicated worker lives only while this particular view is reading.
-      final pipe = _terminalPipe ?? await HistoryPipe.connect(feed.endpoint);
+      final pipe = _terminalPipe ?? await feed.connect();
       if (!current()) {
         await pipe.close();
         throw const PipeDisconnected();

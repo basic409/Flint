@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
 import '../generated/protocol.dart';
+import '../ipc/connection_supervisor.dart';
+import '../ipc/daemon_transport.dart';
 import '../ipc/history_pipe.dart';
 import '../ipc/remote_profiles.dart';
 import '../ipc/session_feed.dart';
@@ -24,6 +26,8 @@ import 'sidebar.dart';
 import 'tokens.dart';
 import 'transcript.dart';
 import 'updates.dart';
+
+const _windowChannel = MethodChannel('flint/window');
 
 /// Clean-sheet 3-pane Flint desktop workbench shell with:
 /// - Gesture-locked 0ms resize handles (`200..360` left, `260..520` right)
@@ -54,8 +58,136 @@ class FlintShell extends StatefulWidget {
   State<FlintShell> createState() => _FlintShellState();
 }
 
-class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
-  static const _windowChannel = MethodChannel('flint/window');
+class _FlintShellState extends State<FlintShell> {
+  late DaemonProfileStore _profiles;
+  var _key = GlobalKey<_WorkbenchState>();
+  DaemonEndpointProfile? _active;
+  bool _showConnections = false;
+  bool _hideToTray = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _windowChannel.setMethodCallHandler(
+      (call) async => _key.currentState?._handleWindowCall(call),
+    );
+    _attachProfiles();
+  }
+
+  @override
+  void didUpdateWidget(FlintShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.profiles != oldWidget.profiles) {
+      _resetWorkbench();
+      _profiles.removeListener(_selectionChanged);
+      if (oldWidget.profiles == null) _profiles.dispose();
+      _attachProfiles();
+    } else if ((widget.command == null) != (oldWidget.command == null)) {
+      _resetWorkbench();
+    }
+  }
+
+  void _attachProfiles() {
+    _active = null;
+    final store = _profiles = widget.profiles ?? DaemonProfileStore.memory();
+    // Do not start the native daemon while a saved selection is loading.
+    if (widget.profiles == null) {
+      _listen();
+    } else {
+      unawaited(
+        store.ready.then((_) {
+          if (mounted && store == _profiles && _active == null) {
+            setState(_listen);
+          }
+        }),
+      );
+    }
+  }
+
+  void _listen() {
+    _active = _profiles.active;
+    _profiles.addListener(_selectionChanged);
+  }
+
+  void _selectionChanged() {
+    final next = _profiles.active;
+    final old = _active!;
+    if (identical(old, next)) return;
+    final sameEndpoint =
+        old.id == next.id &&
+        old.kind == next.kind &&
+        old.host == next.host &&
+        old.port == next.port &&
+        old.socketPath == next.socketPath;
+    if (!sameEndpoint) _resetWorkbench();
+    setState(() => _active = next);
+  }
+
+  void _resetWorkbench() {
+    // Session IDs, drafts and approvals are scoped to one destination.
+    // Stop I/O immediately, even before Flutter unmounts the old subtree.
+    final previous = _key.currentState;
+    previous?._transport.dispose();
+    _showConnections = previous?._showSettings ?? _showConnections;
+    _hideToTray = previous?._hideToTray ?? _hideToTray;
+    _key = GlobalKey<_WorkbenchState>();
+  }
+
+  @override
+  void dispose() {
+    _windowChannel.setMethodCallHandler(null);
+    _profiles.removeListener(_selectionChanged);
+    if (widget.profiles == null) _profiles.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => _active == null
+      ? const SizedBox.shrink()
+      : _Workbench(
+          key: _key,
+          shell: widget,
+          profiles: _profiles,
+          profile: _active!,
+          showConnections: _showConnections,
+          hideToTray: _hideToTray,
+        );
+}
+
+class _Workbench extends StatefulWidget {
+  const _Workbench({
+    super.key,
+    required this.shell,
+    required this.profiles,
+    required this.profile,
+    required this.showConnections,
+    required this.hideToTray,
+  });
+
+  final FlintShell shell;
+  final DaemonProfileStore profiles;
+  final DaemonEndpointProfile profile;
+  final bool showConnections;
+  final bool hideToTray;
+
+  @override
+  State<_Workbench> createState() => _WorkbenchState();
+}
+
+class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
+  FlintShell get shell => widget.shell;
+  DaemonProfileStore get _profiles => widget.profiles;
+  bool get _local => widget.profile.kind == DaemonEndpointKind.localDefault;
+  late final _transport = DaemonTransport(
+    widget.profile,
+    commandOverride: shell.command == null
+        ? null
+        : (cmd) => shell.command!(cmd),
+    onChanged: _connectionChanged,
+  );
+  HistoryPipeOpener? get _openPipe =>
+      shell.command == null ? _transport.openPipe : null;
+
   static const _minLeft = 200.0;
   static const _maxLeft = 360.0;
   static const _minRight = 260.0;
@@ -105,9 +237,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _showSettings = false;
   bool _showUpdates = false;
   bool _showConnections = false;
-  late final _profiles = widget.profiles ?? DaemonProfileStore.memory();
   late final _updates = FlintUpdates(
-    _exec,
+    (command) => _local
+        ? _exec(command)
+        : Future.error(const BackendErrorRejected(reason: '请切换到本机内置服务后检查更新。')),
     () => _hasActiveTasks,
     () => _confirmQuit(stopDaemon: false),
   );
@@ -150,9 +283,17 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   String _lastNotice = '';
   Timer? _noticeTimer;
 
-  bool _connected = false;
-  bool _connecting = true;
-  String? _statusMessage;
+  String? get _statusMessage {
+    if (_transport.status.phase != ConnectionPhase.disconnected) return null;
+    return switch (_transport.status.reason) {
+      DesktopDaemonMismatch() =>
+        '检测到另一目录的旧版 Flint 后台仍在运行，请先从右下角系统托盘完全退出旧版 Flint 后点击重试。',
+      DesktopDaemonMissing() => '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。',
+      UnsupportedError() => 'Unix 套接字目前仅支持连通性检测，请切换到本机服务或环回连接。',
+      _ => '无法读取会话，请检查服务版本和连接设置。',
+    };
+  }
+
   String? _lastStatusMessage;
 
   // Draft & active session state
@@ -196,8 +337,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   final List<String> _recentIds = [];
   static const _maxIdleControllers = 2;
 
-  Future<DesktopReply> _exec(DesktopCommand cmd) =>
-      (widget.command ?? HistoryPipe.command)(cmd);
+  Future<DesktopReply> _exec(DesktopCommand cmd) => _transport.command(cmd);
 
   AgentMode get _currentApprovalMode {
     final id = _selectedSessionId;
@@ -212,6 +352,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final revision = ++_modeRevision;
     final reply = await _exec(cmd);
     if (reply is! DesktopReplySessions) throw const FormatException();
+    _restoreModes(reply, revision, only: only);
+    return reply;
+  }
+
+  void _restoreModes(DesktopReplySessions reply, int revision, {String? only}) {
     // A read on another pipe may predate a confirmed change or a newer read.
     for (final session in reply.sessions) {
       final id = session.sessionId;
@@ -220,15 +365,27 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _approvalModes[id] = (revision: revision, mode: session.mode);
       }
     }
-    return reply;
   }
 
   @override
   void initState() {
     super.initState();
-    _windowChannel.setMethodCallHandler(_handleWindowCall);
+    _hideToTray = widget.hideToTray;
+    if (widget.showConnections) {
+      _showConnections = _showSettings = true;
+      _settingsAnim.value = 1;
+    }
     _measureComposer();
-    unawaited(_bootstrap());
+    _transport.supervisor.reconnectNow();
+  }
+
+  @override
+  void didUpdateWidget(_Workbench oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.shell.command != shell.command &&
+        _transport.status.phase == ConnectionPhase.disconnected) {
+      _transport.supervisor.reconnectNow();
+    }
   }
 
   void _measureComposer() {
@@ -243,8 +400,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   void dispose() {
     _noticeTimer?.cancel();
     _updates.dispose();
-    if (widget.profiles == null) _profiles.dispose();
-    _windowChannel.setMethodCallHandler(null);
+    _transport.dispose();
     for (final c in _controllers.values) {
       c.dispose();
     }
@@ -283,6 +439,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   Future<void> _handleWindowCall(MethodCall call) async {
     if (call.method != 'requestQuit' || !mounted || _updates.applying) return;
+    if (!_local) {
+      await _confirmQuit(stopDaemon: false);
+      return;
+    }
     if (_hasActiveTasks) {
       _promptQuitConfirm(0);
       return;
@@ -339,59 +499,31 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
-  Future<void> _bootstrap() async {
-    final revision = _aliasRevision;
-    setState(() {
-      _connecting = true;
-      _statusMessage = null;
-    });
-    try {
-      final reply = await _readSessions(const DesktopCommandSessions());
-      if (!mounted) return;
-      final settings = reply.settings;
-      final leftW = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
-      final rightW = settings.rightWidth.toDouble().clamp(_minRight, _maxRight);
-      setState(() {
-        _connected = true;
-        _connecting = false;
-        _settings = settings;
-        _leftWidth = leftW;
-        _rightWidth = rightW;
-        _restoreWorkspaces(reply.workspaces, revision);
-        _sessions = reply.sessions;
-        _restoreSessions(reply.sessions);
-        _nextSessionsBefore = reply.nextBefore;
-        _draftWorkspace ??= _workspaces.firstOrNull;
-        _draftModel ??= _defaultModelFor(settings);
-      });
-      if (_draftWorkspace case final ws?) {
-        unawaited(_refreshBranch(ws.workspaceId));
-      }
-      unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
-      _updates.check();
-    } on DesktopDaemonMismatch {
-      if (!mounted) return;
-      setState(() {
-        _connected = false;
-        _connecting = false;
-        _statusMessage =
-            '检测到另一目录的旧版 Flint 后台仍在运行，请先从右下角系统托盘完全退出旧版 Flint 后点击重试。';
-      });
-    } on DesktopDaemonMissing {
-      if (!mounted) return;
-      setState(() {
-        _connected = false;
-        _connecting = false;
-        _statusMessage = '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。';
-      });
-    } on Object {
-      if (!mounted) return;
-      setState(() {
-        _connected = false;
-        _connecting = false;
-        _statusMessage = '未连接到本地 Daemon，确认服务运行后点击重试。';
-      });
+  void _connectionChanged() {
+    if (!mounted) return;
+    if (_transport.status.phase != ConnectionPhase.connected) {
+      setState(() {});
+      return;
     }
+    final reply = _transport.initialSessions;
+    final settings = reply.settings;
+    setState(() {
+      _restoreModes(reply, ++_modeRevision);
+      _settings = settings;
+      _leftWidth = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
+      _rightWidth = settings.rightWidth.toDouble().clamp(_minRight, _maxRight);
+      _restoreWorkspaces(reply.workspaces, _aliasRevision);
+      _sessions = reply.sessions;
+      _restoreSessions(reply.sessions);
+      _nextSessionsBefore = reply.nextBefore;
+      _draftWorkspace ??= _workspaces.firstOrNull;
+      _draftModel ??= _defaultModelFor(settings);
+    });
+    if (_draftWorkspace case final ws?) {
+      unawaited(_refreshBranch(ws.workspaceId));
+    }
+    unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
+    if (_local) _updates.check();
   }
 
   ModelRef? _defaultModelFor(DesktopSettings settings) {
@@ -411,16 +543,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       return existing;
     }
     final feed =
-        widget.feedFactory?.call(meta) ??
+        shell.feedFactory?.call(meta) ??
         SessionFeed(
           HistoryPipe.desktop,
           SessionCursor(sessionId: meta.sessionId, after: meta.after),
+          openPipe: _openPipe,
         );
-    final ctrl = SessionController(
-      meta.label,
-      feed,
-      command: widget.command ?? HistoryPipe.command,
-    );
+    final ctrl = SessionController(meta.label, feed, command: _exec);
     ctrl.reviewRevision.addListener(_onControllerReviewChanged);
     _controllers[meta.sessionId] = ctrl;
     unawaited(ctrl.follow(onReconnect: () => _reconnect(meta.sessionId)));
@@ -975,8 +1104,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   Future<void> _addWorkspace() async {
     try {
-      final path = widget.pickWorkspace != null
-          ? await widget.pickWorkspace!()
+      final path = shell.pickWorkspace != null
+          ? await shell.pickWorkspace!()
           : await _windowChannel.invokeMethod<String>('pickWorkspace');
       if (path == null || path.trim().isEmpty || !mounted) return;
       final reply = await _exec(
@@ -1645,7 +1774,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         searchFocus: _searchFocus,
                         hasMoreSessions: _nextSessionsBefore != null,
                         loadingMore: _loadingMoreSessions,
-                        dark: widget.dark,
+                        dark: shell.dark,
                         onNewSession: _newSession,
                         newSessionShortcut:
                             _shortcuts[FlintShortcut.newSession],
@@ -1678,7 +1807,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         ),
                         updates: _updates,
                         onOpenUpdates: () => _openSettings(updates: true),
-                        onToggleTheme: widget.onToggleTheme,
+                        onToggleTheme: shell.onToggleTheme,
                       ),
                     ),
                   ),
@@ -1699,10 +1828,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         children: [
                           _buildTopBar(p, activeCtrl, activeWs),
                           FlintAccordion(
-                            expanded:
-                                !_connected &&
-                                !_connecting &&
-                                _statusMessage != null,
+                            expanded: _statusMessage != null,
                             child: _buildOfflineBanner(
                               p,
                               _statusMessage ?? _lastStatusMessage ?? '',
@@ -1816,7 +1942,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         directWorkspace:
                             activeWs != null &&
                             _directWorkspaces[activeWs.workspaceId] == true,
-                        command: widget.command,
+                        command: _exec,
+                        openPipe: _openPipe,
                         onBranchChanged: activeWs == null
                             ? null
                             : () => unawaited(
@@ -1878,12 +2005,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           updates: _updates,
                           showUpdates: _showUpdates,
                           settings: _settings,
-                          dark: widget.dark,
-                          onToggleTheme: widget.onToggleTheme,
+                          dark: shell.dark,
+                          onToggleTheme: shell.onToggleTheme,
                           hideToTray: _hideToTray,
                           onToggleHideToTray: _toggleHideToTray,
                           workspaces: _workspaces,
-                          reviewCommand: widget.command,
+                          reviewCommand: _exec,
+                          openPipe: _openPipe,
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
                             setState(() {
@@ -2065,6 +2193,20 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                 onPressed: () => _setRightOpen(true, tab: 2),
               ),
             ),
+            if (!_local ||
+                _transport.status.phase == ConnectionPhase.reconnecting ||
+                _transport.status.phase == ConnectionPhase.disconnected)
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerRight,
+                  child: DaemonConnectionPill(
+                    profile: widget.profile,
+                    status: _transport.status,
+                    onManage: () => _openSettings(connections: true),
+                    onRetry: _transport.supervisor.reconnectNow,
+                  ),
+                ),
+              ),
             // Global FTS5 search & quick commands trigger (Ctrl+K).
             FlintButton(
               key: const ValueKey('global-search-toggle'),
@@ -2120,7 +2262,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     tonal: true,
                     height: 30,
                     fontSize: 12.5,
-                    onPressed: () => unawaited(_bootstrap()),
+                    onPressed: _transport.supervisor.reconnectNow,
                   ),
                 ],
               ),
@@ -2593,11 +2735,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     ),
     QuickPaletteCommand(
       id: 'theme',
-      label: widget.dark ? '切换到亮色主题' : '切换到暗色主题',
+      label: shell.dark ? '切换到亮色主题' : '切换到暗色主题',
       shortcut: '',
-      icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
+      icon: shell.dark ? FlintGlyph.sun : FlintGlyph.moon,
       keywords: 'theme dark light 主题 亮色 暗色',
-      onRun: widget.onToggleTheme,
+      onRun: shell.onToggleTheme,
     ),
     QuickPaletteCommand(
       id: 'sidebar',

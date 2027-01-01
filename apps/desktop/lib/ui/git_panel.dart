@@ -20,6 +20,7 @@ class FlintGitPanel extends StatefulWidget {
     this.directWorkspace = false,
     required this.session,
     this.command,
+    this.openPipe,
     this.onBranchChanged,
   });
 
@@ -27,6 +28,7 @@ class FlintGitPanel extends StatefulWidget {
   final bool directWorkspace;
   final SessionController? session;
   final Future<DesktopReply> Function(DesktopCommand)? command;
+  final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
 
   @override
@@ -214,7 +216,10 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
     });
     await _closeReviewPipe();
     try {
-      final pipe = await DesktopReviewSession.open(command: widget.command);
+      final pipe = await DesktopReviewSession.open(
+        command: widget.command,
+        openPipe: widget.openPipe,
+      );
       _reviewPipe = pipe;
       final reply = await pipe.send(cmd);
       if (!mounted) {

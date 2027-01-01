@@ -27,6 +27,7 @@ class FlintSettings extends StatefulWidget {
     this.onToggleHideToTray,
     this.workspaces = const [],
     this.reviewCommand,
+    this.openPipe,
     this.updates,
     this.showUpdates = false,
     this.profiles,
@@ -47,6 +48,7 @@ class FlintSettings extends StatefulWidget {
   final VoidCallback? onToggleHideToTray;
   final List<Workspace> workspaces;
   final Future<DesktopReply> Function(DesktopCommand)? reviewCommand;
+  final HistoryPipeOpener? openPipe;
   final Future<DesktopReply> Function(DesktopCommand) onCommand;
   final ValueChanged<DesktopSettings> onSettingsUpdated;
   final VoidCallback onClose;
@@ -1932,6 +1934,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     try {
       final pipe = await DesktopReviewSession.open(
         command: widget.reviewCommand,
+        openPipe: widget.openPipe,
       );
       _mcpReviewPipe = pipe;
       final reply = await pipe.send(

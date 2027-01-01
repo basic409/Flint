@@ -20,15 +20,46 @@ final class DesktopDaemonMissing extends PipeDisconnected {
   const DesktopDaemonMissing();
 }
 
-// Exactly one request may be outstanding. Keep both blocking Windows I/O and
-// the bounded JSON decode on a long-lived worker, including on reconnect.
-final class HistoryPipe {
-  HistoryPipe._(this._requests, this._responses);
+typedef HistoryPipeOpener = Future<HistoryPipe> Function();
 
-  final SendPort _requests;
-  final StreamIterator<dynamic> _responses;
-  bool _busy = false;
-  bool _closed = false;
+const maxHistoryFrameBytes = 16 * 1024 * 1024;
+
+Uint8List encodeHistoryRequest(Object request) {
+  final bytes = utf8.encode(jsonEncode(request));
+  if (bytes.isEmpty ||
+      bytes.length > (request is DesktopCommand ? 400 * 1024 : 1024)) {
+    throw const FormatException('Invalid request length');
+  }
+  return bytes;
+}
+
+Object decodeHistoryResponse(Object request, Uint8List frame) {
+  if (frame.length < 2 || frame.length > maxHistoryFrameBytes) {
+    throw const FormatException('Invalid response length');
+  }
+  final value = jsonDecode(utf8.decode(Uint8List.sublistView(frame, 1)));
+  return switch (frame.first) {
+    0 when request is DesktopCommand => DesktopReply.fromJson(value),
+    0 when request is HistoryQuery => HistoryPage.fromJson(value),
+    0 => EventPage.fromJson(value),
+    1 => BackendError.fromJson(value),
+    _ => throw const FormatException('Unknown frame status'),
+  };
+}
+
+abstract base class HistoryPipe {
+  final _done = Completer<void>();
+  Future<void> get done => _done.future;
+  bool get isClosed => _done.isCompleted;
+
+  Future<void> close() async {
+    if (isClosed) return;
+    _done.complete();
+    await closeTransport();
+  }
+
+  Future<void> closeTransport();
+  Future<T> request<T>(Object message);
 
   static const _prefix = r'\\.\pipe\flint-history-';
 
@@ -60,7 +91,7 @@ final class HistoryPipe {
       if (await replies.moveNext()) {
         final first = replies.current;
         if (first is SendPort) {
-          return HistoryPipe._(first, replies);
+          return _WindowsHistoryPipe(first, replies);
         }
         if (first is PipeDisconnected) {
           throw first;
@@ -73,32 +104,6 @@ final class HistoryPipe {
     } catch (_) {
       port.close();
       rethrow;
-    }
-  }
-
-  Future<T> _request<T>(Object request) async {
-    if (_closed) throw const PipeDisconnected();
-    if (_busy) throw StateError('A pipe request is already outstanding');
-    _busy = true;
-    try {
-      _requests.send(request);
-      if (!await _responses.moveNext() || _closed) {
-        throw const PipeDisconnected();
-      }
-      final result = _responses.current;
-      if (result is T) return result;
-      if (result is BackendError) throw result;
-      if (result is FormatException) throw result;
-      if (result is List) throw StateError('History worker failed');
-      throw const PipeDisconnected();
-    } on BackendError {
-      // A decoded rejection is a complete frame. The connection is reusable.
-      rethrow;
-    } catch (_) {
-      await close();
-      rethrow;
-    } finally {
-      _busy = false;
     }
   }
 
@@ -121,7 +126,7 @@ final class HistoryPipe {
   }
 
   Future<HistoryPage> history(HistoryQuery request) async {
-    final page = await _request<HistoryPage>(request);
+    final page = await this.request<HistoryPage>(request);
     var before = request.before;
     if (page.sessionId != request.sessionId ||
         page.turns.length > request.limit) {
@@ -153,27 +158,67 @@ final class HistoryPipe {
     // retry a mutation automatically after losing its acknowledgement.
     final pipe = await connect(endpoint);
     try {
-      return await pipe._request<DesktopReply>(command);
+      return await pipe.send(command);
     } finally {
       await pipe.close();
     }
   }
 
   Future<DesktopReply> send(DesktopCommand command) =>
-      _request<DesktopReply>(command);
+      request<DesktopReply>(command);
 
   Future<EventPage> subscribe(SessionCursor cursor) =>
-      _request(Subscribe(cursor: cursor));
-  Future<EventPage> replay(EventQuery query) => _request(query);
+      request(Subscribe(cursor: cursor));
+  Future<EventPage> replay(EventQuery query) => request(query);
 
+  Future<TerminalBatch?> terminal(DesktopCommandReadTerminal query) =>
+      TerminalBatch.read(query, send);
+}
+
+// Exactly one request may be outstanding on the native pipe. Keep blocking
+// Windows I/O and bounded JSON decode on its long-lived worker.
+final class _WindowsHistoryPipe extends HistoryPipe {
+  _WindowsHistoryPipe(this._requests, this._responses);
+
+  final SendPort _requests;
+  final StreamIterator<dynamic> _responses;
+  bool _busy = false;
+
+  @override
+  Future<T> request<T>(Object message) async {
+    if (isClosed) throw const PipeDisconnected();
+    if (_busy) throw StateError('A pipe request is already outstanding');
+    _busy = true;
+    try {
+      _requests.send(message);
+      if (!await _responses.moveNext() || isClosed) {
+        throw const PipeDisconnected();
+      }
+      final result = _responses.current;
+      if (result is T) return result;
+      if (result is BackendError) throw result;
+      if (result is FormatException) throw result;
+      if (result is List) throw StateError('History worker failed');
+      throw const PipeDisconnected();
+    } on BackendError {
+      // A decoded rejection is a complete frame. The connection is reusable.
+      rethrow;
+    } catch (_) {
+      await close();
+      rethrow;
+    } finally {
+      _busy = false;
+    }
+  }
+
+  @override
   Future<TerminalBatch?> terminal(DesktopCommandReadTerminal query) async {
-    final result = await _request<(TerminalBatch?,)>((query,));
+    final result = await request<(TerminalBatch?,)>((query,));
     return result.$1;
   }
 
-  Future<void> close() async {
-    if (_closed) return;
-    _closed = true;
+  @override
+  Future<void> closeTransport() async {
     _requests.send(null);
     await _responses.cancel();
   }
@@ -191,11 +236,13 @@ final class DesktopReviewSession {
 
   static Future<DesktopReviewSession> open({
     Future<DesktopReply> Function(DesktopCommand)? command,
+    HistoryPipeOpener? openPipe,
   }) async {
-    if (command != null) {
+    if (openPipe == null && command != null) {
       return DesktopReviewSession._(command, () async {});
     }
-    final pipe = await HistoryPipe.connect(HistoryPipe.desktop);
+    final pipe =
+        await (openPipe?.call() ?? HistoryPipe.connect(HistoryPipe.desktop));
     return DesktopReviewSession._(pipe.send, pipe.close);
   }
 
@@ -310,11 +357,7 @@ final class _WindowsPipe {
   }
 
   Object exchange(Object request) {
-    final bytes = utf8.encode(jsonEncode(request));
-    if (bytes.isEmpty ||
-        bytes.length > (request is DesktopCommand ? 400 * 1024 : 1024)) {
-      throw const FormatException('Invalid request length');
-    }
+    final bytes = encodeHistoryRequest(request);
     _buffer.asTypedList(bytes.length).setAll(0, bytes);
     final frame = _query(_handle, _buffer, bytes.length);
     if (request is DesktopCommandSaveProvider) {
@@ -325,19 +368,10 @@ final class _WindowsPipe {
     try {
       // FlintQuery guarantees a complete frame before transferring ownership.
       final size = ByteData.sublistView(frame.asTypedList(4)).getUint32(0);
-      if (size < 2 || size > 16 * 1024 * 1024) {
+      if (size < 2 || size > maxHistoryFrameBytes) {
         throw const FormatException('Invalid response length');
       }
-      final value = jsonDecode(utf8.decode((frame + 5).asTypedList(size - 1)));
-      return switch (frame[4]) {
-        0 when request is DesktopCommand => DesktopReply.fromJson(value),
-        0 =>
-          request is HistoryQuery
-              ? HistoryPage.fromJson(value)
-              : EventPage.fromJson(value),
-        1 => BackendError.fromJson(value),
-        _ => throw const FormatException('Unknown frame status'),
-      };
+      return decodeHistoryResponse(request, (frame + 4).asTypedList(size));
     } finally {
       _free(frame);
     }

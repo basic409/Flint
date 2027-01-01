@@ -89,6 +89,15 @@ final _loopback = {
   '::1': InternetAddress.loopbackIPv6,
 };
 
+InternetAddress loopbackAddressFor(DaemonEndpointProfile profile) {
+  final error = validateDaemonEndpointProfile(profile);
+  if (error != null) throw FormatException(error);
+  if (profile.kind != DaemonEndpointKind.loopbackTcp || !profile.enabled) {
+    throw const FormatException('请选择已启用的环回连接。');
+  }
+  return _loopback[profile.host]!;
+}
+
 /// Returns a user-facing reason on failure. Recheck at both trust boundaries
 /// (loading JSON and opening a socket), independently of the settings form.
 String? validateDaemonEndpointProfile(DaemonEndpointProfile profile) {
@@ -207,7 +216,7 @@ Future<DaemonHealth> probeDaemonProfile(
     } else {
       final InternetAddress address;
       if (profile.kind == DaemonEndpointKind.loopbackTcp) {
-        address = _loopback[profile.host]!;
+        address = loopbackAddressFor(profile);
       } else {
         if (Platform.isWindows) throw UnsupportedError('Unix socket');
         final path =

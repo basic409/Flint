@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../ipc/connection_supervisor.dart';
 import '../ipc/remote_profiles.dart';
 import 'primitives.dart';
 import 'tokens.dart';
@@ -16,6 +17,60 @@ extension on DaemonHealth {
     DaemonHealthState.invalid => '配置无效',
     DaemonHealthState.unsupported => '暂不支持',
   };
+}
+
+/// Live transport status. A manual reachability probe is independent of it.
+class DaemonConnectionPill extends StatelessWidget {
+  const DaemonConnectionPill({
+    super.key,
+    required this.profile,
+    required this.status,
+    required this.onManage,
+    required this.onRetry,
+  });
+
+  final DaemonEndpointProfile profile;
+  final ConnectionStatus status;
+  final VoidCallback onManage;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final destination = switch (profile.kind) {
+      DaemonEndpointKind.localDefault => '本机',
+      DaemonEndpointKind.loopbackTcp => '远端 · ${profile.name}',
+      DaemonEndpointKind.unixSocket => profile.name,
+    };
+    final label = switch (status.phase) {
+      ConnectionPhase.connected => '已连接',
+      ConnectionPhase.connecting => '正在连接…',
+      ConnectionPhase.reconnecting => '正在重连…',
+      ConnectionPhase.disconnected => '已断开',
+    };
+    final retry = status.phase == ConnectionPhase.reconnecting;
+    final text = '$destination（$label）';
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        // Put the status first if an ellipsis could hide it after a long name.
+        final em = MediaQuery.textScalerOf(context).scale(12);
+        final compact = constraints.maxWidth < text.runes.length * em + 24;
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(14),
+          child: FlintButton(
+            label: compact ? '$label · $destination' : text,
+            tooltip: retry
+                ? '立即重连（第 ${status.attempt} 次）\n$text'
+                : '管理连接\n$text',
+            tonal: true,
+            height: 28,
+            fontSize: 12,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            onPressed: retry ? onRetry : onManage,
+          ),
+        );
+      },
+    );
+  }
 }
 
 class DaemonStatusButton extends StatelessWidget {
@@ -38,7 +93,7 @@ class DaemonStatusButton extends StatelessWidget {
       return FlintButton(
         label: label,
         icon: FlintGlyph.link,
-        tooltip: '管理默认检测连接\n$label',
+        tooltip: '管理连接与检测结果\n$label',
         expand: true,
         alignment: Alignment.centerLeft,
         height: 30,
@@ -141,7 +196,7 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
             ),
             const SizedBox(height: 8),
             Text(
-              '如需检测远端服务，请先使用本机 SSH 端口转发，将远端服务映射到 127.0.0.1，或使用本机 Unix 套接字。',
+              '如需连接远端服务，请先使用本机 SSH 端口转发，将远端服务映射到环回地址。Unix 套接字目前仅支持连通性检测。',
               style: FlintText.style(color: p.muted, height: 1.55),
             ),
             const SizedBox(height: 16),
@@ -152,7 +207,7 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
               ),
               const SizedBox(height: 4),
               Text(
-                '切换默认连接只会改变侧栏显示的检测结果。桌面会话仍使用本机内置服务。',
+                '切换默认连接会立即加载对应服务的会话，并清空当前草稿。侧栏显示最近一次连通性检测结果。',
                 style: FlintText.style(size: 13, color: p.muted),
               ),
               if (_error ?? store.warning case final message?)
@@ -256,7 +311,10 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
                 if (!current)
                   FlintButton(
                     label: '设为默认',
-                    onPressed: _saving || !profile.enabled
+                    onPressed:
+                        _saving ||
+                            !profile.enabled ||
+                            profile.kind == DaemonEndpointKind.unixSocket
                         ? null
                         : () => _save(() => store.setActive(id)),
                   ),
