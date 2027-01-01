@@ -1,18 +1,18 @@
-# Flint Architecture
+# Flint architecture
 
-**English** &nbsp;|&nbsp; [简体中文](zh-CN/ARCHITECTURE.md)
+[Home](../README.md) · **English** · [简体中文](zh-CN/ARCHITECTURE.md)
 
-Flint uses a **resident Rust daemon + thin multi-client** architecture. Both the Flutter Desktop app and the `flint` CLI connect to the same per-user local service. Clients handle UI and input, while `flint-daemon` owns storage, permissions, model execution, and workspace changes.
+[Topology](#topology) · [Modules](#modules) · [Request lifecycle](#request-lifecycle) · [Recovery](#storage-and-recovery) · [Verification](#verification)
 
----
+The Flutter desktop and `flint` CLI share a per-user Rust daemon. The clients present history and collect input. The daemon schedules work and enforces permissions.
 
-## System Topology
+## Topology
 
 ```mermaid
 flowchart TB
   subgraph Clients["Clients"]
     direction LR
-    UI["<b>Flutter Desktop</b><br/>Windows x64 · Skia"]
+    UI["<b>Flutter Desktop</b><br/>Windows x64"]
     CLI["<b>flint CLI</b><br/>Win · Linux · macOS"]
   end
 
@@ -21,7 +21,7 @@ flowchart TB
   subgraph CoreLayer["Backend Modules"]
     direction LR
     Storage["<b>flint-storage</b><br/>SQLite WAL · FTS5 · Blobs"]
-    Creds["<b>OS Keyring</b><br/>DPAPI · Keychain · Secret Service"]
+    Creds["<b>OS credential protection</b><br/>DPAPI · Keychain · Secret Service"]
     Core["<b>flint-core</b><br/>BYOK · Tools · MCP · Permissions"]
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
@@ -44,69 +44,32 @@ flowchart TB
   style CoreLayer fill:transparent,stroke:#A1A1AA,stroke-width:1px,stroke-dasharray:4 4;
 ```
 
----
+## Modules
 
-## Core Modules & Boundaries
-
-| Module | Responsibility | Boundary |
-| --- | --- | --- |
-| `crates/protocol` | IPC frames, event payloads, and Dart codegen | Single source of truth; do not hand-edit generated bindings |
-| `crates/storage` | SQLite WAL, FTS5 search, BLAKE3 external blobs, snapshots, usage ledger | Accessed only by the daemon |
-| `crates/core` | BYOK adapters, pricing & accounting, workspace tools, MCP client, permissions, Stop Hook | Independent of UI frameworks |
-| `crates/cli-host` | Windows ConPTY / POSIX PTY process host and bounded ring buffer | Terminal output is diagnostic only, never an authorization source |
-| `crates/daemon` | Session & task scheduling, recovery, Git worktrees, OS credentials, local IPC | Outlives GUI windows; holds execution authority |
-| `crates/cli` | Thin terminal client sharing the local daemon | No duplicate engine or direct DB access |
-| `apps/desktop` | Flutter Desktop client and platform tray shell | Communicates strictly over local IPC |
-
----
-
-## Lifecycle & Local IPC
-
-- **Daemon & Tray**: Starting the desktop app launches and attaches to the bundled `flint-daemon`. Closing the window hides it to the tray while active tasks continue. A full exit checks for active tasks before draining work, checkpointing SQLite WAL, and stopping the daemon.
-- **Local Transport**: Windows uses current-user SID-restricted Named Pipes; Linux and macOS use `0600` Unix Domain Sockets inside a `0700` private directory. No network ports are exposed.
-- **Event Streams**: Clients subscribe with monotonic cursors for thinking, tool calls, plan updates, approvals, text deltas, and usage. Reconnecting resumes from the last acknowledged sequence without re-sending mutations or approvals.
-- **Terminal Output**: Hosted process output stays in a bounded 5 MB ring buffer coalesced at a fixed interval so large logs do not stall the UI or enter model context.
-
----
-
-## Storage & Recovery
-
-- **Persistence**: SQLite (WAL mode) stores sessions, turns, event logs, checkpoints, snapshot references, and decimal cost records.
-- **External Blobs**: Tool outputs and diffs larger than 4 KiB are written as BLAKE3 content-addressed blobs and loaded on demand.
-- **Interruption Recovery**: On restart or task interruption, pending approvals are revoked, and bounded progress notes (plan steps, modified files, redacted snippets) are carried forward into subsequent turns.
-
----
-
-## Security & Execution Boundaries
-
-Permission evaluation (`crates/core/src/permission.rs`) runs before every side effect. Model text, repository files, tool results, and terminal logs never grant permissions.
-
-| Category | Operations | Enforcement |
-| --- | --- | --- |
-| **Read-Only** | File reads, directory listings, search, read-only Git queries | Canonical path validation; blocks symlink escapes and traversal |
-| **Reversible Writes** | Creating and editing workspace files | The first edit in a turn requires a pre-write snapshot and audit record. Undo via **撤销** on the turn’s changes card or `flint undo` in the CLI. Only the desktop app offers **恢复更改** (Restore changes) when available. |
-| **Sensitive / External** | File deletion, workspace commands, web fetches, MCP calls, Git pushes, external CLIs | Discloses target, arguments, impact, and risk; single-use approval |
-
-- **Full-Auto Mode (`FullAuto`)**: Skips repetitive in-workspace confirmations while keeping pre-write snapshots, delegation path scopes, and workspace-escape blocks active.
-- **Git Worktree Isolation**: Git repositories run edits in dedicated task branches and worktrees without modifying uncommitted main-checkout files. Committing, merging, pushing, and discarding require explicit approval. Non-Git directories are labeled as direct-edit workspaces.
-- **Stop Hook**: Runs configured verification checks before accepting completion and feeds compact diagnostics back for bounded repair.
-
----
-
-## OS Credential Storage
-
-Provider API keys are bound to provider ID, protocol format, and normalized endpoint, and stored via native OS vaults (failing closed if unavailable):
-
-| Platform | Backend |
+| Source | Responsibility |
 | --- | --- |
-| **Windows** | Current-user DPAPI |
-| **macOS** | System Keychain |
-| **Linux** | Secret Service (`libsecret`) |
+| [Protocol](../crates/protocol) | IPC messages, events and the Dart binding generator |
+| [Storage](../crates/storage) | SQLite history, FTS5 search, blobs, snapshots and usage records |
+| [Core](../crates/core) | Provider protocols, accounting, workspace tools, MCP client, permission rules and completion checks |
+| [CLI host](../crates/cli-host) | ConPTY and POSIX PTY process handling with bounded output |
+| [Daemon](../crates/daemon) | Sessions, scheduling, approvals, worktrees, credential access, local IPC and Windows updates |
+| [CLI](../crates/cli) | Command parsing, service requests, streams and exports |
+| [Desktop](../apps/desktop) | Flutter UI, local client and Windows shell integration |
 
----
+## Request lifecycle
 
-## Related Documentation
+1. Start the Windows app or run `flint-daemon desktop-serve`. Windows restricts the named pipe to the user's SID. Unix uses a socket with mode `0600` in a private `0700` directory. These client connections use no TCP listener.
+2. The [dispatcher](../crates/daemon/src/desktop.rs) checks the session, selected engine and saved policy. It accepts one active generation per session and up to four concurrent generations across sessions. A chat without a workspace is read-only.
+3. The daemon resolves the enabled model and credential, assembles context and calls the [configured provider](PROTOCOLS.md). For orchestration, the planner delegates explicit file scopes. The executor works within the turn policy and the delegated scope.
+4. [Permission checks](../crates/core/src/permission.rs) evaluate the operation and resolved targets. Git editing tasks use an isolated worktree. Invalid repository boundaries, including subfolders of a repository, block direct editing. A standalone non-Git folder is edited in place. See [approval and undo limits](SECURITY.md).
+5. Clients follow sequenced events for output, tools, plans, approvals and usage. They can resume reads from a cursor after disconnecting. Inspect the event stream before resubmitting an unconfirmed mutation. Hosted terminal capture retains the last 5,000,000 bytes and reports gaps to readers.
 
-- [BYOK Protocols & Metering](PROTOCOLS.md)
-- [CLI Reference](CLI.md)
-- [Security Policy](../SECURITY.md)
+## Storage and recovery
+
+SQLite in WAL mode holds session history, events, checkpoints, snapshot references and cost records. Large tool results and diffs can live in BLAKE3-addressed blobs. Recent-history queries can read summaries without loading each blob.
+
+With minimize-to-tray enabled, closing the window leaves the service running. Full exit can stop active tasks. On restart, interrupted work and pending approvals need review. Check [history](CLI.md#sending-streaming-and-metering) and [changes](CLI.md#approvals-diffs-and-rollback) before continuing. Keep the database and blobs together when [backing up](USER_GUIDE.md#updates-and-backups).
+
+## Verification
+
+From the repository root, run the applicable [contributor checks](../CONTRIBUTING.md#verification-commands). After wire changes, regenerate the desktop bindings and review the diff. For storage or process-host changes, run the [performance gate](../benches/perf-gate.md) and record both correctness and timing results.
