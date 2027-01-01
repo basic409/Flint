@@ -1,0 +1,58 @@
+name: Performance gate
+
+"on":
+  workflow_dispatch:
+    inputs:
+      p99_us:
+        description: "Maximum recent-50 P99 in microseconds (default 8333)"
+        required: false
+        type: string
+      min_lines_per_sec:
+        description: "Minimum PTY lines per second (default 10000)"
+        required: false
+        type: string
+  schedule:
+    - cron: "0 3 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  perf:
+    name: Performance gate (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build locked release benchmarks
+        id: build
+        run: cargo build --release --locked -p seed_heavy_db -p pty_flood
+
+      - name: HeavyDB-v1 recent history
+        env:
+          P99_US: ${{ inputs.p99_us }}
+        run: |
+          set -o pipefail
+          args=()
+          if [[ -n "$P99_US" ]]; then args+=(--p99-us "$P99_US"); fi
+          cargo run --release --locked --quiet -p seed_heavy_db -- check --markdown "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: PTY flood and retained tail
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        env:
+          MIN_LINES_PER_SEC: ${{ inputs.min_lines_per_sec }}
+        run: |
+          set -o pipefail
+          args=()
+          if [[ -n "$MIN_LINES_PER_SEC" ]]; then args+=(--min-lines-per-sec "$MIN_LINES_PER_SEC"); fi
+          cargo run --release --locked --quiet -p pty_flood -- check --markdown "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
