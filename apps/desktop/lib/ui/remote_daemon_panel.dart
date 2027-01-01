@@ -1,0 +1,414 @@
+import 'package:material_ui/material_ui.dart';
+
+import '../ipc/remote_profiles.dart';
+import 'primitives.dart';
+import 'tokens.dart';
+
+extension on DaemonHealth {
+  String get label => switch (state) {
+    DaemonHealthState.untested => '未检测',
+    DaemonHealthState.checking => '检测中…',
+    DaemonHealthState.reachable => '可达 · $latencyMs ms',
+    DaemonHealthState.unreachable => '无法连接',
+    DaemonHealthState.timedOut => '连接超时',
+    DaemonHealthState.disabled => '已停用',
+    DaemonHealthState.invalid => '配置无效',
+    DaemonHealthState.unsupported => '暂不支持',
+  };
+}
+
+class DaemonStatusButton extends StatelessWidget {
+  const DaemonStatusButton({
+    super.key,
+    required this.store,
+    required this.onPressed,
+  });
+
+  final DaemonProfileStore store;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: store,
+    builder: (context, _) {
+      final profile = store.active;
+      final health = store.healthFor(profile.id);
+      final label = '${profile.name} · ${health.label}';
+      return FlintButton(
+        label: label,
+        icon: FlintGlyph.link,
+        tooltip: '管理默认连接\n$label',
+        expand: true,
+        alignment: Alignment.centerLeft,
+        height: 30,
+        fontSize: 12,
+        iconSize: 14,
+        onPressed: onPressed,
+      );
+    },
+  );
+}
+
+class RemoteDaemonPanel extends StatefulWidget {
+  const RemoteDaemonPanel({super.key, required this.store});
+
+  final DaemonProfileStore store;
+
+  @override
+  State<RemoteDaemonPanel> createState() => _RemoteDaemonPanelState();
+}
+
+class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
+  DaemonEndpointProfile? _editing;
+  String? _deleting;
+  String? _error;
+  bool _saving = false;
+
+  void _edit(DaemonEndpointProfile? profile) {
+    setState(() {
+      _editing = profile;
+      _deleting = null;
+      _error = null;
+    });
+  }
+
+  Future<void> _save(Future<void> Function() change) async {
+    if (_saving) return;
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await change();
+      if (mounted) _edit(null);
+    } on FormatException catch (error) {
+      if (mounted) setState(() => _error = error.message);
+    } on Object {
+      if (mounted) setState(() => _error = '保存失败，原配置未变。请检查磁盘空间和目录权限。');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final p = FlintPalette.of(context);
+    return ListenableBuilder(
+      listenable: store,
+      builder: (context, _) {
+        final editing = _editing;
+        return ListView(
+          key: ValueKey(editing?.id),
+          padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
+              children: [
+                Text(
+                  editing == null
+                      ? '连接管理'
+                      : editing.name.isEmpty
+                      ? '新增连接'
+                      : '编辑连接',
+                  style: FlintText.style(
+                    size: 22,
+                    weight: FontWeight.w600,
+                    color: p.fg,
+                  ),
+                ),
+                if (editing == null)
+                  FlintButton(
+                    label: '新增连接',
+                    icon: FlintGlyph.plus,
+                    primary: true,
+                    onPressed: _saving
+                        ? null
+                        : () => _edit(
+                            DaemonEndpointProfile(
+                              id: 'endpoint-${DateTime.now().microsecondsSinceEpoch}',
+                              name: '',
+                              kind: DaemonEndpointKind.loopbackTcp,
+                              host: '127.0.0.1',
+                            ),
+                          ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              '如需连接远端，请先使用本机 SSH 端口转发将远端 Daemon 映射至 127.0.0.1，或使用本机 Unix 套接字。',
+              style: FlintText.style(color: p.muted, height: 1.55),
+            ),
+            const SizedBox(height: 16),
+            if (editing == null) ...[
+              Text(
+                '当前连接 · ${store.active.name}',
+                style: FlintText.style(color: p.fg, weight: FontWeight.w600),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '默认连接用于端点检测。桌面会话仍使用本机内置 Daemon。',
+                style: FlintText.style(size: 13, color: p.muted),
+              ),
+              if (_error ?? store.warning case final message?)
+                Padding(
+                  padding: const EdgeInsets.only(top: 12),
+                  child: Text(message, style: FlintText.style(color: p.fg)),
+                ),
+            ],
+            const SizedBox(height: 16),
+            if (editing != null)
+              _EndpointEditor(
+                profile: editing,
+                error: _error,
+                saving: _saving,
+                onCancel: () => _edit(null),
+                onSave: (profile) => _save(() => store.upsert(profile)),
+              )
+            else
+              for (final profile in store.profiles) _card(p, profile),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _card(FlintPalette p, DaemonEndpointProfile profile) {
+    final store = widget.store;
+    final id = profile.id;
+    final health = store.healthFor(id);
+    final current = id == store.active.id;
+    final endpoint = switch (profile.kind) {
+      DaemonEndpointKind.localDefault => null,
+      DaemonEndpointKind.loopbackTcp =>
+        profile.host == '::1'
+            ? '[::1]:${profile.port}'
+            : '${profile.host}:${profile.port}',
+      DaemonEndpointKind.unixSocket => profile.socketPath,
+    };
+    final detail = FlintText.style(size: 13, color: p.muted);
+    return Container(
+      key: ValueKey('daemon-$id'),
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+      decoration: BoxDecoration(
+        color: p.surface,
+        borderRadius: BorderRadius.circular(14),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Row(
+            spacing: 10,
+            children: [
+              Expanded(
+                child: Text(
+                  profile.name,
+                  style: FlintText.style(
+                    size: 15,
+                    color: p.fg,
+                    weight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              if (current) FlintIcon(FlintGlyph.check, color: p.fg),
+              Text(health.label, style: detail),
+            ],
+          ),
+          if (endpoint != null) Text(endpoint, style: detail),
+          if (profile.note.isNotEmpty) Text(profile.note, style: detail),
+          if (health.reason case final reason?) Text(reason, style: detail),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              if (_deleting == id) ...[
+                FlintButton(
+                  label: '确认删除',
+                  primary: true,
+                  onPressed: _saving
+                      ? null
+                      : () => _save(() => store.remove(id)),
+                ),
+                FlintButton(
+                  label: '取消',
+                  onPressed: _saving
+                      ? null
+                      : () => setState(() => _deleting = null),
+                ),
+              ] else ...[
+                FlintButton(
+                  label: '检测连通性',
+                  tonal: true,
+                  onPressed:
+                      !profile.enabled ||
+                          health.state == DaemonHealthState.checking
+                      ? null
+                      : () => store.probe(id),
+                ),
+                if (!current)
+                  FlintButton(
+                    label: '设为默认',
+                    onPressed: _saving || !profile.enabled
+                        ? null
+                        : () => _save(() => store.setActive(id)),
+                  ),
+                if (profile.kind != DaemonEndpointKind.localDefault) ...[
+                  FlintButton(
+                    label: '编辑',
+                    onPressed: _saving ? null : () => _edit(profile),
+                  ),
+                  FlintButton(
+                    label: '删除',
+                    onPressed: _saving
+                        ? null
+                        : () => setState(() => _deleting = id),
+                  ),
+                ],
+              ],
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _EndpointEditor extends StatefulWidget {
+  const _EndpointEditor({
+    required this.profile,
+    required this.error,
+    required this.onSave,
+    required this.onCancel,
+    required this.saving,
+  });
+
+  final DaemonEndpointProfile profile;
+  final String? error;
+  final ValueChanged<DaemonEndpointProfile> onSave;
+  final VoidCallback onCancel;
+  final bool saving;
+
+  @override
+  State<_EndpointEditor> createState() => _EndpointEditorState();
+}
+
+class _EndpointEditorState extends State<_EndpointEditor> {
+  late final _name = TextEditingController(text: widget.profile.name);
+  late final _host = TextEditingController(
+    text: widget.profile.host ?? '127.0.0.1',
+  );
+  late final _port = TextEditingController(
+    text: widget.profile.port?.toString(),
+  );
+  late final _path = TextEditingController(text: widget.profile.socketPath);
+  late final _note = TextEditingController(text: widget.profile.note);
+  late final _focus = {
+    for (final input in [_name, _host, _port, _path, _note]) input: FocusNode(),
+  };
+  late bool _tcp = widget.profile.kind == DaemonEndpointKind.loopbackTcp;
+  late bool _enabled = widget.profile.enabled;
+
+  @override
+  void dispose() {
+    for (final entry in _focus.entries) {
+      entry.key.dispose();
+      entry.value.dispose();
+    }
+    super.dispose();
+  }
+
+  void _submit() {
+    widget.onSave(
+      DaemonEndpointProfile(
+        id: widget.profile.id,
+        name: _name.text,
+        kind: _tcp
+            ? DaemonEndpointKind.loopbackTcp
+            : DaemonEndpointKind.unixSocket,
+        host: _tcp ? _host.text : null,
+        port: _tcp && RegExp(r'^[0-9]+$').hasMatch(_port.text)
+            ? int.tryParse(_port.text)
+            : null,
+        socketPath: _tcp ? null : _path.text,
+        enabled: _enabled,
+        note: _note.text,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    Widget field(String label, TextEditingController input, String hint) => Row(
+      spacing: 12,
+      children: [
+        SizedBox(
+          width: 84,
+          child: Text(label, style: FlintText.style(color: p.muted)),
+        ),
+        Expanded(
+          child: FlintField(
+            key: ValueKey(label),
+            controller: input,
+            focusNode: _focus[input]!,
+            hint: hint,
+            enabled: !widget.saving,
+          ),
+        ),
+      ],
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 14,
+      children: [
+        field('连接名称', _name, '例如，开发机'),
+        FlintPillTabs(
+          labels: const ['本机端口转发', 'Unix 套接字'],
+          index: _tcp ? 0 : 1,
+          onChanged: (i) => setState(() => _tcp = i == 0),
+        ),
+        if (_tcp) ...[
+          field('本机地址', _host, '127.0.0.1、localhost 或 ::1'),
+          field('本机端口', _port, '1 到 65535'),
+        ] else
+          field('套接字路径', _path, '本机绝对路径'),
+        field('备注', _note, '选填，请勿填写密码或私钥'),
+        Row(
+          spacing: 12,
+          children: [
+            Text('启用此连接', style: FlintText.style(color: p.fg)),
+            FlintSwitch(
+              value: _enabled,
+              onChanged: widget.saving
+                  ? null
+                  : () => setState(() => _enabled = !_enabled),
+            ),
+          ],
+        ),
+        if (widget.error case final error?)
+          Text(error, style: FlintText.style(color: p.fg)),
+        Row(
+          mainAxisAlignment: MainAxisAlignment.end,
+          spacing: 8,
+          children: [
+            FlintButton(
+              label: '取消',
+              onPressed: widget.saving ? null : widget.onCancel,
+            ),
+            FlintButton(
+              label: '保存连接',
+              primary: true,
+              onPressed: widget.saving ? null : _submit,
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+}

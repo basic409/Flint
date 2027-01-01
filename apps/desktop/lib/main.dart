@@ -5,6 +5,7 @@ import 'dart:ui' show FramePhase;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'ipc/remote_profiles.dart';
 import 'session_controller.dart';
 import 'ui/primitives.dart';
 import 'ui/shell.dart';
@@ -39,7 +40,13 @@ void main(List<String> arguments) {
       }
     });
   }
-  runApp(Flint(sessions: sessions, desktop: arguments.isEmpty));
+  runApp(
+    Flint(
+      sessions: sessions,
+      desktop: arguments.isEmpty,
+      profiles: arguments.isEmpty ? DaemonProfileStore() : null,
+    ),
+  );
   for (final (index, session) in sessions.indexed) {
     unawaited(
       session.follow(
@@ -63,11 +70,13 @@ class Flint extends StatefulWidget {
     this.sessions = const [],
     this.invalidLaunch = false,
     this.desktop = false,
+    this.profiles,
   });
 
   final List<SessionController> sessions;
   final bool invalidLaunch;
   final bool desktop;
+  final DaemonProfileStore? profiles;
 
   @override
   State<Flint> createState() => _FlintState();
@@ -115,7 +124,11 @@ class _FlintState extends State<Flint> {
       themeMode: _mode,
       themeAnimationDuration: FlintMotion.instant,
       home: widget.desktop
-          ? FlintShell(dark: dark, onToggleTheme: _toggleTheme)
+          ? FlintShell(
+              dark: dark,
+              onToggleTheme: _toggleTheme,
+              profiles: widget.profiles,
+            )
           : _HistoryTraceShell(
               sessions: widget.sessions,
               invalidLaunch: widget.invalidLaunch,

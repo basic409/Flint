@@ -5,9 +5,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
+import '../ipc/remote_profiles.dart';
 import 'desktop_shortcuts.dart';
 import 'markdown.dart';
 import 'primitives.dart';
+import 'remote_daemon_panel.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
@@ -27,6 +29,8 @@ class FlintSettings extends StatefulWidget {
     this.reviewCommand,
     this.updates,
     this.showUpdates = false,
+    this.profiles,
+    this.showConnections = false,
     required this.onCommand,
     required this.onSettingsUpdated,
     required this.onClose,
@@ -35,6 +39,8 @@ class FlintSettings extends StatefulWidget {
   final DesktopSettings settings;
   final FlintUpdates? updates;
   final bool showUpdates;
+  final DaemonProfileStore? profiles;
+  final bool showConnections;
   final bool dark;
   final VoidCallback onToggleTheme;
   final bool hideToTray;
@@ -50,6 +56,8 @@ class FlintSettings extends StatefulWidget {
 }
 
 class _FlintSettingsState extends State<FlintSettings> {
+  static const _updatesSection = 5;
+  static const _connectionsSection = 6;
   static const _sections = [
     (
       label: '厂商与密钥',
@@ -82,9 +90,15 @@ class _FlintSettingsState extends State<FlintSettings> {
       icon: FlintGlyph.download,
       keywords: 'update version release 检查更新 版本 升级 下载 重启',
     ),
+    (
+      label: '连接与远端 Daemon',
+      icon: FlintGlyph.link,
+      keywords: 'remote daemon ssh tcp unix socket 连接管理 本机 端口 转发 套接字 连通性',
+    ),
   ];
 
   final _scope = FocusScopeNode();
+  late final _profiles = widget.profiles ?? DaemonProfileStore.memory();
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
 
@@ -179,7 +193,10 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void initState() {
     super.initState();
-    if (widget.showUpdates && widget.updates != null) _section = 5;
+    if (widget.showUpdates && widget.updates != null) {
+      _section = _updatesSection;
+    }
+    if (widget.showConnections) _section = _connectionsSection;
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _syncShortcutControllers(widget.settings.shortcuts);
@@ -218,6 +235,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void dispose() {
     unawaited(_closeMcpPipe());
+    if (widget.profiles == null) _profiles.dispose();
     _scope.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -557,6 +575,28 @@ class _FlintSettingsState extends State<FlintSettings> {
     return KeyEventResult.ignored;
   }
 
+  void _selectSection(int next) {
+    if (next == _section) return;
+    setState(() {
+      _sectionDir = next > _section ? 1.0 : -1.0;
+      _section = next;
+    });
+    if (next == 3 && !_mcpLoaded) unawaited(_loadMcpServers());
+  }
+
+  Widget _footerButton(int section, {String? tooltip, bool tonal = false}) =>
+      FlintButton(
+        icon: _sections[section].icon,
+        label: _sections[section].label,
+        tooltip: tooltip,
+        selected: _section == section,
+        tonal: tonal,
+        expand: true,
+        height: 38,
+        alignment: Alignment.centerLeft,
+        onPressed: () => _selectSection(section),
+      );
+
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
@@ -611,8 +651,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                           final q = value.text.trim().toLowerCase();
                           final visible = <int>[
                             for (var i = 0; i < _sections.length; i++)
-                              if ((i != 5 ||
-                                      widget.updates != null && q.isNotEmpty) &&
+                              if ((q.isNotEmpty || i < _updatesSection) &&
+                                  (i != _updatesSection ||
+                                      widget.updates != null) &&
                                   (q.isEmpty ||
                                       _sections[i].label.toLowerCase().contains(
                                         q,
@@ -637,50 +678,37 @@ class _FlintSettingsState extends State<FlintSettings> {
                               index: activePos,
                               itemHeight: 38,
                               fontSize: 14,
-                              onChanged: (pos) {
-                                final next = visible[pos];
-                                if (next == _section) return;
-                                setState(() {
-                                  _sectionDir = next > _section ? 1.0 : -1.0;
-                                  _section = next;
-                                });
-                                if (next == 3 && !_mcpLoaded) {
-                                  unawaited(_loadMcpServers());
-                                }
-                              },
+                              onChanged: (pos) => _selectSection(visible[pos]),
                             ),
                           );
                         },
                       ),
                     ),
-                    if (widget.updates case final updates?)
-                      ListenableBuilder(
-                        listenable: _searchCtrl,
-                        builder: (context, child) =>
-                            _searchCtrl.text.trim().isEmpty
-                            ? child!
-                            : const SizedBox.shrink(),
-                        child: Padding(
-                          padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
-                          child: ListenableBuilder(
-                            listenable: updates,
-                            builder: (context, _) => FlintButton(
-                              icon: FlintGlyph.download,
-                              label: '应用更新',
-                              tooltip: updates.hint ?? '检查更新',
-                              selected: _section == 5,
-                              tonal: updates.hint != null,
-                              expand: true,
-                              height: 38,
-                              alignment: Alignment.centerLeft,
-                              onPressed: () => setState(() {
-                                _sectionDir = 1;
-                                _section = 5;
-                              }),
-                            ),
-                          ),
+                    ListenableBuilder(
+                      listenable: _searchCtrl,
+                      builder: (context, child) =>
+                          _searchCtrl.text.trim().isEmpty
+                          ? child!
+                          : const SizedBox.shrink(),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 8, 12, 14),
+                        child: Column(
+                          spacing: 4,
+                          children: [
+                            _footerButton(_connectionsSection),
+                            if (widget.updates case final updates?)
+                              ListenableBuilder(
+                                listenable: updates,
+                                builder: (context, _) => _footerButton(
+                                  _updatesSection,
+                                  tooltip: updates.hint ?? '检查更新',
+                                  tonal: updates.hint != null,
+                                ),
+                              ),
+                          ],
                         ),
                       ),
+                    ),
                   ],
                 ),
               ),
@@ -745,7 +773,13 @@ class _FlintSettingsState extends State<FlintSettings> {
                               1 => _buildModelsSection(p),
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
-                              5 => _buildUpdatesSection(p, widget.updates!),
+                              _updatesSection => _buildUpdatesSection(
+                                p,
+                                widget.updates!,
+                              ),
+                              _connectionsSection => RemoteDaemonPanel(
+                                store: _profiles,
+                              ),
                               _ => _buildGeneralSection(p),
                             },
                           ),

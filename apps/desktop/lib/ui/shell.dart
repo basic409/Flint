@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart' hide StepState;
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
+import '../ipc/remote_profiles.dart';
 import '../ipc/session_feed.dart';
 import '../session_controller.dart';
 import 'choice_prompt.dart';
@@ -16,6 +17,7 @@ import 'composer.dart';
 import 'desktop_shortcuts.dart';
 import 'inspector.dart';
 import 'primitives.dart';
+import 'remote_daemon_panel.dart';
 import 'search_palette.dart';
 import 'settings.dart';
 import 'sidebar.dart';
@@ -38,6 +40,7 @@ class FlintShell extends StatefulWidget {
     this.command,
     this.feedFactory,
     this.pickWorkspace,
+    this.profiles,
   });
 
   final bool dark;
@@ -45,6 +48,7 @@ class FlintShell extends StatefulWidget {
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final SessionFeed Function(ChatSession)? feedFactory;
   final Future<String?> Function()? pickWorkspace;
+  final DaemonProfileStore? profiles;
 
   @override
   State<FlintShell> createState() => _FlintShellState();
@@ -100,6 +104,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   String? _focusChangePath;
   bool _showSettings = false;
   bool _showUpdates = false;
+  bool _showConnections = false;
+  late final _profiles = widget.profiles ?? DaemonProfileStore.memory();
   late final _updates = FlintUpdates(
     _exec,
     () => _hasActiveTasks,
@@ -237,6 +243,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   void dispose() {
     _noticeTimer?.cancel();
     _updates.dispose();
+    if (widget.profiles == null) _profiles.dispose();
     _windowChannel.setMethodCallHandler(null);
     for (final c in _controllers.values) {
       c.dispose();
@@ -556,9 +563,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     _springDrawer(_rightDrawer, open);
   }
 
-  void _openSettings({bool updates = false}) {
+  void _openSettings({bool updates = false, bool connections = false}) {
     if (_showSettings) return;
     _showUpdates = updates;
+    _showConnections = connections;
     setState(() => _showSettings = true);
     if (MediaQuery.disableAnimationsOf(context)) {
       _settingsAnim.value = 1.0;
@@ -1664,6 +1672,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         onRequestRemoveWorkspace: (w) =>
                             unawaited(_removeWorkspaceNow(w)),
                         onOpenSettings: _openSettings,
+                        connectionStatus: DaemonStatusButton(
+                          store: _profiles,
+                          onPressed: () => _openSettings(connections: true),
+                        ),
                         updates: _updates,
                         onOpenUpdates: () => _openSettings(updates: true),
                         onToggleTheme: widget.onToggleTheme,
@@ -1860,7 +1872,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       opacity: _settingsOpacity,
                       child: RepaintBoundary(
                         child: FlintSettings(
-                          key: ValueKey(_showUpdates),
+                          key: ValueKey((_showUpdates, _showConnections)),
+                          profiles: _profiles,
+                          showConnections: _showConnections,
                           updates: _updates,
                           showUpdates: _showUpdates,
                           settings: _settings,
