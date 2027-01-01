@@ -35,6 +35,8 @@ class FlintSidebar extends StatefulWidget {
     required this.loadingMore,
     required this.dark,
     required this.onNewSession,
+    this.newSessionShortcut = 'Ctrl+N',
+    this.settingsShortcut = 'Ctrl+,',
     this.onNewSessionForWorkspace,
     required this.onSelectSession,
     required this.onAddWorkspace,
@@ -70,6 +72,8 @@ class FlintSidebar extends StatefulWidget {
   final bool loadingMore;
   final bool dark;
   final VoidCallback onNewSession;
+  final String newSessionShortcut;
+  final String settingsShortcut;
   final ValueChanged<Workspace>? onNewSessionForWorkspace;
   final ValueChanged<ChatSession> onSelectSession;
   final VoidCallback onAddWorkspace;
@@ -534,7 +538,10 @@ class FlintSidebarState extends State<FlintSidebar>
           ),
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
-            child: _NewSessionButton(onPressed: widget.onNewSession),
+            child: _NewSessionButton(
+              onPressed: widget.onNewSession,
+              shortcut: widget.newSessionShortcut,
+            ),
           ),
           const SizedBox(height: 10),
           Padding(
@@ -600,7 +607,7 @@ class FlintSidebarState extends State<FlintSidebar>
                   child: FlintButton(
                     icon: FlintGlyph.settings,
                     label: '设置',
-                    tooltip: '设置 (Ctrl+,)',
+                    tooltip: '设置 (${widget.settingsShortcut})',
                     expand: true,
                     alignment: Alignment.centerLeft,
                     height: 38,
@@ -1109,7 +1116,8 @@ class _ActionMenuRow extends StatelessWidget {
 }
 
 class _NewSessionButton extends StatelessWidget {
-  const _NewSessionButton({required this.onPressed});
+  const _NewSessionButton({required this.onPressed, required this.shortcut});
+  final String shortcut;
   final VoidCallback onPressed;
 
   @override
@@ -1151,9 +1159,17 @@ class _NewSessionButton extends StatelessWidget {
                 ),
               ),
             ),
-            Text(
-              'Ctrl+N',
-              style: FlintText.style(size: 12, color: p.muted, monospace: true),
+            Flexible(
+              child: Text(
+                shortcut,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FlintText.style(
+                  size: 12,
+                  color: p.muted,
+                  monospace: true,
+                ),
+              ),
             ),
           ],
         ),

@@ -36,6 +36,7 @@ class FlintInspector extends StatefulWidget {
     required this.visible,
     required this.onTabChanged,
     required this.onClose,
+    this.toggleShortcut = 'Ctrl+Alt+B',
   });
 
   final SessionController? session;
@@ -53,6 +54,7 @@ class FlintInspector extends StatefulWidget {
   final bool visible;
   final ValueChanged<int> onTabChanged;
   final VoidCallback onClose;
+  final String toggleShortcut;
 
   @override
   State<FlintInspector> createState() => _FlintInspectorState();
@@ -165,7 +167,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                 const Spacer(),
                 FlintButton(
                   icon: FlintGlyph.close,
-                  tooltip: '关闭检查器 (Ctrl+Alt+B)',
+                  tooltip: '关闭检查器 (${widget.toggleShortcut})',
                   height: 30,
                   iconSize: 15,
                   onPressed: widget.onClose,
