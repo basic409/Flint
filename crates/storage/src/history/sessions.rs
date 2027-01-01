@@ -1,7 +1,116 @@
 //! Desktop catalog lifecycle. All destructive changes are restricted to the
 //! private database and its own unreferenced, content-addressed blobs.
 use super::{History, HistoryError, Result};
-use rusqlite::{Transaction, TransactionBehavior, params};
+use crate::{GoalCriterion, GoalStatus, SessionGoalRecord};
+use rusqlite::{Transaction, TransactionBehavior, params, types::ValueRef};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+// Even four-byte characters at every field limit fit in 32 KiB with JSON framing.
+const MAX_GOAL_BYTES: usize = 32 * 1024;
+const INVALID_GOAL_JSON: HistoryError = HistoryError::Invalid("invalid session goal JSON");
+
+fn valid_goal_text(text: &str, limit: usize) -> bool {
+    !text.trim().is_empty()
+        && text.chars().count() <= limit
+        && !text
+            .chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\r'))
+}
+
+impl SessionGoalRecord {
+    fn validate(&self) -> Result<()> {
+        if !valid_goal_text(&self.objective, 512) {
+            return Err(HistoryError::Invalid("invalid goal objective"));
+        }
+        if self.criteria.len() > 20 {
+            return Err(HistoryError::Invalid("too many goal criteria"));
+        }
+        let mut ids = HashSet::new();
+        for item in &self.criteria {
+            if item.id.is_empty()
+                || item.id.chars().count() > 64
+                || item.id.chars().any(|c| c.is_whitespace() || c.is_control())
+                || !ids.insert(&item.id)
+            {
+                return Err(HistoryError::Invalid(
+                    "invalid or duplicate goal criterion id",
+                ));
+            }
+            if !valid_goal_text(&item.text, 256) {
+                return Err(HistoryError::Invalid("invalid goal criterion text"));
+            }
+        }
+        Ok(())
+    }
+}
+
+// The storage crate depends on serde_json directly. Keep the same object shape for
+// callers and SQLite, including the explicit status and order of the checklist.
+impl From<&GoalStatus> for Value {
+    fn from(status: &GoalStatus) -> Self {
+        match status {
+            GoalStatus::Active => "active".into(),
+            GoalStatus::Completed => "completed".into(),
+        }
+    }
+}
+
+impl TryFrom<&Value> for GoalStatus {
+    type Error = HistoryError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        match value.as_str() {
+            Some("active") => Ok(Self::Active),
+            Some("completed") => Ok(Self::Completed),
+            _ => Err(INVALID_GOAL_JSON),
+        }
+    }
+}
+
+impl From<&GoalCriterion> for Value {
+    fn from(item: &GoalCriterion) -> Self {
+        json!({"id": item.id, "text": item.text, "done": item.done})
+    }
+}
+
+impl TryFrom<&Value> for GoalCriterion {
+    type Error = HistoryError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        Ok(Self {
+            id: value["id"].as_str().ok_or(INVALID_GOAL_JSON)?.into(),
+            text: value["text"].as_str().ok_or(INVALID_GOAL_JSON)?.into(),
+            done: value["done"].as_bool().ok_or(INVALID_GOAL_JSON)?,
+        })
+    }
+}
+
+impl From<&SessionGoalRecord> for Value {
+    fn from(goal: &SessionGoalRecord) -> Self {
+        let mut value = json!({"objective": goal.objective, "status": Value::from(&goal.status)});
+        value["criteria"] = goal.criteria.iter().map(Value::from).collect();
+        value
+    }
+}
+
+impl TryFrom<&Value> for SessionGoalRecord {
+    type Error = HistoryError;
+
+    fn try_from(value: &Value) -> Result<Self> {
+        let items = value["criteria"].as_array().ok_or(INVALID_GOAL_JSON)?;
+        let goal = Self {
+            objective: value["objective"].as_str().ok_or(INVALID_GOAL_JSON)?.into(),
+            criteria: items
+                .iter()
+                .map(GoalCriterion::try_from)
+                .collect::<Result<_>>()?,
+            status: GoalStatus::try_from(&value["status"])?,
+        };
+        goal.validate()?;
+        Ok(goal)
+    }
+}
 
 fn title(prompt: &str) -> String {
     let sentence = prompt
@@ -35,6 +144,9 @@ fn title(prompt: &str) -> String {
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     if !tx.column_exists(None, "desktop_workspaces", "alias")? {
         tx.execute_batch("ALTER TABLE desktop_workspaces ADD COLUMN alias TEXT")?;
+    }
+    if !tx.column_exists(None, "desktop_sessions", "goal_json")? {
+        tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN goal_json TEXT")?;
     }
     if !tx.column_exists(None, "desktop_sessions", "title")? {
         tx.execute_batch(
@@ -73,6 +185,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              UPDATE desktop_sessions SET updated_at=(SELECT tick FROM desktop_sequence) WHERE id=NEW.id;
          END;
          CREATE TRIGGER IF NOT EXISTS desktop_chat_update AFTER UPDATE OF title,pinned,archived ON desktop_sessions BEGIN
+             UPDATE desktop_sequence SET tick=tick+1;
+             UPDATE desktop_sessions SET updated_at=(SELECT tick FROM desktop_sequence) WHERE id=NEW.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS desktop_goal_update AFTER UPDATE OF goal_json ON desktop_sessions
+             WHEN OLD.goal_json IS NOT NEW.goal_json BEGIN
              UPDATE desktop_sequence SET tick=tick+1;
              UPDATE desktop_sessions SET updated_at=(SELECT tick FROM desktop_sequence) WHERE id=NEW.id;
          END;
@@ -116,6 +233,90 @@ fn changed(count: usize) -> Result<()> {
 mod tests;
 
 impl History {
+    /// A missing goal is distinct from a missing chat, including on legacy read-only catalogs.
+    pub fn session_goal(&self, chat_id: u32) -> Result<Option<SessionGoalRecord>> {
+        let sql = if self
+            .db
+            .column_exists(None, "desktop_sessions", "goal_json")?
+        {
+            "SELECT goal_json FROM desktop_sessions WHERE id=?1"
+        } else {
+            "SELECT NULL FROM desktop_sessions WHERE id=?1"
+        };
+        let mut stmt = self.db.prepare_cached(sql)?;
+        let mut rows = stmt.query([chat_id])?;
+        let row = rows
+            .next()?
+            .ok_or(HistoryError::Invalid("unknown desktop record"))?;
+        match row.get_ref(0)? {
+            ValueRef::Null => Ok(None),
+            ValueRef::Text(raw) if raw.len() <= MAX_GOAL_BYTES => {
+                let value: Value = serde_json::from_slice(raw).map_err(|_| INVALID_GOAL_JSON)?;
+                SessionGoalRecord::try_from(&value).map(Some)
+            }
+            _ => Err(INVALID_GOAL_JSON),
+        }
+    }
+
+    /// Replace the complete goal or clear it with None, even if the previous JSON is damaged.
+    pub fn set_session_goal(&self, chat_id: u32, goal: Option<&SessionGoalRecord>) -> Result<()> {
+        let json = match goal {
+            Some(goal) => {
+                goal.validate()?;
+                Some(Value::from(goal).to_string())
+            }
+            None => None,
+        };
+        changed(self.db.execute(
+            "UPDATE desktop_sessions SET goal_json=?2 WHERE id=?1",
+            params![chat_id, json],
+        )?)
+    }
+
+    /// Return None for a chat without a goal. An unknown criterion is an error.
+    pub fn toggle_goal_criterion(
+        &self,
+        chat_id: u32,
+        criterion_id: &str,
+        done: bool,
+    ) -> Result<Option<SessionGoalRecord>> {
+        // Take the writer lock before reading so separate workers cannot lose each other's checks.
+        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut goal = self.session_goal(chat_id)?;
+        if let Some(goal) = &mut goal {
+            let item = goal
+                .criteria
+                .iter_mut()
+                .find(|item| item.id == criterion_id)
+                .ok_or(HistoryError::Invalid("unknown goal criterion"))?;
+            if item.done != done {
+                item.done = done;
+                self.set_session_goal(chat_id, Some(goal))?;
+            }
+        }
+        tx.commit()?;
+        Ok(goal)
+    }
+
+    /// Keep every criterion in input order, with one line per item even for multiline text.
+    pub fn format_goal_anchor(goal: &SessionGoalRecord) -> String {
+        fn line(text: &str) -> String {
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        }
+        let status = match goal.status {
+            GoalStatus::Active => "进行中",
+            GoalStatus::Completed => "已完成",
+        };
+        let mut anchor = format!("会话目标（{status}） {}", line(&goal.objective));
+        for item in &goal.criteria {
+            anchor.push_str(if item.done { "\n- [x] " } else { "\n- [ ] " });
+            anchor.push_str(&item.id);
+            anchor.push(' ');
+            anchor.push_str(&line(&item.text));
+        }
+        anchor
+    }
+
     pub fn rename_workspace(&self, id: u32, alias: Option<&str>) -> Result<()> {
         if alias.is_some_and(|value| {
             value.chars().any(char::is_control) || value.trim().chars().count() > 64
