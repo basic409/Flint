@@ -9,11 +9,13 @@ mod path_guard;
 mod permission;
 mod price_book;
 mod provider;
+pub mod skills;
 mod sse;
 pub use conversation::{ModelCall, ToolConversation, ToolRound};
 mod stable_prefix;
 mod stop_hook;
 pub mod web_tools;
+pub mod workspace_index;
 
 pub use accounting::{
     AccountingError, ChargeGroups, CostAggregate, CostConversion, CostSubtotal, PriceSnapshot,
