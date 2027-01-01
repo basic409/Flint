@@ -20,6 +20,10 @@ String _string(Object? value) => value is String && !_unpairedSurrogate.hasMatch
 
 bool _boolean(Object? value) => value is bool ? value : _invalid('bool');
 
+int _u8(Object? value) => value is int && 0 <= value && value <= 255
+    ? value
+    : _invalid('u8');
+
 int _u32(Object? value) => value is int && 0 <= value && value <= 0xffffffff
     ? value
     : _invalid('u32');

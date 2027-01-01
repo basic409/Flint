@@ -99,9 +99,58 @@ impl McpServer {
     }
 }
 
+/// With neither threshold specified, retain the original automatic waterline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompressionConfig {
+    pub auto_enabled: bool,
+    pub threshold_tokens: Option<u32>,
+    pub threshold_percent: Option<u8>,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            auto_enabled: true,
+            threshold_tokens: None,
+            threshold_percent: None,
+        }
+    }
+}
+
+impl CompressionConfig {
+    /// An explicit threshold uses the reported model window where available.
+    pub fn threshold(self, window: usize) -> Option<usize> {
+        self.threshold_tokens
+            .map(|tokens| tokens as usize)
+            .or_else(|| {
+                self.threshold_percent
+                    .map(|percent| (window as u64 * u64::from(percent)).div_ceil(100) as usize)
+            })
+    }
+
+    pub fn is_valid(self) -> bool {
+        matches!(
+            (self.threshold_tokens, self.threshold_percent),
+            (None, None | Some(1..=100)) | (Some(1..), None)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionState {
+    Running,
+    Completed,
+    Partial,
+    Empty,
+    Failed,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopSettings {
+    #[serde(default)]
+    pub compression: CompressionConfig,
     pub shortcuts: Option<Vec<ShortcutBinding>>,
     pub providers: Vec<ProviderConfig>,
     pub models: Vec<ModelConfig>,
@@ -113,6 +162,7 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            compression: CompressionConfig::default(),
             shortcuts: None,
             providers: Vec::new(),
             models: Vec::new(),
@@ -287,6 +337,9 @@ pub enum DesktopCommand {
     SetRouting {
         routing: RoleRouting,
     },
+    SetCompression {
+        compression: CompressionConfig,
+    },
     SelectModel {
         session_id: String,
         model: Option<ModelRef>,
@@ -348,6 +401,12 @@ pub enum DesktopCommand {
     Redo {
         session_id: String,
         turn_id: String,
+    },
+    CompactContext {
+        session_id: String,
+    },
+    CompactionStatus {
+        session_id: String,
     },
     TrimTools {
         session_id: String,
@@ -662,6 +721,9 @@ pub enum DesktopReply {
         number: u32,
         worktree: TurnWorktree,
         files: Vec<WorktreeFileCheck>,
+    },
+    ContextCompaction {
+        state: CompactionState,
     },
     Trimmed {
         count: u32,

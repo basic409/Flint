@@ -112,6 +112,7 @@ class FlintTranscript extends StatefulWidget {
     super.key,
     required this.session,
     this.bottomPadding = 160,
+    this.orchestrating = false,
     this.onOpenInspector,
     this.onOpenChanges,
     this.onOpenFilePreview,
@@ -121,6 +122,7 @@ class FlintTranscript extends StatefulWidget {
 
   final SessionController session;
   final double bottomPadding;
+  final bool orchestrating;
   final VoidCallback? onOpenInspector;
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
@@ -156,6 +158,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     _lastHead = session.length == 0 ? null : session[0].number;
     session.addListener(_onSession);
     session.streamRevision.addListener(_onStream);
+    session.compactionFeedback.addListener(_onCompaction);
     WidgetsBinding.instance.addPostFrameCallback((_) => _followBottom());
   }
 
@@ -165,6 +168,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     if (oldWidget.session != widget.session) {
       oldWidget.session.removeListener(_onSession);
       oldWidget.session.streamRevision.removeListener(_onStream);
+      oldWidget.session.compactionFeedback.removeListener(_onCompaction);
       _follow = true;
       _returning = false;
       _navigationId++;
@@ -178,6 +182,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   void dispose() {
     widget.session.removeListener(_onSession);
     widget.session.streamRevision.removeListener(_onStream);
+    widget.session.compactionFeedback.removeListener(_onCompaction);
     _jump.dispose();
     _scroll.removeListener(_onScroll);
     _scroll.dispose();
@@ -287,6 +292,22 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       }
     }
     _lastHead = next;
+  }
+
+  void _onCompaction() {
+    final session = widget.session;
+    final feedback = session.compactionFeedback.value;
+    if (feedback == null || feedback.automatic || !session.compacting) return;
+    _navigationId++;
+    _returning = false;
+    _follow = true;
+    _jump.value = _JumpState.hidden;
+    // The footer can be outside the lazy list's cache. Bring it into
+    // layout immediately, then follow its changing height as it expands.
+    _followBottom();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.session == session) _followBottom();
+    });
   }
 
   void _onStream() {
@@ -444,6 +465,8 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                           },
                           child: ListView.builder(
                             controller: _scroll,
+                            // Each turn already has its own repaint boundary.
+                            addRepaintBoundaries: false,
                             padding: EdgeInsets.fromLTRB(
                               24,
                               16,
@@ -453,7 +476,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                             scrollCacheExtent: const ScrollCacheExtent.pixels(
                               320,
                             ),
-                            itemCount: count + (session.pageFailed ? 1 : 0),
+                            itemCount: count + (session.pageFailed ? 1 : 0) + 1,
                             itemBuilder: (context, index) {
                               if (session.pageFailed && index == 0) {
                                 return Padding(
@@ -484,6 +507,12 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                               final offset = session.pageFailed
                                   ? index - 1
                                   : index;
+                              if (offset == count) {
+                                return _CompactionRow(
+                                  key: ObjectKey(session),
+                                  session: session,
+                                );
+                              }
                               // SessionController stores newest turn at index 0.
                               final turn = session[count - 1 - offset];
                               final isHead = offset == count - 1;
@@ -503,6 +532,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                       session: session,
                                       turn: turn,
                                       isHead: isHead,
+                                      orchestrating: widget.orchestrating,
                                       onOpenInspector: widget.onOpenInspector,
                                       onOpenChanges: widget.onOpenChanges,
                                       onOpenFilePreview:
@@ -801,12 +831,122 @@ class _JumpButton extends StatelessWidget {
   }
 }
 
+class _CompactionRow extends StatefulWidget {
+  const _CompactionRow({super.key, required this.session});
+  final SessionController session;
+
+  @override
+  State<_CompactionRow> createState() => _CompactionRowState();
+}
+
+class _CompactionRowState extends State<_CompactionRow> {
+  CompactionFeedback? _last;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final session = widget.session;
+    return ValueListenableBuilder(
+      valueListenable: session.compactionFeedback,
+      builder: (context, feedback, _) {
+        if (feedback != null) _last = feedback;
+        final item = feedback ?? _last;
+        final running = item?.state == CompactionState.running;
+        final retry =
+            item?.state == CompactionState.partial ||
+            item?.state == CompactionState.failed;
+        return FlintAccordion(
+          expanded: feedback != null,
+          child: item == null
+              ? const SizedBox.shrink()
+              : SelectionContainer.disabled(
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 10,
+                    ),
+                    decoration: BoxDecoration(
+                      color: p.surface,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Row(
+                      spacing: 8,
+                      children: [
+                        if (running)
+                          FlintSpinner(size: 13, strokeWidth: 1.5, color: p.fg)
+                        else
+                          FlintIcon(
+                            item.state == CompactionState.completed
+                                ? FlintGlyph.check
+                                : FlintGlyph.spark,
+                            size: 14,
+                            color: p.muted,
+                          ),
+                        Expanded(
+                          child: Semantics(
+                            liveRegion: true,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              spacing: 4,
+                              children: [
+                                Text(
+                                  item.message,
+                                  style: FlintText.style(
+                                    size: 13,
+                                    weight: FontWeight.w500,
+                                    color: p.fg,
+                                  ),
+                                ),
+                                if (running)
+                                  Text(
+                                    '正在整理上下文摘要，历史原文将完整保留',
+                                    style: FlintText.style(
+                                      size: 12,
+                                      color: p.muted,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        if (retry)
+                          ValueListenableBuilder(
+                            valueListenable: session.generating,
+                            builder: (context, _, _) => FlintButton(
+                              label: '重试',
+                              height: 28,
+                              fontSize: 12,
+                              tonal: true,
+                              onPressed: session.canCompact
+                                  ? session.compactContext
+                                  : null,
+                            ),
+                          ),
+                        if (!running)
+                          FlintButton(
+                            icon: FlintGlyph.close,
+                            tooltip: '关闭压缩提示',
+                            height: 28,
+                            iconSize: 13,
+                            onPressed: session.dismissCompaction,
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+        );
+      },
+    );
+  }
+}
+
 class _TurnSection extends StatelessWidget {
   const _TurnSection({
     super.key,
     required this.session,
     required this.turn,
     required this.isHead,
+    required this.orchestrating,
     this.onOpenInspector,
     this.onOpenChanges,
     this.onOpenFilePreview,
@@ -816,6 +956,7 @@ class _TurnSection extends StatelessWidget {
   final SessionController session;
   final HistoryTurn turn;
   final bool isHead;
+  final bool orchestrating;
   final VoidCallback? onOpenInspector;
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
@@ -835,6 +976,7 @@ class _TurnSection extends StatelessWidget {
             turn: turn,
             live: live,
             isHead: isHead,
+            orchestrating: orchestrating,
             onOpenInspector: onOpenInspector,
             onOpenChanges: onOpenChanges,
             onOpenFilePreview: onOpenFilePreview,
@@ -842,6 +984,7 @@ class _TurnSection extends StatelessWidget {
           )
         else
           _HistoryTurnBody(
+            isHead: isHead,
             session: session,
             turn: turn,
             onOpenChanges: onOpenChanges,
@@ -961,7 +1104,10 @@ class _UserBubbleState extends State<_UserBubble> {
 }
 
 class _HistoryTurnBody extends StatelessWidget {
+  final bool isHead;
+
   const _HistoryTurnBody({
+    required this.isHead,
     required this.session,
     required this.turn,
     this.onOpenChanges,
@@ -984,6 +1130,12 @@ class _HistoryTurnBody extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 10,
       children: [
+        if (isHead &&
+            turn.askState == AskState.streaming &&
+            turn.assistantText.trim().isEmpty &&
+            changes.extraTools.isEmpty &&
+            errorMsg == null)
+          const _DurationHeader(label: '正在思考…', running: true),
         if (changes.extraTools.isNotEmpty)
           _HistoryArtifactsGroup(
             session: session,
@@ -1018,6 +1170,7 @@ class _LiveTurnBody extends StatefulWidget {
     required this.turn,
     required this.live,
     required this.isHead,
+    required this.orchestrating,
     this.onOpenInspector,
     this.onOpenChanges,
     this.onOpenFilePreview,
@@ -1028,6 +1181,7 @@ class _LiveTurnBody extends StatefulWidget {
   final HistoryTurn turn;
   final TurnActivity live;
   final bool isHead;
+  final bool orchestrating;
   final VoidCallback? onOpenInspector;
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
@@ -1045,6 +1199,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
   _TurnChanges? _changes;
   int _changeRevision = -1;
   int _artifactRevision = -1;
+  bool _animateFirstReply = false;
 
   @override
   void initState() {
@@ -1065,6 +1220,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
       _changes = null;
     }
     if (oldWidget.live != widget.live || oldWidget.session != widget.session) {
+      _animateFirstReply = false;
       _lastApproval = null;
       _lastWorktree = null;
       _lastError = null;
@@ -1094,7 +1250,11 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
             (live.state == TaskState.running ||
                 live.state == TaskState.planning ||
                 live.state == TaskState.verifying ||
-                turn.askState == AskState.streaming);
+                (turn.askState == AskState.streaming &&
+                    live.state != TaskState.awaitingApproval &&
+                    live.state != TaskState.awaitingPlanApproval &&
+                    live.state != TaskState.awaitingReview &&
+                    live.state != TaskState.paused));
         final timeline = live.timeline;
         final timelineTextBuf = StringBuffer();
         for (final s in timeline) {
@@ -1129,6 +1289,13 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
         // master bar while keeping interleaved text in exact chronological order.
         final segments = _segmentTimeline(timeline);
         final firstWorkflowIdx = segments.indexWhere((s) => s.workflow != null);
+        final waiting =
+            widget.isHead &&
+            running &&
+            firstWorkflowIdx < 0 &&
+            !hasTimelineText &&
+            trimmedPublished.isEmpty &&
+            errText == null;
         final hasWorkflowStages = timeline.any(
           (s) =>
               s.kind == WorkflowStageKind.tools ||
@@ -1145,7 +1312,9 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
             trimmedPublished.isEmpty ||
             (hasWorkflowStages && timelineCoversPublished);
 
-        return Column(
+        _animateFirstReply |= waiting;
+        final body = Column(
+          key: ValueKey(waiting),
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 10,
           children: [
@@ -1158,13 +1327,19 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
                 durationLabel: durationLabel,
                 running: running,
               ),
-            if (firstWorkflowIdx < 0 &&
-                live.steps.isEmpty &&
-                (durationLabel != null || (running && live.hasWorkflow)))
+            if (waiting)
               _DurationHeader(
-                label: durationLabel != null ? '用时 $durationLabel' : '正在处理…',
-                running: running && durationLabel == null,
-              ),
+                label: switch (live.activeRole) {
+                  ModelRole.planner => '主力规划正在思考…',
+                  ModelRole.executor when widget.orchestrating => '执行模型正在处理…',
+                  _ => '正在思考…',
+                },
+                running: true,
+              )
+            else if (firstWorkflowIdx < 0 &&
+                live.steps.isEmpty &&
+                durationLabel != null)
+              _DurationHeader(label: '用时 $durationLabel', running: false),
             for (var i = 0; i < segments.length; i++)
               if (segments[i].workflow case final wfStages?)
                 _WorkflowGroupCard(
@@ -1239,6 +1414,9 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
               ),
           ],
         );
+        return _animateFirstReply
+            ? FlintSlideSwitch(distance: 3, child: body)
+            : body;
       },
     );
   }
@@ -1344,6 +1522,15 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
     return prefix ?? model ?? '';
   }
 
+  // Usage reservations can switch roles before the new actor emits a delta.
+  bool get _changingActor {
+    final previous = widget.stages.last;
+    return widget.running &&
+        previous.role != null &&
+        widget.live.activeRole != null &&
+        !previous.sameActor(widget.live.activeRole, widget.live.activeModel);
+  }
+
   String _headerTitle() {
     var thinkCount = 0;
     var toolCalls = 0;
@@ -1359,8 +1546,13 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
     final parts = <String>[
       if (widget.durationLabel case final d?)
         '用时 $d'
+      else if (_changingActor)
+        widget.live.activeRole == ModelRole.planner ? '主力规划正在思考…' : '执行模型正在处理…'
       else if (widget.running)
-        (multi && activeActor.isNotEmpty ? '$activeActor 正在执行…' : '正在思考与执行…'),
+        if (multi && activeActor.isNotEmpty)
+          '$activeActor 正在执行…'
+        else if (widget.stages.last.kind != WorkflowStageKind.thinking)
+          '正在执行…',
       if (multi && !widget.running) '双模型协作',
       if (thinkCount > 0) '$thinkCount 次思考',
       if (toolCalls > 0) '$toolCalls 项工具活动',
@@ -1466,6 +1658,7 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
                               model: stage.model,
                               active:
                                   widget.running &&
+                                  !_changingActor &&
                                   i == widget.stages.length - 1,
                             ),
                           ),
@@ -1477,7 +1670,9 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
                           key: ObjectKey(stage),
                           stage: stage,
                           active:
-                              widget.running && i == widget.stages.length - 1,
+                              widget.running &&
+                              !_changingActor &&
+                              i == widget.stages.length - 1,
                         ),
                         WorkflowStageKind.tools => SliverToBoxAdapter(
                           key: ObjectKey(stage),
@@ -1587,8 +1782,8 @@ class _DurationHeader extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         spacing: 7,
         children: [
-          if (running) _PulseDot(color: p.muted),
-          Text(label, style: FlintText.style(size: 12, color: p.muted)),
+          if (running) FlintSpinner(size: 13, strokeWidth: 1.5, color: p.muted),
+          Text(label, style: FlintText.style(size: 13, color: p.muted)),
         ],
       ),
     );
@@ -1983,6 +2178,9 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
     final artifact = _matchingArtifact();
     final duration = live.toolDurationMs(widget.callId);
     final failed = completion != null && !completion.success;
+    final patchFailure =
+        failed && (name == 'apply_patch' || name == 'replace_in_file');
+    final failureColor = patchFailure ? p.fg : p.dangerFg;
 
     final cat = _classifyTool(name, path: raw);
     final verb = name == 'delegate_task'
@@ -1990,13 +2188,14 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
         : _verbFor(cat, running);
     final delta =
         widget.change?.delta ??
-        (inline != null ? countDiffLines(inline) : null);
+        (!patchFailure && inline != null ? countDiffLines(inline) : null);
     final hasDetails =
         (inline != null && inline.trim().isNotEmpty) ||
         blob != null ||
         artifact != null;
     final displayTarget = switch (name) {
       'set_plan_outline' => '设置计划总纲',
+      'summarize_context' => '整理上下文摘要',
       'delegate_task' when detail != null => summarizePlanStep(detail).title,
       _ => _formatToolTarget(name, detail),
     };
@@ -2034,7 +2233,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       verb,
                       style: FlintText.style(
                         size: 12.5,
-                        color: failed ? p.dangerFg : p.muted,
+                        color: failed ? failureColor : p.muted,
                       ),
                     ),
                     if (badge != null)
@@ -2061,7 +2260,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       FlintIcon(
                         rowIcon,
                         size: 13.5,
-                        color: failed ? p.dangerFg : p.muted,
+                        color: failed ? failureColor : p.muted,
                       ),
                     Expanded(
                       child: Tooltip(
@@ -2074,7 +2273,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                           style: FlintText.style(
                             size: 12.5,
                             weight: FontWeight.w500,
-                            color: failed ? p.dangerFg : p.fg,
+                            color: failed ? failureColor : p.fg,
                             monospace: true,
                           ),
                         ),
@@ -2091,7 +2290,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                         style: FlintText.style(
                           size: 11.5,
                           weight: FontWeight.w500,
-                          color: p.dangerFg,
+                          color: failureColor,
                         ),
                       ),
                     if (blob != null)
@@ -2132,6 +2331,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                   if (artifact != null &&
                       artifact.body is HistoryBodyExternal) {
                     return _ExternalArtifactBody(
+                      patchFailure: patchFailure,
                       session: widget.session,
                       turn: widget.turn,
                       item: artifact,
@@ -2159,8 +2359,9 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                                   languageHint: detail,
                                   text: _cleanDisplayPath(text),
                                   isDiff:
-                                      artifact.kind == ArtifactKind.diff ||
-                                      countDiffLines(text) != null,
+                                      !patchFailure &&
+                                      (artifact.kind == ArtifactKind.diff ||
+                                          countDiffLines(text) != null),
                                   turn: widget.turn,
                                   artifact: artifact,
                                 ),
@@ -2168,7 +2369,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                             },
                     );
                   }
-                  if (artifact?.kind == ArtifactKind.diff) {
+                  if (!patchFailure && artifact?.kind == ArtifactKind.diff) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       spacing: 6,
@@ -2213,12 +2414,13 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       cat == _ToolCategory.edit ||
                       cat == _ToolCategory.create ||
                       cat == _ToolCategory.delete;
-                  if (countDiffLines(body) != null) {
+                  if (!patchFailure && countDiffLines(body) != null) {
                     return FlintDiffView(text: body, maxHeight: 260);
                   }
                   final cleaned = _cleanDisplayPath(body);
                   return _OutputBox(
                     text: cleaned,
+                    patchFailure: patchFailure,
                     languageHint: detail,
                     onOpenInInspector: widget.onOpenFilePreview == null
                         ? null
@@ -2228,7 +2430,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                               path: path ?? detail,
                               languageHint: path ?? detail,
                               text: cleaned,
-                              isDiff: isEditTool,
+                              isDiff: isEditTool && !patchFailure,
                               turn: widget.turn,
                               artifact: artifact,
                             ),
@@ -2635,6 +2837,7 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
 
 class _ExternalArtifactBody extends StatelessWidget {
   const _ExternalArtifactBody({
+    this.patchFailure = false,
     required this.session,
     required this.turn,
     required this.item,
@@ -2646,6 +2849,7 @@ class _ExternalArtifactBody extends StatelessWidget {
   });
 
   final SessionController session;
+  final bool patchFailure;
   final HistoryTurn turn;
   final HistoryArtifact item;
   final String? languageHint;
@@ -2667,11 +2871,13 @@ class _ExternalArtifactBody extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 6,
       children: [
-        if (item.kind == ArtifactKind.diff || countDiffLines(display) != null)
+        if (!patchFailure &&
+            (item.kind == ArtifactKind.diff || countDiffLines(display) != null))
           FlintDiffView(text: display, maxHeight: 240)
         else
           _OutputBox(
             text: display,
+            patchFailure: patchFailure,
             languageHint: languageHint,
             onOpenInInspector: onOpenInInspector,
           ),
@@ -2814,13 +3020,111 @@ Widget buildFlintCodeBody({
   );
 }
 
+/// Summarize only what the tool returned. In particular, a patch mismatch
+/// may supply the expected text and a range, but no actual file contents.
+class _PatchDiagnostic extends StatelessWidget {
+  const _PatchDiagnostic({required this.text});
+
+  final String text;
+  static final _hunk = RegExp(
+    r'\bhunk\b"?\s*[:=]?\s*#?(\d+)',
+    caseSensitive: false,
+  );
+  static final _location = RegExp(
+    r'\b(target[ _-]+)?line(s)?(?:[ _-]+number)?\b"?\s*[:=#]?\s*'
+    r'(\d+(?:-\d+| \(x\d+\))?(?:, *\d+(?:-\d+| \(x\d+\))?)*)',
+    caseSensitive: false,
+  );
+  static final _values = RegExp(
+    r'\b(expected first line|expected here|expected|actual|got|(?<!not )found)\b"?'
+    r'\s*[:=]?\s*("(?:[^"\\]|\\.)*"|[^,;\r\n}]+?(?=[,;\r\n}]|$| +(?:actual|got|found)\b))',
+    caseSensitive: false,
+  );
+  static final _counts = RegExp(
+    r'expected (\d+) replacements, found (\d+) matches|(\d+) matches, expected (\d+)',
+    caseSensitive: false,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final sample = text.substring(0, math.min(text.length, 4096));
+    // Quoted source snippets can themselves contain "line 123" or counts.
+    final metadata = sample.replaceAllMapped(
+      _values,
+      (m) => m[2]!.startsWith('"') ? '' : m[0]!,
+    );
+    final hunk = _hunk.firstMatch(metadata)?[1];
+    final rows = <String, String>{};
+    if (hunk != null) rows['补丁块'] = 'Hunk #$hunk';
+    for (final match in _location.allMatches(metadata)) {
+      final range = match[1] != null && match[2] != null;
+      rows[range ? '上下文' : '定位'] ??= '第 ${match[3]} 行';
+    }
+    final counts = _counts.firstMatch(metadata);
+    if (counts != null) {
+      rows['预期'] = '${counts[1] ?? counts[4]} 次替换';
+      rows['实际'] = '${counts[2] ?? counts[3]} 处匹配';
+    } else {
+      for (final match in _values.allMatches(sample)) {
+        final label = switch (match[1]!.toLowerCase()) {
+          'expected first line' => '预期首行',
+          'expected here' || 'expected' => '预期',
+          _ => '实际',
+        };
+        final value = match[2]!.trim();
+        if (value.isNotEmpty) rows[label] = value;
+      }
+    }
+    if (rows.isEmpty || (rows.length == 1 && rows.containsKey('实际'))) {
+      return const SizedBox.shrink();
+    }
+    final p = FlintPalette.of(context);
+    final code = FlintText.code.copyWith(fontSize: 12, color: p.fg);
+    return Container(
+      key: const ValueKey('patch-diagnostic'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: p.bg,
+        border: Border(bottom: BorderSide(color: p.divider)),
+      ),
+      child: Column(
+        spacing: 5,
+        children: [
+          for (final row in rows.entries)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 72,
+                  child: Text(row.key, style: code.copyWith(color: p.muted)),
+                ),
+                Expanded(
+                  child: Text(
+                    row.value,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: row.key == '定位'
+                        ? code.copyWith(fontWeight: FontWeight.w600)
+                        : code,
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _OutputBox extends StatefulWidget {
   const _OutputBox({
     required this.text,
+    this.patchFailure = false,
     this.languageHint,
     this.onOpenInInspector,
   });
   final String text;
+  final bool patchFailure;
   final String? languageHint;
   final VoidCallback? onOpenInInspector;
 
@@ -2928,17 +3232,29 @@ class _OutputBoxState extends State<_OutputBox> {
                   ),
                 ),
               ),
+            if (widget.patchFailure) _PatchDiagnostic(text: widget.text),
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 260),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(vertical: 10),
+                padding: EdgeInsets.symmetric(
+                  vertical: 10,
+                  horizontal: widget.patchFailure ? 10 : 0,
+                ),
                 child: Align(
                   alignment: Alignment.topLeft,
-                  child: buildFlintCodeBody(
-                    context: context,
-                    text: widget.text,
-                    languageHint: widget.languageHint,
-                  ),
+                  child: widget.patchFailure
+                      ? Text(
+                          widget.text,
+                          style: FlintText.code.copyWith(
+                            fontSize: 12,
+                            color: p.muted,
+                          ),
+                        )
+                      : buildFlintCodeBody(
+                          context: context,
+                          text: widget.text,
+                          languageHint: widget.languageHint,
+                        ),
                 ),
               ),
             ),

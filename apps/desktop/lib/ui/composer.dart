@@ -176,6 +176,14 @@ class _PasteAction extends Action<PasteTextIntent> {
 class _FlintComposerState extends State<FlintComposer> {
   bool _focused = false;
   bool _pasting = false;
+  int _slashIndex = 0;
+  bool _slashDismissed = false;
+  String _lastText = '';
+  bool get _compactBlocked =>
+      widget.busy ||
+      _blocked ||
+      widget.useCli ||
+      widget.session?.canCompact != true;
   List<PendingQuote> _lastQuotes = const [];
   List<PendingImage> _lastImages = const [];
   late final _pasteAction = _PasteAction(_paste);
@@ -186,6 +194,7 @@ class _FlintComposerState extends State<FlintComposer> {
   void initState() {
     super.initState();
     _syncCachedAttachments();
+    widget.controller.addListener(_resetSlash);
     widget.focusNode.addListener(_syncFocus);
   }
 
@@ -201,6 +210,15 @@ class _FlintComposerState extends State<FlintComposer> {
   @override
   void didUpdateWidget(FlintComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_resetSlash);
+      widget.controller.addListener(_resetSlash);
+    }
+    if (oldWidget.session != widget.session ||
+        oldWidget.controller != widget.controller) {
+      _slashIndex = 0;
+      _slashDismissed = false;
+    }
     _syncCachedAttachments();
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_syncFocus);
@@ -215,6 +233,7 @@ class _FlintComposerState extends State<FlintComposer> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_resetSlash);
     widget.focusNode.removeListener(_syncFocus);
     super.dispose();
   }
@@ -278,25 +297,153 @@ class _FlintComposerState extends State<FlintComposer> {
     );
   }
 
+  void _send() {
+    if (widget.session?.compacting == true) return;
+    if (widget.controller.text.trim() != '/compact') {
+      widget.onSend();
+      return;
+    }
+    _compact();
+  }
+
+  void _compact() {
+    if (_compactBlocked || isComposingText(widget.controller.value)) return;
+    final session = widget.session!;
+    widget.controller.clear();
+    unawaited(session.compactContext());
+    widget.focusNode.requestFocus();
+  }
+
+  void _resetSlash() {
+    final text = widget.controller.text;
+    if (text == _lastText) return;
+    _lastText = text;
+    _slashIndex = 0;
+    _slashDismissed = false;
+  }
+
+  // The built-in command has no prompt body. Both key and pointer dispatch
+  // use the same filtered order, including the six-row menu limit.
+  List<PromptTemplate?> _slashOptions() {
+    final raw = widget.controller.text;
+    if (_slashDismissed ||
+        !raw.startsWith('/') ||
+        raw.contains(RegExp(r'\s'))) {
+      return const [];
+    }
+    final query = raw.substring(1).toLowerCase();
+    return [
+      if ('compact'.startsWith(query)) null,
+      for (final template in widget.promptTemplates)
+        if (template.name.toLowerCase() != 'compact' &&
+            template.name.toLowerCase().contains(query))
+          template,
+    ].take(6).toList();
+  }
+
+  void _selectSlash(PromptTemplate? template, {bool complete = false}) {
+    if (isComposingText(widget.controller.value)) return;
+    if (template == null && !complete) return _compact();
+    final content = template?.content ?? '/compact';
+    widget.controller.value = TextEditingValue(
+      text: content,
+      selection: TextSelection.collapsed(offset: content.length),
+    );
+    widget.focusNode.requestFocus();
+  }
+
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    // Never steal keys while Windows Chinese IME is composing!
+    if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     if (isComposingText(widget.controller.value)) {
-      return KeyEventResult.ignored;
+      return KeyEventResult.skipRemainingHandlers;
     }
     final hw = HardwareKeyboard.instance;
-    final key = event.logicalKey;
-    if (key != LogicalKeyboardKey.enter &&
-        key != LogicalKeyboardKey.numpadEnter) {
+    if (hw.isShiftPressed ||
+        hw.isAltPressed ||
+        hw.isControlPressed ||
+        hw.isMetaPressed) {
       return KeyEventResult.ignored;
     }
-    final shift = hw.isShiftPressed;
-    if (shift) return KeyEventResult.ignored;
-    if (!widget.busy && !_blocked && widget.controller.text.trim().isNotEmpty) {
-      widget.onSend();
+    final key = event.logicalKey;
+    final enter =
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter;
+    final options = _slashOptions();
+    if (options.isNotEmpty) {
+      if (key == LogicalKeyboardKey.escape) {
+        setState(() => _slashDismissed = true);
+      } else if (key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.arrowDown) {
+        final step = key == LogicalKeyboardKey.arrowUp ? -1 : 1;
+        setState(() => _slashIndex = (_slashIndex + step) % options.length);
+      } else if (enter || key == LogicalKeyboardKey.tab) {
+        if (event is KeyDownEvent) {
+          _selectSlash(options[_slashIndex % options.length], complete: !enter);
+        }
+      } else {
+        return KeyEventResult.ignored;
+      }
+      return KeyEventResult.handled;
+    }
+    if (!enter) return KeyEventResult.ignored;
+    if (event is KeyDownEvent &&
+        !widget.busy &&
+        !_blocked &&
+        widget.controller.text.trim().isNotEmpty) {
+      _send();
     }
     return KeyEventResult.handled;
   }
+
+  Widget _slashMenu(FlintPalette p) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.controller,
+      widget.session?.compactionFeedback,
+      widget.session?.generating,
+    ]),
+    builder: (context, _) {
+      final options = _slashOptions();
+      final composing = isComposingText(widget.controller.value);
+      return FlintAccordion(
+        expanded: options.isNotEmpty,
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 4),
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: p.popover,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (i, template) in options.indexed)
+                FlintButton(
+                  key: ValueKey(
+                    template == null
+                        ? 'slash-compact'
+                        : 'slash-tpl-${template.name}',
+                  ),
+                  label: template != null
+                      ? '/${template.name}'
+                      : widget.useCli || widget.session?.command == null
+                      ? '/compact  请先打开模型会话'
+                      : '/compact  压缩上下文',
+                  selected: !composing && i == _slashIndex % options.length,
+                  expand: true,
+                  alignment: Alignment.centerLeft,
+                  height: 32,
+                  fontSize: 13,
+                  onPressed: composing || (template == null && _compactBlocked)
+                      ? null
+                      : () => _selectSlash(template),
+                ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -379,61 +526,7 @@ class _FlintComposerState extends State<FlintComposer> {
               spacing: 7,
               children: [
                 if (showWorkspaceStrip) _buildWorkspaceStrip(p),
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: widget.controller,
-                  builder: (context, val, _) {
-                    final raw = val.text;
-                    final showSlash =
-                        widget.promptTemplates.isNotEmpty &&
-                        raw.startsWith('/') &&
-                        !raw.contains(RegExp(r'\s'));
-                    final query = showSlash
-                        ? raw.substring(1).toLowerCase()
-                        : '';
-                    final matched = showSlash
-                        ? [
-                            for (final t in widget.promptTemplates)
-                              if (query.isEmpty ||
-                                  t.name.toLowerCase().contains(query))
-                                t,
-                          ]
-                        : const <PromptTemplate>[];
-                    return FlintAccordion(
-                      expanded: matched.isNotEmpty,
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 4),
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: p.popover,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final t in matched.take(6))
-                              FlintButton(
-                                key: ValueKey('slash-tpl-${t.name}'),
-                                label: '/${t.name}',
-                                expand: true,
-                                alignment: Alignment.centerLeft,
-                                height: 32,
-                                fontSize: 13,
-                                onPressed: () {
-                                  widget.controller.text = t.content;
-                                  widget.controller.selection =
-                                      TextSelection.collapsed(
-                                        offset: t.content.length,
-                                      );
-                                  widget.focusNode.requestFocus();
-                                },
-                              ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                _slashMenu(p),
                 Container(
                   key: const ValueKey('composer-card'),
                   decoration: BoxDecoration(
@@ -669,10 +762,10 @@ class _FlintComposerState extends State<FlintComposer> {
                           Padding(
                             padding: const EdgeInsets.only(right: 6),
                             child: FlintUsageButton(
-                              key: ValueKey(
-                                widget.session?.feed.cursor.sessionId,
-                              ),
+                              key: ObjectKey(widget.session),
+                              compression: widget.settings.compression,
                               session: widget.session,
+                              compactBlocked: widget.busy || _blocked,
                               useCli: widget.useCli,
                               role: widget.orchestrating
                                   ? ModelRole.planner
@@ -727,11 +820,16 @@ class _FlintComposerState extends State<FlintComposer> {
                                   : null,
                             ),
                           ),
-                          ValueListenableBuilder<TextEditingValue>(
-                            valueListenable: widget.controller,
-                            builder: (context, value, _) {
+                          ListenableBuilder(
+                            listenable: Listenable.merge([
+                              widget.controller,
+                              widget.session?.compactionFeedback,
+                            ]),
+                            builder: (context, _) {
+                              final value = widget.controller.value;
                               final canSend =
                                   !_blocked &&
+                                  widget.session?.compacting != true &&
                                   !isComposingText(value) &&
                                   value.text.trim().isNotEmpty;
                               final running = widget.busy;
@@ -748,7 +846,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                 iconSize: 15,
                                 onPressed: running
                                     ? widget.onStop
-                                    : (canSend ? widget.onSend : null),
+                                    : (canSend ? _send : null),
                               );
                             },
                           ),
@@ -867,6 +965,8 @@ class FlintUsageButton extends StatefulWidget {
   const FlintUsageButton({
     super.key,
     required this.session,
+    this.compactBlocked = false,
+    this.compression = const CompressionConfig(),
     this.useCli = false,
     this.model,
     this.role = ModelRole.executor,
@@ -879,6 +979,8 @@ class FlintUsageButton extends StatefulWidget {
   });
 
   final SessionController? session;
+  final bool compactBlocked;
+  final CompressionConfig compression;
   final bool useCli;
   final ModelRef? model;
   final ModelRole role;
@@ -909,7 +1011,6 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
   late final Animation<double> _opacity = ClampedAnimation(_motion);
 
   bool _open = false;
-
   ContextMeter get _meter {
     if (widget.useCli) return const ContextMeter();
     final limit = widget.configuredLimit;
@@ -940,9 +1041,12 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final session = widget.session;
     if (session == null) return builder(context);
     final live = session.head;
-    final listenable = live == null
-        ? session.meterRevision
-        : Listenable.merge([session.meterRevision, live.metaRevision]);
+    final listenable = Listenable.merge([
+      session.meterRevision,
+      session.compactionFeedback,
+      session.generating,
+      live?.metaRevision,
+    ]);
     return ListenableBuilder(
       listenable: listenable,
       builder: (context, _) => builder(context),
@@ -1331,6 +1435,26 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
           _CompactUsageRow(label: '本轮请求', value: '$requestCount 次'),
         _CompactUsageRow(label: '缓存命中率', value: hitRate),
         _CompactUsageRow(label: '本轮费用', value: costLabel),
+        if (!widget.useCli)
+          Text(
+            '自动压缩：${widget.compression.autoEnabled ? widget.compression.ruleLabel : '已关闭'}',
+            style: FlintText.style(size: 12, color: p.muted),
+          ),
+        if (!widget.useCli && session != null && session.command != null)
+          FlintButton(
+            key: const ValueKey('compact-context'),
+            label: session.compacting ? '正在压缩…' : '立即压缩上下文',
+            primary: true,
+            expand: true,
+            height: 32,
+            fontSize: 12,
+            onPressed: widget.compactBlocked || !session.canCompact
+                ? null
+                : () {
+                    _toggle(false);
+                    unawaited(session.compactContext());
+                  },
+          ),
         if (trimNotice != null)
           Text(trimNotice, style: FlintText.style(size: 12, color: p.muted)),
         if (!widget.useCli &&
@@ -1339,9 +1463,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             session.canTrimTools(live))
           FlintButton(
             label: '裁剪工具输出释放上下文',
-            tonal: true,
-            expand: true,
-            height: 32,
+            height: 26,
             fontSize: 12,
             onPressed: () => unawaited(session.trimTools(live)),
           ),

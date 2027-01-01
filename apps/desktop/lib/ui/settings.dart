@@ -5,6 +5,8 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
+import '../session_controller.dart' show CompressionLabel;
+import 'config_template.dart';
 import 'desktop_shortcuts.dart';
 import 'markdown.dart';
 import 'primitives.dart';
@@ -54,8 +56,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: '厂商与密钥',
       icon: FlintGlyph.link,
-      keywords:
-          'provider key api openai responses anthropic gemini 端点 厂商 密钥 协议',
+      keywords: 'provider key api openai responses anthropic gemini 端点 厂商 密钥 协议 模板 导入 导出 JSON',
     ),
     (
       label: '模型与费率',
@@ -65,7 +66,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: '编排与路由',
       icon: FlintGlyph.plan,
-      keywords: 'routing planner executor 编排 路由 摘要',
+      keywords: 'routing planner executor compact 编排 路由 摘要 上下文 压缩 阈值',
     ),
     (
       label: 'MCP 服务',
@@ -94,8 +95,16 @@ class _FlintSettingsState extends State<FlintSettings> {
   String _lastBanner = '';
   bool _bannerError = false;
   bool _busy = false;
+  final _threshold = TextEditingController();
+  final _thresholdFocus = FocusNode();
+  static const _thresholdChoices = ['64K', '100K', '200K', '75%', '自定义'];
+  bool _customThreshold = false;
+  String? _thresholdError;
+  late DesktopShortcuts _bindings;
 
   // Provider form
+  FlintConfigTemplate? _pendingTemplate;
+  bool _templateForm = false;
   bool _editingProvider = false;
   String? _editingProviderId;
   final _provName = TextEditingController();
@@ -182,6 +191,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     if (widget.showUpdates && widget.updates != null) _section = 5;
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
+    _syncThreshold(widget.settings.compression);
     _syncShortcutControllers(widget.settings.shortcuts);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _scope.requestFocus();
@@ -191,15 +201,21 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void didUpdateWidget(FlintSettings oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final config = widget.settings.compression;
+    if (oldWidget.settings.compression.thresholdLabel !=
+            config.thresholdLabel ||
+        oldWidget.settings.compression.autoEnabled != config.autoEnabled) {
+      _syncThreshold(config);
+    }
     if (oldWidget.settings.shortcuts != widget.settings.shortcuts) {
       _syncShortcutControllers(widget.settings.shortcuts);
     }
   }
 
   void _syncShortcutControllers(List<ShortcutBinding>? saved) {
-    final bindings = DesktopShortcuts(saved);
+    _bindings = DesktopShortcuts(saved);
     for (final s in _shortcutActions) {
-      _shortcutCtrls[s.action]!.text = bindings[s];
+      _shortcutCtrls[s.action]!.text = _bindings[s];
     }
   }
 
@@ -221,6 +237,8 @@ class _FlintSettingsState extends State<FlintSettings> {
     _scope.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
+    _threshold.dispose();
+    _thresholdFocus.dispose();
     for (final c in [
       _provName,
       _provUrl,
@@ -308,8 +326,112 @@ class _FlintSettingsState extends State<FlintSettings> {
     }
   }
 
+  Future<void> _openTemplate() async {
+    final current = widget.settings;
+    final setup = await showDialog<FlintTemplateSetup>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => FlintConfigTemplateDialog(
+        settings: current,
+        onImport: (preview) async {
+          if (!mounted ||
+              widget.settings != current ||
+              !await _importTemplate(preview)) {
+            throw StateError('设置已更改或导入未完成');
+          }
+        },
+      ),
+    );
+    if (!mounted || setup == null) return;
+    if (widget.settings != current) {
+      _flash('设置已更改，请重新预览模板');
+      return;
+    }
+    _prefillProvider(setup.template, setup.provider);
+  }
+
+  Future<bool> _importTemplate(FlintTemplatePreview preview) async {
+    if (_busy || preview.providersToConfigure.isNotEmpty) return false;
+    for (final command in preview.commands) {
+      if (!mounted || await _run(command) is! DesktopReplySettings) {
+        return false;
+      }
+    }
+    if (!mounted) return false;
+    setState(() => _pendingTemplate = null);
+    _flash('已导入配置模板');
+    return true;
+  }
+
+  void _prefillProvider(
+    FlintConfigTemplate template,
+    FlintTemplateProvider provider,
+  ) {
+    final existing = widget.settings.providers
+        .where((p) => p.name == provider.name)
+        .firstOrNull;
+    setState(() {
+      _pendingTemplate = template;
+      _templateForm = true;
+      _editingProvider = true;
+      _editingProviderId = existing?.id;
+      _provEnabled = existing?.enabled ?? true;
+      _provName.text = provider.name;
+      _provFormat = provider.format;
+      _provUrl.text = provider.baseUrl;
+      _provKey.clear();
+      _banner = null;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _templateForm) _provKeyFocus.requestFocus();
+    });
+  }
+
+  Widget _resumeTemplate(FlintConfigTemplate template, FlintPalette p) {
+    FlintTemplatePreview? preview;
+    String? error;
+    try {
+      preview = template.preview(widget.settings);
+    } on FormatException catch (e) {
+      error = e.message;
+    }
+    final next = preview?.providersToConfigure.firstOrNull;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 8,
+        children: [
+          if (error != null)
+            Text(error, style: FlintText.style(size: 13, color: p.muted))
+          else if (next != null)
+            FlintButton(
+              label: '继续补填「${next.name}」的密钥',
+              tonal: true,
+              onPressed: _busy ? null : () => _prefillProvider(template, next),
+            )
+          else
+            FlintButton(
+              label: '模板已就绪，点击继续导入模型与路由',
+              tonal: true,
+              fontSize: 13,
+              onPressed: _busy ? null : () => _importTemplate(preview!),
+            ),
+          FlintButton(
+            label: '取消',
+            fontSize: 13,
+            onPressed: _busy
+                ? null
+                : () => setState(() => _pendingTemplate = null),
+          ),
+        ],
+      ),
+    );
+  }
+
   void _openProviderEditor([ProviderConfig? existing]) {
     setState(() {
+      _templateForm = false;
       _editingProvider = true;
       _editingProviderId = existing?.id;
       _provName.text = existing?.name ?? '';
@@ -342,11 +464,12 @@ class _FlintSettingsState extends State<FlintSettings> {
         ),
         credential: key.isEmpty ? null : key,
       ),
-      okMessage: '已保存厂商「$name」',
+      okMessage: _templateForm ? null : '已保存厂商「$name」',
     );
     if (reply != null && mounted) {
       _provKey.clear();
       setState(() {
+        _templateForm = false;
         _editingProvider = false;
         _fetchProviderId ??= id;
         _modelProviderId ??= id;
@@ -1008,6 +1131,9 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
+  bool _editingInline(ProviderConfig provider) =>
+      _editingProvider && !_templateForm && _editingProviderId == provider.id;
+
   Widget _buildProvidersSection(FlintPalette p) {
     final providers = widget.settings.providers;
     return ListView(
@@ -1015,16 +1141,30 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         _SectionHeader(
           title: '厂商与密钥',
-          subtitle: 'API Key 仅由本地后端经系统凭据存储加密托管，绝不进入日志或前端明文回显。',
-          trailing: FlintButton(
-            icon: FlintGlyph.plus,
-            label: '添加厂商',
-            primary: true,
-            onPressed: () => _openProviderEditor(),
+          subtitle: '密钥由本机系统密钥库保管，不会随模板导出。',
+          trailing: Wrap(
+            spacing: 8,
+            runSpacing: 6,
+            children: [
+              FlintButton(
+                label: '导入 / 导出模板',
+                tonal: true,
+                onPressed: _busy ? null : _openTemplate,
+              ),
+              FlintButton(
+                icon: FlintGlyph.plus,
+                label: '添加厂商',
+                primary: true,
+                onPressed: _busy ? null : () => _openProviderEditor(),
+              ),
+            ],
           ),
         ),
+        if (_pendingTemplate case final template? when !_templateForm)
+          _resumeTemplate(template, p),
         FlintAccordion(
-          expanded: _editingProvider && _editingProviderId == null,
+          expanded:
+              _editingProvider && (_templateForm || _editingProviderId == null),
           child: _buildProviderForm(p),
         ),
         if (providers.isEmpty)
@@ -1101,15 +1241,13 @@ class _FlintSettingsState extends State<FlintSettings> {
                         : () => unawaited(_testProvider(prov)),
                   ),
                   FlintButton(
-                    label: _editingProvider && _editingProviderId == prov.id
-                        ? '收起'
-                        : '编辑',
+                    label: _editingInline(prov) ? '收起' : '编辑',
                     tonal: true,
-                    selected: _editingProvider && _editingProviderId == prov.id,
+                    selected: _editingInline(prov),
                     height: 32,
                     fontSize: 13,
                     onPressed: () {
-                      if (_editingProvider && _editingProviderId == prov.id) {
+                      if (_editingInline(prov)) {
                         setState(() => _editingProvider = false);
                       } else {
                         _openProviderEditor(prov);
@@ -1135,7 +1273,7 @@ class _FlintSettingsState extends State<FlintSettings> {
               ),
             ),
             FlintAccordion(
-              expanded: _editingProvider && _editingProviderId == prov.id,
+              expanded: _editingInline(prov),
               child: _buildProviderForm(p),
             ),
           ],
@@ -1205,7 +1343,9 @@ class _FlintSettingsState extends State<FlintSettings> {
           child: FlintField(
             controller: _provKey,
             focusNode: _provKeyFocus,
-            hint: _editingProviderId == null ? '输入厂商 API 密钥' : '留空则保持原有密钥不变',
+            hint: _editingProviderId == null || _templateForm
+                ? '输入厂商 API 密钥'
+                : '留空则保持原有密钥不变',
             obscure: true,
             onRail: true,
           ),
@@ -1216,7 +1356,13 @@ class _FlintSettingsState extends State<FlintSettings> {
           children: [
             FlintButton(
               label: '取消',
-              onPressed: () => setState(() => _editingProvider = false),
+              onPressed: _busy
+                  ? null
+                  : () => setState(() {
+                      _provKey.clear();
+                      _templateForm = false;
+                      _editingProvider = false;
+                    }),
             ),
             FlintButton(
               label: '保存厂商',
@@ -1737,6 +1883,145 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
+  void _syncThreshold(CompressionConfig config) {
+    _threshold.text = config.thresholdLabel;
+    _customThreshold = !_thresholdChoices.contains(config.thresholdLabel);
+    _thresholdError = null;
+  }
+
+  Future<void> _saveCompression(CompressionConfig config) async {
+    final reply = await _run(DesktopCommandSetCompression(compression: config));
+    if (mounted && reply is DesktopReplySettings) {
+      setState(() => _syncThreshold(reply.settings.compression));
+    }
+  }
+
+  void _chooseThreshold(String input) {
+    final match = RegExp(r'^(\d+)\s*([kK%]?)$').firstMatch(input.trim());
+    final value = int.tryParse(match?.group(1) ?? '') ?? 0;
+    final unit = match?.group(2)?.toUpperCase();
+    final percent = unit == '%';
+    final scale = unit == 'K' ? 1000 : 1;
+    if (value < 1 || value > (percent ? 100 : 0xffffffff ~/ scale)) {
+      setState(
+        () => _thresholdError = '请输入正整数 Token 数或 1% 到 100% 的比例，例如 96K 或 80%',
+      );
+      return;
+    }
+    unawaited(
+      _saveCompression(
+        CompressionConfig(
+          autoEnabled: widget.settings.compression.autoEnabled,
+          thresholdTokens: percent ? null : value * scale,
+          thresholdPercent: percent ? value : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _compressionCard(FlintPalette p) {
+    final config = widget.settings.compression;
+    final current = config.thresholdLabel;
+    return _SettingsCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 12,
+        children: [
+          Text(
+            '上下文压缩',
+            style: FlintText.style(
+              size: 15,
+              weight: FontWeight.w600,
+              color: p.fg,
+            ),
+          ),
+          _ToggleRow(
+            title: '自动压缩',
+            subtitle: config.autoEnabled
+                ? '${config.ruleLabel}时自动压缩，保留历史原文'
+                : '关闭后不会自动压缩，仍可随时在对话中输入 /compact 手动压缩',
+            value: config.autoEnabled,
+            onChanged: () => unawaited(
+              _saveCompression(
+                CompressionConfig(
+                  autoEnabled: !config.autoEnabled,
+                  thresholdTokens: config.thresholdTokens,
+                  thresholdPercent: config.thresholdPercent,
+                ),
+              ),
+            ),
+          ),
+          FlintAccordion(
+            expanded: config.autoEnabled,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                FlintPillTabs(
+                  labels: _thresholdChoices,
+                  index: _customThreshold
+                      ? _thresholdChoices.length - 1
+                      : _thresholdChoices.indexOf(current),
+                  onChanged: (index) {
+                    if (_busy || !config.autoEnabled) return;
+                    if (index < _thresholdChoices.length - 1) {
+                      _chooseThreshold(_thresholdChoices[index]);
+                    } else if (!_customThreshold) {
+                      setState(() {
+                        _threshold.text = current;
+                        _customThreshold = true;
+                      });
+                      _thresholdFocus.requestFocus();
+                    }
+                  },
+                ),
+                FlintAccordion(
+                  expanded: _customThreshold,
+                  child: Padding(
+                    padding: const EdgeInsets.only(top: 10),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 6,
+                      children: [
+                        Row(
+                          spacing: 8,
+                          children: [
+                            Expanded(
+                              child: FlintField(
+                                key: const ValueKey('compression-threshold'),
+                                controller: _threshold,
+                                focusNode: _thresholdFocus,
+                                enabled: !_busy && config.autoEnabled,
+                                hint: '例如 96000、96K 或 80%',
+                                onRail: true,
+                              ),
+                            ),
+                            FlintButton(
+                              label: '保存阈值',
+                              tonal: true,
+                              fontSize: 13,
+                              onPressed: _busy || !config.autoEnabled
+                                  ? null
+                                  : () => _chooseThreshold(_threshold.text),
+                            ),
+                          ],
+                        ),
+                        if (_thresholdError case final error?)
+                          Text(
+                            error,
+                            style: FlintText.style(size: 12, color: p.fg),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildRoutingSection(FlintPalette p) {
     final models = widget.settings.availableModels.toList();
     final routing = widget.settings.routing;
@@ -1839,7 +2124,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
           roleRow(
             title: '后台摘要模型（可选）',
-            subtitle: '长对话上下文接近预算时自动进行增量摘要。',
+            subtitle: '未单独指定时使用当前模型。摘要请求会计入模型用量。',
             current: routing.summarizer,
             optional: true,
             onChanged: (ref) => unawaited(
@@ -1847,6 +2132,7 @@ class _FlintSettingsState extends State<FlintSettings> {
             ),
           ),
         ],
+        _compressionCard(p),
       ],
     );
   }
@@ -2009,10 +2295,12 @@ class _FlintSettingsState extends State<FlintSettings> {
   Future<void> _saveShortcuts() async {
     final bindings = [
       for (final s in _shortcutActions)
-        ShortcutBinding(
-          action: s.action,
-          chord: _shortcutCtrls[s.action]!.text.trim(),
-        ),
+        if (_bindings.conflictFor(s) == null ||
+            _shortcutCtrls[s.action]!.text.trim().isNotEmpty)
+          ShortcutBinding(
+            action: s.action,
+            chord: _shortcutCtrls[s.action]!.text.trim(),
+          ),
     ];
     await _run(
       DesktopCommandSetShortcuts(shortcuts: bindings),
@@ -2446,7 +2734,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                       child: FlintField(
                         controller: _shortcutCtrls[_shortcutActions[i].action]!,
                         focusNode: _shortcutFoci[_shortcutActions[i].action]!,
-                        hint: _shortcutActions[i].fallback,
+                        hint: _bindings.conflictFor(_shortcutActions[i]) == null
+                            ? _shortcutActions[i].fallback
+                            : '默认按键已被占用',
                         onRail: true,
                         fontSize: 13,
                       ),
@@ -2510,38 +2800,45 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final description = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 6,
+      children: [
+        Text(
+          title,
+          style: FlintText.style(
+            size: 22,
+            weight: FontWeight.w600,
+            color: p.fg,
+          ),
+        ),
+        Text(
+          subtitle,
+          style: FlintText.style(size: 14, color: p.muted, height: 1.55),
+        ),
+      ],
+    );
     return Padding(
       padding: const EdgeInsets.only(bottom: 22),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 14,
-        children: [
-          Expanded(
-            child: Column(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          if (trailing == null) return description;
+          if (constraints.maxWidth < 440) {
+            return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 6,
-              children: [
-                Text(
-                  title,
-                  style: FlintText.style(
-                    size: 22,
-                    weight: FontWeight.w600,
-                    color: p.fg,
-                  ),
-                ),
-                Text(
-                  subtitle,
-                  style: FlintText.style(
-                    size: 14,
-                    color: p.muted,
-                    height: 1.55,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          ?trailing,
-        ],
+              spacing: 12,
+              children: [description, trailing!],
+            );
+          }
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            spacing: 14,
+            children: [
+              Expanded(child: description),
+              trailing!,
+            ],
+          );
+        },
       ),
     );
   }

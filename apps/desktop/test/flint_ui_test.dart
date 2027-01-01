@@ -797,6 +797,198 @@ void main() {
     },
   );
 
+  testWidgets(
+    'empty live reply yields immediately to thinking and visible text',
+    (tester) async {
+      final session = await _pumpWorkflow(tester, [], running: true);
+      expect(find.text('正在思考…'), findsOneWidget);
+      expect(find.byType(FlintSpinner), findsOneWidget);
+      session.accept(_evt('s-1', 2, const PayloadTextDelta(text: ' ')));
+      await tester.pump();
+      expect(find.text('正在思考…'), findsOneWidget);
+      session.accept(_evt('s-1', 3, const PayloadThinkingDelta(text: '分析需求')));
+      await tester.pump();
+      expect(find.text('正在思考…'), findsOneWidget);
+      expect(find.textContaining('1 次思考'), findsOneWidget);
+      session.accept(_evt('s-1', 4, const PayloadTextDelta(text: '收到')));
+      await tester.pump();
+      expect(find.text('正在思考…'), findsNothing);
+      expect(find.byType(FlintMarkdown), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'streaming snapshot waits without task IDs, ends on plain text or error',
+    (tester) async {
+      final session = _makeController();
+      addTearDown(session.dispose);
+      session.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              artifacts: [],
+              number: 1,
+              userText: '问题',
+              assistantText: '',
+              askState: AskState.streaming,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(body: FlintTranscript(session: session)),
+        ),
+      );
+      expect(find.text('正在思考…'), findsOneWidget);
+      session.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              artifacts: [],
+              number: 1,
+              userText: '问题',
+              assistantText: '回复',
+              askState: AskState.answered,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('正在思考…'), findsNothing);
+      expect(find.byType(FlintMarkdown), findsOneWidget);
+      session.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              artifacts: [],
+              number: 2,
+              userText: '追问',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在思考…'), findsOneWidget);
+      session.accept(
+        _evt(
+          's-1',
+          1,
+          const PayloadError(code: 'failed', message: '请求失败', retryable: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('正在思考…'), findsNothing);
+      expect(find.text('请求失败'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'orchestration follows the active role until the first response',
+    (tester) async {
+      final session = await _pumpWorkflow(tester, [], running: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: FlintTranscript(session: session, orchestrating: true),
+          ),
+        ),
+      );
+      for (final (role, label) in [
+        (ModelRole.planner, '主力规划正在思考…'),
+        (ModelRole.executor, '执行模型正在处理…'),
+      ]) {
+        session.accept(
+          _evt(
+            's-1',
+            role.index + 2,
+            PayloadUsageUpdated(
+              usage: Usage(
+                requestId: role.name,
+                provider: 'provider',
+                model: 'model',
+                role: role,
+                confidence: Confidence.unknown,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text(label), findsOneWidget);
+        expect(find.byType(FlintSpinner), findsOneWidget);
+      }
+      session.accept(_evt('s-1', 6, const PayloadTextDelta(text: '完成')));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintSpinner), findsNothing);
+      expect(find.byType(FlintMarkdown), findsOneWidget);
+    },
+  );
+
+  testWidgets('workflow hands the waiting indicator to the next actor', (
+    tester,
+  ) async {
+    PayloadUsageUpdated reserve(ModelRole role) => PayloadUsageUpdated(
+      usage: Usage(
+        requestId: role.name,
+        provider: 'provider',
+        model: role.name,
+        role: role,
+        confidence: Confidence.unknown,
+      ),
+    );
+    final session = await _pumpWorkflow(tester, [
+      reserve(ModelRole.planner),
+      const PayloadThinkingDelta(text: '拟定方案'),
+    ], running: true);
+    expect(find.text('正在思考…'), findsOneWidget);
+    session.accept(_evt('s-1', 4, reserve(ModelRole.executor)));
+    await tester.pump();
+    expect(find.text('正在思考…'), findsNothing);
+    expect(find.textContaining('执行模型正在处理…'), findsOneWidget);
+    session.accept(_evt('s-1', 5, const PayloadTextDelta(text: '开始执行')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('执行模型正在处理…'), findsNothing);
+  });
+
+  testWidgets('automatic summary events update only the running turn', (
+    tester,
+  ) async {
+    final session = await _pumpWorkflow(tester, [], running: true);
+    const start = PayloadToolStarted(
+      callId: 'context-summary',
+      tool: 'summarize_context',
+    );
+    session.accept(_evt('s-1', 2, start));
+    await tester.pump();
+    expect(find.text('正在压缩上下文…'), findsOneWidget);
+    expect(find.text('正在思考…'), findsNothing);
+    session.accept(
+      _evt(
+        's-1',
+        3,
+        const PayloadToolCompleted(callId: 'context-summary', success: true),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('已压缩上下文，保留历史原文'), findsOneWidget);
+    session.accept(
+      _evt('s-1', 4, const PayloadTaskStateChanged(state: TaskState.completed)),
+    );
+    session.dismissCompaction();
+    session.accept(_evt('s-1', 5, start));
+    await tester.pumpAndSettle();
+    expect(session.compactionFeedback.value, isNull);
+  });
+
   testWidgets('Workflow keeps the streaming thought collapsible at the end', (
     tester,
   ) async {
@@ -2276,6 +2468,9 @@ void main() {
             direct: true,
           ),
           DesktopCommandChanges() => const DesktopReplyChanges(files: []),
+          DesktopCommandCompactContext() => const DesktopReplyContextCompaction(
+            state: CompactionState.empty,
+          ),
           _ => const DesktopReplyAccepted(),
         };
       }
@@ -2310,6 +2505,26 @@ void main() {
       // Select existing session so composer + usage button are active.
       await tester.tap(find.text('重构工作台'));
       await tester.pumpAndSettle();
+
+      // Empty sessions need a transcript surface for command results too.
+      await tester.enterText(find.byType(TextField).last, '/compact');
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(
+        commands.whereType<DesktopCommandCompactContext>().single.sessionId,
+        's-main',
+      );
+      expect(
+        find.descendant(
+          of: find.byType(FlintTranscript),
+          matching: find.text('当前暂无需要压缩的已完成对话'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭压缩提示'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintTranscript), findsNothing);
 
       // Verify the Send button is pinned to the right edge of the composer card.
       final composerBox = tester.getRect(
