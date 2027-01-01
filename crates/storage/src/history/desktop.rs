@@ -2,7 +2,8 @@
 use super::HistoryError;
 use super::{History, Result, WorktreeRecord};
 use flint_protocol::{
-    AgentMode, ChatSession, DesktopSettings, ModelRef, ReasoningEffort, WireU64, Workspace,
+    AgentMode, ChatSession, CliEngineProfile, DesktopSettings, ModelRef, ReasoningEffort, WireU64,
+    Workspace,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -96,6 +97,8 @@ impl History {
              CREATE TABLE IF NOT EXISTS desktop_cli (
                 workspace_id INTEGER PRIMARY KEY REFERENCES desktop_workspaces(id),
                 directory TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_cli_engines (
+                id TEXT PRIMARY KEY, profile TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32)) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_cli_choices (
                 chat INTEGER PRIMARY KEY REFERENCES desktop_sessions(id) ON DELETE CASCADE) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_cli_scratch (
@@ -150,6 +153,9 @@ impl History {
              CREATE INDEX IF NOT EXISTS desktop_turn_events ON session_events(session_id, turn_no, sequence);"
         )?;
         // Both old catalogs and fresh installations use the same migration path.
+        if !tx.column_exists(None, "desktop_cli_choices", "profile_id")? {
+            tx.execute_batch("ALTER TABLE desktop_cli_choices ADD COLUMN profile_id TEXT REFERENCES desktop_cli_engines(id) ON DELETE CASCADE")?;
+        }
         if !tx.column_exists(None, "desktop_sessions", "workspace_id")? {
             tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN workspace_id INTEGER REFERENCES desktop_workspaces(id)")?;
         }
@@ -379,7 +385,7 @@ impl History {
         // A prior choice of question-only transport is never an opt-in to
         // workspace access. Changing contracts requires an explicit reselection.
         tx.execute(
-            "DELETE FROM desktop_cli_choices WHERE chat IN (
+            "DELETE FROM desktop_cli_choices WHERE profile_id IS NULL AND chat IN (
                 SELECT s.id FROM desktop_sessions s JOIN desktop_cli c USING(workspace_id)
                 WHERE s.workspace_id=?1 AND (c.worktree<>?2 OR c.codex_local IS NOT ?3))",
             params![workspace, worktree, route],
@@ -448,6 +454,80 @@ impl History {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The digest never crosses desktop IPC. Invalidate existing bindings when
+    /// the program or its arguments change, even if the profile ID is reused.
+    pub fn save_cli_engine(&self, profile: &CliEngineProfile, digest: [u8; 32]) -> Result<()> {
+        let data = serde_json::to_string(profile)
+            .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "DELETE FROM desktop_cli_choices WHERE profile_id=?1 AND
+             (NOT ?2 OR EXISTS(SELECT 1 FROM desktop_cli_engines WHERE id=?1 AND
+              (digest<>?3 OR profile->>'program'<>?4 OR profile->>'kind'<>?5->>'kind'
+               OR profile->>'args'<>?5->>'args')))",
+            params![profile.id, profile.enabled, digest, profile.program, data],
+        )?;
+        tx.execute(
+            "INSERT INTO desktop_cli_engines VALUES(?1,?2,?3)
+             ON CONFLICT(id) DO UPDATE SET profile=excluded.profile,digest=excluded.digest",
+            params![profile.id, data, digest],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn remove_cli_engine(&self, id: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM desktop_cli_engines WHERE id=?1", [id])?;
+        Ok(())
+    }
+
+    pub fn cli_engine(&self, id: &str) -> Result<Option<(CliEngineProfile, [u8; 32])>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT profile,digest FROM desktop_cli_engines WHERE id=?1",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(data, digest)| {
+            let profile = serde_json::from_str(&data)
+                .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?;
+            Ok((profile, digest))
+        })
+        .transpose()
+    }
+
+    pub fn chat_cli_engine(&self, id: u32) -> Result<Option<String>> {
+        Ok(self.db.query_row(
+            "SELECT (SELECT profile_id FROM desktop_cli_choices WHERE chat=?1)",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn select_chat_cli_engine(&self, id: u32, profile_id: Option<&str>) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if let Some(profile) = profile_id {
+            if tx.execute(
+                "INSERT INTO desktop_cli_choices(chat,profile_id)
+                 SELECT ?1,id FROM desktop_cli_engines WHERE id=?2 AND profile->>'enabled'=1
+                 ON CONFLICT(chat) DO UPDATE SET profile_id=excluded.profile_id",
+                params![id, profile],
+            )? != 1
+            {
+                return Err(HistoryError::Invalid("CLI unavailable"));
+            }
+            tx.execute("UPDATE desktop_sessions SET planner=0 WHERE id=?1", [id])?;
+        } else {
+            tx.execute("DELETE FROM desktop_cli_choices WHERE chat=?1", [id])?;
+        }
+        // Retain the last BYOK selection for a switch back.
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn chat_uses_cli(&self, id: u32) -> Result<bool> {
         Ok(self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=?1)",
@@ -461,7 +541,7 @@ impl History {
         if tx.execute(
             "INSERT INTO desktop_cli_choices(chat)
              SELECT id FROM desktop_sessions JOIN desktop_cli USING(workspace_id)
-             WHERE id=?1 ON CONFLICT(chat) DO UPDATE SET chat=excluded.chat",
+             WHERE id=?1 ON CONFLICT(chat) DO UPDATE SET profile_id=NULL",
             [id],
         )? != 1
         {
@@ -565,11 +645,22 @@ impl History {
                 row.get(0)
             })
             .optional()?;
-        match data {
+        let mut settings: DesktopSettings = match data {
             Some(data) => serde_json::from_str(&data)
-                .map_err(|_| HistoryError::Invalid("invalid desktop settings")),
-            None => Ok(DesktopSettings::default()),
+                .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?,
+            None => DesktopSettings::default(),
+        };
+        let mut query = self
+            .db
+            .prepare_cached("SELECT profile FROM desktop_cli_engines ORDER BY rowid")?;
+        settings.cli_engines.clear();
+        for row in query.query_map([], |row| row.get::<_, String>(0))? {
+            settings.cli_engines.push(
+                serde_json::from_str(&row?)
+                    .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?,
+            );
         }
+        Ok(settings)
     }
 
     pub fn protected_key(&self, provider: &str) -> Result<Option<Vec<u8>>> {
@@ -592,7 +683,7 @@ impl History {
         let data = serde_json::to_string(settings)
             .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
         let tx = self.db.transaction()?;
-        tx.execute("INSERT INTO desktop_settings VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [&data])?;
+        tx.execute("INSERT INTO desktop_settings VALUES (1,json_remove(?1,'$.cli_engines')) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [&data])?;
         if let Some((id, protected)) = rotation {
             tx.execute("INSERT INTO desktop_secrets VALUES (?1,?2) ON CONFLICT(provider_id) DO UPDATE SET protected=excluded.protected",params![id,protected])?;
         }
@@ -712,6 +803,7 @@ impl History {
             pinned: Some(false),
             archived: Some(false),
             cli: None,
+            cli_engine_id: None,
             planner: None,
             mode: None,
             workspace_id,
@@ -756,7 +848,8 @@ impl History {
             "SELECT id, s.title,
              COALESCE((SELECT MIN(sequence)-1 FROM session_events WHERE session_id='chat-'||s.id
                AND turn_no=(SELECT MAX(turn_no) FROM turns WHERE session_id='chat-'||s.id)),0), c.provider_id,c.model_id,c.effort,s.workspace_id,s.mode,
-               EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=s.id),s.pinned,s.planner
+               EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=s.id),s.pinned,s.planner,
+               (SELECT profile_id FROM desktop_cli_choices WHERE chat=s.id)
              FROM desktop_sessions s LEFT JOIN desktop_choices c ON c.chat=s.id
              WHERE archived=?1 AND (s.pinned,s.updated_at,s.id)<(?2,?3,?4)
              ORDER BY s.pinned DESC,s.updated_at DESC,s.id DESC LIMIT 51"
@@ -773,6 +866,7 @@ impl History {
             sessions.push(ChatSession {
                 pinned: Some(row.get(9)?),
                 archived: Some(archived),
+                cli_engine_id: row.get(11)?,
                 cli: row.get::<_, bool>(8)?.then_some(true),
                 planner: row.get::<_, bool>(10)?.then_some(true),
                 mode: decode_mode(row.get(7)?)?,
@@ -800,6 +894,68 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_migrate_without_rebinding_legacy_chats() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.add_workspace("fixture", "fixture")?;
+        db.create_chat_in(Some(1))?;
+        db.register_cli_adapter(1, "review", [1; 32], CliAdapter::Review)?;
+        db.select_cli(1)?;
+        db.create_chat()?;
+        db.db.execute_batch(
+            "ALTER TABLE desktop_cli_choices DROP COLUMN profile_id;
+            DROP TABLE desktop_cli_engines;",
+        )?;
+        db.init_desktop()?;
+        db.init_desktop()?;
+        assert!(db.chat_uses_cli(1)?);
+        assert!(db.chat_cli_engine(1)?.is_none());
+        let mut profile = CliEngineProfile {
+            id: "reader".into(),
+            name: "Reader".into(),
+            kind: flint_protocol::CliEngineKind::Custom,
+            program: "reader".into(),
+            args: vec![],
+            enabled: true,
+            detected_version: None,
+            verified_digest_short: None,
+        };
+        let model = ModelRef {
+            provider_id: "p".into(),
+            model_id: "one".into(),
+            reasoning_effort: None,
+        };
+        db.select_chat_model(2, Some(&model))?;
+        db.save_cli_engine(&profile, [2; 32])?;
+        db.select_chat_cli_engine(2, Some("reader"))?;
+        db.select_chat_cli_engine(2, None)?;
+        assert!(!db.chat_uses_cli(2)?);
+        assert!(db.chat_model(2)?.as_ref() == Some(&model));
+        db.select_chat_cli_engine(2, Some("reader"))?;
+        db.save_cli_engine(&profile, [2; 32])?;
+        assert_eq!(db.chat_cli_engine(2)?.as_deref(), Some("reader"));
+        profile.args.push("--plain".into());
+        db.save_cli_engine(&profile, [2; 32])?;
+        assert!(!db.chat_uses_cli(2)?);
+        db.select_chat_cli_engine(2, Some("reader"))?;
+        db.save_cli_engine(&profile, [3; 32])?;
+        assert!(!db.chat_uses_cli(2)?);
+        db.select_chat_cli_engine(2, Some("reader"))?;
+        profile.enabled = false;
+        db.save_cli_engine(&profile, [3; 32])?;
+        assert!(!db.chat_uses_cli(2)?);
+        assert!(db.select_chat_cli_engine(2, Some("reader")).is_err());
+        db.save_desktop_settings(&DesktopSettings::default(), None)?;
+        assert_eq!(db.desktop_settings()?.cli_engines.len(), 1);
+        db.remove_cli_engine("reader")?;
+        db.remove_cli_engine("reader")?;
+        assert!(db.desktop_settings()?.cli_engines.is_empty());
+        assert!(db.chat_uses_cli(1)?);
+        Ok(())
+    }
 
     #[test]
     fn planner_migrates_reopens_and_excludes_cli() -> Result<()> {

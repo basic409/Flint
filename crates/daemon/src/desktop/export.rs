@@ -6,13 +6,17 @@ use flint_storage::StoredText;
 use serde_json::json;
 
 pub(crate) fn redact(text: &str, keys: &[ApiKey]) -> String {
-    let mut pem = false;
+    redact_chunk(text, keys, &mut false)
+}
+
+/// Each independent stream retains redaction state across complete lines.
+pub(crate) fn redact_chunk(text: &str, keys: &[ApiKey], pem: &mut bool) -> String {
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
         let lower = line.to_ascii_lowercase();
-        pem |= lower.contains(concat!("-----be", "gin "))
+        *pem |= lower.contains(concat!("-----be", "gin "))
             && lower.contains(concat!("priv", "ate key"));
-        let sensitive = pem
+        let sensitive = *pem
             || keys.iter().any(|key| key.occurs_in(line))
             || [
                 concat!("api ", "key"),
@@ -48,7 +52,7 @@ pub(crate) fn redact(text: &str, keys: &[ApiKey]) -> String {
             out.push('\n');
         }
         if lower.contains(concat!("-----en", "d ")) && lower.contains(concat!("priv", "ate key")) {
-            pem = false;
+            *pem = false;
         }
     }
     out

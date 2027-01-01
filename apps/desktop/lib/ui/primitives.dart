@@ -1892,6 +1892,7 @@ class FlintPopoverMenu extends StatefulWidget {
     this.index = -1,
     this.icon,
     this.above = false,
+    this.headings = const {},
     this.footer,
     this.compact = false,
     this.expand = false,
@@ -1903,6 +1904,7 @@ class FlintPopoverMenu extends StatefulWidget {
   final ValueChanged<int>? onSelected;
   final FlintGlyph? icon;
   final bool above;
+  final Map<int, String> headings;
   final ({String label, FlintGlyph icon, VoidCallback action})? footer;
   final bool compact;
   final bool expand;
@@ -2042,7 +2044,10 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final bottom = origin.dy + triggerSize.height;
     final footer = widget.footer;
     final footerH = footer == null ? 0.0 : _rowHeight + 6;
-    final contentH = widget.options.length * _rowHeight;
+    const headingHeight = 28.0;
+    final contentH =
+        widget.options.length * _rowHeight +
+        widget.headings.length * headingHeight;
     final desiredH = math.min(288.0, contentH + _inset * 2 + footerH);
     final aboveRoom = origin.dy - 14.0;
     final belowRoom = size.height - bottom - 14.0;
@@ -2149,14 +2154,18 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                                   child: ListView.builder(
                                     padding: EdgeInsets.zero,
                                     primary: false,
-                                    itemExtent: _rowHeight,
+                                    itemExtentBuilder: (i, _) =>
+                                        _rowHeight +
+                                        (widget.headings.containsKey(i)
+                                            ? headingHeight
+                                            : 0),
                                     itemCount: showFooter
                                         ? widget.options.length
                                         : _entryCount,
                                     itemBuilder: (context, i) {
                                       final isFooter =
                                           i == widget.options.length;
-                                      return _MenuRow(
+                                      final row = _MenuRow(
                                         label: isFooter
                                             ? footer!.label
                                             : widget.options[i],
@@ -2169,6 +2178,32 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                                           }
                                         },
                                         onTap: () => _choose(i),
+                                      );
+                                      final heading = widget.headings[i];
+                                      if (heading == null) return row;
+                                      return Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          SizedBox(
+                                            height: headingHeight,
+                                            child: Padding(
+                                              padding: const EdgeInsets.only(
+                                                left: 10,
+                                                top: 6,
+                                              ),
+                                              child: Text(
+                                                heading,
+                                                style: FlintText.style(
+                                                  size: 12,
+                                                  weight: FontWeight.w600,
+                                                  color: p.muted,
+                                                ),
+                                              ),
+                                            ),
+                                          ),
+                                          Expanded(child: row),
+                                        ],
                                       );
                                     },
                                   ),

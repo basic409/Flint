@@ -336,6 +336,25 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     let root_path = "/workspace/示例";
     cases.valid::<DesktopCommand>(json!({"type":"AddWorkspace","root_path":root_path}))?;
     cases.valid::<DesktopCommand>(json!({"type":"WorkspaceStatus","workspace_id":7}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"ProbeCliEngines"}))?;
+    for kind in ["Codex", "ClaudeCode", "Antigravity", "Custom"] {
+        let profile =
+            json!({"id":"local","name":"Local","kind":kind,"program":"cli","enabled":true});
+        cases.valid::<DesktopCommand>(json!({"type":"SaveCliEngineProfile","profile":profile}))?;
+        let mut configured = settings.clone();
+        configured["cli_engines"] = json!([profile]);
+        cases.valid::<DesktopReply>(json!({"type":"Sessions","settings":configured,
+            "sessions":[{"session_id":"chat-1","label":"示例","after":"0","cli":true,"cli_engine_id":"local"}]}))?;
+        cases.valid::<DesktopReply>(json!({"type":"DetectedCliEngines","engines":[{
+            "kind":kind,"name":"Local","available":true,"program_path":"cli","version_hint":"1.0.0"
+        }]}))?;
+    }
+    cases.valid::<DesktopCommand>(json!({"type":"RemoveCliEngineProfile","id":"local"}))?;
+    for id in [json!("local"), Value::Null] {
+        cases.valid::<DesktopCommand>(
+            json!({"type":"SelectSessionCliEngine","session_id":"chat-1","profile_id":id}),
+        )?;
+    }
     cases.valid::<DesktopCommand>(json!({"type":"SelectCli","session_id":"chat-1"}))?;
     for enabled in [true, false] {
         cases.valid::<DesktopCommand>(

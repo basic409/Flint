@@ -105,6 +105,8 @@ class FlintComposer extends StatefulWidget {
     required this.onStop,
     required this.onSelectModel,
     required this.onSelectCli,
+    this.cliEngineId,
+    this.onSelectEngine,
     required this.onToggleOrchestration,
     required this.onOpenSettings,
     this.onSelectWorkspace,
@@ -139,6 +141,8 @@ class FlintComposer extends StatefulWidget {
   final VoidCallback? onStop;
   final ValueChanged<ModelRef> onSelectModel;
   final VoidCallback onSelectCli;
+  final String? cliEngineId;
+  final ValueChanged<String>? onSelectEngine;
   final ValueChanged<bool> onToggleOrchestration;
   final VoidCallback onOpenSettings;
   final ValueChanged<Workspace?>? onSelectWorkspace;
@@ -306,6 +310,11 @@ class _FlintComposerState extends State<FlintComposer> {
       widget.settings.routing.planner,
     );
 
+    final profiles = widget.settings.cliEngines.where((p) => p.enabled);
+    final activeEngine = profiles
+        .where((p) => p.id == widget.cliEngineId)
+        .firstOrNull;
+    final headings = <int, String>{};
     final options = <String>[];
     final actions = <VoidCallback>[];
     var selectedIdx = -1;
@@ -328,24 +337,43 @@ class _FlintComposerState extends State<FlintComposer> {
       }
     }
 
+    if (profiles.isNotEmpty && widget.onSelectEngine != null) {
+      headings[0] = 'BYOK 模型';
+      if (options.isEmpty) {
+        options.add('配置 BYOK 模型');
+        actions.add(widget.onOpenSettings);
+      }
+      headings[options.length] = '本地订阅 CLI';
+      for (final profile in profiles) {
+        if (widget.useCli && profile.id == widget.cliEngineId) {
+          selectedIdx = options.length;
+        }
+        options.add(profile.name);
+        actions.add(() => widget.onSelectEngine!(profile.id));
+      }
+    }
     if (widget.canUseCli) {
+      if (profiles.isNotEmpty) headings[options.length] = '工作区程序';
       final idx = options.length;
       options.add('只读 CLI · 每轮审批');
       actions.add(widget.onSelectCli);
-      if (widget.useCli) selectedIdx = idx;
+      if (widget.useCli && widget.cliEngineId == null) selectedIdx = idx;
     }
 
     final currentConfig = widget.settings.resolveModel(widget.selectedModel);
     final modelLabel = widget.syncing
         ? '正在确认引擎…'
         : widget.useCli
-        ? '只读 CLI'
+        ? activeEngine?.name ??
+              (widget.cliEngineId == null ? '只读 CLI' : '引擎不可用')
         : widget.orchestrating && activePlanner != null
         ? '编排 · ${activePlanner.displayName}'
         : currentConfig != null
         ? currentConfig.displayName
         : models.isEmpty
-        ? '配置模型'
+        ? profiles.isEmpty
+              ? '配置模型'
+              : '选择引擎'
         : '选择模型';
 
     final showEffort =
@@ -571,6 +599,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                         ? FlintGlyph.terminal
                                         : null,
                                     options: options,
+                                    headings: headings,
                                     index: selectedIdx,
                                     above: true,
                                     compact: true,
@@ -674,11 +703,12 @@ class _FlintComposerState extends State<FlintComposer> {
                               ),
                               session: widget.session,
                               useCli: widget.useCli,
+                              cliEngineId: widget.cliEngineId,
                               role: widget.orchestrating
                                   ? ModelRole.planner
                                   : ModelRole.executor,
                               primaryLabel: widget.useCli
-                                  ? '只读 CLI'
+                                  ? modelLabel
                                   : widget.orchestrating
                                   ? activePlanner?.displayName
                                   : (currentConfig?.displayName ??
@@ -868,6 +898,7 @@ class FlintUsageButton extends StatefulWidget {
     super.key,
     required this.session,
     this.useCli = false,
+    this.cliEngineId,
     this.model,
     this.role = ModelRole.executor,
     this.primaryLabel,
@@ -880,6 +911,7 @@ class FlintUsageButton extends StatefulWidget {
 
   final SessionController? session;
   final bool useCli;
+  final String? cliEngineId;
   final ModelRef? model;
   final ModelRole role;
   final String? primaryLabel;
@@ -1115,7 +1147,16 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final meter = _meter;
     final ratio = meter.ratio;
     final summary = live?.summary;
-    final hitRate = widget.useCli ? '不可用' : summary?.hitRate ?? '不可用';
+    final latest = live?.latestUsage;
+    final reportedCli =
+        widget.useCli &&
+        widget.cliEngineId != null &&
+        latest?.provider == 'local-cli' &&
+        latest?.model == widget.cliEngineId &&
+        (latest?.inputTokens != null || latest?.outputTokens != null);
+    final hitRate = widget.useCli && !reportedCli
+        ? '不可用'
+        : summary?.hitRate ?? '不可用';
     final costLabel = widget.useCli ? '外部 CLI 未知' : (summary?.cost ?? '费用未知');
     final status = [
       if (widget.useCli)
@@ -1138,7 +1179,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final requestCount = summary?.requestCount ?? 0;
 
     final primaryTitle = widget.useCli
-        ? '只读 CLI'
+        ? widget.primaryLabel ?? '只读 CLI'
         : widget.role == ModelRole.planner
         ? (widget.primaryLabel != null
               ? '主力规划 · ${widget.primaryLabel}'
@@ -1320,7 +1361,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             style: FlintText.style(size: 12, color: p.muted),
           ),
         ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
-        if (!widget.useCli)
+        if (!widget.useCli || reportedCli)
           _CompactUsageRow(label: '输入 / 输出', value: inOutLabel),
         if (!widget.useCli && reasoningTokens != null && reasoningTokens > 0)
           _CompactUsageRow(

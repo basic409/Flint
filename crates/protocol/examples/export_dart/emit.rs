@@ -218,15 +218,28 @@ fn record(
         );
         let codec = Codec::parse(field.ty)?;
         writeln!(out, "final {} {ident};", codec.dart_type())?;
-        if !matches!(codec, Codec::Optional(_)) {
-            params.push_str("required ");
+        let empty_list = matches!(codec, Codec::List(_))
+            && matches!(
+                field.attrs.default(),
+                serde_derive_internals::attr::Default::Default
+            );
+        if empty_list {
+            write!(params, "this.{ident} = const [],")?;
+        } else {
+            if !matches!(codec, Codec::Optional(_)) {
+                params.push_str("required ");
+            }
+            write!(params, "this.{ident},")?;
         }
-        write!(params, "this.{ident},")?;
         write!(keys, "'{key}',")?;
         write!(
             decode,
             "{ident}: {},",
-            codec.decode(&format!("json['{key}']"))
+            codec.decode(&if empty_list {
+                format!("json.containsKey('{key}') ? json['{key}'] : const []")
+            } else {
+                format!("json['{key}']")
+            })
         )?;
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }

@@ -22,6 +22,7 @@ use std::{
 use tokio::runtime::{Builder, Runtime};
 
 mod credentials;
+mod engines;
 mod export;
 mod git;
 pub(crate) fn redact_git_subject(text: &str) -> String {
@@ -32,7 +33,7 @@ mod mcp;
 mod preferences;
 #[cfg(windows)]
 pub(crate) mod updater;
-pub(crate) use export::redact;
+pub(crate) use export::{redact, redact_chunk};
 pub(crate) use mcp::Registrations;
 mod workspace;
 
@@ -1547,6 +1548,25 @@ impl Desktop {
                     session: db.create_chat_in(workspace_id).map_err(unavailable)?,
                 })
             }
+            DesktopCommand::ProbeCliEngines {} => engines::probe(&self.owner, cancelled),
+            DesktopCommand::SaveCliEngineProfile { profile } => engines::save(&self.owner, profile),
+            DesktopCommand::RemoveCliEngineProfile { id } => {
+                db.remove_cli_engine(&id).map_err(unavailable)?;
+                Ok(DesktopReply::Settings {
+                    settings: db.desktop_settings().map_err(unavailable)?,
+                })
+            }
+            DesktopCommand::SelectSessionCliEngine {
+                session_id,
+                profile_id,
+            } => {
+                let id = self.idle_chat(&session_id)?;
+                self.owner
+                    .history
+                    .select_chat_cli_engine(id, profile_id.as_deref())
+                    .map_err(|_| rejected("所选 CLI 已停用或删除"))?;
+                Ok(DesktopReply::Accepted {})
+            }
             DesktopCommand::SelectCli { session_id } => {
                 let id = self.chat_id(&session_id)?;
                 self.workspace_root(id)?
@@ -1673,27 +1693,30 @@ impl Desktop {
                 } else {
                     persisted.or(mode).unwrap_or(AgentMode::SandboxAuto)
                 };
-                let config = if cli {
-                    let workspace = db
-                        .chat_workspace(id)
-                        .map_err(unavailable)?
-                        .ok_or_else(|| rejected("未绑定项目"))?;
-                    let (directory, digest) = db
-                        .cli(workspace)
-                        .map_err(unavailable)?
-                        .ok_or_else(|| rejected("未登记只读 CLI"))?;
-                    Engine::Cli {
-                        directory: directory.into(),
-                        digest,
-                        kind: db.cli_adapter(workspace).map_err(unavailable)?,
-                    }
-                } else {
-                    let mut routes = routes(&self.owner, id, role, policy)?;
-                    if let Some(ids) = images {
-                        routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
-                    }
-                    Engine::Byok(Box::new(routes))
-                };
+                let config =
+                    if cli && let Some(profile) = db.chat_cli_engine(id).map_err(unavailable)? {
+                        engines::driver(&self.owner, &profile)?
+                    } else if cli {
+                        let workspace = db
+                            .chat_workspace(id)
+                            .map_err(unavailable)?
+                            .ok_or_else(|| rejected("未绑定项目"))?;
+                        let (directory, digest) = db
+                            .cli(workspace)
+                            .map_err(unavailable)?
+                            .ok_or_else(|| rejected("未登记只读 CLI"))?;
+                        Engine::Cli {
+                            directory: directory.into(),
+                            digest,
+                            kind: db.cli_adapter(workspace).map_err(unavailable)?,
+                        }
+                    } else {
+                        let mut routes = routes(&self.owner, id, role, policy)?;
+                        if let Some(ids) = images {
+                            routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
+                        }
+                        Engine::Byok(Box::new(routes))
+                    };
                 let (capture, terminal) = flint_cli_host::terminal();
                 let backend = self
                     .runtime

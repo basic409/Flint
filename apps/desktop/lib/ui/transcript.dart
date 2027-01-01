@@ -3195,6 +3195,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                   Expanded(
                     child: Text(
                       switch (req.operation) {
+                        'cli_engine' => '启动本地 CLI · 仅此一次',
                         'cli_ask' => '启动只读问答',
                         'cli_prepare' => '准备工作树 · 第一步',
                         'cli_review' => '启动工作树审阅 · 第二步',
