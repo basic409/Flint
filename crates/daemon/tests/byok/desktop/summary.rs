@@ -76,6 +76,28 @@ fn manual_compaction_is_tool_free_metered_and_keeps_the_original_turn() -> Test 
         }
     ));
     assert!(client.command(&send(&session, "busy", "wait")).is_err());
+    for command in [
+        Command::SelectModel {
+            session_id: session.clone(),
+            model: Some(reference("p", "local")),
+        },
+        Command::SelectPlanner {
+            session_id: session.clone(),
+            enabled: false,
+        },
+        Command::SelectCli {
+            session_id: session.clone(),
+        },
+        Command::DeleteSession {
+            session_id: session.clone(),
+        },
+    ] {
+        assert!(matches!(
+            client.command(&command),
+            Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+                if reason.contains("正在压缩")
+        ));
+    }
     assert!(matches!(
         client.command(&Command::Shutdown { force: false })?,
         Reply::ShutdownBusy { active_tasks: 1 }

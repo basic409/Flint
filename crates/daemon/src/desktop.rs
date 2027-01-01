@@ -1574,10 +1574,12 @@ impl Desktop {
                 })
             }
             DesktopCommand::SelectCli { session_id } => {
-                let id = self.chat_id(&session_id)?;
+                let id = self.idle_chat(&session_id)?;
                 self.workspace_root(id)?
                     .ok_or_else(|| rejected("只读 CLI 需要已登记的项目"))?;
-                db.select_cli(id)
+                self.owner
+                    .history
+                    .select_cli(id)
                     .map_err(|_| rejected("此项目没有已登记的只读 CLI"))?;
                 Ok(DesktopReply::Accepted {})
             }
@@ -1585,7 +1587,8 @@ impl Desktop {
                 session_id,
                 enabled,
             } => {
-                let id = self.chat_id(&session_id)?;
+                let id = self.idle_chat(&session_id)?;
+                let db = &self.owner.history;
                 if enabled {
                     let settings = db.desktop_settings().map_err(unavailable)?;
                     resolve(&settings, planner_model(&settings)?)?;
@@ -1594,7 +1597,8 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::SelectModel { session_id, model } => {
-                let id = self.chat_id(&session_id)?;
+                let id = self.idle_chat(&session_id)?;
+                let db = &self.owner.history;
                 if let Some(choice) = &model {
                     resolve(&db.desktop_settings().map_err(unavailable)?, choice)?;
                 }

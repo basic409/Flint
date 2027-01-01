@@ -1247,7 +1247,10 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
       builder: (context, _) {
         final durationLabel = _formatDuration(live.workflowDurationMs);
         final running =
+            widget.isHead &&
             !live.terminal &&
+            live.error == null &&
+            live.approvals.isEmpty &&
             (live.state == TaskState.running ||
                 live.state == TaskState.planning ||
                 live.state == TaskState.verifying ||

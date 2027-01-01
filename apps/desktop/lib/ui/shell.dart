@@ -12,6 +12,7 @@ import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../ipc/session_feed.dart';
 import '../session_controller.dart';
+import 'budget_banner.dart';
 import 'choice_prompt.dart';
 import 'composer.dart';
 import 'desktop_shortcuts.dart';
@@ -1352,6 +1353,26 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _sendError = null;
     });
     try {
+      final session = _activeController;
+      final alert = cli ? null : session?.nextTurnCostAlert;
+      if (alert != null && alert.shouldConfirmNextTurn) {
+        final head = session?.head;
+        final confirmed = await FlintNextTurnBudgetDialog.show(
+          context: context,
+          alert: alert,
+        );
+        if (!mounted ||
+            !confirmed ||
+            session != _activeController ||
+            session?.head != head ||
+            session?.generating.value != null ||
+            session?.compacting == true ||
+            _changing ||
+            _needsSync.contains(id) ||
+            _composerCtrl.text != text) {
+          return;
+        }
+      }
       if (id == null) {
         final workspace = _draftWorkspace?.workspaceId;
         final created = await _exec(

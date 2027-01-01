@@ -524,6 +524,8 @@ final class SessionController extends ChangeNotifier {
 
   Future<void> _refreshCost() async {
     final revision = ++_costRevision;
+    // A prior total no longer describes the ledger once a request is added.
+    _sessionCostUsd = null;
     if (costLimitUsd == null || !desktopReady) return;
     double? cost;
     try {
@@ -531,7 +533,7 @@ final class SessionController extends ChangeNotifier {
     } on Object {
       // An unavailable or incomplete ledger must not trigger a cost alert.
     }
-    if (_closed || revision != _costRevision || _sessionCostUsd == cost) return;
+    if (_closed || revision != _costRevision || cost == null) return;
     _sessionCostUsd = cost;
     meterRevision.value++;
   }
@@ -554,6 +556,9 @@ final class SessionController extends ChangeNotifier {
     meterRevision.value++;
   }
 
+  // Context pressure alone never requires confirmation before sending.
+  FlintBudgetAlert? get nextTurnCostAlert => budgetAlert(const ContextMeter());
+
   final compactionFeedback = ValueNotifier<CompactionFeedback?>(null);
   bool get compacting =>
       compactionFeedback.value?.state == CompactionState.running;
@@ -566,20 +571,30 @@ final class SessionController extends ChangeNotifier {
     if (!_closed && !compacting) compactionFeedback.value = null;
   }
 
+  void _cancelPolling() {
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    final delay = _pollDelay;
+    _pollDelay = null;
+    if (delay != null && !delay.isCompleted) delay.complete();
+  }
+
   Future<void> compactContext() async {
     if (!canCompact) return;
     final id = feed.cursor.sessionId;
-    compactionFeedback.value = CompactionFeedback(CompactionState.running);
+    final job = CompactionFeedback(CompactionState.running);
+    bool current() => !_closed && identical(compactionFeedback.value, job);
+    compactionFeedback.value = job;
     CompactionFeedback result;
     try {
       var reply = await command!(DesktopCommandCompactContext(sessionId: id));
-      while (!_closed &&
+      while (current() &&
           reply is DesktopReplyContextCompaction &&
           reply.state == CompactionState.running) {
         final delay = _pollDelay = Completer<void>();
         _pollTimer = Timer(const Duration(milliseconds: 400), delay.complete);
         await delay.future;
-        if (_closed) return;
+        if (!current()) return;
         _pollDelay = null;
         _pollTimer = null;
         reply = await command!(DesktopCommandCompactionStatus(sessionId: id));
@@ -597,11 +612,14 @@ final class SessionController extends ChangeNotifier {
         reason: '暂时无法获取压缩状态，请检查连接后重试',
       );
     }
-    if (_closed) return;
+    if (!current()) return;
     if (result.state == CompactionState.completed) {
       _budget.compactedTurn = _budgetTurn;
     }
+    // Manual summaries are billed outside the event stream, even on failure.
+    if (costLimitUsd != null) unawaited(_refreshCost());
     compactionFeedback.value = result;
+    meterRevision.value++;
   }
 
   // The daemon journals automatic summaries as a tool pair. Never revive
@@ -633,11 +651,11 @@ final class SessionController extends ChangeNotifier {
           automatic: true,
         );
       }
-    } else if (!compacting &&
-        !live.terminal &&
+    } else if (!live.terminal &&
         payload is PayloadToolStarted &&
         payload.callId == 'context-summary' &&
         payload.tool == 'summarize_context') {
+      _cancelPolling();
       compactionFeedback.value = CompactionFeedback(
         CompactionState.running,
         automatic: true,
@@ -1298,10 +1316,7 @@ final class SessionController extends ChangeNotifier {
   void setCaughtUp(bool value) {
     if (_closed || value == _caughtUp) return;
     _caughtUp = value;
-    if (costLimitUsd != null) {
-      _sessionCostUsd = null;
-      unawaited(_refreshCost());
-    }
+    if (costLimitUsd != null) unawaited(_refreshCost());
     if (!value) {
       _changesVersion++;
       _connection = Object();
@@ -1588,11 +1603,20 @@ final class SessionController extends ChangeNotifier {
       _historyUnavailable = false;
     }
     _changesVersion++;
-    if (page.turns.firstOrNull?.number != _turns.firstOrNull?.number) {
+    if ((next?.number, next?.taskId, next?.turnId) !=
+        (previous?.number, previous?.taskId, previous?.turnId)) {
       _undoNotice = null;
-      if (compactionFeedback.value?.automatic == true || !compacting) {
+      // A delayed control reply belongs to the old head. The very first
+      // snapshot can also be loading when the user starts a manual job.
+      if (previous != null || next?.askState == AskState.streaming) {
+        _cancelPolling();
         compactionFeedback.value = null;
       }
+    } else if (compactionFeedback.value?.automatic == true &&
+        compacting &&
+        next?.askState != AskState.streaming) {
+      // A reconnect may deliver the final snapshot without the tool result.
+      compactionFeedback.value = null;
     }
     cancelParsing();
     // Keep the already paged tail only when the old head overlaps. A long
@@ -1703,8 +1727,7 @@ final class SessionController extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
-    _pollTimer?.cancel();
-    if (_pollDelay case final delay? when !delay.isCompleted) delay.complete();
+    _cancelPolling();
     compactionFeedback.dispose();
     reviewRevision.dispose();
     streamRevision.dispose();

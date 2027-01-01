@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/history_pipe.dart';
 import 'package:flint/ipc/session_feed.dart';
@@ -193,6 +195,12 @@ void main() {
     var complete = true;
     var reads = 0;
     final session = _session((cmd) async {
+      if (cmd is DesktopCommandCompactContext) {
+        complete = false;
+        return const DesktopReplyContextCompaction(
+          state: CompactionState.completed,
+        );
+      }
       expect(cmd, isA<DesktopCommandReadUsageTotals>());
       reads++;
       final charges = UsageAmounts(
@@ -236,11 +244,14 @@ void main() {
     expect(reads, 1);
     expect(find.text('本次会话费用接近上限'), findsOneWidget);
     expect(find.text('立即压缩'), findsNothing);
-    complete = false;
+    await session.compactContext();
+    await tester.pumpAndSettle();
+    expect(reads, 2);
+    expect(find.byType(FlintBudgetBanner), findsNothing);
     session.setCaughtUp(false);
     session.setCaughtUp(true);
     await tester.pumpAndSettle();
-    expect(reads, 2);
+    expect(reads, 3);
     expect(find.byType(FlintBudgetBanner), findsNothing);
   });
 
@@ -323,6 +334,70 @@ void main() {
       expect(saved.compression.thresholdTokens, isNull);
     },
   );
+
+  testWidgets('late manual status cannot override a new automatic summary', (
+    tester,
+  ) async {
+    final status = Completer<DesktopReply>();
+    final calls = <DesktopCommand>[];
+    final session = _session((cmd) async {
+      calls.add(cmd);
+      if (cmd is DesktopCommandCompactionStatus) return status.future;
+      return const DesktopReplyContextCompaction(
+        state: CompactionState.running,
+      );
+    });
+    void snapshot(int number, AskState state) => session.synchronize(
+      HistoryPage(
+        sessionId: 'chat-1',
+        turns: [
+          HistoryTurn(
+            number: number,
+            taskId: 't$number',
+            turnId: 'u$number',
+            askState: state,
+            userText: '问题',
+            assistantText: '',
+            artifacts: const [],
+          ),
+        ],
+      ),
+    );
+    snapshot(1, AskState.answered);
+    final manual = session.compactContext();
+    await tester.pump();
+    await session.compactContext();
+    await tester.pump(const Duration(milliseconds: 401));
+    expect(calls.whereType<DesktopCommandCompactContext>(), hasLength(1));
+    expect(calls.whereType<DesktopCommandCompactionStatus>(), hasLength(1));
+    snapshot(2, AskState.streaming);
+    session.accept(
+      EventDelta(
+        sessionId: 'chat-1',
+        taskId: 't2',
+        turnId: 'u2',
+        eventId: 'summary',
+        sequence: WireU64('1'),
+        timestamp: WireU64('1'),
+        payload: const PayloadToolStarted(
+          callId: 'context-summary',
+          tool: 'summarize_context',
+        ),
+      ),
+    );
+    await session.compactContext();
+    status.complete(
+      const DesktopReplyContextCompaction(state: CompactionState.completed),
+    );
+    await manual;
+    expect(session.compactionFeedback.value?.automatic, isTrue);
+    expect(session.compacting, isTrue);
+    snapshot(2, AskState.failed);
+    expect(session.compacting, isFalse);
+    expect(session.canCompact, isTrue);
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, hasLength(2));
+  });
 
   testWidgets('disposing a session releases the polling delay', (tester) async {
     var requests = 0;

@@ -457,6 +457,11 @@ class _FlintSettingsState extends State<FlintSettings> {
         _editingProviderId ??
         'p-${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}';
     final key = _provKey.text.trim();
+    if (_templateForm && key.isEmpty) {
+      _flash('请先填写厂商密钥，再继续导入模板', error: true);
+      _provKeyFocus.requestFocus();
+      return;
+    }
     final reply = await _run(
       DesktopCommandSaveProvider(
         provider: ProviderConfig(
@@ -2226,6 +2231,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _proposeRegisterMcp() async {
+    // The approval belongs to the open review pipe. A second proposal
+    // would close that pipe and invalidate the pending request.
+    if (_busy || _pendingMcpApproval != null) return;
     final id = _mcpId.text.trim();
     final program = _mcpUseSse ? '' : _mcpProgram.text.trim();
     final endpoint = _mcpUseSse ? _mcpEndpoint.text.trim() : null;
@@ -2238,7 +2246,6 @@ class _FlintSettingsState extends State<FlintSettings> {
       );
       return;
     }
-    if (_busy) return;
     final rawArgs = _mcpUseSse ? '' : _mcpArgs.text.trim();
     final args = rawArgs.isEmpty
         ? const <String>[]
@@ -2614,7 +2621,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                     FlintButton(
                       label: '发起审批登记',
                       primary: true,
-                      onPressed: _busy
+                      disabledTooltip: _pendingMcpApproval != null
+                          ? '请先处理待确认的登记'
+                          : '正在更新设置，请稍候',
+                      onPressed: _busy || _pendingMcpApproval != null
                           ? null
                           : () => unawaited(_proposeRegisterMcp()),
                     ),

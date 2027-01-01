@@ -196,6 +196,15 @@ void main() {
       if (cmd is DesktopCommandMcpServers) {
         return const DesktopReplyMcpServers(servers: []);
       }
+      if (cmd is DesktopCommandRegisterMcp) {
+        return DesktopReplyMcpApproval(
+          requestId: 'pending',
+          server: cmd.server,
+          digest: 'preview',
+          risk: '需要人工审阅',
+          expiresAtMs: WireU64('10000'),
+        );
+      }
       return const DesktopReplyAccepted();
     }
 
@@ -239,12 +248,25 @@ void main() {
       }
       expect(calls.whereType<DesktopCommandRegisterMcp>(), isEmpty);
     }
-    await _tap(tester, find.text('发起审批登记'));
+    final submit = find.widgetWithText(FlintButton, '发起审批登记');
+    final staleSubmit = tester.widget<FlintButton>(submit).onPressed!;
+    await _tap(tester, submit);
     final request = calls.whereType<DesktopCommandRegisterMcp>().single;
     expect(request.server.id, kFlintMcpTemplates.last.id);
     expect(request.server.readOnly, isFalse);
     expect(request.server.endpoint, isNull);
     expect(calls.whereType<DesktopCommandResolveMcp>(), isEmpty);
+    expect(find.text('待确认登记 · ${request.server.id}'), findsOneWidget);
+    expect(tester.widget<FlintButton>(submit).onPressed, isNull);
+    staleSubmit();
+    await tester.pumpAndSettle();
+    expect(calls.whereType<DesktopCommandRegisterMcp>(), hasLength(1));
+    expect(calls.whereType<DesktopCommandResolveMcp>(), isEmpty);
+    await _tap(tester, find.text('拒绝'));
+    final decision = calls.whereType<DesktopCommandResolveMcp>().single;
+    expect(decision.requestId, 'pending');
+    expect(decision.approved, isFalse);
+    expect(tester.widget<FlintButton>(submit).onPressed, isNotNull);
   });
 
   testWidgets('终端实时检索只影响显示，清空恢复且复制整个脱敏窗口', (tester) async {
@@ -707,9 +729,20 @@ void main() {
         final key = fields.singleWhere((f) => f.obscureText);
         expect(key.controller!.text, isEmpty);
         expect(key.focusNode!.hasFocus, isTrue);
-        // Simulate the settings snapshot returned after a successful local save.
         await _tap(tester, find.text('保存厂商'));
-        final provider = (calls.single as DesktopCommandSaveProvider).provider;
+        expect(calls, isEmpty);
+        expect(find.text('请先填写厂商密钥，再继续导入模板'), findsOneWidget);
+        expect(find.textContaining('模板已就绪'), findsNothing);
+        final input = UniqueKey().hashCode.toRadixString(36);
+        await tester.enterText(
+          find.byWidgetPredicate((w) => w is TextField && w.obscureText),
+          input,
+        );
+        await _tap(tester, find.text('保存厂商'));
+        final request = calls.single as DesktopCommandSaveProvider;
+        expect(request.credential, input);
+        expect(key.controller!.text, isEmpty);
+        final provider = request.provider;
         expect(provider.id, update ? _provider.id : isNot(_provider.id));
         expect(provider.baseUrl, address);
         expect(provider.format, ByokFormat.anthropic);

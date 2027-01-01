@@ -959,6 +959,64 @@ void main() {
     expect(find.textContaining('执行模型正在处理…'), findsNothing);
   });
 
+  testWidgets('a pending approval or error stops the active thinking stage', (
+    tester,
+  ) async {
+    final session = await _pumpWorkflow(tester, [
+      const PayloadThinkingDelta(text: '分析需求'),
+    ], running: true);
+    final thinking = find.text('正在思考…');
+    expect(thinking, findsOneWidget);
+    session.accept(
+      _evt(
+        's-1',
+        3,
+        const PayloadApprovalRequested(
+          requestId: 'approval',
+          callId: 'call',
+          operation: 'read_file',
+          target: 'sample.txt',
+          arguments: [],
+          impact: '读取文件',
+          risk: '只读',
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(thinking, findsNothing);
+    session.accept(
+      _evt(
+        's-1',
+        4,
+        const PayloadTaskStateChanged(state: TaskState.awaitingApproval),
+      ),
+    );
+    session.accept(
+      _evt(
+        's-1',
+        5,
+        const PayloadApprovalResolved(requestId: 'approval', approved: true),
+      ),
+    );
+    await tester.pump();
+    expect(thinking, findsNothing);
+    session.accept(
+      _evt('s-1', 6, const PayloadTaskStateChanged(state: TaskState.running)),
+    );
+    await tester.pump();
+    expect(thinking, findsOneWidget);
+    session.accept(
+      _evt(
+        's-1',
+        7,
+        const PayloadError(code: 'failed', message: '请求失败', retryable: true),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(thinking, findsNothing);
+    expect(find.text('请求失败'), findsOneWidget);
+  });
+
   testWidgets('automatic summary events update only the running turn', (
     tester,
   ) async {
@@ -1434,6 +1492,75 @@ void main() {
       expect(commands.whereType<DesktopCommandSelectMode>(), hasLength(1));
       expect(commands.whereType<DesktopCommandSend>(), isEmpty);
     });
+  });
+
+  testWidgets('费用接近上限时确认再发送，取消保留草稿，未知费用直接发送', (tester) async {
+    final sends = <DesktopCommandSend>[];
+    var known = true;
+    await _pumpShell(tester, (cmd) async {
+      if (cmd is DesktopCommandSessions) return _cliSessions();
+      if (cmd is DesktopCommandReadUsageTotals) {
+        final charges = UsageAmounts(
+          unknownRequests: WireU64(known ? '0' : '1'),
+          subtotals: [
+            if (known)
+              UsageAmount(
+                currency: 'USD',
+                confidence: Confidence.reported,
+                requestCount: WireU64('1'),
+                amount: '8.5',
+              ),
+          ],
+        );
+        return DesktopReplyUsageTotals(
+          sessionId: cmd.sessionId,
+          totals: SessionUsageTotals(
+            requestCount: WireU64('1'),
+            original: charges,
+            display: charges,
+          ),
+        );
+      }
+      if (cmd is DesktopCommandSend) sends.add(cmd);
+      return const DesktopReplyAccepted();
+    });
+    await tester.tap(find.text('普通问答'));
+    await tester.pumpAndSettle();
+    final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+    final session = composer.session!;
+    session.synchronize(const HistoryPage(sessionId: 'b', turns: []));
+    session.setCaughtUp(true);
+    session.setCostLimit(10);
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.byType(FlintComposer),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(field, '检查费用');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('继续发送'), findsOneWidget);
+    expect(sends, isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(sends, isEmpty);
+    expect(composer.controller.text, '检查费用');
+    final send = find.byKey(const ValueKey('composer-send'));
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续发送'));
+    await tester.pumpAndSettle();
+    expect(sends.single.prompt, '检查费用');
+    expect(sends.single.sessionId, 'b');
+    known = false;
+    session.setCaughtUp(false);
+    session.setCaughtUp(true);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '继续');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('继续发送'), findsNothing);
+    expect(sends.map((s) => s.prompt), ['检查费用', '继续']);
   });
 
   testWidgets(
@@ -1929,6 +2056,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('准备工作树 · 第一步'), findsNWidgets(2));
+      expect(find.text('正在思考…'), findsNothing);
       expect(find.text('base'), findsNWidgets(2));
       await tester.tap(find.text('仅允许一次').first);
       await tester.pumpAndSettle();
