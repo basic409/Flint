@@ -2295,12 +2295,10 @@ class _FlintSettingsState extends State<FlintSettings> {
   Future<void> _saveShortcuts() async {
     final bindings = [
       for (final s in _shortcutActions)
-        if (_bindings.conflictFor(s) == null ||
-            _shortcutCtrls[s.action]!.text.trim().isNotEmpty)
-          ShortcutBinding(
-            action: s.action,
-            chord: _shortcutCtrls[s.action]!.text.trim(),
-          ),
+        ShortcutBinding(
+          action: s.action,
+          chord: _shortcutCtrls[s.action]!.text.trim(),
+        ),
     ];
     await _run(
       DesktopCommandSetShortcuts(shortcuts: bindings),
@@ -2734,9 +2732,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                       child: FlintField(
                         controller: _shortcutCtrls[_shortcutActions[i].action]!,
                         focusNode: _shortcutFoci[_shortcutActions[i].action]!,
-                        hint: _bindings.conflictFor(_shortcutActions[i]) == null
-                            ? _shortcutActions[i].fallback
-                            : '默认按键已被占用',
+                        hint: _shortcutActions[i].fallback,
                         onRail: true,
                         fontSize: 13,
                       ),
