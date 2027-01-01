@@ -176,6 +176,7 @@ class _PasteAction extends Action<PasteTextIntent> {
 class _FlintComposerState extends State<FlintComposer> {
   bool _focused = false;
   bool _pasting = false;
+  var _usageKey = GlobalKey<_FlintUsageButtonState>();
   List<PendingQuote> _lastQuotes = const [];
   List<PendingImage> _lastImages = const [];
   late final _pasteAction = _PasteAction(_paste);
@@ -201,6 +202,9 @@ class _FlintComposerState extends State<FlintComposer> {
   @override
   void didUpdateWidget(FlintComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.session != widget.session) {
+      _usageKey = GlobalKey<_FlintUsageButtonState>();
+    }
     _syncCachedAttachments();
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_syncFocus);
@@ -278,6 +282,29 @@ class _FlintComposerState extends State<FlintComposer> {
     );
   }
 
+  void _send() {
+    if (widget.controller.text.trim() != '/compact') {
+      widget.onSend();
+      return;
+    }
+    _compact();
+  }
+
+  void _compact() {
+    if (_blocked ||
+        widget.busy ||
+        widget.useCli ||
+        widget.session?.command == null) {
+      return;
+    }
+    widget.controller.clear();
+    final usage = _usageKey.currentState;
+    if (usage != null) {
+      usage._toggle(true);
+      unawaited(usage._compact());
+    }
+  }
+
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
     // Never steal keys while Windows Chinese IME is composing!
@@ -293,7 +320,7 @@ class _FlintComposerState extends State<FlintComposer> {
     final shift = hw.isShiftPressed;
     if (shift) return KeyEventResult.ignored;
     if (!widget.busy && !_blocked && widget.controller.text.trim().isNotEmpty) {
-      widget.onSend();
+      _send();
     }
     return KeyEventResult.handled;
   }
@@ -384,22 +411,24 @@ class _FlintComposerState extends State<FlintComposer> {
                   builder: (context, val, _) {
                     final raw = val.text;
                     final showSlash =
-                        widget.promptTemplates.isNotEmpty &&
-                        raw.startsWith('/') &&
-                        !raw.contains(RegExp(r'\s'));
+                        raw.startsWith('/') && !raw.contains(RegExp(r'\s'));
                     final query = showSlash
                         ? raw.substring(1).toLowerCase()
                         : '';
+                    final compact = showSlash && 'compact'.startsWith(query);
+                    final canCompact =
+                        !widget.useCli && widget.session?.command != null;
                     final matched = showSlash
                         ? [
                             for (final t in widget.promptTemplates)
-                              if (query.isEmpty ||
-                                  t.name.toLowerCase().contains(query))
+                              if (t.name != 'compact' &&
+                                  (query.isEmpty ||
+                                      t.name.toLowerCase().contains(query)))
                                 t,
                           ]
                         : const <PromptTemplate>[];
                     return FlintAccordion(
-                      expanded: matched.isNotEmpty,
+                      expanded: matched.isNotEmpty || compact,
                       child: Container(
                         margin: const EdgeInsets.only(bottom: 4),
                         padding: const EdgeInsets.all(6),
@@ -411,7 +440,24 @@ class _FlintComposerState extends State<FlintComposer> {
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            for (final t in matched.take(6))
+                            if (compact)
+                              FlintButton(
+                                label: canCompact
+                                    ? '/compact  压缩上下文'
+                                    : '/compact  请先打开模型会话',
+                                expand: true,
+                                alignment: Alignment.centerLeft,
+                                height: 32,
+                                fontSize: 13,
+                                onPressed:
+                                    canCompact &&
+                                        !_blocked &&
+                                        !widget.busy &&
+                                        !isComposingText(val)
+                                    ? _compact
+                                    : null,
+                              ),
+                            for (final t in matched.take(compact ? 5 : 6))
                               FlintButton(
                                 key: ValueKey('slash-tpl-${t.name}'),
                                 label: '/${t.name}',
@@ -669,10 +715,9 @@ class _FlintComposerState extends State<FlintComposer> {
                           Padding(
                             padding: const EdgeInsets.only(right: 6),
                             child: FlintUsageButton(
-                              key: ValueKey(
-                                widget.session?.feed.cursor.sessionId,
-                              ),
+                              key: _usageKey,
                               session: widget.session,
+                              compactBlocked: widget.busy || _blocked,
                               useCli: widget.useCli,
                               role: widget.orchestrating
                                   ? ModelRole.planner
@@ -748,7 +793,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                 iconSize: 15,
                                 onPressed: running
                                     ? widget.onStop
-                                    : (canSend ? widget.onSend : null),
+                                    : (canSend ? _send : null),
                               );
                             },
                           ),
@@ -867,6 +912,7 @@ class FlintUsageButton extends StatefulWidget {
   const FlintUsageButton({
     super.key,
     required this.session,
+    this.compactBlocked = false,
     this.useCli = false,
     this.model,
     this.role = ModelRole.executor,
@@ -879,6 +925,7 @@ class FlintUsageButton extends StatefulWidget {
   });
 
   final SessionController? session;
+  final bool compactBlocked;
   final bool useCli;
   final ModelRef? model;
   final ModelRole role;
@@ -909,6 +956,54 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
   late final Animation<double> _opacity = ClampedAnimation(_motion);
 
   bool _open = false;
+  bool _compacting = false;
+  String? _compactionNotice;
+
+  Future<void> _compact() async {
+    final session = widget.session;
+    final command = session?.command;
+    if (_compacting ||
+        widget.compactBlocked ||
+        widget.useCli ||
+        session == null ||
+        session.generating.value != null ||
+        command == null) {
+      return;
+    }
+    final id = session.feed.cursor.sessionId;
+    setState(() {
+      _compacting = true;
+      _compactionNotice = '正在整理交接摘要…';
+    });
+    String message;
+    try {
+      var reply = await command(DesktopCommandCompactContext(sessionId: id));
+      while (reply is DesktopReplyContextCompaction &&
+          reply.state == CompactionState.running) {
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+        if (!mounted || session != widget.session) return;
+        reply = await command(DesktopCommandCompactionStatus(sessionId: id));
+      }
+      message = switch (reply) {
+        DesktopReplyContextCompaction(state: CompactionState.completed) =>
+          '已压缩上下文，历史原文已保留。',
+        DesktopReplyContextCompaction(state: CompactionState.partial) =>
+          '已保存部分摘要，可再次压缩以继续。',
+        DesktopReplyContextCompaction(state: CompactionState.empty) =>
+          '暂无需要压缩的已完成对话。',
+        _ => '压缩未完成，原文已保留。请稍后重试。',
+      };
+    } on BackendErrorRejected catch (error) {
+      message = error.reason;
+    } on Object {
+      message = '暂时无法获取压缩状态，请检查连接。';
+    }
+    if (!mounted || session != widget.session) return;
+    setState(() {
+      _compacting = false;
+      _compactionNotice = message;
+    });
+  }
 
   ContextMeter get _meter {
     if (widget.useCli) return const ContextMeter();
@@ -940,9 +1035,11 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final session = widget.session;
     if (session == null) return builder(context);
     final live = session.head;
-    final listenable = live == null
-        ? session.meterRevision
-        : Listenable.merge([session.meterRevision, live.metaRevision]);
+    final listenable = Listenable.merge([
+      session.meterRevision,
+      session.generating,
+      live?.metaRevision,
+    ]);
     return ListenableBuilder(
       listenable: listenable,
       builder: (context, _) => builder(context),
@@ -1331,6 +1428,24 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
           _CompactUsageRow(label: '本轮请求', value: '$requestCount 次'),
         _CompactUsageRow(label: '缓存命中率', value: hitRate),
         _CompactUsageRow(label: '本轮费用', value: costLabel),
+        if (!widget.useCli && session != null && session.command != null) ...[
+          if (_compactionNotice case final notice?)
+            Text(notice, style: FlintText.style(size: 12, color: p.muted)),
+          FlintButton(
+            key: const ValueKey('compact-context'),
+            label: _compacting ? '正在压缩…' : '立即压缩上下文',
+            tonal: true,
+            expand: true,
+            height: 32,
+            fontSize: 12,
+            onPressed:
+                _compacting ||
+                    widget.compactBlocked ||
+                    session.generating.value != null
+                ? null
+                : () => unawaited(_compact()),
+          ),
+        ],
         if (trimNotice != null)
           Text(trimNotice, style: FlintText.style(size: 12, color: p.muted)),
         if (!widget.useCli &&
