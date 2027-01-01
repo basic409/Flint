@@ -1,0 +1,536 @@
+//! Single-component NT opens and handle-bound object metadata.
+#![allow(unsafe_code)]
+use super::{
+    bindings::*,
+    bool_result,
+    security::{self, Descriptor, Sid},
+};
+use crate::{Error, Result};
+use std::{
+    ffi::{OsStr, OsString},
+    io,
+    mem::{offset_of, size_of},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    },
+    ptr,
+};
+
+// On Windows 10 OBJ_DONT_REPARSE can reject the Object Manager's drive
+// letter link before reaching the filesystem. Only retry the root, and only
+// with a direct local volume name. Never resolve a caller's path components.
+pub(super) fn open_drive_root(drive: u8) -> Result<OwnedHandle> {
+    let anchor = format!(r"\??\{}:\", drive as char);
+    match open_directory(None, OsStr::new(&anchor), FILE_OPEN, None) {
+        Err(Error::PathRedirect) => (),
+        result => return result,
+    }
+
+    let letter = [u16::from(drive), u16::from(b':'), 0];
+    let mut targets = [0u16; 512];
+    // SAFETY: letter is NUL-terminated and capacity is in writable UTF-16 units.
+    let count =
+        unsafe { QueryDosDeviceW(letter.as_ptr(), targets.as_mut_ptr(), targets.len() as u32) }
+            as usize;
+    if count == 0 {
+        return Err(io::Error::last_os_error().into());
+    }
+    // QueryDosDeviceW lists the current mapping first, followed by old ones.
+    let end = targets[..count]
+        .iter()
+        .position(|&unit| unit == 0)
+        .ok_or(Error::PathRedirect)?;
+    let target = String::from_utf16(&targets[..end]).map_err(|_| Error::PathRedirect)?;
+    let root = local_volume_root(&target)?;
+    open_directory(None, OsStr::new(&root), FILE_OPEN, None)
+}
+
+fn local_volume_root(target: &str) -> Result<String> {
+    let number = target
+        .strip_prefix(r"\Device\HarddiskVolume")
+        .ok_or(Error::PathRedirect)?;
+    if number.is_empty() || !number.bytes().all(|c| c.is_ascii_digit()) {
+        return Err(Error::PathRedirect);
+    }
+    Ok(format!(r"{target}\"))
+}
+
+#[cfg(test)]
+#[test]
+fn drive_fallback_accepts_only_bare_local_volumes() {
+    assert_eq!(
+        local_volume_root(r"\Device\HarddiskVolume12").unwrap(),
+        r"\Device\HarddiskVolume12\"
+    );
+    for target in [
+        r"\Device\HarddiskVolume",
+        r"\Device\HarddiskVolume1\folder",
+        r"\Device\HarddiskVolume1\..",
+        r"\??\C:\folder",
+        r"\Device\Mup\server\share",
+    ] {
+        assert!(matches!(
+            local_volume_root(target),
+            Err(Error::PathRedirect)
+        ));
+    }
+}
+
+pub(super) fn open_directory(
+    parent: Option<&OwnedHandle>,
+    name: &OsStr,
+    disposition: i32,
+    user: Option<&Sid>,
+) -> Result<OwnedHandle> {
+    if name.is_empty() {
+        return Err(Error::InvalidRelativePath);
+    }
+    let access = if disposition == FILE_OPEN {
+        (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) as u32
+    } else {
+        FILE_ALL_ACCESS as u32
+    };
+    open_access(
+        parent.map(AsHandle::as_handle),
+        name,
+        true,
+        disposition,
+        user,
+        access,
+    )
+}
+pub(super) fn open_file(
+    parent: &OwnedHandle,
+    name: &OsStr,
+    disposition: i32,
+    user: Option<&Sid>,
+    writable: bool,
+    deleting: bool,
+) -> Result<OwnedHandle> {
+    let access = (FILE_READ_DATA | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) as u32
+        | if writable { FILE_WRITE_DATA as u32 } else { 0 }
+        | if deleting || disposition != FILE_OPEN {
+            DELETE as u32
+        } else {
+            0
+        };
+    open_access(
+        Some(parent.as_handle()),
+        name,
+        false,
+        disposition,
+        user,
+        access,
+    )
+}
+fn open_access(
+    parent: Option<BorrowedHandle<'_>>,
+    name: &OsStr,
+    directory: bool,
+    disposition: i32,
+    user: Option<&Sid>,
+    desired: u32,
+) -> Result<OwnedHandle> {
+    let mut name: Vec<u16> = name.encode_wide().collect();
+    if name.contains(&0) || name.len() > (u16::MAX as usize) / 2 {
+        return Err(Error::InvalidRelativePath);
+    }
+    let bytes = (name.len() * size_of::<u16>()) as u16;
+    let mut string = UNICODE_STRING {
+        Length: bytes,
+        MaximumLength: bytes,
+        Buffer: name.as_mut_ptr(),
+    };
+    let mut security = user.map(Descriptor::new).transpose()?;
+    let mut attributes = OBJECT_ATTRIBUTES {
+        Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+        RootDirectory: parent.map_or(ptr::null_mut(), |p| p.as_raw_handle()),
+        ObjectName: &mut string,
+        // OBJ_INHERIT is deliberately absent at the original creation call.
+        Attributes: (OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE) as u32,
+        SecurityDescriptor: security
+            .as_mut()
+            .map_or(ptr::null_mut(), Descriptor::as_ptr),
+        SecurityQualityOfService: ptr::null_mut(),
+    };
+    let mut handle = ptr::null_mut();
+    let mut io_status = IO_STATUS_BLOCK::default();
+    // Existing entries are opened type-neutral and inspected before use. New
+    // entries must have the intended kind as part of their creation syscall.
+    let options = FILE_OPEN_REPARSE_POINT as u32
+        | if desired & SYNCHRONIZE as u32 != 0 {
+            FILE_SYNCHRONOUS_IO_NONALERT as u32
+        } else {
+            0
+        }
+        | if disposition != FILE_OPEN {
+            if directory {
+                FILE_DIRECTORY_FILE as u32
+            } else {
+                FILE_NON_DIRECTORY_FILE as u32
+            }
+        } else {
+            0
+        };
+    // SAFETY: all names, outputs, and optional absolute security descriptor are
+    // live and correctly aligned until this synchronous call completes.
+    let status = unsafe {
+        NtCreateFile(
+            &mut handle,
+            desired,
+            &mut attributes,
+            &mut io_status,
+            ptr::null_mut(),
+            FILE_ATTRIBUTE_NORMAL as u32,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE) as u32,
+            disposition as u32,
+            options,
+            ptr::null_mut(),
+            0,
+        )
+    };
+    if matches!(
+        status,
+        STATUS_REPARSE_POINT_ENCOUNTERED | STATUS_STOPPED_ON_SYMLINK
+    ) {
+        return Err(Error::PathRedirect);
+    }
+    nt_result(status)?;
+    // SAFETY: successful NtCreateFile transferred a unique non-inheritable handle.
+    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+    if desired & FILE_READ_ATTRIBUTES as u32 != 0 {
+        kind(&handle, directory)?;
+    }
+    Ok(handle)
+}
+fn info<T: Default>(handle: impl AsHandle, class: FILE_INFO_BY_HANDLE_CLASS) -> Result<T> {
+    let mut value = T::default();
+    // SAFETY: internal callers match the class to its exact output structure.
+    bool_result(unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_handle().as_raw_handle(),
+            class,
+            (&mut value as *mut T).cast(),
+            size_of::<T>() as u32,
+        )
+    })?;
+    Ok(value)
+}
+pub(super) fn kind(handle: impl AsHandle, directory: bool) -> Result<()> {
+    // SAFETY: live borrowed handle; GetFileType has no output pointer.
+    if unsafe { GetFileType(handle.as_handle().as_raw_handle()) } != FILE_TYPE_DISK as u32 {
+        return Err(Error::WrongObjectKind);
+    }
+    let attributes: FILE_ATTRIBUTE_TAG_INFO = info(handle.as_handle(), FileAttributeTagInfo)?;
+    if attributes.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT as u32 != 0 {
+        return Err(Error::PathRedirect);
+    }
+    if (attributes.FileAttributes & FILE_ATTRIBUTE_DIRECTORY as u32 != 0) != directory {
+        return Err(Error::WrongObjectKind);
+    }
+    Ok(())
+}
+pub(super) fn volume(handle: impl AsHandle) -> Result<()> {
+    let mut flags = 0;
+    // SAFETY: optional buffers are null/zero; flags is a writable u32 output.
+    bool_result(unsafe {
+        GetVolumeInformationByHandleW(
+            handle.as_handle().as_raw_handle(),
+            ptr::null_mut(),
+            0,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut flags,
+            ptr::null_mut(),
+            0,
+        )
+    })?;
+    volume_flags(flags)
+}
+pub(super) fn volume_flags(flags: u32) -> Result<()> {
+    if flags & FILE_PERSISTENT_ACLS as u32 == 0 {
+        return Err(Error::UnsupportedFilesystem {
+            capability: "persistent Windows ACLs",
+        });
+    }
+    Ok(())
+}
+pub(super) fn metadata(
+    handle: impl AsHandle,
+    directory: bool,
+    expected: Option<FILE_ID_INFO>,
+) -> Result<FILE_ID_INFO> {
+    kind(handle.as_handle(), directory)?;
+    volume(handle.as_handle())?;
+    let id: FILE_ID_INFO = info(handle.as_handle(), FileIdInfo)?;
+    if expected.is_some_and(|expected| expected != id) {
+        return Err(Error::IdentityChanged);
+    }
+    let standard: FILE_STANDARD_INFO = info(handle.as_handle(), FileStandardInfo)?;
+    if (standard.Directory != 0) != directory || standard.DeletePending != 0 {
+        return Err(Error::WrongObjectKind);
+    }
+    if !directory && standard.NumberOfLinks != 1 {
+        return Err(Error::MultipleHardLinks {
+            links: u64::from(standard.NumberOfLinks),
+        });
+    }
+    Ok(id)
+}
+pub(super) fn validate(
+    handle: impl AsHandle,
+    directory: bool,
+    expected: Option<FILE_ID_INFO>,
+    user: &Sid,
+) -> Result<FILE_ID_INFO> {
+    let id = metadata(handle.as_handle(), directory, expected)?;
+    security::verify(handle, user)?;
+    Ok(id)
+}
+
+pub(super) fn flush(handle: impl AsHandle) -> Result<()> {
+    // SAFETY: live borrowed handle; the call is synchronous and has no outputs.
+    bool_result(unsafe { FlushFileBuffers(handle.as_handle().as_raw_handle()) })
+}
+
+pub(super) fn directory_for_sync(parent: &OwnedHandle) -> Result<OwnedHandle> {
+    open_access(
+        Some(parent.as_handle()),
+        OsStr::new(""),
+        true,
+        FILE_OPEN,
+        None,
+        (FILE_READ_ATTRIBUTES | FILE_WRITE_DATA | READ_CONTROL | SYNCHRONIZE) as u32,
+    )
+}
+
+pub(super) fn rename_with_policy(
+    file: impl AsHandle,
+    parent: &OwnedHandle,
+    target: &OsStr,
+    policy: crate::Publication,
+) -> Result<()> {
+    rename_impl(
+        file,
+        parent,
+        target,
+        false,
+        policy == crate::Publication::Replace,
+    )
+}
+#[cfg(test)]
+pub(super) fn rename_classic(
+    file: impl AsHandle,
+    parent: &OwnedHandle,
+    target: &OsStr,
+) -> Result<()> {
+    rename_impl(file, parent, target, true, true)
+}
+fn rename_impl(
+    file: impl AsHandle,
+    parent: &OwnedHandle,
+    target: &OsStr,
+    force_classic: bool,
+    replace: bool,
+) -> Result<()> {
+    let name: Vec<u16> = target.encode_wide().collect();
+    let offset = offset_of!(FILE_RENAME_INFORMATION, FileName);
+    let name_bytes = name.len() * size_of::<u16>();
+    let bytes = (offset + name_bytes).max(size_of::<FILE_RENAME_INFORMATION>());
+    let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+    let rename = storage.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+    // SAFETY: pointer-aligned initialized allocation covers the fixed structure
+    // and UTF-16 tail. RootDirectory pins the destination; source is the live
+    // file handle. No complete pathname or mutable source name is reopened.
+    unsafe {
+        (*rename).Anonymous.Flags = FILE_RENAME_POSIX_SEMANTICS as u32
+            | if replace {
+                FILE_RENAME_REPLACE_IF_EXISTS as u32
+            } else {
+                0
+            };
+        (*rename).RootDirectory = parent.as_raw_handle();
+        (*rename).FileNameLength = name_bytes as u32;
+        ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            storage.as_mut_ptr().cast::<u8>().add(offset).cast(),
+            name.len(),
+        );
+        let mut status = IO_STATUS_BLOCK::default();
+        let result = if force_classic {
+            // Test-only callers simulate an unavailable extended class; execute
+            // the real classic syscall with the same source and parent handles.
+            STATUS_INVALID_INFO_CLASS
+        } else {
+            NtSetInformationFile(
+                file.as_handle().as_raw_handle(),
+                &mut status,
+                rename.cast(),
+                bytes as u32,
+                FileRenameInformationEx,
+            )
+        };
+        if matches!(
+            result,
+            STATUS_INVALID_INFO_CLASS | STATUS_NOT_SUPPORTED | STATUS_INVALID_PARAMETER
+        ) {
+            // Older kernels/filesystems retain classic atomic rename semantics,
+            // but can refuse open destinations. Never emulate replacement by unlink.
+            (*rename).Anonymous.Flags = 0;
+            (*rename).Anonymous.ReplaceIfExists = BOOLEAN::from(replace);
+            return nt_result(NtSetInformationFile(
+                file.as_handle().as_raw_handle(),
+                &mut status,
+                rename.cast(),
+                bytes as u32,
+                FileRenameInformation,
+            ));
+        }
+        nt_result(result)
+    }
+}
+pub(super) fn delete(file: impl AsHandle) -> Result<()> {
+    let mut disposition = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: live DELETE-capable file handle and matching initialized payload.
+    // The OS marks this exact opened object for removal when its handles close.
+    bool_result(unsafe {
+        SetFileInformationByHandle(
+            file.as_handle().as_raw_handle(),
+            FileDispositionInfo,
+            (&raw mut disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    })
+}
+
+fn nt_result(status: NTSTATUS) -> Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: scalar status conversion only.
+    Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32).into())
+}
+pub(super) fn identity_matches(handle: impl AsHandle, expected: FILE_ID_INFO) -> Result<()> {
+    let value: FILE_ID_INFO = info(handle, FileIdInfo)?;
+    if value != expected {
+        return Err(Error::IdentityChanged);
+    }
+    Ok(())
+}
+pub(super) fn security_handle(handle: impl AsHandle) -> Result<OwnedHandle> {
+    open_access(
+        Some(handle.as_handle()),
+        OsStr::new(""),
+        false,
+        FILE_OPEN,
+        None,
+        (READ_CONTROL | WRITE_DAC) as u32,
+    )
+}
+
+pub(super) fn entries(
+    parent: &OwnedHandle,
+    expected: FILE_ID_INFO,
+    user: &Sid,
+) -> Result<Vec<OsString>> {
+    let handle = open_access(
+        Some(parent.as_handle()),
+        OsStr::new(""),
+        true,
+        FILE_OPEN,
+        None,
+        (FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | READ_CONTROL | SYNCHRONIZE) as u32,
+    )?;
+    validate(&handle, true, Some(expected), user)?;
+    let mut storage = vec![0u32; 65536 / size_of::<u32>()];
+    let capacity = size_of_val(storage.as_slice());
+    let mut restart = 1;
+    let mut names = Vec::new();
+    loop {
+        let mut io_status = IO_STATUS_BLOCK::default();
+        // SAFETY: the listing handle was opened for synchronous I/O. The
+        // aligned buffer and status block remain live through completion.
+        let status = unsafe {
+            NtQueryDirectoryFile(
+                handle.as_raw_handle(),
+                ptr::null_mut(),
+                None,
+                ptr::null_mut(),
+                &mut io_status,
+                storage.as_mut_ptr().cast(),
+                capacity as u32,
+                FileNamesInformation,
+                0,
+                ptr::null_mut(),
+                restart,
+            )
+        };
+        if status == STATUS_NO_MORE_FILES {
+            return Ok(names);
+        }
+        nt_result(status)?;
+        restart = 0;
+        let bytes = io_status.Information;
+        if bytes == 0 || bytes > capacity {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid directory query length",
+            )
+            .into());
+        }
+        let name_offset = offset_of!(FILE_NAMES_INFORMATION, FileName);
+        let mut offset = 0usize;
+        loop {
+            if !offset.is_multiple_of(align_of::<FILE_NAMES_INFORMATION>())
+                || bytes - offset < name_offset
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "malformed directory record",
+                )
+                .into());
+            }
+            // SAFETY: aligned record header and filename range are bounded before reads.
+            let (name, next) = unsafe {
+                let record = storage
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<FILE_NAMES_INFORMATION>();
+                let length = (*record).FileNameLength as usize;
+                let next = (*record).NextEntryOffset as usize;
+                let record_bytes = if next == 0 { bytes - offset } else { next };
+                if length == 0
+                    || !length.is_multiple_of(size_of::<u16>())
+                    || record_bytes < name_offset
+                    || record_bytes > bytes - offset
+                    || length > record_bytes - name_offset
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed directory name",
+                    )
+                    .into());
+                }
+                let units = std::slice::from_raw_parts(
+                    storage
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(offset + name_offset)
+                        .cast::<u16>(),
+                    length / size_of::<u16>(),
+                );
+                (OsString::from_wide(units), next)
+            };
+            if name != OsStr::new(".") && name != OsStr::new("..") {
+                crate::path::RelativePath::new(std::path::Path::new(&name))?;
+                names.push(name);
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+}

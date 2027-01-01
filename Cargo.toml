@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "benches/seed_heavy_db", "benches/pty_flood"]
+exclude = ["vendor/private-fs"]
+
+# Windows 10 can report STATUS_REPARSE_POINT_ENCOUNTERED for the drive
+# letter itself. Keep the fix local until private-fs ships it upstream.
+[patch.crates-io]
+private-fs = { path = "vendor/private-fs" }
 
 [workspace.package]
 version = "0.1.0"
