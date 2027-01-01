@@ -42,7 +42,7 @@ pub(super) fn run(
     notify: &watch::Sender<Option<u64>>,
     desktop: DesktopTurn<'_>,
     adapter: &Adapter,
-    skill: &str,
+    constraints: &str,
 ) -> Result<()> {
     let Job {
         mut task,
@@ -84,10 +84,6 @@ pub(super) fn run(
             .ok_or(ExecutionError::State)?;
         Ok(())
     };
-    let goal = harness::goal_anchor(
-        &owner.history,
-        crate::desktop::chat_number(&task.session_id),
-    )?;
     let mut writer = match owner.history.start_streamed_ask(
         &task.session_id,
         &task.task_id,
@@ -122,8 +118,7 @@ pub(super) fn run(
     let deadline = allowance.deadline;
     let mut audit = History::open(&owner.store)?;
     // Pin and approve the actual expanded question, retaining the draft in history.
-    task.prompt.push_str(skill);
-    task.prompt.push_str(&goal);
+    task.prompt.push_str(constraints);
     let reserved = allowance.budget.reserve(
         None,
         task.prompt.len(),

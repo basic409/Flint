@@ -856,11 +856,11 @@ fn incremental_summary_keeps_the_first_constraint_across_one_hundred_turns() -> 
         while count < 100 {
             let (mut stream, _) = listener.accept().expect("loopback");
             let body: Value = serde_json::from_slice(&read_request(&mut stream)).expect("request");
-            assert!(
-                body["messages"][0]["content"]
-                    .as_str()
-                    .is_some_and(|s| s.contains("- [ ] test 保留记录"))
-            );
+            let system = &body["messages"][0];
+            assert_eq!(system["role"], "system");
+            let anchor = system["content"].as_str().expect("system prompt");
+            assert_eq!(anchor.matches("交付清单").count(), 1);
+            assert_eq!(anchor.matches("- [ ] test 保留记录").count(), 1);
             if body["model"] == "summary" {
                 assert!(body["tools"].is_null());
                 let payload = body["messages"]

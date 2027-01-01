@@ -189,6 +189,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   final _renamingWorkspaces = <int>{};
   List<PromptTemplate> _promptTemplates = const [];
   int? _promptTemplatesWsId;
+  int _templateRequest = 0;
   bool _promptTemplatesLoaded = false;
   final Map<String, SessionController> _controllers = {};
   final List<String> _recentIds = [];
@@ -471,6 +472,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   Future<void> _refreshPromptTemplates(int? workspaceId) async {
     if (_promptTemplatesLoaded && _promptTemplatesWsId == workspaceId) return;
+    final request = ++_templateRequest;
     _promptTemplatesWsId = workspaceId;
     _promptTemplates = const [];
     _promptTemplatesLoaded = false;
@@ -478,7 +480,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       final reply = await _exec(
         DesktopCommandPromptTemplates(workspaceId: workspaceId),
       );
-      if (!mounted || _promptTemplatesWsId != workspaceId) return;
+      if (!mounted || request != _templateRequest) return;
       if (reply is DesktopReplyPromptTemplates) {
         setState(() {
           _promptTemplates = reply.templates;

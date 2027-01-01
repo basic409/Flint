@@ -36,6 +36,7 @@ class _GoalCardState extends State<GoalCard> {
   SessionGoal? _goal;
   bool _busy = false;
   bool _loaded = false;
+  bool _damaged = false;
   String? _error;
 
   @override
@@ -63,13 +64,23 @@ class _GoalCardState extends State<GoalCard> {
       }
       setState(() {
         _loaded = true;
+        _damaged = false;
         _goal = reply.goal;
       });
       if (command is DesktopCommandSetSessionGoal) {
         widget.onEditingChanged(false);
       }
-    } on Object {
-      if (mounted) setState(() => _error = _loaded ? '保存失败，请重试' : '无法读取会话目标');
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        if (command is DesktopCommandGetSessionGoal &&
+            error is BackendErrorRejected) {
+          _damaged = true;
+          _error = error.reason;
+        } else {
+          _error = _loaded ? '保存失败，请重试' : '无法读取会话目标';
+        }
+      });
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -132,16 +143,23 @@ class _GoalCardState extends State<GoalCard> {
               '目标保存未确认，草稿已保留',
               style: FlintText.style(size: 12, color: p.muted),
             ),
-          if (!_loaded)
+          if (!_loaded && !(_damaged && widget.editing)) ...[
             FlintButton(
               label: _busy ? '正在读取目标…' : '重新读取目标',
               icon: FlintGlyph.refresh,
               onPressed: _busy
                   ? null
                   : () => _run(DesktopCommandGetSessionGoal(chatId: id!)),
-            )
-          else if (widget.editing)
+            ),
+            if (_damaged)
+              FlintButton(
+                key: const ValueKey('goal-repair'),
+                label: '重新设置目标',
+                onPressed: _busy ? null : () => edit(true),
+              ),
+          ] else if (widget.editing)
             _GoalEditor(
+              key: ObjectKey(widget.failedDraft ?? goal),
               goal: widget.failedDraft ?? goal,
               busy: _busy,
               onCancel: () => edit(false),
@@ -241,6 +259,7 @@ class _GoalCardState extends State<GoalCard> {
 
 class _GoalEditor extends StatefulWidget {
   const _GoalEditor({
+    super.key,
     required this.goal,
     required this.busy,
     required this.onCancel,
@@ -267,7 +286,8 @@ class _GoalEditorState extends State<_GoalEditor> {
   void _add() {
     String id;
     do {
-      id = 'c${++_sequence}';
+      id =
+          'c${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}-${++_sequence}';
     } while (_items.any((c) => c.id == id));
     setState(() => _items.add(GoalCriterion(id: id, text: '', done: false)));
   }
@@ -323,7 +343,7 @@ class _GoalEditorState extends State<_GoalEditor> {
           final text = value?.trim() ?? '';
           if (text.isEmpty) return '请输入$hint';
           if (text.runes.length > limit) return '请控制在 $limit 个字以内';
-          if (RegExp(r'[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]').hasMatch(text)) {
+          if (RegExp(r'[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f]').hasMatch(text)) {
             return '请移除特殊控制字符';
           }
           return null;

@@ -78,6 +78,9 @@ impl TryFrom<&Value> for GoalCriterion {
     type Error = HistoryError;
 
     fn try_from(value: &Value) -> Result<Self> {
+        if value.as_object().is_none_or(|fields| fields.len() != 3) {
+            return Err(INVALID_GOAL_JSON);
+        }
         Ok(Self {
             id: value["id"].as_str().ok_or(INVALID_GOAL_JSON)?.into(),
             text: value["text"].as_str().ok_or(INVALID_GOAL_JSON)?.into(),
@@ -98,7 +101,13 @@ impl TryFrom<&Value> for SessionGoalRecord {
     type Error = HistoryError;
 
     fn try_from(value: &Value) -> Result<Self> {
+        if value.as_object().is_none_or(|fields| fields.len() != 3) {
+            return Err(INVALID_GOAL_JSON);
+        }
         let items = value["criteria"].as_array().ok_or(INVALID_GOAL_JSON)?;
+        if items.len() > 20 {
+            return Err(HistoryError::Invalid("too many goal criteria"));
+        }
         let goal = Self {
             objective: value["objective"].as_str().ok_or(INVALID_GOAL_JSON)?.into(),
             criteria: items

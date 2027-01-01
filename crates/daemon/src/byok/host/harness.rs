@@ -137,7 +137,10 @@ impl<'a> Workspace<'a> {
     }
 }
 
-pub(super) fn goal_anchor(history: &History, chat_id: Option<u32>) -> Result<String> {
+pub(super) fn goal_anchor(
+    history: &History,
+    chat_id: Option<u32>,
+) -> std::result::Result<String, flint_storage::HistoryError> {
     let Some(id) = chat_id else {
         return Ok(String::new());
     };

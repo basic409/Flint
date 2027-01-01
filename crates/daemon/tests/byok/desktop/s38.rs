@@ -16,7 +16,10 @@ pub(super) fn set_goal(client: &mut LocalHistoryClient, session: &str) -> Test {
             chat_id: session.into(),
             goal: Some(goal)
         })?,
-        Reply::SessionGoal { goal: Some(_), .. }
+        Reply::SessionGoal { chat_id, goal: Some(saved) }
+            if chat_id == session && saved.objective == "交付清单"
+            && saved.criteria.len() == 1 && saved.criteria[0].id == "test"
+            && !saved.criteria[0].done
     ));
     Ok(())
 }
@@ -64,7 +67,10 @@ fn s38_workspace_lookup_explicit_skill_and_goal_recovery() -> Test {
                 .map(|e| (e.relative_path.as_str(), e.is_dir)),
             expected
         );
-        assert!(entries.iter().all(|e| e.score > 0));
+        assert_eq!(entries.len(), usize::from(expected.is_some()));
+        if let Some(entry) = entries.first() {
+            assert_eq!(entry.score, if entry.is_dir { 6 } else { 2 });
+        }
     }
     assert!(
         client
@@ -86,6 +92,21 @@ fn s38_workspace_lookup_explicit_skill_and_goal_recovery() -> Test {
     assert!(
         matches!(client.command(&Command::ListSkills { workspace_id: None })?, Reply::Skills {skills} if skills.len() == 1)
     );
+    // Corrupt stored data must not start a worker request or block a repair.
+    rusqlite::Connection::open(store.join("history.sqlite3"))?
+        .execute("UPDATE desktop_sessions SET goal_json='{' WHERE id=1", [])?;
+    for command in [
+        Command::GetSessionGoal {
+            chat_id: session.clone(),
+        },
+        send(&session, "damaged", "检查"),
+    ] {
+        assert!(matches!(
+            client.command(&command),
+            Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+                if reason.contains("目标数据损坏")
+        ));
+    }
     set_goal(&mut client, &session)?;
     client.command(&Command::ToggleGoalCriterion {
         chat_id: session.clone(),
@@ -160,6 +181,103 @@ fn s38_workspace_lookup_explicit_skill_and_goal_recovery() -> Test {
     client.command(&send(&session, "c", "示例 /skill:review"))?;
     workflow(&mut client, &mut cursor, completed)?;
     worker.join().expect("provider");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn s38_explicit_skill_preserves_path_checks_and_delete_approval() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let root = tmp.path().join("project");
+    let folder = root.join(".flint/skills/check");
+    fs::create_dir_all(&folder)?;
+    fs::write(
+        folder.join("SKILL.md"),
+        "---\nname: check\ndescription: 检查\n---\n测试本轮范围",
+    )?;
+    fs::write(tmp.path().join("outside.txt"), "outside fixture text")?;
+    fs::write(root.join("keep.txt"), "keep")?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let worker = thread::spawn(move || {
+        let first = respond(
+            &listener,
+            &calls(&[("read_file", json!({"path":"../outside.txt"}))]),
+        );
+        let second = respond(
+            &listener,
+            &calls(&[("delete_file", json!({"path":"keep.txt"}))]),
+        );
+        let last = respond(&listener, &full_body());
+        let user = first["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .expect("user prompt");
+        assert_eq!(user["role"], "user");
+        assert!(
+            user["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("测试本轮范围"))
+        );
+        let result = second["messages"]
+            .as_array()
+            .expect("messages")
+            .last()
+            .expect("read result");
+        assert_eq!(result["role"], "tool");
+        assert!(
+            result["content"]
+                .as_str()
+                .is_some_and(|s| s.contains("Error:"))
+        );
+        assert!(!second.to_string().contains("outside fixture text"));
+        assert!(!last.to_string().contains("outside fixture text"));
+    });
+    client.command(&send(&session, "scoped", "/skill:check 检查"))?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let mut ticket = None;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::ApprovalRequested {
+            operation,
+            target,
+            request_id,
+            ..
+        } = event
+        {
+            assert_eq!(operation, "delete_file");
+            assert!(target.ends_with("keep.txt"));
+            ticket = Some(request_id);
+            return true;
+        }
+        false
+    })?;
+    assert_eq!(fs::read_to_string(root.join("keep.txt"))?, "keep");
+    client.command(&Command::Control {
+        session_id: session,
+        command: BackendControl::Reply {
+            task_id: "scoped".into(),
+            request_id: ticket.expect("delete approval"),
+            approved: false,
+        },
+    })?;
+    workflow(&mut client, &mut cursor, |event| {
+        matches!(
+            event,
+            Payload::TaskStateChanged {
+                state: TaskState::Failed
+            }
+        )
+    })?;
+    worker.join().expect("provider");
+    assert_eq!(fs::read_to_string(root.join("keep.txt"))?, "keep");
     drop(client);
     server.shutdown()?;
     Ok(())

@@ -1,5 +1,5 @@
 use flint_core::{
-    skills::{SkillError, SkillSource, discover_skills, load_skill_body},
+    skills::{SkillError, SkillSource, discover_skills, load_discovered_skill, load_skill_body},
     workspace_index::search_workspace_entries,
 };
 use std::{fs, io, path::Path};
@@ -167,6 +167,41 @@ fn size_and_combined_scan_budgets_are_hard_limits() -> TestResult {
             .iter()
             .any(|d| d.source == SkillSource::User && matches!(d.error, SkillError::ScanLimit))
     );
+    Ok(())
+}
+
+#[test]
+fn parent_components_are_rejected_before_root_normalization() -> TestResult {
+    let temp = fixture()?;
+    let root = temp.path();
+    put(&root.join(".flint/skills/local/SKILL.md"), HEADER)?;
+    let indirect = root.join(".flint").join("..");
+    assert_eq!(
+        paths(&indirect, "").expect_err("parent component").kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert!(discover_skills(&indirect, None).is_err());
+    assert!(load_skill_body(&indirect, None, SkillSource::Workspace, "local/SKILL.md").is_err());
+    Ok(())
+}
+
+#[test]
+fn invocation_requires_the_discovered_header_even_if_size_is_unchanged() -> TestResult {
+    let temp = fixture()?;
+    let root = temp.path();
+    let path = root.join(".flint/skills/local/SKILL.md");
+    put(&path, format!("{HEADER}first"))?;
+    let meta = discover_skills(root, None)?.skills.remove(0);
+    assert_eq!(load_discovered_skill(root, None, &meta)?, "first");
+    put(
+        &path,
+        format!("{}other", HEADER.replace("review", "report")),
+    )?;
+    assert_eq!(meta.size_bytes, fs::metadata(path)?.len());
+    assert!(matches!(
+        load_discovered_skill(root, None, &meta),
+        Err(SkillError::InvalidPath)
+    ));
     Ok(())
 }
 
@@ -488,6 +523,27 @@ fn replacement_links_and_linked_roots_are_rejected_at_both_stages() -> TestResul
             load_skill_body(&base.join("other"), Some(&user), source, "test/SKILL.md").is_err()
         );
     }
+    Ok(())
+}
+
+#[test]
+fn index_filters_hard_links_before_ranking_and_refuses_linked_rules() -> TestResult {
+    let temp = fixture()?;
+    let base = temp.path();
+    let root = base.join("workspace");
+    put(&root.join("report.txt"), "visible")?;
+    put(&base.join("outside"), "!report\n")?;
+    fs::hard_link(base.join("outside"), root.join("report"))?;
+    assert_eq!(paths(&root, "")?, ["report.txt"]);
+    assert_eq!(
+        search_workspace_entries(&root, "report", 1)?[0].relative_path,
+        "report.txt"
+    );
+    fs::hard_link(base.join("outside"), root.join(".gitignore"))?;
+    assert_eq!(
+        paths(&root, "").expect_err("linked ignore file").kind(),
+        io::ErrorKind::PermissionDenied
+    );
     Ok(())
 }
 

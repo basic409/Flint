@@ -289,26 +289,33 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
+    if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     // Never steal keys while Windows Chinese IME is composing!
     if (isComposingText(widget.controller.value)) {
       return KeyEventResult.ignored;
     }
     final hw = HardwareKeyboard.instance;
     final key = event.logicalKey;
-    if (!hw.isAltPressed &&
-        !hw.isControlPressed &&
-        !hw.isMetaPressed &&
-        !hw.isShiftPressed &&
-        (_menu.currentState?.handle(key) ?? false)) {
+    if (hw.isAltPressed ||
+        hw.isControlPressed ||
+        hw.isMetaPressed ||
+        hw.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
+    // Holding Enter after a completion must not submit the inserted draft.
+    if (event is KeyRepeatEvent &&
+        (key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.tab)) {
+      return KeyEventResult.handled;
+    }
+    if (_menu.currentState?.handle(key) ?? false) {
       return KeyEventResult.handled;
     }
     if (key != LogicalKeyboardKey.enter &&
         key != LogicalKeyboardKey.numpadEnter) {
       return KeyEventResult.ignored;
     }
-    final shift = hw.isShiftPressed;
-    if (shift) return KeyEventResult.ignored;
     if (!widget.busy && !_blocked && widget.controller.text.trim().isNotEmpty) {
       widget.onSend();
     }

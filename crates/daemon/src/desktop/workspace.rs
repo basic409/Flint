@@ -3,7 +3,6 @@ use crate::worktree::{read_text, text_length};
 use flint_core::{NativeToolCancellationToken, NativeToolContext, NativeTools};
 use flint_protocol::{AgentMode, Workspace};
 use std::{
-    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -12,8 +11,8 @@ pub(super) fn canonical(path: &Path) -> Result<PathBuf> {
     if !path.is_absolute() || !local(path) {
         return Err(rejected("请选择本地项目的绝对路径"));
     }
-    let root =
-        fs::canonicalize(path).map_err(|_| rejected("项目目录不可用，请检查路径与访问权限"))?;
+    let (root, _guards) = flint_core::workspace_index::guarded_root(path)
+        .map_err(|_| rejected("项目目录不可用，请检查路径与访问权限"))?;
     if !local(&root) || !root.is_dir() || root.file_name().is_none() {
         return Err(rejected("请选择本地项目文件夹"));
     }
@@ -140,6 +139,7 @@ fn load_rules(root: &Path, store: &Path, id: u32) -> Result<Vec<flint_core::Pref
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     #[test]
     fn optional_layers_are_independent_ordered_and_guarded() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;

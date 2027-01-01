@@ -192,13 +192,41 @@ pub fn load_skill_body(
     source: SkillSource,
     relative_path: &str,
 ) -> Result<String, SkillError> {
+    Ok(load_skill(workspace_root, user_skills_dir, source, relative_path)?.1)
+}
+
+/// Check the header from the same open file as the body. A catalog entry
+/// cannot silently turn into another skill between selection and use.
+pub fn load_discovered_skill(
+    workspace_root: &Path,
+    user_skills_dir: Option<&Path>,
+    expected: &SkillMeta,
+) -> Result<String, SkillError> {
+    let (actual, body) = load_skill(
+        workspace_root,
+        user_skills_dir,
+        expected.source,
+        &expected.relative_path,
+    )?;
+    if &actual != expected {
+        return Err(SkillError::InvalidPath);
+    }
+    Ok(body)
+}
+
+fn load_skill(
+    workspace_root: &Path,
+    user_skills_dir: Option<&Path>,
+    source: SkillSource,
+    relative_path: &str,
+) -> Result<(SkillMeta, String), SkillError> {
     let local = workspace_root.join(".flint").join("skills");
     let dir = match source {
         SkillSource::Workspace => local.as_path(),
         SkillSource::User => user_skills_dir.ok_or(SkillError::InvalidPath)?,
     };
     let (root, _guards) = guarded_root(dir)?;
-    Ok(read_skill(&root, source, relative_path, true)?.1)
+    read_skill(&root, source, relative_path, true)
 }
 
 fn text_error(error: io::Error) -> SkillError {

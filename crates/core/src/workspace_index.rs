@@ -22,14 +22,49 @@ pub struct WorkspaceEntry {
     pub score: u32,
 }
 
-// The skill loader uses the same admission checks. Guard the *original*
-// components before canonicalization can erase a junction or symlink.
-pub(crate) fn guarded_root(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
+/// Check the original workspace components before canonicalization can erase
+/// a junction or symlink. Keep the guards alive while accessing the directory.
+pub fn guarded_root(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
+    // Windows resolves parent components in absolute(), before the first lock.
+    if path.components().any(|c| c.as_os_str() == "..") {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let root = std::path::absolute(path)?;
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        if !matches!(root.components().next(), Some(Component::Prefix(p))
+            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+    }
+    #[cfg(not(windows))]
+    if root.ancestors().nth(256).is_some() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
     let guards = lock_directories(&root)?;
     #[cfg(windows)]
     let root = fs::canonicalize(root)?;
     Ok((root, guards))
+}
+
+// Directory enumeration on Windows doesn't provide a link count. Ask for
+// attributes only and check the opened leaf without following reparse points.
+#[cfg(windows)]
+fn single_link(child: &fs::DirEntry) -> io::Result<bool> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+    let file = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(child.path())?;
+    let meta = file.metadata()?;
+    Ok(meta.is_file()
+        && !is_link(&meta)
+        && winapi_util::file::information(&file)?.number_of_links() == 1)
 }
 
 pub(crate) fn is_link(meta: &fs::Metadata) -> bool {
@@ -314,7 +349,11 @@ impl Search {
             };
             let meta = child.metadata()?;
             let is_dir = meta.is_dir();
-            if is_link(&meta) || !(is_dir || meta.is_file()) || excluded(&name, is_dir) {
+            if is_link(&meta)
+                || !(is_dir || meta.is_file())
+                || excluded(&name, is_dir)
+                || name.chars().any(char::is_control)
+            {
                 continue;
             }
             let relative = format!("{prefix}{name}");
@@ -332,8 +371,21 @@ impl Search {
                 self.visit(&child.path(), &format!("{relative}/"), depth + 1)?;
             }
             if let Some(rank) = rank(&relative, &self.query) {
-                self.best
-                    .push((rank, depth, relative.len(), relative, is_dir));
+                let candidate = (rank, depth, relative.len(), relative, is_dir);
+                if self.best.len() == self.limit
+                    && self.best.peek().is_some_and(|worst| &candidate >= worst)
+                {
+                    continue;
+                }
+                #[cfg(windows)]
+                if !is_dir && !single_link(&child).unwrap_or(false) {
+                    continue;
+                }
+                #[cfg(unix)]
+                if !is_dir && std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
+                    continue;
+                }
+                self.best.push(candidate);
                 if self.best.len() > self.limit {
                     self.best.pop();
                 }

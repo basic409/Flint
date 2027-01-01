@@ -35,7 +35,7 @@ pub(crate) mod updater;
 pub(crate) use export::redact;
 pub(crate) use mcp::Registrations;
 mod workbench;
-pub(crate) use workbench::skill_constraint;
+pub(crate) use workbench::{goal_error, skill_constraint};
 mod workspace;
 
 use credentials::key_for;
@@ -1546,7 +1546,7 @@ impl Desktop {
             DesktopCommand::GetSessionGoal { chat_id } => {
                 let goal = db
                     .session_goal(self.chat_id(&chat_id)?)
-                    .map_err(unavailable)?;
+                    .map_err(workbench::goal_error)?;
                 workbench::goal_reply(chat_id, goal)
             }
             DesktopCommand::SetSessionGoal { chat_id, goal } => {

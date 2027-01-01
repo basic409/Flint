@@ -455,6 +455,18 @@ fn run_job(
     } else {
         String::new()
     };
+    let chat_id = match runner {
+        Runner::Cli(_) => crate::desktop::chat_number(&job.task.session_id),
+        Runner::Byok(_, routes) => routes.chat_id,
+    };
+    let goal = match harness::goal_anchor(&owner.history, chat_id) {
+        Ok(goal) => goal,
+        Err(error) => {
+            slot.lock().map_err(|_| ExecutionError::Worker)?.take();
+            drop(job.admitted.send(Err(crate::desktop::goal_error(error))));
+            return Ok(());
+        }
+    };
     let (runner, routes) = match runner {
         Runner::Cli(adapter) => {
             return cli::run(
@@ -464,7 +476,7 @@ fn run_job(
                 notify,
                 desktop.ok_or(ExecutionError::State)?,
                 adapter,
-                &skill,
+                &(skill + &goal),
             );
         }
         Runner::Byok(runner, routes) => (runner, routes),
@@ -502,7 +514,6 @@ fn run_job(
             Ok((harness::Workspace::select(root, task.mode), tools))
         })
         .transpose()?;
-    let goal = harness::goal_anchor(&owner.history, routes.chat_id)?;
     let capacity = config
         .input_capacity()
         .saturating_sub(goal.len() + skill.len());

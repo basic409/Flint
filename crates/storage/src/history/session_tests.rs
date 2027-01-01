@@ -196,6 +196,37 @@ fn session_goal_validates_unicode_limits_and_keeps_the_previous_record() -> Resu
 }
 
 #[test]
+fn session_goal_concurrent_checks_preserve_both_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    let mut expected = sample_goal();
+    db.set_session_goal(1, Some(&expected))?;
+    let first = History::open(temp.path())?;
+    let second = History::open(temp.path())?;
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let start = &barrier;
+        let a = scope.spawn(move || {
+            start.wait();
+            first.toggle_goal_criterion(1, "csv", false)
+        });
+        let b = scope.spawn(move || {
+            start.wait();
+            second.toggle_goal_criterion(1, "utf8", true)
+        });
+        assert!(a.join().expect("first writer")?.is_some());
+        assert!(b.join().expect("second writer")?.is_some());
+        Ok(())
+    })?;
+    expected.criteria[0].done = false;
+    expected.criteria[1].done = true;
+    assert_eq!(db.session_goal(1)?, Some(expected));
+    Ok(())
+}
+
+#[test]
 fn session_goal_damaged_json_is_reported_and_can_be_cleared() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db = History::open(temp.path())?;
@@ -206,6 +237,8 @@ fn session_goal_damaged_json_is_reported_and_can_be_cleared() -> Result<()> {
         "null",
         r#"{"objective":"test","status":"active"}"#,
         r#"{"objective":"test","status":"unknown","criteria":[]}"#,
+        r#"{"objective":"test","status":"active","criteria":[],"extra":true}"#,
+        r#"{"objective":"test","status":"active","criteria":[{"id":"csv","text":"a","done":true,"extra":1}]}"#,
         r#"{"objective":" ","status":"active","criteria":[]}"#,
         r#"{"objective":"test","status":"active","criteria":[{"id":"csv","text":"a","done":1}]}"#,
         &" ".repeat(MAX_GOAL_BYTES + 1),

@@ -22,6 +22,8 @@ TextEditingController _input(WidgetTester tester) =>
 class _Workbench {
   final commands = <DesktopCommand>[];
   bool failGoalOnce = false;
+  bool damagedGoal = false;
+  List<ShortcutBinding>? shortcuts;
   final goals = <String, SessionGoal?>{};
   final delayed = Completer<DesktopReply>();
   ChatSession chat(String id) => ChatSession(
@@ -36,10 +38,11 @@ class _Workbench {
     switch (cmd) {
       case DesktopCommandSessions():
         return DesktopReplySessions(
-          settings: const DesktopSettings(
+          settings: DesktopSettings(
+            shortcuts: shortcuts,
             providers: [],
             models: [],
-            routing: RoleRouting(),
+            routing: const RoleRouting(),
             leftWidth: 248,
             rightWidth: 320,
           ),
@@ -90,6 +93,9 @@ class _Workbench {
           templates: [PromptTemplate(name: 'review', content: '请审阅变更')],
         );
       case DesktopCommandGetSessionGoal(:final chatId):
+        if (damagedGoal) {
+          throw const BackendErrorRejected(reason: '会话目标数据损坏，请重新设置目标');
+        }
         return DesktopReplySessionGoal(chatId: chatId, goal: goals[chatId]);
       case DesktopCommandSetSessionGoal(:final chatId, :final goal):
         if (failGoalOnce) {
@@ -97,6 +103,7 @@ class _Workbench {
           throw const FormatException();
         }
         goals[chatId] = goal;
+        damagedGoal = false;
         return DesktopReplySessionGoal(chatId: chatId, goal: goal);
       case DesktopCommandToggleGoalCriterion(
         :final chatId,
@@ -163,6 +170,71 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
+  testWidgets('删除查询后迟到的结果不得重新打开菜单或插入引用', (tester) async {
+    final app = _Workbench();
+    await app.mount(tester);
+    await _type(tester, '@old');
+    expect(
+      app.commands.whereType<DesktopCommandListWorkspaceFiles>().single.query,
+      'old',
+    );
+    await _type(tester, '');
+    app.delayed.complete(
+      const DesktopReplyWorkspaceFiles(
+        entries: [
+          WorkspaceFileEntry(relativePath: 'old.txt', isDir: false, score: 5),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(_key('mention-old.txt'), findsNothing);
+    expect(_input(tester).text, isEmpty);
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('已保存的组合键优先，长按回车只填入模板一次', (tester) async {
+    final app = _Workbench()
+      ..shortcuts = const [
+        ShortcutBinding(action: 'toggle_left', chord: 'Ctrl+Enter'),
+      ];
+    await app.mount(tester);
+    await _type(tester, '/rev');
+    expect(_key('slash-tpl-review'), findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('展开左侧栏 (Ctrl+Enter)'), findsOneWidget);
+    expect(_input(tester).text, '/rev');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(_input(tester).text, '请审阅变更');
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('损坏的目标可重新设置，保存前不覆盖原记录', (tester) async {
+    final app = _Workbench()..damagedGoal = true;
+    await app.mount(tester);
+    await _tap(tester, find.text('会话a').first);
+    await _type(tester, '/goal');
+    await _press(tester, LogicalKeyboardKey.tab);
+    expect(find.text('会话目标数据损坏，请重新设置目标'), findsOneWidget);
+    await _tap(tester, find.text('取消').last);
+    expect(app.commands.whereType<DesktopCommandSetSessionGoal>(), isEmpty);
+    await _tap(tester, _key('goal-repair'));
+    await tester.enterText(_key('goal-title'), '重新验证');
+    await _tap(tester, _key('goal-save'));
+    expect(app.goals['a']!.objective, '重新验证');
+    expect(
+      app.commands.whereType<DesktopCommandSetSessionGoal>(),
+      hasLength(1),
+    );
+    expect(app.commands.whereType<DesktopCommandCreate>(), isEmpty);
+  });
+
   testWidgets('补全尊重输入法、忽略邮箱、合并查询并丢弃迟到的结果', (tester) async {
     final app = _Workbench();
     await app.mount(tester);
@@ -309,6 +381,14 @@ void main() {
     expect(app.goals['c']!.status, GoalStatus.completed);
     expect(app.goals['c']!.criteria.single.id, checkId);
     expect(app.goals['c']!.criteria.single.done, isTrue);
+    await _tap(tester, _key('goal-edit'));
+    await _tap(tester, find.byTooltip('移除验收项'));
+    await _tap(tester, find.text('添加验收项'));
+    await tester.enterText(_key('goal-item-0'), '重新验证');
+    await _tap(tester, _key('goal-save'));
+    final replacement = app.goals['c']!.criteria.single;
+    expect(replacement.id, isNot(checkId));
+    expect(replacement.done, isFalse);
     await _tap(tester, _key('goal-clear'));
     expect(app.goals['c'], isNull);
     expect(find.text('设定本会话目标'), findsOneWidget);
