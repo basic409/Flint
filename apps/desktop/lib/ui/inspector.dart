@@ -189,6 +189,10 @@ class _FlintInspectorState extends State<FlintInspector> {
                   )
                 : safeTab == 4
                 ? FlintGitPanel(
+                    key: ValueKey((
+                      widget.workspace?.workspaceId,
+                      session?.feed.cursor.sessionId,
+                    )),
                     workspace: widget.workspace,
                     directWorkspace: widget.directWorkspace,
                     session: session,

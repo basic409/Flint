@@ -1477,11 +1477,18 @@ final class SessionController extends ChangeNotifier {
       return;
     }
     _paging = true;
+    final connection = _connection;
+    bool current() =>
+        !_closed && connection == _connection && _before == before;
     try {
-      final pipe = _reader ??= await feed.connect();
-      if (_closed) return;
+      final pipe = _reader ?? await feed.connect();
+      if (!current()) {
+        await pipe.close();
+        return;
+      }
+      _reader = pipe;
       final page = await pipe.page(feed.cursor.sessionId, before: before);
-      if (_closed || _before != before) return;
+      if (!current()) return;
       var append = true;
       for (final turn in page.turns) {
         // Rebinding a shared activity can also change a previously loaded row.
@@ -1501,13 +1508,12 @@ final class SessionController extends ChangeNotifier {
       }
       await _reader?.close();
       _reader = null;
-      if (!_closed && before == _before) {
+      if (current()) {
         pageFailed = true;
         notifyListeners();
       }
     } finally {
       _paging = false;
-      if (_closed) await _reader?.close();
     }
   }
 

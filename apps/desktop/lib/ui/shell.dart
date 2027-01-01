@@ -499,6 +499,15 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     }
   }
 
+  void _retryConnection() {
+    // A previous frame's retry action may still be clickable after recovery.
+    final phase = _transport.status.phase;
+    if (phase == ConnectionPhase.reconnecting ||
+        phase == ConnectionPhase.disconnected) {
+      _transport.supervisor.reconnectNow();
+    }
+  }
+
   void _connectionChanged() {
     if (!mounted) return;
     if (_transport.status.phase != ConnectionPhase.connected) {
@@ -2203,7 +2212,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                     profile: widget.profile,
                     status: _transport.status,
                     onManage: () => _openSettings(connections: true),
-                    onRetry: _transport.supervisor.reconnectNow,
+                    onRetry: _retryConnection,
                   ),
                 ),
               ),
@@ -2262,7 +2271,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                     tonal: true,
                     height: 30,
                     fontSize: 12.5,
-                    onPressed: _transport.supervisor.reconnectNow,
+                    onPressed: _retryConnection,
                   ),
                 ],
               ),

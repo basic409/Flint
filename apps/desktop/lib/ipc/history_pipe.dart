@@ -24,6 +24,17 @@ typedef HistoryPipeOpener = Future<HistoryPipe> Function();
 
 const maxHistoryFrameBytes = 16 * 1024 * 1024;
 
+// The length includes the status byte, followed by a nonempty JSON payload.
+// Validate before allocating a TCP body or viewing a native response buffer.
+int historyFrameLength(Uint8List header) {
+  if (header.length != 4) throw const FormatException('Invalid frame header');
+  final size = ByteData.sublistView(header).getUint32(0, Endian.big);
+  if (size < 2 || size > maxHistoryFrameBytes) {
+    throw const FormatException('Invalid response length');
+  }
+  return size;
+}
+
 Uint8List encodeHistoryRequest(Object request) {
   final bytes = utf8.encode(jsonEncode(request));
   if (bytes.isEmpty ||
@@ -37,13 +48,14 @@ Object decodeHistoryResponse(Object request, Uint8List frame) {
   if (frame.length < 2 || frame.length > maxHistoryFrameBytes) {
     throw const FormatException('Invalid response length');
   }
+  final status = frame.first;
+  if (status > 1) throw const FormatException('Unknown frame status');
   final value = jsonDecode(utf8.decode(Uint8List.sublistView(frame, 1)));
-  return switch (frame.first) {
-    0 when request is DesktopCommand => DesktopReply.fromJson(value),
-    0 when request is HistoryQuery => HistoryPage.fromJson(value),
-    0 => EventPage.fromJson(value),
-    1 => BackendError.fromJson(value),
-    _ => throw const FormatException('Unknown frame status'),
+  if (status == 1) return BackendError.fromJson(value);
+  return switch (request) {
+    DesktopCommand() => DesktopReply.fromJson(value),
+    HistoryQuery() => HistoryPage.fromJson(value),
+    _ => EventPage.fromJson(value),
   };
 }
 
@@ -367,10 +379,7 @@ final class _WindowsPipe {
     if (frame == nullptr) throw const PipeDisconnected();
     try {
       // FlintQuery guarantees a complete frame before transferring ownership.
-      final size = ByteData.sublistView(frame.asTypedList(4)).getUint32(0);
-      if (size < 2 || size > maxHistoryFrameBytes) {
-        throw const FormatException('Invalid response length');
-      }
+      final size = historyFrameLength(frame.asTypedList(4));
       return decodeHistoryResponse(request, (frame + 4).asTypedList(size));
     } finally {
       _free(frame);

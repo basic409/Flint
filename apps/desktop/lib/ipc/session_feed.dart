@@ -89,6 +89,7 @@ final class SessionFeed {
           await _active?.close();
           _active = null;
         }
+        if (_stopped.isCompleted) break;
         disconnected();
         await _stopped.future.timeout(
           Duration(milliseconds: delayMs),

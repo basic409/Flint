@@ -9,6 +9,9 @@ import 'package:flint/ipc/daemon_transport.dart';
 import 'package:flint/ipc/history_pipe.dart';
 import 'package:flint/ipc/loopback_tcp_pipe.dart';
 import 'package:flint/ipc/remote_profiles.dart';
+import 'package:flint/ipc/session_feed.dart';
+import 'package:flint/session_controller.dart';
+import 'package:flint/ui/git_panel.dart';
 import 'package:flint/ui/remote_daemon_panel.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
@@ -114,7 +117,106 @@ class _LateSocket extends Fake implements Socket {
   void destroy() => destroys++;
 }
 
+final class _TestPipe extends HistoryPipe {
+  _TestPipe({this.closing});
+
+  final Completer<void>? closing;
+  int requests = 0;
+
+  @override
+  Future<T> request<T>(Object message) async {
+    requests++;
+    throw const PipeDisconnected();
+  }
+
+  @override
+  Future<void> closeTransport() async {
+    await closing?.future;
+  }
+}
+
 void main() {
+  testWidgets('closing an opening pipe ends the wait before socket delivery', (
+    tester,
+  ) async {
+    final start = Completer<ConnectionTask<Socket>>();
+    final delivery = Completer<Socket>();
+    final socket = _LateSocket();
+    var cancellations = 0;
+    late HistoryPipe opening;
+    final result = IOOverrides.runZoned(
+      () => LoopbackTcpPipe.connect(
+        _profile(1234, host: '::1'),
+        onOpening: (pipe) => opening = pipe,
+      ),
+      socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) {
+        expect(host, InternetAddress.loopbackIPv6);
+        return start.future;
+      },
+    );
+    var finished = false;
+    final checked = expectLater(
+      result,
+      throwsA(isA<PipeDisconnected>()),
+    ).then((_) => finished = true);
+    await opening.close();
+    await tester.pump();
+    expect(finished, isTrue);
+    await checked;
+    start.complete(
+      ConnectionTask.fromSocket(delivery.future, () => cancellations++),
+    );
+    delivery.complete(socket);
+    await tester.pump();
+    expect(cancellations, 1);
+    expect(socket.destroys, 1);
+  });
+
+  test(
+    'a pipe closed by its owner before dialing never starts a socket',
+    () async {
+      var starts = 0;
+      await IOOverrides.runZoned(
+        () => expectLater(
+          LoopbackTcpPipe.connect(
+            _profile(1234),
+            onOpening: (pipe) => unawaited(pipe.close()),
+          ),
+          throwsA(isA<PipeDisconnected>()),
+        ),
+        socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) {
+          starts++;
+          throw const SocketException('unexpected connection');
+        },
+      );
+      expect(starts, 0);
+    },
+  );
+
+  testWidgets('opening deadline cancels the task and handles a late error', (
+    tester,
+  ) async {
+    final delivery = Completer<Socket>();
+    var cancellations = 0;
+    final task = ConnectionTask.fromSocket(
+      delivery.future,
+      () => cancellations++,
+    );
+    final opening = IOOverrides.runZoned(
+      () => LoopbackTcpPipe.connect(_profile(1234)),
+      socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) async =>
+          task,
+    );
+    final failed = expectLater(opening, throwsA(isA<PipeDisconnected>()));
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 5));
+    expect(cancellations, 1);
+    await failed;
+    delivery.completeError(const SocketException('cancelled'));
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
   test(
     'profile teardown cancels an opening task and destroys late sockets',
     () async {
@@ -244,6 +346,17 @@ void main() {
     expect(server.connections, 1);
   });
 
+  test('frame bounds include the status byte and allow exactly 16 MiB', () {
+    const limit = 16 * 1024 * 1024;
+    expect(() => historyFrameLength(Uint8List(3)), throwsFormatException);
+    expect(() => historyFrameLength(Uint8List(5)), throwsFormatException);
+    expect(historyFrameLength(_header(2)), 2);
+    expect(historyFrameLength(_header(limit)), limit);
+    for (final length in [0, 1, limit + 1, 0xffffffff]) {
+      expect(() => historyFrameLength(_header(length)), throwsFormatException);
+    }
+  });
+
   test(
     'out-of-range lengths and invalid responses close the whole queue',
     () async {
@@ -251,6 +364,7 @@ void main() {
         _header(0),
         _header(1),
         _header(16 * 1024 * 1024 + 1),
+        _header(0xffffffff),
         _frame(_catalog, status: 2),
         [..._header(2), 0, 255],
       ]) {
@@ -339,6 +453,62 @@ void main() {
   });
 
   testWidgets(
+    'a manual click at the retry deadline starts only one new attempt',
+    (tester) async {
+      for (final manualFirst in [true, false]) {
+        var calls = 0;
+        final pending = Completer<void>();
+        final supervisor = ConnectionSupervisor(
+          connect: () async {
+            if (++calls == 1) throw const PipeDisconnected();
+            await pending.future;
+          },
+          disconnect: () {},
+          shouldRetry: (_) => true,
+          onChanged: () {},
+        );
+        addTearDown(supervisor.dispose);
+        const delay = Duration(milliseconds: 500);
+        if (manualFirst) Timer(delay, supervisor.reconnectNow);
+        supervisor.reconnectNow();
+        await tester.pump();
+        if (!manualFirst) Timer(delay, supervisor.reconnectNow);
+        await tester.pump(delay);
+        expect(calls, 2);
+        pending.complete();
+        await tester.pump(const Duration(seconds: 10));
+        expect(supervisor.status.phase, ConnectionPhase.connected);
+        expect(calls, 2);
+        supervisor.dispose();
+      }
+    },
+  );
+
+  testWidgets('disposal during failure handling cannot install a retry', (
+    tester,
+  ) async {
+    var calls = 0;
+    var notifications = 0;
+    late final ConnectionSupervisor supervisor;
+    supervisor = ConnectionSupervisor(
+      connect: () async {
+        calls++;
+        throw const PipeDisconnected();
+      },
+      disconnect: () {
+        if (calls > 0) supervisor.dispose();
+      },
+      shouldRetry: (_) => true,
+      onChanged: () => notifications++,
+    );
+    supervisor.reconnectNow();
+    await tester.pump();
+    await tester.pump(const Duration(seconds: 1));
+    expect(calls, 1);
+    expect(notifications, 1);
+  });
+
+  testWidgets(
     'backoff caps at eight seconds, manual retry supersedes old attempts',
     (tester) async {
       var calls = 0;
@@ -376,6 +546,171 @@ void main() {
       supervisor.dispose();
       await tester.pump(const Duration(seconds: 1));
       expect(calls, 8);
+    },
+  );
+
+  test(
+    'stopping a feed during teardown suppresses reconnect callbacks',
+    () async {
+      final closing = Completer<void>();
+      final pipe = _TestPipe(closing: closing);
+      final feed = SessionFeed(
+        HistoryPipe.desktop,
+        const SessionCursor(sessionId: 's'),
+        openPipe: () async => pipe,
+      );
+      var disconnects = 0;
+      final follow = feed.follow(
+        synchronize: (_) {},
+        accept: (_) {},
+        disconnected: () => disconnects++,
+      );
+      await pipe.done.timeout(_timeout);
+      await feed.close();
+      closing.complete();
+      await follow.timeout(_timeout);
+      expect(disconnects, 0);
+    },
+  );
+
+  test(
+    'a paging pipe delivered after reconnect cannot reuse the old cursor',
+    () async {
+      final opening = Completer<HistoryPipe>();
+      final controller = SessionController(
+        '会话',
+        SessionFeed(
+          HistoryPipe.desktop,
+          const SessionCursor(sessionId: 's'),
+          openPipe: () => opening.future,
+        ),
+      );
+      addTearDown(controller.dispose);
+      const snapshot = HistoryPage(
+        sessionId: 's',
+        turns: [
+          HistoryTurn(
+            number: 2,
+            userText: '问题',
+            assistantText: '回答',
+            artifacts: [],
+          ),
+        ],
+        nextBefore: 2,
+      );
+      controller.synchronize(snapshot);
+      final paging = controller.older();
+      controller.disconnected();
+      controller.synchronize(snapshot);
+      final pipe = _TestPipe();
+      opening.complete(pipe);
+      await paging;
+      expect(pipe.isClosed, isTrue);
+      expect(pipe.requests, 0);
+      expect(controller.pageFailed, isFalse);
+    },
+  );
+
+  testWidgets('closing the Git panel discards a late review connection', (
+    tester,
+  ) async {
+    final opening = Completer<HistoryPipe>();
+    var opens = 0;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildFlintTheme(Brightness.light),
+        home: Scaffold(
+          body: FlintGitPanel(
+            workspace: const Workspace(
+              workspaceId: 1,
+              name: '项目',
+              rootPath: 'project',
+            ),
+            session: null,
+            command: (_) async => const DesktopReplyAccepted(),
+            openPipe: () {
+              opens++;
+              return opening.future;
+            },
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('新建分支'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(EditableText).first, 'draft');
+    await tester.tap(find.text('创建并切换'));
+    await tester.pump();
+    expect(opens, 1);
+    await tester.pumpWidget(const SizedBox.shrink());
+    final pipe = _TestPipe();
+    opening.complete(pipe);
+    await tester.pump();
+    expect(pipe.isClosed, isTrue);
+    expect(pipe.requests, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'rapid profile changes ignore stale catalogs and late retry clicks',
+    (tester) async {
+      final store = DaemonProfileStore.memory();
+      addTearDown(store.dispose);
+      await store.upsert(_profile(1234));
+      await store.upsert(_profile(1235, id: 'build', name: '构建机'));
+      await store.setActive('dev');
+      final first = Completer<DesktopReply>();
+      final ports = <int?>[];
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: FlintShell(
+            profiles: store,
+            dark: false,
+            onToggleTheme: () {},
+            command: (command) async {
+              if (command is! DesktopCommandSessions) {
+                return const DesktopReplyPromptTemplates(templates: []);
+              }
+              ports.add(store.active.port);
+              if (ports.length == 1) return first.future;
+              if (ports.length == 2) throw const PipeDisconnected();
+              return _catalog;
+            },
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(ports, [1234]);
+      // All three selection changes happen before the next Flutter frame.
+      await store.setActive('build');
+      await store.setActive('dev');
+      await store.upsert(_profile(1236, name: '新服务'));
+      await tester.pump();
+      await tester.pump();
+      final pill = find.byType(DaemonConnectionPill);
+      final retry = tester.widget<DaemonConnectionPill>(pill);
+      expect(retry.status.phase, ConnectionPhase.reconnecting);
+      expect(retry.profile.port, 1236);
+      first.complete(_catalog);
+      await tester.pump(const Duration(milliseconds: 499));
+      expect(
+        tester.widget<DaemonConnectionPill>(pill).status.phase,
+        ConnectionPhase.reconnecting,
+      );
+      expect(ports, [1234, 1236]);
+      await tester.pump(const Duration(milliseconds: 1));
+      await tester.pump();
+      expect(
+        tester.widget<DaemonConnectionPill>(pill).status.phase,
+        ConnectionPhase.connected,
+      );
+      retry.onRetry();
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump(const Duration(seconds: 10));
+      expect(ports, [1234, 1236, 1236]);
+      expect(tester.takeException(), isNull);
     },
   );
 

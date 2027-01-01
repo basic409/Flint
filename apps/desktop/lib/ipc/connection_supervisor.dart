@@ -50,20 +50,26 @@ final class ConnectionSupervisor {
 
   void reconnectNow() {
     if (_disposed) return;
+    // A click from the retry pill can arrive after its timer has fired but
+    // before the new frame hides the action. Keep that attempt in flight.
+    if (_attempt > 0 && _status.phase == ConnectionPhase.connecting) return;
     _attempt = 0;
-    _reset();
-    unawaited(_start());
+    final generation = _reset();
+    unawaited(_start(generation));
   }
 
-  void _reset() {
-    _generation++;
+  int _reset() {
+    // Owner callbacks can synchronously dispose or replace this attempt.
+    final generation = ++_generation;
     _retry?.cancel();
     _retry = null;
     disconnect();
+    return generation;
   }
 
-  Future<void> _start() async {
-    final generation = _generation;
+  Future<void> _start(int generation) async {
+    if (_disposed || _generation != generation) return;
+    _retry = null;
     _status = const ConnectionStatus.connecting();
     onChanged();
     if (_generation != generation) return;
@@ -86,11 +92,14 @@ final class ConnectionSupervisor {
   }
 
   void _failed(Object error) {
-    _reset();
-    if (shouldRetry(error)) {
+    final generation = _reset();
+    if (_disposed || _generation != generation) return;
+    final retry = shouldRetry(error);
+    if (_disposed || _generation != generation) return;
+    if (retry) {
       final delay = Duration(milliseconds: 500 << _attempt.clamp(0, 4));
       _status = ConnectionStatus.reconnecting(++_attempt, delay);
-      _retry = Timer(delay, _start);
+      _retry = Timer(delay, () => _start(generation));
     } else {
       _status = ConnectionStatus.disconnected(error);
     }

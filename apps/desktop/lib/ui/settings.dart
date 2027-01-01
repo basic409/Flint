@@ -1931,11 +1931,16 @@ class _FlintSettingsState extends State<FlintSettings> {
       _banner = null;
     });
     await _closeMcpPipe();
+    if (!mounted) return;
     try {
       final pipe = await DesktopReviewSession.open(
         command: widget.reviewCommand,
         openPipe: widget.openPipe,
       );
+      if (!mounted) {
+        await pipe.close();
+        return;
+      }
       _mcpReviewPipe = pipe;
       final reply = await pipe.send(
         DesktopCommandRegisterMcp(
@@ -1961,6 +1966,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         return;
       }
       await _closeMcpPipe();
+      if (!mounted) return;
       setState(() {
         _busy = false;
         _addingMcp = false;

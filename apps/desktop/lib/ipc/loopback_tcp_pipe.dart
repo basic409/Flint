@@ -28,9 +28,16 @@ final class LoopbackTcpPipe extends HistoryPipe {
   }) async {
     final address = loopbackAddressFor(profile);
     final pipe = LoopbackTcpPipe._();
-    onOpening?.call(pipe);
     try {
-      await pipe._open(address, profile.port!).timeout(_timeout);
+      onOpening?.call(pipe);
+      if (pipe.isClosed) throw const PipeDisconnected();
+      // Own the deadline so teardown cancels it even while startConnect is
+      // still waiting to return a cancellable task. _open owns late delivery.
+      pipe._deadline = Timer(_timeout, pipe.close);
+      await Future.any([pipe._open(address, profile.port!), pipe.done]);
+      if (pipe.isClosed) throw const PipeDisconnected();
+      pipe._deadline?.cancel();
+      pipe._deadline = null;
       return pipe;
     } on Object {
       await pipe.close();
@@ -101,12 +108,12 @@ final class LoopbackTcpPipe extends HistoryPipe {
       if (_offset < target.length) return;
       _offset = 0;
       if (_body == null) {
-        final size = ByteData.sublistView(_header).getUint32(0, Endian.big);
-        if (size < 2 || size > maxHistoryFrameBytes) {
+        try {
+          _body = Uint8List(historyFrameLength(_header));
+        } on FormatException {
           _invalidFrame();
           return;
         }
-        _body = Uint8List(size);
         continue;
       }
 
@@ -140,12 +147,17 @@ final class LoopbackTcpPipe extends HistoryPipe {
   @override
   Future<void> closeTransport() async {
     _deadline?.cancel();
+    _deadline = null;
     _connecting?.cancel();
+    _connecting = null;
     _body = null;
     while (_pending.isNotEmpty) {
       _pending.removeFirst().reply.completeError(const PipeDisconnected());
     }
     _socket?.destroy();
-    await _input?.cancel();
+    _socket = null;
+    final input = _input;
+    _input = null;
+    await input?.cancel();
   }
 }
