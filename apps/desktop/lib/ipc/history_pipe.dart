@@ -20,10 +20,16 @@ final class DesktopDaemonMissing extends PipeDisconnected {
   const DesktopDaemonMissing();
 }
 
+final class DesktopDaemonPermissionDenied extends PipeDisconnected {
+  const DesktopDaemonPermissionDenied();
+}
+
 const int maxIpcFrameBytes = 16 * 1024 * 1024;
 const int maxIpcRequestBytes = 1024;
 const int maxDesktopIpcRequestBytes = 400 * 1024;
-const int maxUnixEndpointBytes = 104;
+// DomainSocket::validate rejects 100 bytes and above on both Unix targets.
+const int maxUnixEndpointBytes = 99;
+const _ioTimeout = Duration(seconds: 5);
 
 Uint8List encodeLengthFrame(
   List<int> payload, {
@@ -105,21 +111,24 @@ void validateUnixEndpoint(String path) => _validateUnixEndpointPath(path);
 void _validateUnixEndpointPath(String path) {
   final bytes = utf8.encode(path);
   if (!path.startsWith('/') ||
+      path.endsWith('/') ||
       bytes.length > maxUnixEndpointBytes ||
+      utf8.decode(bytes) != path ||
       path.runes.any((rune) => rune < 0x20 || (rune >= 0x7f && rune <= 0x9f)) ||
-      path.split('/').contains('..')) {
+      path.split('/').any((part) => part == '.' || part == '..')) {
     throw const FormatException('Invalid Unix history endpoint');
   }
 }
 
-String defaultUnixEndpoint() => _defaultUnixEndpointPath();
+String defaultUnixEndpoint() =>
+    unixEndpointForHome(Platform.environment['HOME']);
 
-String _defaultUnixEndpointPath() {
-  final home = Platform.environment['HOME'];
-  if (home == null || home.isEmpty) {
+String unixEndpointForHome(String? home) {
+  if (home == null || !home.startsWith('/')) {
     throw const FormatException('Missing Unix home directory');
   }
-  final path = '$home/.flint/history.sock';
+  final prefix = home.endsWith('/') ? home : '$home/';
+  final path = '$prefix.flint/history.sock';
   _validateUnixEndpointPath(path);
   return path;
 }
@@ -155,17 +164,15 @@ final class HistoryPipe {
       // already use the Windows validator on this class.
       _validateUnixEndpointPath(path);
 
-  static String defaultUnixEndpoint() => _defaultUnixEndpointPath();
+  static String defaultUnixEndpoint() =>
+      unixEndpointForHome(Platform.environment['HOME']);
 
   static const desktop = 'flint:desktop';
 
   static Future<HistoryPipe> connect(String endpoint) async {
     if (endpoint == desktop) {
       if (!Platform.isWindows) defaultUnixEndpoint();
-    } else if (endpoint.startsWith(_prefix)) {
-      if (!Platform.isWindows) {
-        throw const FormatException('Invalid local history endpoint');
-      }
+    } else if (Platform.isWindows) {
       validateEndpoint(endpoint);
     } else {
       validateUnixEndpoint(endpoint);
@@ -345,22 +352,18 @@ void _serve((String, SendPort) init) async {
   _HistoryTransport? transport;
   final requests = ReceivePort();
   try {
-    if (Platform.isWindows &&
-        (endpoint == HistoryPipe.desktop ||
-            endpoint.startsWith(HistoryPipe._prefix))) {
+    if (Platform.isWindows) {
       final pipe = _WindowsPipe();
+      transport = pipe;
       pipe.connect(
         endpoint == HistoryPipe.desktop
             ? HistoryPipe.desktop
             : endpoint.substring(HistoryPipe._prefix.length),
       );
-      transport = pipe;
     } else {
-      final socket = _UnixSocketPipe();
-      await socket.connect(
+      transport = await UnixSocketPipe.connect(
         endpoint == HistoryPipe.desktop ? defaultUnixEndpoint() : endpoint,
       );
-      transport = socket;
     }
     output.send(requests.sendPort);
     await for (final request in requests) {
@@ -380,11 +383,7 @@ void _serve((String, SendPort) init) async {
       }
     }
   } on PipeDisconnected catch (error) {
-    if (error is DesktopDaemonMismatch || error is DesktopDaemonMissing) {
-      output.send(error);
-    }
-    // Isolate exit wakes a pending reader. A failed frame is never reused.
-    return;
+    output.send(error);
   } on FormatException {
     output.send(const FormatException('Invalid history frame'));
   } finally {
@@ -393,23 +392,28 @@ void _serve((String, SendPort) init) async {
   }
 }
 
-final class _UnixSocketPipe implements _HistoryTransport {
-  Socket? _socket;
-  StreamIterator<List<int>>? _chunks;
-  final LengthFrameDecoder _decoder = LengthFrameDecoder();
-  final List<Uint8List> _frames = [];
+/// Sequential, framed Unix transport. The socket is owned by this pipe.
+final class UnixSocketPipe implements _HistoryTransport {
+  UnixSocketPipe(this._socket) : _chunks = StreamIterator(_socket);
 
-  Future<void> connect(String path) async {
+  final Socket _socket;
+  final StreamIterator<List<int>> _chunks;
+  final LengthFrameDecoder _decoder = LengthFrameDecoder();
+
+  static Future<UnixSocketPipe> connect(String path) async {
     validateUnixEndpoint(path);
     try {
+      _checkUnixPermissions(path);
       final socket = await Socket.connect(
         InternetAddress(path, type: InternetAddressType.unix),
         0,
+        timeout: _ioTimeout,
       );
-      _socket = socket;
-      _chunks = StreamIterator(socket);
+      return UnixSocketPipe(socket);
     } on SocketException catch (error) {
-      throw _mapConnectError(error);
+      throw unixConnectError(error.osError?.errorCode);
+    } on FileSystemException catch (error) {
+      throw unixConnectError(error.osError?.errorCode);
     } on UnsupportedError {
       throw const PipeDisconnected();
     }
@@ -417,73 +421,99 @@ final class _UnixSocketPipe implements _HistoryTransport {
 
   @override
   Future<Object> exchange(Object request) async {
-    final socket = _socket;
-    if (socket == null) throw const PipeDisconnected();
     final bytes = utf8.encode(jsonEncode(request));
     final maxBytes = request is DesktopCommand
         ? maxDesktopIpcRequestBytes
         : maxIpcRequestBytes;
     try {
-      final requestFrame = encodeLengthFrame(bytes, maxBytes: maxBytes);
+      Uint8List? requestFrame;
       try {
-        socket.add(requestFrame);
-        await socket.flush();
+        requestFrame = encodeLengthFrame(bytes, maxBytes: maxBytes);
+        _socket.add(requestFrame);
+        await _socket.flush().timeout(_ioTimeout);
       } finally {
         if (request is DesktopCommandSaveProvider) {
           bytes.fillRange(0, bytes.length, 0);
-          requestFrame.fillRange(0, requestFrame.length, 0);
+          requestFrame?.fillRange(0, requestFrame.length, 0);
         }
       }
-      final responseFrame = await _readFrame();
-      if (responseFrame.length < 2) {
-        throw const FormatException('Invalid response length');
-      }
-      final value = jsonDecode(utf8.decode(responseFrame.sublist(1)));
-      return switch (responseFrame[0]) {
-        0 when request is DesktopCommand => DesktopReply.fromJson(value),
-        0 =>
-          request is HistoryQuery
-              ? HistoryPage.fromJson(value)
-              : EventPage.fromJson(value),
-        1 => BackendError.fromJson(value),
-        _ => throw const FormatException('Unknown frame status'),
-      };
+      return decodeIpcResponse(request, await _readFrame().timeout(_ioTimeout));
     } on SocketException {
+      throw const PipeDisconnected();
+    } on TimeoutException {
       throw const PipeDisconnected();
     }
   }
 
   Future<Uint8List> _readFrame() async {
-    while (_frames.isEmpty) {
-      final chunks = _chunks;
-      if (chunks == null || !await chunks.moveNext()) {
-        _decoder.finish();
-        throw const PipeDisconnected();
+    while (await _chunks.moveNext()) {
+      final frames = _decoder.add(_chunks.current);
+      if (frames.isEmpty) continue;
+      // One request is outstanding. A second reply (even a partial one)
+      // cannot belong to the next request.
+      if (frames.length != 1) {
+        throw const FormatException('Unexpected response frame');
       }
-      _frames.addAll(_decoder.add(chunks.current));
+      _decoder.finish();
+      return frames.single;
     }
-    return _frames.removeAt(0);
+    _decoder.finish();
+    throw const PipeDisconnected();
   }
 
   @override
   void dispose() {
-    final chunks = _chunks;
-    _chunks = null;
-    if (chunks != null) unawaited(chunks.cancel());
-    _socket?.destroy();
-    _socket = null;
+    unawaited(_chunks.cancel());
+    _socket.destroy();
   }
 }
 
-PipeDisconnected _mapConnectError(SocketException error) {
-  final code = error.osError?.errorCode;
-  final message = error.message.toLowerCase();
-  if (code == 2 ||
-      message.contains('no such file') ||
-      message.contains('cannot find')) {
-    return const DesktopDaemonMissing();
+// The daemon alone creates the private directory and reclaims stale sockets.
+void _checkUnixPermissions(String path) {
+  final parent = File(path).parent;
+  // As in private-fs, macOS's system aliases are the only allowed links.
+  final expected =
+      Platform.isMacOS && RegExp(r'^/(var|tmp|etc)(/|$)').hasMatch(parent.path)
+      ? '/private${parent.path}'
+      : parent.path;
+  const directoryMode = 0x1c0; // 0700
+  const socketMode = 0x180; // 0600
+  if (parent.resolveSymbolicLinksSync() != expected ||
+      parent.statSync().mode & 0xfff != directoryMode) {
+    throw const DesktopDaemonPermissionDenied();
   }
-  return const PipeDisconnected();
+  final socket = FileSystemEntity.typeSync(path, followLinks: false);
+  if (socket == FileSystemEntityType.notFound) {
+    // typeSync also returns notFound on EACCES. Preserve errno in that case.
+    File(path).resolveSymbolicLinksSync();
+    throw const DesktopDaemonMissing();
+  }
+  if (socket != FileSystemEntityType.unixDomainSock ||
+      FileStat.statSync(path).mode & 0x1ff != socketMode) {
+    throw const DesktopDaemonPermissionDenied();
+  }
+}
+
+PipeDisconnected unixConnectError(int? errno) => switch (errno) {
+  1 || 13 => const DesktopDaemonPermissionDenied(), // EPERM, EACCES
+  2 || 61 || 111 => const DesktopDaemonMissing(), // ENOENT, ECONNREFUSED
+  _ => const PipeDisconnected(),
+};
+
+// Both transports receive a status byte followed by UTF-8 JSON. A complete
+// backend rejection keeps the connection usable, a malformed frame does not.
+Object decodeIpcResponse(Object request, Uint8List payload) {
+  if (payload.length < 2 || payload.length > maxIpcFrameBytes) {
+    throw const FormatException('Invalid response length');
+  }
+  final value = jsonDecode(utf8.decode(Uint8List.sublistView(payload, 1)));
+  return switch (payload.first) {
+    0 when request is DesktopCommand => DesktopReply.fromJson(value),
+    0 when request is HistoryQuery => HistoryPage.fromJson(value),
+    0 => EventPage.fromJson(value),
+    1 => BackendError.fromJson(value),
+    _ => throw const FormatException('Unknown frame status'),
+  };
 }
 
 final class _WindowsPipe implements _HistoryTransport {
@@ -550,10 +580,14 @@ final class _WindowsPipe implements _HistoryTransport {
     if (_handle == nullptr) throw const PipeDisconnected();
   }
 
+  @override
   Object exchange(Object request) {
     final bytes = utf8.encode(jsonEncode(request));
     if (bytes.isEmpty ||
-        bytes.length > (request is DesktopCommand ? 400 * 1024 : 1024)) {
+        bytes.length >
+            (request is DesktopCommand
+                ? maxDesktopIpcRequestBytes
+                : maxIpcRequestBytes)) {
       throw const FormatException('Invalid request length');
     }
     _buffer.asTypedList(bytes.length).setAll(0, bytes);
@@ -566,24 +600,16 @@ final class _WindowsPipe implements _HistoryTransport {
     try {
       // FlintQuery guarantees a complete frame before transferring ownership.
       final size = ByteData.sublistView(frame.asTypedList(4)).getUint32(0);
-      if (size < 2 || size > 16 * 1024 * 1024) {
+      if (size < 2 || size > maxIpcFrameBytes) {
         throw const FormatException('Invalid response length');
       }
-      final value = jsonDecode(utf8.decode((frame + 5).asTypedList(size - 1)));
-      return switch (frame[4]) {
-        0 when request is DesktopCommand => DesktopReply.fromJson(value),
-        0 =>
-          request is HistoryQuery
-              ? HistoryPage.fromJson(value)
-              : EventPage.fromJson(value),
-        1 => BackendError.fromJson(value),
-        _ => throw const FormatException('Unknown frame status'),
-      };
+      return decodeIpcResponse(request, (frame + 4).asTypedList(size));
     } finally {
       _free(frame);
     }
   }
 
+  @override
   void dispose() {
     if (_handle != nullptr) _close(_handle);
     _free(_buffer);

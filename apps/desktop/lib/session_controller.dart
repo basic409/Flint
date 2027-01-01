@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -26,7 +27,11 @@ List<SessionController> launchSessions(
     final endpoint = args[i + 1];
     final id = args[i + 2];
     final label = args[i + 3];
-    HistoryPipe.validateEndpoint(endpoint);
+    if (Platform.isWindows) {
+      HistoryPipe.validateEndpoint(endpoint);
+    } else {
+      HistoryPipe.validateUnixEndpoint(endpoint);
+    }
     if (args[i] != '--history' || !sources.add((endpoint, id))) throw invalid;
     for (final value in [id, label]) {
       if (value.trim().isEmpty ||

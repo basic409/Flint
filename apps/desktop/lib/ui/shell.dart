@@ -108,6 +108,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _showSearchPalette = false;
   bool _hideToTray = true;
   bool _confirmingQuit = false;
+  bool _checkingQuit = false;
   int _quitActiveTasks = 0;
 
   DesktopShortcuts _shortcuts = DesktopShortcuts(null);
@@ -275,7 +276,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _handleWindowCall(MethodCall call) async {
-    if (call.method != 'requestQuit' || !mounted || _updates.applying) return;
+    if (call.method != 'requestQuit' ||
+        !mounted ||
+        _updates.applying ||
+        _checkingQuit ||
+        _confirmingQuit) {
+      return;
+    }
+    _checkingQuit = true;
+    try {
+      await _requestQuit();
+    } finally {
+      _checkingQuit = false;
+    }
+  }
+
+  Future<void> _requestQuit() async {
     if (_hasActiveTasks) {
       _promptQuitConfirm(0);
       return;
@@ -332,6 +348,33 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
+  Future<DesktopReplySessions> _bootstrapSessions() async {
+    const sessions = DesktopCommandSessions();
+    try {
+      return await _readSessions(sessions);
+    } on DesktopDaemonMissing {
+      if (!mounted || Platform.isWindows || widget.command != null) rethrow;
+    }
+    // Only the initial, read-only request may start a bundled daemon. A
+    // shutdown, subscription reconnect or unacknowledged write never does.
+    try {
+      await _windowChannel.invokeMethod<void>('startDaemon');
+    } on PlatformException {
+      throw const DesktopDaemonMissing();
+    }
+    final clock = Stopwatch()..start();
+    while (mounted && clock.elapsed < const Duration(seconds: 5)) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (!mounted) break;
+      try {
+        return await _readSessions(sessions);
+      } on DesktopDaemonMissing {
+        // The child has not bound its socket yet.
+      }
+    }
+    throw const PipeDisconnected();
+  }
+
   Future<void> _bootstrap() async {
     final revision = _aliasRevision;
     setState(() {
@@ -339,7 +382,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _statusMessage = null;
     });
     try {
-      final reply = await _readSessions(const DesktopCommandSessions());
+      final reply = await _bootstrapSessions();
       if (!mounted) return;
       final settings = reply.settings;
       final leftW = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
@@ -370,12 +413,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _statusMessage =
             '检测到另一目录的旧版 Flint 后台仍在运行，请先从右下角系统托盘完全退出旧版 Flint 后点击重试。';
       });
+    } on DesktopDaemonPermissionDenied {
+      if (!mounted) return;
+      setState(() {
+        _connected = false;
+        _connecting = false;
+        _statusMessage =
+            '无法访问本地服务，请检查 ~/.flint 目录（0700）和 history.sock（0600）的所有者与权限后重试。';
+      });
     } on DesktopDaemonMissing {
       if (!mounted) return;
       setState(() {
         _connected = false;
         _connecting = false;
-        _statusMessage = '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。';
+        _statusMessage = Platform.isWindows
+            ? '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。'
+            : '无法启动同目录的 flint-daemon，请检查安装包和执行权限后重试。';
       });
     } on Object {
       if (!mounted) return;
@@ -1867,7 +1920,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           dark: widget.dark,
                           onToggleTheme: widget.onToggleTheme,
                           hideToTray: _hideToTray,
-                          onToggleHideToTray: _toggleHideToTray,
+                          onToggleHideToTray: Platform.isWindows
+                              ? _toggleHideToTray
+                              : null,
                           workspaces: _workspaces,
                           reviewCommand: widget.command,
                           onCommand: _exec,

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/history_pipe.dart';
@@ -2763,7 +2764,14 @@ void main() {
         ),
       );
 
+      await _pumpShell(
+        tester,
+        (_) async => throw const DesktopDaemonPermissionDenied(),
+      );
+      expect(find.textContaining('history.sock（0600）'), findsOneWidget);
+
       // 1. Daemon mismatch shows actionable guidance instead of generic offline text.
+      await tester.pumpWidget(const SizedBox.shrink());
       await _pumpShell(
         tester,
         (_) async => throw const DesktopDaemonMismatch(),
@@ -2812,34 +2820,37 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.text('常规与快捷键'));
       await tester.pumpAndSettle();
-      expect(find.text('关闭窗口时最小化到系统托盘'), findsOneWidget);
+      if (Platform.isWindows) {
+        expect(find.text('关闭窗口时最小化到系统托盘'), findsOneWidget);
 
-      final trayRow = find.ancestor(
-        of: find.text('关闭窗口时最小化到系统托盘'),
-        matching: find.byType(Row),
-      );
-      final traySwitch = find.descendant(
-        of: trayRow.first,
-        matching: find.byType(FlintSwitch),
-      );
-      await tester.tap(traySwitch);
-      await tester.pumpAndSettle();
-      expect(
-        nativeCalls.any(
-          (c) => c.method == 'setHideToTray' && c.arguments == false,
-        ),
-        isTrue,
-      );
+        final trayRow = find.ancestor(
+          of: find.text('关闭窗口时最小化到系统托盘'),
+          matching: find.byType(Row),
+        );
+        final traySwitch = find.descendant(
+          of: trayRow.first,
+          matching: find.byType(FlintSwitch),
+        );
+        await tester.tap(traySwitch);
+        await tester.pumpAndSettle();
+        expect(
+          nativeCalls.any(
+            (c) => c.method == 'setHideToTray' && c.arguments == false,
+          ),
+          isTrue,
+        );
 
-      await tester.tap(traySwitch);
-      await tester.pumpAndSettle();
-      expect(
-        nativeCalls.any(
-          (c) => c.method == 'setHideToTray' && c.arguments == true,
-        ),
-        isTrue,
-      );
-
+        await tester.tap(traySwitch);
+        await tester.pumpAndSettle();
+        expect(
+          nativeCalls.any(
+            (c) => c.method == 'setHideToTray' && c.arguments == true,
+          ),
+          isTrue,
+        );
+      } else {
+        expect(find.text('关闭窗口时最小化到系统托盘'), findsNothing);
+      }
       await tester.tap(find.text('返回应用'));
       await tester.pumpAndSettle();
 
@@ -2877,6 +2888,16 @@ void main() {
       expect(nativeCalls.any((c) => c.method == 'restoreWindow'), isTrue);
       expect(nativeCalls.any((c) => c.method == 'confirmQuit'), isFalse);
       expect(find.textContaining('后台仍有 2 个任务在运行或等待审批'), findsOneWidget);
+
+      // Repeating Close while the banner is visible is not confirmation.
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        windowChannel.name,
+        codec.encodeMethodCall(const MethodCall('requestQuit')),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+      expect(shutdownCmds.map((c) => c.force), [false]);
+      expect(nativeCalls.any((c) => c.method == 'confirmQuit'), isFalse);
 
       await tester.tap(find.text('继续后台运行'));
       await tester.pumpAndSettle();

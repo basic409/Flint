@@ -1,0 +1,240 @@
+#include "my_application.h"
+
+#include <flutter_linux/flutter_linux.h>
+#include <signal.h>
+
+#include "flutter/generated_plugin_registrant.h"
+
+struct _MyApplication {
+  GtkApplication parent_instance;
+  char** dart_entrypoint_arguments;
+  FlMethodChannel* channel;
+  GSubprocess* daemon;
+};
+
+G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+
+static bool start_daemon(MyApplication* self) {
+  if (self->daemon && g_subprocess_get_identifier(self->daemon)) return true;
+  g_clear_object(&self->daemon);
+
+  g_autofree gchar* image = g_file_read_link("/proc/self/exe", nullptr);
+  if (!image || !g_path_is_absolute(image)) return false;
+  g_autofree gchar* directory = g_path_get_dirname(image);
+  g_autofree gchar* daemon =
+      g_build_filename(directory, "flint-daemon", nullptr);
+  if (g_file_test(daemon, G_FILE_TEST_IS_SYMLINK) ||
+      !g_file_test(daemon, G_FILE_TEST_IS_REGULAR)) {
+    return false;
+  }
+  self->daemon = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, daemon,
+                                  "desktop-serve", nullptr);
+  return self->daemon != nullptr;
+}
+
+static void configure_picker(GtkFileChooser* chooser, bool images) {
+  gtk_file_chooser_set_local_only(chooser, TRUE);
+  if (!images) return;
+  gtk_file_chooser_set_select_multiple(chooser, TRUE);
+  GtkFileFilter* filter = gtk_file_filter_new();
+  gtk_file_filter_set_name(filter, "PNG, JPEG, WebP");
+  gtk_file_filter_add_mime_type(filter, "image/png");
+  gtk_file_filter_add_mime_type(filter, "image/jpeg");
+  gtk_file_filter_add_mime_type(filter, "image/webp");
+  gtk_file_chooser_add_filter(chooser, filter);
+}
+
+static void picker_result(FlMethodCall* call, GtkFileChooser* chooser,
+                          bool images, gint response) {
+  g_autoptr(FlValue) result = images ? fl_value_new_list() : nullptr;
+  if (response == GTK_RESPONSE_ACCEPT) {
+    if (images) {
+      GSList* files = gtk_file_chooser_get_filenames(chooser);
+      for (GSList* item = files; item && fl_value_get_length(result) < 4;
+           item = item->next) {
+        auto* path = static_cast<const gchar*>(item->data);
+        if (g_utf8_validate(path, -1, nullptr)) {
+          fl_value_append_take(result, fl_value_new_string(path));
+        }
+      }
+      g_slist_free_full(files, g_free);
+    } else {
+      g_autofree gchar* path = gtk_file_chooser_get_filename(chooser);
+      if (!path || !g_utf8_validate(path, -1, nullptr)) {
+        fl_method_call_respond_error(call, "picker", "Cannot select folder",
+                                     nullptr, nullptr);
+        return;
+      }
+      result = fl_value_new_string(path);
+    }
+  }
+  // Cancellation returns null for a workspace and an empty list for images.
+  fl_method_call_respond_success(call, result, nullptr);
+}
+
+static void pick_files(GtkWindow* parent, FlMethodCall* call, bool images) {
+  const auto action = images ? GTK_FILE_CHOOSER_ACTION_OPEN
+                             : GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER;
+  const char* title = images ? "Select images" : "Select workspace";
+#if GTK_CHECK_VERSION(3, 20, 0)
+  g_autoptr(GtkFileChooserNative) native =
+      gtk_file_chooser_native_new(title, parent, action, "_Open", "_Cancel");
+  if (native) {
+    configure_picker(GTK_FILE_CHOOSER(native), images);
+    gtk_native_dialog_set_modal(GTK_NATIVE_DIALOG(native), TRUE);
+    const gint response = gtk_native_dialog_run(GTK_NATIVE_DIALOG(native));
+    if (response != GTK_RESPONSE_NONE) {
+      picker_result(call, GTK_FILE_CHOOSER(native), images, response);
+      return;
+    }
+  }
+#endif
+  GtkWidget* dialog = gtk_file_chooser_dialog_new(
+      title, parent, action, "_Cancel", GTK_RESPONSE_CANCEL, "_Open",
+      GTK_RESPONSE_ACCEPT, nullptr);
+  configure_picker(GTK_FILE_CHOOSER(dialog), images);
+  const gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+  picker_result(call, GTK_FILE_CHOOSER(dialog), images, response);
+  gtk_widget_destroy(dialog);
+}
+
+static bool bool_arg(FlValue* args, const char* key, bool fallback) {
+  if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) return fallback;
+  FlValue* value = fl_value_lookup_string(args, key);
+  return value && fl_value_get_type(value) == FL_VALUE_TYPE_BOOL
+             ? fl_value_get_bool(value)
+             : fallback;
+}
+
+static void window_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
+  auto* self = MY_APPLICATION(data);
+  GtkWindow* window = gtk_application_get_active_window(GTK_APPLICATION(self));
+  const gchar* method = fl_method_call_get_name(call);
+  FlValue* args = fl_method_call_get_args(call);
+  if (g_str_equal(method, "pickWorkspace") || g_str_equal(method, "pickImages")) {
+    pick_files(window, call, g_str_equal(method, "pickImages"));
+    return;
+  }
+  if (g_str_equal(method, "startDaemon")) {
+    if (!start_daemon(self)) {
+      fl_method_call_respond_error(call, "daemon", "Cannot start flint-daemon",
+                                   nullptr, nullptr);
+      return;
+    }
+  } else if (g_str_equal(method, "restoreWindow")) {
+    gtk_window_present(window);
+  } else if (g_str_equal(method, "confirmQuit")) {
+    // Only signal our own child when graceful IPC shutdown failed.
+    if (bool_arg(args, "stopDaemon", true) && self->daemon) {
+      g_subprocess_send_signal(self->daemon, SIGINT);
+    }
+    fl_method_call_respond_success(call, nullptr, nullptr);
+    g_application_quit(G_APPLICATION(self));
+    return;
+  } else if (g_str_equal(method, "setTheme")) {
+    if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
+      fl_method_call_respond_error(call, "invalid_args", "Expected theme map",
+                                   nullptr, nullptr);
+      return;
+    }
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme",
+                 bool_arg(args, "dark", false), nullptr);
+  } else if (g_str_equal(method, "setHideToTray")) {
+    // No system tray on this runner. Closing always requests a guarded quit.
+    if (fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
+      fl_method_call_respond_error(call, "invalid_args", "Expected bool",
+                                   nullptr, nullptr);
+      return;
+    }
+  } else if (!g_str_equal(method, "readClipboardImage")) {
+    fl_method_call_respond_not_implemented(call, nullptr);
+    return;
+  }
+  // A null clipboard result leaves normal Flutter text paste enabled.
+  fl_method_call_respond_success(call, nullptr, nullptr);
+}
+
+static gboolean request_quit(GtkWidget*, GdkEvent*, gpointer data) {
+  auto* self = MY_APPLICATION(data);
+  fl_method_channel_invoke_method(self->channel, "requestQuit", nullptr,
+                                  nullptr, nullptr, nullptr);
+  // Dart may present a warning. Only confirmQuit closes the application.
+  return TRUE;
+}
+
+static void my_application_activate(GApplication* application) {
+  MyApplication* self = MY_APPLICATION(application);
+  GtkWindow* window =
+      GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+  gtk_window_set_title(window, "Flint");
+  gtk_window_set_default_size(window, 1280, 840);
+  gtk_widget_set_size_request(GTK_WIDGET(window), 960, 640);
+
+  g_autoptr(FlDartProject) project = fl_dart_project_new();
+  fl_dart_project_set_dart_entrypoint_arguments(
+      project, self->dart_entrypoint_arguments);
+  FlView* view = fl_view_new(project);
+  GdkRGBA background_color;
+  gdk_rgba_parse(&background_color, "#F5F5F5");
+  fl_view_set_background_color(view, &background_color);
+  gtk_widget_show(GTK_WIDGET(view));
+  gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+
+  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
+  self->channel = fl_method_channel_new(
+      fl_engine_get_binary_messenger(fl_view_get_engine(view)), "flint/window",
+      FL_METHOD_CODEC(codec));
+  fl_method_channel_set_method_call_handler(self->channel, window_call, self,
+                                            nullptr);
+  // The history-only entry point does not install FlintShell's quit handler.
+  if (!self->dart_entrypoint_arguments[0]) {
+    g_signal_connect(window, "delete-event", G_CALLBACK(request_quit), self);
+  }
+
+  g_signal_connect_swapped(view, "first-frame", G_CALLBACK(gtk_widget_show),
+                           window);
+  gtk_widget_realize(GTK_WIDGET(view));
+  fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+  gtk_widget_grab_focus(GTK_WIDGET(view));
+}
+
+static gboolean my_application_local_command_line(GApplication* application,
+                                                  gchar*** arguments,
+                                                  int* exit_status) {
+  MyApplication* self = MY_APPLICATION(application);
+  self->dart_entrypoint_arguments = g_strdupv(*arguments + 1);
+
+  g_autoptr(GError) error = nullptr;
+  if (!g_application_register(application, nullptr, &error)) {
+    g_warning("Failed to register: %s", error->message);
+    *exit_status = 1;
+    return TRUE;
+  }
+  g_application_activate(application);
+  *exit_status = 0;
+  return TRUE;
+}
+
+static void my_application_dispose(GObject* object) {
+  MyApplication* self = MY_APPLICATION(object);
+  g_clear_object(&self->channel);
+  g_clear_object(&self->daemon);
+  g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
+  G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
+}
+
+static void my_application_class_init(MyApplicationClass* klass) {
+  G_APPLICATION_CLASS(klass)->activate = my_application_activate;
+  G_APPLICATION_CLASS(klass)->local_command_line =
+      my_application_local_command_line;
+  G_OBJECT_CLASS(klass)->dispose = my_application_dispose;
+}
+
+static void my_application_init(MyApplication*) {}
+
+MyApplication* my_application_new() {
+  g_set_prgname(APPLICATION_ID);
+  return MY_APPLICATION(g_object_new(my_application_get_type(),
+                                     "application-id", APPLICATION_ID, "flags",
+                                     G_APPLICATION_NON_UNIQUE, nullptr));
+}

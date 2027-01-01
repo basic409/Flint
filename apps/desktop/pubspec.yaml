@@ -1,5 +1,5 @@
 name: flint
-description: "Flint Windows desktop client"
+description: "Flint desktop client"
 publish_to: 'none'
 version: 0.1.0+1
 

@@ -1,13 +1,108 @@
-import 'dart:async';
+import 'dart:async' show StreamController, StreamSubscription;
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/history_pipe.dart';
+import 'package:flint/session_controller.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+// Exercise the actual transport on hosts without AF_UNIX. The fake replaces
+// only socket I/O. The fixture peer reads and writes headers independently.
+class _MemorySocket extends Fake implements Socket {
+  final input = StreamController<Uint8List>();
+  final requests = <Object?>[];
+
+  @override
+  StreamSubscription<Uint8List> listen(
+    void Function(Uint8List)? onData, {
+    Function? onError,
+    void Function()? onDone,
+    bool? cancelOnError,
+  }) => input.stream.listen(
+    onData,
+    onError: onError,
+    onDone: onDone,
+    cancelOnError: cancelOnError,
+  );
+
+  @override
+  void add(List<int> data) {
+    final bytes = Uint8List.fromList(data);
+    expect(
+      ByteData.sublistView(bytes).getUint32(0, Endian.big),
+      bytes.length - 4,
+    );
+    requests.add(jsonDecode(utf8.decode(bytes.sublist(4))));
+  }
+
+  @override
+  Future<void> flush() async {}
+
+  @override
+  void destroy() {
+    input.close();
+  }
+
+  void respond(int status, Map<String, Object?> body) {
+    final payload = utf8.encode(jsonEncode(body));
+    final length = ByteData(4)..setUint32(0, 1 + payload.length, Endian.big);
+    input.add(length.buffer.asUint8List(0, 2));
+    input.add(length.buffer.asUint8List(2, 2));
+    input.add(Uint8List.fromList([status]));
+    input.add(payload);
+  }
+}
+
 void main() {
+  final unixOnly = Platform.isWindows ? 'Requires Unix domain sockets' : false;
+
+  test(
+    'a decoded rejection preserves the next history and desktop exchanges',
+    () async {
+      final socket = _MemorySocket();
+      final pipe = UnixSocketPipe(socket);
+      addTearDown(pipe.dispose);
+      const query = HistoryQuery(sessionId: '会话', limit: 1);
+      socket.respond(1, {'type': 'Rejected', 'reason': 'busy'});
+      expect(await pipe.exchange(query), isA<BackendErrorRejected>());
+      socket.respond(0, {'session_id': '会话', 'turns': [], 'next_before': null});
+      final page = await pipe.exchange(query);
+      expect((page as HistoryPage).sessionId, '会话');
+      socket.respond(0, {'type': 'Accepted'});
+      const shutdown = DesktopCommandShutdown(force: false);
+      expect(await pipe.exchange(shutdown), isA<DesktopReplyAccepted>());
+      expect(socket.requests, [
+        query.toJson(),
+        query.toJson(),
+        shutdown.toJson(),
+      ]);
+    },
+  );
+
+  test('an incomplete or unsolicited reply fails the exchange', () async {
+    const query = HistoryQuery(sessionId: 's', limit: 1);
+    final valid = encodeLengthFrame([
+      0,
+      ...utf8.encode('{"session_id":"s","turns":[],"next_before":null}'),
+    ]);
+    for (final bytes in [
+      [0, 0],
+      [0, 0, 0, 5, 0],
+      [1, 0, 0, 1],
+      [...valid, 0],
+      [...valid, ...valid],
+    ]) {
+      final socket = _MemorySocket();
+      final pipe = UnixSocketPipe(socket);
+      addTearDown(pipe.dispose);
+      socket.input.add(Uint8List.fromList(bytes));
+      socket.input.close();
+      await expectLater(pipe.exchange(query), throwsFormatException);
+    }
+  });
+
   test('encodes and decodes one big-endian length frame', () {
     final frame = encodeLengthFrame([1, 2, 3]);
     expect(frame, [0, 0, 0, 3, 1, 2, 3]);
@@ -61,6 +156,66 @@ void main() {
     expect(truncated.add([0, 0]), isEmpty);
     expect(() => truncated.finish(), throwsFormatException);
     expect(LengthFrameDecoder().finish, returnsNormally);
+    final partial = LengthFrameDecoder()..add([0, 0, 0, 2, 1]);
+    expect(partial.finish, throwsFormatException);
+    expect(() => LengthFrameDecoder().add([1, 0, 0, 1]), throwsFormatException);
+    expect(
+      () => LengthFrameDecoder().add([255, 255, 255, 255]),
+      throwsFormatException,
+    );
+    expect(() => encodeLengthFrame([-1]), throwsFormatException);
+    expect(() => LengthFrameDecoder().add([256]), throwsFormatException);
+  });
+
+  test('byte budgets match history, desktop and status-prefixed replies', () {
+    expect(maxIpcRequestBytes, 1024);
+    expect(maxDesktopIpcRequestBytes, 409600);
+    expect(maxIpcFrameBytes, 16777216);
+    for (final limit in [maxIpcRequestBytes, maxDesktopIpcRequestBytes]) {
+      final frame = encodeLengthFrame(Uint8List(limit), maxBytes: limit);
+      expect(frame.take(4), limit == 1024 ? [0, 0, 4, 0] : [0, 6, 64, 0]);
+      expect(
+        LengthFrameDecoder(maxBytes: limit).add(frame).single.length,
+        limit,
+      );
+      expect(
+        () => encodeLengthFrame(Uint8List(limit + 1), maxBytes: limit),
+        throwsFormatException,
+      );
+    }
+  });
+
+  test('decodes fragmented daemon replies and distinguishes a rejection', () {
+    const request = DesktopCommandShutdown(force: false);
+    final decoder = LengthFrameDecoder();
+    final responses = [
+      [1, ...utf8.encode('{"type":"Rejected","reason":"拒绝"}')],
+      [0, ...utf8.encode('{"type":"ShutdownBusy","active_tasks":2}')],
+    ];
+    final frames = <Uint8List>[];
+    for (final payload in responses) {
+      for (final byte in [0, 0, 0, payload.length, ...payload]) {
+        frames.addAll(decoder.add([byte]));
+      }
+    }
+    decoder.finish();
+    expect(frames, hasLength(2));
+    final error = decodeIpcResponse(request, frames.first);
+    expect((error as BackendErrorRejected).reason, '拒绝');
+    final reply = decodeIpcResponse(request, frames.last);
+    expect((reply as DesktopReplyShutdownBusy).activeTasks, 2);
+    for (final malformed in <List<int>>[
+      [],
+      [0],
+      [0, 255],
+      [0, 123],
+      [2, 123, 125],
+    ]) {
+      expect(
+        () => decodeIpcResponse(request, Uint8List.fromList(malformed)),
+        throwsFormatException,
+      );
+    }
   });
 
   test('validates Windows and Unix local endpoints', () {
@@ -103,36 +258,84 @@ void main() {
       throwsFormatException,
     );
     expect(
-      () => validateUnixEndpoint('/' + 'x' * maxUnixEndpointBytes),
+      () => validateUnixEndpoint('/${'x' * maxUnixEndpointBytes}'),
       throwsFormatException,
     );
   });
 
-  test('derives the non-Windows default socket endpoint', () {
-    if (Platform.isWindows) return;
-    final endpoint = defaultUnixEndpoint();
-    expect(endpoint, endsWith('/.flint/history.sock'));
-    validateUnixEndpoint(endpoint);
+  test('uses the private store and enforces the daemon byte boundary', () {
+    for (final home in ['/fixture/home', '/fixture/home/']) {
+      expect(unixEndpointForHome(home), '/fixture/home/.flint/history.sock');
+    }
+    expect(unixEndpointForHome('/'), '/.flint/history.sock');
+    for (final invalid in [null, '', 'relative', '/a/../b', '/./user']) {
+      expect(() => unixEndpointForHome(invalid), throwsFormatException);
+    }
+    final atLimit = '/${'é' * 49}';
+    expect(utf8.encode(atLimit), hasLength(99));
+    expect(() => validateUnixEndpoint(atLimit), returnsNormally);
+    expect(() => validateUnixEndpoint('${atLimit}x'), throwsFormatException);
+    expect(() => unixEndpointForHome(atLimit), throwsFormatException);
+    if (!Platform.isWindows) {
+      expect(
+        defaultUnixEndpoint(),
+        unixEndpointForHome(Platform.environment['HOME']),
+      );
+      expect(HistoryPipe.defaultUnixEndpoint(), defaultUnixEndpoint());
+    }
+  });
+
+  test('history launch accepts only the host transport', () {
+    const unix = '/tmp/flint/history.sock';
+    final windows = r'\\.\pipe\flint-history-' + 'a' * 32;
+    final sessions = launchSessions([
+      '--history',
+      Platform.isWindows ? windows : unix,
+      's',
+      'History',
+    ]);
+    addTearDown(sessions.single.dispose);
+    expect(
+      () => launchSessions([
+        '--history',
+        Platform.isWindows ? unix : windows,
+        's',
+        'History',
+      ]),
+      throwsFormatException,
+    );
+  });
+
+  test('permission errors never trigger daemon launch or depend on locale', () {
+    for (final code in [1, 13]) {
+      expect(unixConnectError(code), isA<DesktopDaemonPermissionDenied>());
+    }
+    for (final code in [2, 61, 111]) {
+      expect(unixConnectError(code), isA<DesktopDaemonMissing>());
+    }
+    for (final code in [null, 5, 110]) {
+      expect(unixConnectError(code), isNot(isA<DesktopDaemonMissing>()));
+    }
   });
 
   test('round trips a request and response through a Unix socket', () async {
-    if (Platform.isWindows) return;
-
     final root = await Directory.systemTemp.createTemp('f-');
     final path = '${root.path}/history.sock';
     ServerSocket? server;
     HistoryPipe? pipe;
     Future<void>? serverWork;
     try {
-      try {
-        server = await ServerSocket.bind(
-          InternetAddress(path, type: InternetAddressType.unix),
-          0,
-        );
-      } on UnsupportedError {
-        return;
-      }
-      final listener = server!;
+      server = await ServerSocket.bind(
+        InternetAddress(path, type: InternetAddressType.unix),
+        0,
+      );
+      expect((await Process.run('/bin/chmod', ['660', path])).exitCode, 0);
+      await expectLater(
+        HistoryPipe.connect(path),
+        throwsA(isA<DesktopDaemonPermissionDenied>()),
+      );
+      expect((await Process.run('/bin/chmod', ['600', path])).exitCode, 0);
+      final listener = server;
       serverWork = () async {
         final socket = await listener.first;
         final decoder = LengthFrameDecoder(maxBytes: maxIpcRequestBytes);
@@ -161,7 +364,7 @@ void main() {
       }();
 
       pipe = await HistoryPipe.connect(path);
-      final page = await pipe!.history(
+      final page = await pipe.history(
         const HistoryQuery(sessionId: 's', limit: 1),
       );
       expect(page.sessionId, 's');
@@ -173,10 +376,9 @@ void main() {
       await serverWork?.catchError((_) {});
       await root.delete(recursive: true);
     }
-  });
+  }, skip: unixOnly);
 
   test('maps a missing Unix daemon socket to DesktopDaemonMissing', () async {
-    if (Platform.isWindows) return;
     final root = await Directory.systemTemp.createTemp('f-');
     final path = '${root.path}/missing.sock';
     try {
@@ -187,5 +389,82 @@ void main() {
     } finally {
       await root.delete(recursive: true);
     }
-  });
+  }, skip: unixOnly);
+
+  test('rejects non-private directories and replacement links', () async {
+    final root = await Directory.systemTemp.createTemp('f-');
+    addTearDown(() => root.delete(recursive: true));
+    final path = '${root.path}/history.sock';
+    final denied = throwsA(isA<DesktopDaemonPermissionDenied>());
+    expect((await Process.run('/bin/chmod', ['755', root.path])).exitCode, 0);
+    await expectLater(HistoryPipe.connect(path), denied);
+    expect((await Process.run('/bin/chmod', ['700', root.path])).exitCode, 0);
+    await Link(path).create('${root.path}/missing');
+    await expectLater(HistoryPipe.connect(path), denied);
+    expect(await FileSystemEntity.isLink(path), isTrue);
+  }, skip: unixOnly);
+
+  // Run explicitly after building the host daemon. The normal test suite
+  // needs only Flutter, even when a previous Rust build happens to exist.
+  if (const bool.fromEnvironment('FLINT_TEST_DAEMON')) {
+    test(
+      'a fresh desktop daemon serves sessions and unlinks on shutdown',
+      () async {
+        final executable = File('../../target/release/flint-daemon').absolute;
+        expect(
+          executable.existsSync(),
+          isTrue,
+          reason: 'Build flint-daemon first',
+        );
+        final home = await Directory('/tmp').createTemp('flint-');
+        addTearDown(() => home.delete(recursive: true));
+        final path = unixEndpointForHome(home.path);
+        final child = await Process.start(
+          executable.path,
+          ['desktop-serve'],
+          environment: {'HOME': home.path},
+        );
+        final stdoutDone = child.stdout.drain<void>();
+        final stderrDone = child.stderr.drain<void>();
+        var exited = false;
+        final exitCode = child.exitCode.whenComplete(() => exited = true);
+        addTearDown(() async {
+          if (!exited) child.kill(ProcessSignal.sigint);
+          await exitCode.timeout(
+            const Duration(seconds: 5),
+            onTimeout: () {
+              child.kill(ProcessSignal.sigkill);
+              return child.exitCode;
+            },
+          );
+          await Future.wait([stdoutDone, stderrDone]);
+        });
+        for (var attempt = 0; attempt < 100; attempt++) {
+          final socket = FileStat.statSync(path);
+          if (socket.type == FileSystemEntityType.unixDomainSock &&
+              socket.mode & 0x1ff == 0x180) {
+            break;
+          }
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        expect(File(path).parent.statSync().mode & 0xfff, 0x1c0);
+        final pipe = await HistoryPipe.connect(path);
+        addTearDown(pipe.close);
+        final info = await pipe.send(const DesktopCommandServerInfo());
+        expect((info as DesktopReplyServerInfo).pid, child.pid);
+        final sessions = await pipe.send(const DesktopCommandSessions());
+        expect((sessions as DesktopReplySessions).sessions, isEmpty);
+        expect(
+          await pipe.send(const DesktopCommandShutdown(force: false)),
+          isA<DesktopReplyAccepted>(),
+        );
+        expect(await exitCode.timeout(const Duration(seconds: 5)), 0);
+        expect(
+          FileSystemEntity.typeSync(path, followLinks: false),
+          FileSystemEntityType.notFound,
+        );
+      },
+      skip: unixOnly,
+    );
+  }
 }

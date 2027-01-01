@@ -1,0 +1,133 @@
+import Cocoa
+import FlutterMacOS
+import UniformTypeIdentifiers
+
+class MainFlutterWindow: NSWindow, NSWindowDelegate {
+  private var channel: FlutterMethodChannel?
+  private var confirmed = false
+  private var daemon: Process?
+
+  override func awakeFromNib() {
+    // Mirror std::env::home_dir before either Dart or the child reads HOME.
+    if getenv("HOME") == nil, let user = getpwuid(getuid()) {
+      setenv("HOME", user.pointee.pw_dir, 0)
+    }
+
+    let controller = FlutterViewController()
+    contentViewController = controller
+    contentMinSize = NSSize(width: 960, height: 640)
+    setContentSize(NSSize(width: 1280, height: 840))
+    center()
+    delegate = self
+
+    RegisterGeneratedPlugins(registry: controller)
+    let channel = FlutterMethodChannel(
+      name: "flint/window", binaryMessenger: controller.engine.binaryMessenger)
+    channel.setMethodCallHandler { [weak self] call, result in
+      guard let self = self else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self.handle(call, result: result)
+    }
+    self.channel = channel
+    super.awakeFromNib()
+  }
+
+  func windowShouldClose(_ sender: NSWindow) -> Bool {
+    return requestQuit()
+  }
+
+  func requestQuit() -> Bool {
+    if confirmed { return true }
+    channel?.invokeMethod("requestQuit", arguments: nil)
+    // Returning from the method call is not consent. Dart may show a warning.
+    return false
+  }
+
+  private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let args = call.arguments as? [String: Any]
+    switch call.method {
+    case "startDaemon":
+      do {
+        try startDaemon()
+      } catch {
+        result(FlutterError(code: "daemon", message: "Cannot start flint-daemon", details: nil))
+        return
+      }
+    case "pickWorkspace", "pickImages":
+      pickFiles(images: call.method == "pickImages", result: result)
+      return
+    case "restoreWindow":
+      NSApp.activate(ignoringOtherApps: true)
+      if isMiniaturized { deminiaturize(nil) }
+      makeKeyAndOrderFront(nil)
+    case "confirmQuit":
+      confirmed = true
+      if args?["stopDaemon"] as? Bool ?? true, let child = daemon, child.isRunning {
+        child.interrupt()
+      }
+      result(nil)
+      DispatchQueue.main.async { NSApp.terminate(nil) }
+      return
+    case "setTheme":
+      guard let theme = args else {
+        result(FlutterError(code: "invalid_args", message: "Expected theme map", details: nil))
+        return
+      }
+      appearance = NSAppearance(named: theme["dark"] as? Bool == true ? .darkAqua : .aqua)
+    case "setHideToTray":
+      // This runner uses the Dock. Closing always requests a guarded quit.
+      guard call.arguments is Bool else {
+        result(FlutterError(code: "invalid_args", message: "Expected bool", details: nil))
+        return
+      }
+    case "readClipboardImage":
+      // Null delegates ordinary text paste to Flutter.
+      result(nil)
+      return
+    default:
+      result(FlutterMethodNotImplemented)
+      return
+    }
+    result(nil)
+  }
+
+  private func startDaemon() throws {
+    if daemon?.isRunning == true { return }
+    guard let executable = Bundle.main.executableURL else {
+      throw CocoaError(.fileNoSuchFile)
+    }
+    let url = executable.deletingLastPathComponent().appendingPathComponent("flint-daemon")
+    let attributes = try url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+    guard attributes.isRegularFile == true, attributes.isSymbolicLink == false else {
+      throw CocoaError(.fileReadNoPermission)
+    }
+    let child = Process()
+    child.executableURL = url
+    child.arguments = ["desktop-serve"]
+    child.standardInput = FileHandle.nullDevice
+    try child.run()
+    daemon = child
+  }
+
+  private func pickFiles(images: Bool, result: @escaping FlutterResult) {
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = !images
+    panel.canChooseFiles = images
+    panel.allowsMultipleSelection = images
+    panel.canCreateDirectories = false
+    if images { panel.allowedContentTypes = [.png, .jpeg, .webP] }
+    panel.beginSheetModal(for: self) { response in
+      if images {
+        result(response == .OK ? panel.urls.filter(\.isFileURL).prefix(4).map(\.path) : [])
+      } else if response != .OK {
+        result(nil)
+      } else if let url = panel.url, url.isFileURL {
+        result(url.path)
+      } else {
+        result(FlutterError(code: "picker", message: "Cannot select folder", details: nil))
+      }
+    }
+  }
+}

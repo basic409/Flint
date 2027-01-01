@@ -62,7 +62,7 @@ flowchart TB
 
 ## Lifecycle & Local IPC
 
-- **Daemon & Tray**: Starting the desktop app launches and attaches to the bundled `flint-daemon`. Closing the window hides it to the tray while active tasks continue. A full exit checks for active tasks before draining work, checkpointing SQLite WAL, and stopping the daemon.
+- The desktop app connects to the local service and starts the bundled `flint-daemon` if needed. Windows can hide the window to the tray. Closing the [Linux or macOS window](CROSS_PLATFORM_BUILD.md) requests a full exit. Flint checks for active tasks before draining work, checkpointing SQLite WAL, and stopping the daemon.
 - **Local Transport**: Windows uses current-user SID-restricted Named Pipes; Linux and macOS use `0600` Unix Domain Sockets inside a `0700` private directory. No network ports are exposed.
 - **Event Streams**: Clients subscribe with monotonic cursors for thinking, tool calls, plan updates, approvals, text deltas, and usage. Reconnecting resumes from the last acknowledged sequence without re-sending mutations or approvals.
 - **Terminal Output**: Hosted process output stays in a bounded 5 MB ring buffer coalesced at a fixed interval so large logs do not stall the UI or enter model context.
