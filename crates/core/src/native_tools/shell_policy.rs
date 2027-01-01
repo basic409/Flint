@@ -53,7 +53,6 @@ const ENVIRONMENT: &[&str] = &[
     "TMP",
     "TMPDIR",
     "SystemRoot",
-    "COMSPEC",
     "LANG",
     "LC_ALL",
     "CARGO_HOME",
@@ -62,7 +61,6 @@ const ENVIRONMENT: &[&str] = &[
     "CARGO_TARGET_DIR",
     "PUB_CACHE",
     "RUST_TEST_THREADS",
-    "PATHEXT",
 ];
 
 fn sensitive(name: &str) -> bool {
@@ -86,6 +84,10 @@ pub(super) fn redact(line: &str) -> String {
     // Avoid hiding routine diagnostics (e.g. "author" or "key") while
     // also covering environment assignments and token-bearing output.
     if line.to_ascii_lowercase().contains(concat!("to", "ken"))
+        || line.split_whitespace().any(|part| {
+            part.split_once(['=', ':'])
+                .is_some_and(|(name, _)| !name.eq_ignore_ascii_case("author") && sensitive(name))
+        })
         || line
             .split_once('=')
             .is_some_and(|(name, _)| sensitive(name))
@@ -94,6 +96,14 @@ pub(super) fn redact(line: &str) -> String {
     } else {
         crate::stop_hook::redact_line(line)
     }
+}
+
+// Keep the displayed argv and paths in reading order on both approval cards.
+pub(super) fn display_safe(text: &str) -> bool {
+    !text.chars().any(|ch| {
+        ch.is_control()
+            || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    })
 }
 
 fn search_dirs(root: &Path) -> Vec<PathBuf> {
@@ -147,17 +157,14 @@ fn forbidden(value: &str) -> bool {
     FORBIDDEN.iter().any(|name| name.eq_ignore_ascii_case(stem))
 }
 
-fn tool_name(program: &str) -> Option<&'static str> {
+pub(super) fn tool_name(program: &str) -> Option<&'static str> {
     if forbidden(program) {
         return None;
     }
     #[cfg(windows)]
     let name = {
         let (name, extension) = program.split_once('.').unwrap_or((program, "exe"));
-        if !matches!(
-            extension.to_ascii_lowercase().as_str(),
-            "exe" | "cmd" | "bat"
-        ) {
+        if !extension.eq_ignore_ascii_case("exe") {
             return None;
         }
         name.to_ascii_lowercase()
@@ -173,7 +180,10 @@ fn matches_image(tool: &str, image: &Path) -> bool {
     };
     #[cfg(windows)]
     {
-        tool_name(leaf) == Some(tool)
+        leaf.split_once('.').is_some_and(|(name, ext)| {
+            name.eq_ignore_ascii_case(tool)
+                && matches!(ext.to_ascii_lowercase().as_str(), "exe" | "cmd" | "bat")
+        })
     }
     #[cfg(unix)]
     {
@@ -200,9 +210,6 @@ fn resolve(tool: &str, program: &str, dirs: &[PathBuf], root: &Path) -> Option<P
     #[cfg(windows)]
     if tool == "where" {
         // Backward-compatible WHERE queries never consult PATH for the image.
-        if program.contains('.') && !program.eq_ignore_ascii_case("where.exe") {
-            return None;
-        }
         return fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot\System32\where.exe").ok();
     }
     #[cfg(windows)]
@@ -234,21 +241,6 @@ fn resolve(tool: &str, program: &str, dirs: &[PathBuf], root: &Path) -> Option<P
         }
     }
     None
-}
-
-#[cfg(windows)]
-fn batch_safe(image: &Path, args: &[String]) -> bool {
-    // Rust starts .cmd/.bat through the system command processor. Constrain
-    // both tokens and path so expansion or a second parse cannot add syntax.
-    image
-        .to_str()
-        .is_some_and(|s| !s.contains(['%', '!', '^', '&', '|', '<', '>', '"', '\r', '\n']))
-        && args.iter().all(|arg| {
-            !arg.is_empty()
-                && arg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_./@=+,".contains(&b))
-        })
 }
 
 // Accept development workflows, not arbitrary command runners, inline
@@ -372,7 +364,7 @@ fn safe_argument(tools: &NativeTools, cwd: &Path, arg: &str) -> Result<bool, Nat
     if arg.is_empty()
         || redact(arg) != arg
         || arg.trim() != arg
-        || arg.chars().any(char::is_control)
+        || !display_safe(arg)
         || arg.contains([
             ':', '"', '\'', '|', '&', ';', '<', '>', '$', '\x60', '%', '^', '!', '~',
         ])
@@ -477,8 +469,13 @@ impl Invocation {
         Ok(hash)
     }
 
-    pub(super) fn verify(&self, cwd: &Path) -> Result<(), NativeToolError> {
+    pub(super) fn verify(
+        &self,
+        cwd: &Path,
+        directory: &same_file::Handle,
+    ) -> Result<(), NativeToolError> {
         if fs::canonicalize(cwd)? != cwd
+            || same_file::Handle::from_path(cwd)? != *directory
             || fs::canonicalize(&self.image)? != self.image
             || !same_file_path(&self.image, &self.executable)?
         {
@@ -536,13 +533,18 @@ pub(super) fn prepare(
     let Some(image) = resolve(tool, program, &dirs, &tools.workspace_root) else {
         return Ok(None);
     };
+    if !image.to_str().is_some_and(display_safe) {
+        return Ok(None);
+    }
     let mut directories = Vec::new();
     #[cfg(windows)]
     let (image, mut command) = {
         let batch = !image
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
-        let (image, entry) = if batch && source != Source::Direct {
+        // A batch file is only a hint for finding a known native SDK.
+        // Neither entry point passes a script to Command::new.
+        let (image, entry) = if batch {
             if program.contains('.')
                 || !dirs.iter().any(|dir| Some(dir.as_path()) == image.parent())
             {
@@ -561,7 +563,6 @@ pub(super) fn prepare(
         if !path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-            && (source != Source::Direct || !batch_safe(&path, args))
         {
             return Ok(None);
         }
@@ -623,12 +624,13 @@ mod tests {
                 fs::write(bin.join(file), "fixture")?;
             }
             // Isolate PATH without changing the test runner's environment.
-            let status = Command::new(env::current_exe()?)
+            let child = Command::new(env::current_exe()?)
                 .args(["--exact", "native_tools::shell::shell_policy::tests::model_uses_fixed_native_sdk_entry_points"])
                 .env(CHILD, "1")
                 .env("PATH", bin)
-                .status()?;
-            assert!(status.success());
+                .output()?;
+            assert!(child.status.success());
+            assert!(String::from_utf8(child.stdout)?.contains("1 passed"));
             return Ok(());
         }
         let temp = tempfile::tempdir()?;
@@ -660,12 +662,29 @@ mod tests {
             }
             assert_eq!(args.next(), Some(std::ffi::OsStr::new("--version")));
             assert!(args.next().is_none());
+            let direct = prepare_tool(tool, Source::Direct)?.ok_or("missing native launcher")?;
+            assert_eq!(direct.class, OperationClass::HighRisk);
+            assert_eq!(direct.image, invocation.image);
+            assert!(direct.command.get_args().eq(invocation.command.get_args()));
             assert!(prepare_tool(tool, Source::ReadOnlyDelegate)?.is_none());
         }
         for tool in ["git", "npm.cmd", "flutter.bat"] {
             assert!(prepare_tool(tool, Source::Executor)?.is_none());
+            assert!(prepare_tool(tool, Source::Direct)?.is_none());
         }
         Ok(())
+    }
+
+    #[test]
+    fn output_redaction_recognizes_later_fields_and_preserves_diagnostics() {
+        let field = concat!("TEST_PA", "SSWD");
+        for separator in ["=", ":"] {
+            assert_eq!(
+                redact(&format!("step=2 {field}{separator} fixture")),
+                "[redacted sensitive output]"
+            );
+        }
+        assert_eq!(redact("Author: example"), "Author: example");
     }
 
     #[test]

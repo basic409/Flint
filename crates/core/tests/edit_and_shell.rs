@@ -1,6 +1,6 @@
 use flint_core::{
     NativeToolCancellationToken, NativeToolContext, NativeToolError, NativeToolResult, NativeTools,
-    PermissionReason,
+    PermissionReason, WorkspaceCommand,
 };
 use flint_protocol::{AgentMode, Confidence, ModelRole, Usage};
 use flint_storage::{AskOutcome, History, StoredText};
@@ -667,7 +667,12 @@ fn workspace_tools_require_exact_approval_and_allow_full_auto() -> Test {
     assert_eq!(fs::canonicalize(image)?, image);
     assert_eq!(
         &request.arguments[1..],
-        ["--version", "timeout_ms=5000", "max_output_bytes=4096"]
+        [
+            "--version",
+            "timeout_ms=5000",
+            "max_output_bytes=4096",
+            "program=git"
+        ]
     );
     assert!(f.history.reply_permission_request(
         &request.request_id,
@@ -718,6 +723,122 @@ fn workspace_tools_require_exact_approval_and_allow_full_auto() -> Test {
             invoke(&mut f.tools, &ctx, "git", &["status"])?,
             NativeToolResult::Denied { .. }
         ));
+    }
+    Ok(())
+}
+
+#[test]
+fn model_approval_is_bound_to_the_invocation_and_consumed_once() -> Test {
+    let mut f = fixture()?;
+    fs::create_dir(f.work.join("nested"))?;
+    let ctx = context(AgentMode::Ask);
+    let command = || WorkspaceCommand {
+        program: "cargo".into(),
+        args: vec!["--version".into()],
+        cwd: Some("nested".into()),
+        timeout_ms: Some(5000),
+        max_output_bytes: Some(4096),
+    };
+    let NativeToolResult::AwaitingApproval { request, .. } =
+        f.tools.run_model_command(&ctx, command(), false)?
+    else {
+        return Err("missing model approval".into());
+    };
+    assert_eq!(
+        Path::new(&request.target),
+        fs::canonicalize(f.work.join("nested"))?
+    );
+    assert_eq!(
+        &request.arguments[1..],
+        [
+            "--version",
+            "timeout_ms=5000",
+            "max_output_bytes=4096",
+            "program=cargo"
+        ]
+    );
+    assert!(f.history.reply_permission_request(
+        &request.request_id,
+        "session",
+        "task",
+        true,
+        110
+    )?);
+    let approved = NativeToolContext {
+        approval_request_id: Some(&request.request_id),
+        now_ms: 120,
+        ..ctx
+    };
+    for changed in [
+        WorkspaceCommand {
+            program: "rustc".into(),
+            ..command()
+        },
+        WorkspaceCommand {
+            args: vec!["version".into()],
+            ..command()
+        },
+        WorkspaceCommand {
+            cwd: None,
+            ..command()
+        },
+        WorkspaceCommand {
+            max_output_bytes: Some(512),
+            ..command()
+        },
+    ] {
+        assert!(matches!(
+            f.tools.run_model_command(&approved, changed, false),
+            Err(NativeToolError::ApprovalMismatch)
+        ));
+    }
+    let different_call = NativeToolContext {
+        call_id: "another-call",
+        cancellation: approved.cancellation.clone(),
+        ..approved
+    };
+    assert!(matches!(
+        f.tools.run_model_command(&different_call, command(), false),
+        Err(NativeToolError::ApprovalMismatch)
+    ));
+    let output = command_output(f.tools.run_model_command(&approved, command(), false)?)?;
+    assert!(output.starts_with("exit_code=0 ") && output.contains("cargo "));
+    assert!(matches!(
+        f.tools.run_model_command(&approved, command(), false)?,
+        NativeToolResult::Denied {
+            reason: PermissionReason::ApprovalRejected
+        }
+    ));
+    Ok(())
+}
+
+#[test]
+fn both_command_entry_points_apply_the_same_argument_budget() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::FullAuto);
+    for args in [
+        vec!["x".to_owned(); WorkspaceCommand::MAX_ARGS + 1],
+        vec!["x".repeat(32 * 1024 + 1)],
+    ] {
+        let command = WorkspaceCommand {
+            program: "git".into(),
+            args: args.clone(),
+            cwd: None,
+            timeout_ms: None,
+            max_output_bytes: None,
+        };
+        for result in [
+            f.tools.run_model_command(&ctx, command, false),
+            f.tools
+                .run_workspace_command(&ctx, "git", args, None, None, None),
+        ] {
+            assert!(matches!(
+                result,
+                Err(NativeToolError::InvalidInput(
+                    "command arguments are too large"
+                ))
+            ));
+        }
     }
     Ok(())
 }
@@ -779,12 +900,30 @@ fn command_denials_precede_approval_in_every_mode() -> Test {
             ("make", &["--eval=target"]),
             ("cargo", &["run", "--", "sudo"]),
             ("git", &["status", r"C:\outside"]),
-            ("git", &["status", "bad\0value"]),
-            ("git\0", &["status"]),
+            ("git", &["status", "name\u{202e}text"]),
             ("where", &["*"]),
             ("which", &["bash"]),
         ] {
-            assert!(blocked(invoke(&mut f.tools, &ctx, tool, args)), "{tool}");
+            assert!(
+                matches!(
+                    invoke(&mut f.tools, &ctx, tool, args)?,
+                    NativeToolResult::Denied {
+                        reason: PermissionReason::UnknownImpact
+                    }
+                ),
+                "{tool}"
+            );
+        }
+        for (tool, args) in [
+            ("git", &["status", "bad\0value"][..]),
+            ("git\0", &["status"]),
+        ] {
+            assert!(matches!(
+                invoke(&mut f.tools, &ctx, tool, args),
+                Err(NativeToolError::InvalidInput(
+                    "invalid command or execution limits"
+                ))
+            ));
         }
         for cwd in [
             f.work.clone(),
@@ -812,31 +951,41 @@ const PYTHON: &str = "python3";
 
 #[cfg(windows)]
 #[test]
-fn workspace_batch_shims_accept_only_plain_arguments() -> Test {
-    const NAME: &str = "workspace_batch_shims_accept_only_plain_arguments";
+fn workspace_batch_shims_require_a_native_launcher() -> Test {
+    const NAME: &str = "workspace_batch_shims_require_a_native_launcher";
     const CHILD: &str = "FLINT_BATCH_TEST_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let temp = tempfile::tempdir()?;
         let dir = temp.path().join("tool directory");
         fs::create_dir(&dir)?;
         for ext in ["cmd", "bat"] {
-            fs::write(dir.join(format!("npm.{ext}")), "@echo fixture %1\r\n")?;
+            fs::write(dir.join(format!("npm.{ext}")), "fixture")?;
         }
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", NAME])
             .env(CHILD, "1")
             .env("PATH", dir)
-            .status()?;
-        assert!(status.success());
+            .output()?;
+        assert!(child.status.success());
+        assert!(String::from_utf8(child.stdout)?.contains("1 passed"));
         return Ok(());
     }
     let mut f = fixture()?;
     let ctx = context(AgentMode::FullAuto);
     for tool in ["npm", "npm.cmd", "npm.bat"] {
-        let output = command_output(invoke(&mut f.tools, &ctx, tool, &["--version"])?)?;
-        assert!(output.contains("fixture --version"));
+        assert!(matches!(
+            invoke(&mut f.tools, &ctx, tool, &["--version"])?,
+            NativeToolResult::Denied {
+                reason: PermissionReason::UnknownImpact
+            }
+        ));
         for arg in ["a&b", "a%X%", "a|b", "a!x!", "a b", "a^b", "(a)", "a\nb"] {
-            assert!(blocked(invoke(&mut f.tools, &ctx, tool, &["run", arg])));
+            assert!(matches!(
+                invoke(&mut f.tools, &ctx, tool, &["run", arg])?,
+                NativeToolResult::Denied {
+                    reason: PermissionReason::UnknownImpact
+                }
+            ));
         }
     }
     Ok(())
@@ -859,8 +1008,9 @@ fn workspace_child_receives_only_safe_environment_and_redacts_both_streams() -> 
             .env(PRIVATE, "fixture")
             .env(MIXED, "fixture")
             .env("RUST_TEST_THREADS", "2")
-            .status()?;
-        assert!(result.success());
+            .output()?;
+        assert!(result.status.success());
+        assert!(String::from_utf8(result.stdout)?.contains("1 passed"));
         return Ok(());
     }
     let mut f = fixture()?;
@@ -889,8 +1039,41 @@ print('{MIXED}=hidden-stderr', file=sys.stderr)
         None,
     )?)?;
     assert!(output.starts_with("exit_code=0 ") && output.contains("safe output"));
-    assert_eq!(output.matches("[redacted sensitive output]").count(), 2);
+    let (out, err) = output
+        .split_once("\nstderr:\n")
+        .ok_or("missing stream separator")?;
+    assert_eq!(out.matches("[redacted sensitive output]").count(), 1);
+    assert_eq!(err.matches("[redacted sensitive output]").count(), 1);
     assert!(!output.contains("hidden-"));
+    Ok(())
+}
+
+#[test]
+fn output_is_redacted_before_the_shared_utf8_budget_is_applied() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::FullAuto);
+    let mut capture = |source: &str, limit| -> Test<String> {
+        fs::write(f.work.join("sample.py"), source)?;
+        command_output(f.tools.run_workspace_command(
+            &ctx,
+            PYTHON,
+            vec!["sample.py".into()],
+            None,
+            None,
+            Some(limit),
+        )?)
+    };
+    let output = capture(
+        "import sys\nsys.stdout.buffer.write('好'.encode())\nsys.stderr.buffer.write(b'abc')\n",
+        5,
+    )?;
+    assert!(output.ends_with("\nstdout:\n好\nstderr:\nab\n[truncated]"));
+    let line = format!("print('private-marker ' + '{}')", concat!("TEST_TO", "KEN"));
+    let output = capture(&line, 7)?;
+    assert!(output.ends_with("\nstdout:\n\nstderr:\n\n[truncated]"));
+    let output = capture("print('ok')\nprint('x' * 10000)\n", 16)?;
+    assert!(output.contains("ok") && output.ends_with("[truncated]"));
+    assert!(!output.contains("xxx"));
     Ok(())
 }
 

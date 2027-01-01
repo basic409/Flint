@@ -1636,7 +1636,8 @@ fn tool_detail(name: &str, args: &Value) -> Option<String> {
         "run_workspace_command" => args
             .get("program")
             .and_then(Value::as_str)
-            .and_then(compact_detail),
+            .and_then(flint_core::WorkspaceCommand::program_label)
+            .map(str::to_owned),
         "glob" => args
             .get("pattern")
             .and_then(Value::as_str)

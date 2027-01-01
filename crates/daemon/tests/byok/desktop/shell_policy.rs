@@ -42,6 +42,10 @@ fn run(
             .expect("command tool")["function"]["parameters"];
         assert_eq!(schema["required"], json!(["program", "args"]));
         assert_eq!(schema["properties"]["args"]["items"]["type"], "string");
+        assert_eq!(
+            schema["properties"]["args"]["maxItems"],
+            flint_core::WorkspaceCommand::MAX_ARGS
+        );
         assert_eq!(schema["properties"]["cwd"]["type"], "string");
         assert_eq!(schema["properties"]["timeout_secs"]["maximum"], 120);
         assert_eq!(schema["additionalProperties"], false);
@@ -120,8 +124,14 @@ print('checked')
                                 assert_eq!(Path::new(&target), dir);
                                 assert!(Path::new(&arguments[0]).is_absolute());
                                 assert_eq!(
-                                    &arguments[1..4],
-                                    ["check.py", "one argument", "timeout_ms=8000"]
+                                    &arguments[1..],
+                                    [
+                                        "check.py",
+                                        "one argument",
+                                        "timeout_ms=8000",
+                                        "max_output_bytes=65536",
+                                        &format!("program={PYTHON}")
+                                    ]
                                 );
                                 assert!(risk.contains("项目代码"));
                                 assert!(!tickets.contains(&request_id));
@@ -240,12 +250,40 @@ fn full_auto_denies_escapes_invalid_limits_and_forbidden_commands() -> Test {
         json!({"program":"git","args":["--version"],"timeout_ms":100}),
         json!({"program":"git","args":"--version"}),
         json!({"program":"git","args":["--version"],"shell":true}),
+        json!({"program":"where","args":["/?"],"cwd":".","cwd_rel":"."}),
+        json!({"program":"where","args":["/?"],"timeout_secs":1,"timeout_ms":1000}),
         json!({"program":"cmd","args":["/c","echo"]}),
         json!({"program":"sh","args":["-c","echo"]}),
         json!({"program":"sudo","args":["--version"]}),
         json!({"program":"cargo","args":["test","--","shutdown"]}),
     ];
-    let count = commands.len();
+    const INVALID: &str = "Unknown tool or invalid tool arguments.";
+    const LIMITS: &str = "invalid command or execution limits";
+    const DENIED: &str = "Operation refused: UnknownImpact";
+    const EXPECTED: [&str; 14] = [
+        "invalid workspace-relative path",
+        "use a workspace directory without links",
+        LIMITS,
+        LIMITS,
+        INVALID,
+        INVALID,
+        INVALID,
+        INVALID,
+        INVALID,
+        INVALID,
+        DENIED,
+        DENIED,
+        DENIED,
+        DENIED,
+    ];
+    assert_eq!(commands.len(), EXPECTED.len());
+    let labels = commands
+        .iter()
+        .map(|args| match args["program"].as_str() {
+            Some("cmd" | "sh" | "sudo") => None,
+            other => other.map(str::to_owned),
+        })
+        .collect::<Vec<_>>();
     run(
         AgentMode::FullAuto,
         commands,
@@ -265,40 +303,47 @@ fn full_auto_denies_escapes_invalid_limits_and_forbidden_commands() -> Test {
             Ok(())
         },
         |_, client, cursor| {
-            let mut refused = 0;
+            let mut refused = Vec::new();
+            let mut started = Vec::new();
             workflow(client, cursor, |event| {
                 match &event {
                     Payload::ApprovalRequested { .. } => panic!("forbidden call reached approval"),
-                    Payload::ToolCompleted { success, .. } => {
+                    Payload::ToolStarted { detail, .. } => started.push(detail.clone()),
+                    Payload::ToolCompleted {
+                        success, output, ..
+                    } => {
                         assert!(!success);
-                        refused += 1;
+                        refused.push(output.as_ref().expect("refusal reason").as_str().to_owned());
                     }
                     _ => {}
                 }
                 failed(event)
             })?;
-            assert_eq!(refused, count);
+            assert_eq!(started, labels);
+            assert_eq!(refused, EXPECTED);
             Ok(())
         },
         Some(|messages| {
-            assert!(
-                messages
-                    .as_array()
-                    .expect("messages")
-                    .iter()
-                    .filter(|m| m["role"] == "tool")
-                    .all(|m| m["content"]
-                        .as_str()
-                        .is_some_and(|s| s.starts_with("Error:")))
-            );
+            let replies = messages
+                .as_array()
+                .expect("messages")
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .map(|m| m["content"].as_str().expect("tool response"))
+                .collect::<Vec<_>>();
+            assert_eq!(replies, EXPECTED.map(|message| format!("Error: {message}")));
         }),
     )
 }
 
 fn check_scrubbed(output: &str) {
-    assert!(output.contains("exit_code=7 elapsed_ms="));
-    assert!(output.contains("safe stdout") && output.contains("safe stderr"));
-    assert_eq!(output.matches("[redacted sensitive output]").count(), 2);
+    let output = output.strip_prefix("Error: ").unwrap_or(output);
+    assert!(output.starts_with("exit_code=7 elapsed_ms="));
+    let (out, err) = output.split_once("\nstderr:\n").expect("stream separator");
+    assert!(out.contains("safe stdout") && !out.contains("safe stderr"));
+    assert!(err.contains("safe stderr") && !err.contains("safe stdout"));
+    assert_eq!(out.matches("[redacted sensitive output]").count(), 1);
+    assert_eq!(err.matches("[redacted sensitive output]").count(), 1);
     assert!(!output.contains("private-marker"));
 }
 
@@ -309,12 +354,13 @@ fn full_auto_scrubs_environment_and_both_streams_before_publication() -> Test {
     const UNLISTED: &str = "FLINT_FIXTURE_UNLISTED";
     const PRIVATE: &str = concat!("FLINT_FIXTURE_TO", "KEN");
     if std::env::var_os(UNLISTED).is_none() {
-        let status = std::process::Command::new(std::env::current_exe()?)
+        let child = std::process::Command::new(std::env::current_exe()?)
             .args(["--exact", "desktop::harness::shell_policy::full_auto_scrubs_environment_and_both_streams_before_publication"])
             .env(UNLISTED, "fixture")
             .env(PRIVATE, "fixture")
-            .status()?;
-        assert!(status.success());
+            .output()?;
+        assert!(child.status.success());
+        assert!(String::from_utf8(child.stdout)?.contains("1 passed"));
         return Ok(());
     }
     run(

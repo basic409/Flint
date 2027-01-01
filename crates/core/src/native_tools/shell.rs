@@ -22,6 +22,11 @@ impl WorkspaceCommand {
     // The approval journal accepts 128 fields. Reserve the image, optional SDK
     // entry point, two resource limits and the original program name.
     pub const MAX_ARGS: usize = 128 - 5;
+
+    /// The activity event precedes validation. Only publish a known tool name.
+    pub fn program_label(program: &str) -> Option<&'static str> {
+        shell_policy::tool_name(program)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,20 +38,13 @@ enum Source {
 
 impl NativeTools {
     /// The model entry point supports one-shot Ask approvals. Keep the
-    /// original native API's stricter Ask and legacy shim behavior intact.
+    /// original native API's stricter Ask behavior intact.
     pub fn run_model_command(
         &mut self,
         context: &NativeToolContext<'_>,
         command: WorkspaceCommand,
         read_only: bool,
     ) -> Result<NativeToolResult, NativeToolError> {
-        if command.args.len() > WorkspaceCommand::MAX_ARGS
-            || command.args.iter().map(String::len).sum::<usize>() > 32 * 1024
-        {
-            return Err(NativeToolError::InvalidInput(
-                "command arguments are too large",
-            ));
-        }
         let source = if read_only {
             Source::ReadOnlyDelegate
         } else {
@@ -92,6 +90,13 @@ impl NativeTools {
             max_output_bytes,
         } = command;
         let _workspace = self.guard_mutation(context)?;
+        if args.len() > WorkspaceCommand::MAX_ARGS
+            || args.iter().map(String::len).sum::<usize>() > 32 * 1024
+        {
+            return Err(NativeToolError::InvalidInput(
+                "command arguments are too large",
+            ));
+        }
         let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         let limit = max_output_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES);
         if !(1..=MAX_TIMEOUT_MS).contains(&timeout_ms)
@@ -121,6 +126,12 @@ impl NativeTools {
                 err.into()
             }
         })?;
+        if !cwd.to_str().is_some_and(shell_policy::display_safe) {
+            return Err(NativeToolError::InvalidInput(
+                "invalid workspace-relative path",
+            ));
+        }
+        let directory = same_file::Handle::from_path(&cwd)?;
         if !cwd.is_dir() || fs::canonicalize(&cwd)? != cwd {
             return Err(NativeToolError::TargetChanged);
         }
@@ -140,7 +151,9 @@ impl NativeTools {
         );
         arguments.push(format!("timeout_ms={timeout_ms}"));
         arguments.push(format!("max_output_bytes={limit}"));
-        if source != Source::Direct {
+        let legacy_where = source == Source::Direct
+            && (program.eq_ignore_ascii_case("where") || program.eq_ignore_ascii_case("where.exe"));
+        if !legacy_where {
             // The resolved image can be a multicall binary such as rustup.
             arguments.push(format!("program={program}"));
         }
@@ -162,10 +175,15 @@ impl NativeTools {
         if decision.action != PermissionAction::Allow {
             return self.handle_decision(context, decision, kind, &cwd, &arguments);
         }
+        if context.approval_request_id.is_some() {
+            context.check_active()?;
+            invocation.verify(&cwd, &directory)?;
+            self.consume_approval(context, decision.operation_fingerprint)?;
+        }
         context.check_active()?;
-        invocation.verify(&cwd)?;
-        self.consume_approval_if_required(context, decision.operation_fingerprint)?;
-        context.check_active()?;
+        // Consuming a ticket performs I/O. Recheck the handles at launch,
+        // especially on platforms without Windows directory share locks.
+        invocation.verify(&cwd, &directory)?;
         let deadline = context
             .deadline
             .min(Instant::now() + Duration::from_millis(timeout_ms));
@@ -261,16 +279,37 @@ fn run_job(
     cancellation: &NativeToolCancellationToken,
     limit: usize,
 ) -> Result<String, NativeToolError> {
+    // A small disclosure budget can end in the middle of a sensitive line.
+    // Read ahead for classification, bounded by the same hard capture limit.
+    let capture = (limit + 4096).min(MAX_OUTPUT_BYTES);
     let (exit, elapsed, stdout, stderr) =
-        run_job_raw(command, environment, cwd, deadline, cancellation, limit)?;
+        run_job_raw(command, environment, cwd, deadline, cancellation, capture)?;
     let mut remaining = limit;
     let mut truncated = stdout.len() > limit || stderr.len() > limit;
     let mut render = |bytes: &[u8]| {
+        // drain retains one extra byte. If the final line is still incomplete,
+        // never publish a prefix we could not classify.
+        let bytes = if bytes.len() > capture {
+            let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+            &bytes[..end]
+        } else {
+            bytes
+        };
         let text = String::from_utf8_lossy(bytes);
         let mut safe = String::new();
         for line in text.split_inclusive('\n') {
+            if safe.len() >= remaining {
+                truncated = true;
+                break;
+            }
             let body = line.trim_end_matches('\n');
-            safe.push_str(&shell_policy::redact(body));
+            let rendered = shell_policy::redact(body);
+            if rendered != body && rendered.len() > remaining - safe.len() {
+                // Keep the localized redaction marker atomic.
+                truncated = true;
+                break;
+            }
+            safe.push_str(&rendered);
             if line.ends_with('\n') {
                 safe.push('\n');
             }

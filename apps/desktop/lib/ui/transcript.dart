@@ -1747,6 +1747,14 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
 
   bool get _hasRunning => widget.stage.callIds.any(widget.live.toolIsRunning);
 
+  bool get _waitingForCommand {
+    final id = widget.session.approval?.callId;
+    return id != null &&
+        widget.stage.callIds.contains(id) &&
+        widget.live.toolIsRunning(id) &&
+        widget.live.toolDisplayName(id) == 'run_workspace_command';
+  }
+
   bool get _expanded =>
       widget.stage.expandedOverride ??
       (_hasRunning && widget.isLatest && !widget.turnTerminal);
@@ -1758,6 +1766,7 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
   String _summaryTitle() {
     final ids = widget.stage.callIds;
     if (ids.isEmpty) return '工具活动';
+    if (_waitingForCommand) return '有命令等待审批';
     var reads = 0;
     final edits = <String>{};
     var searches = 0;
@@ -1838,7 +1847,8 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
                   mainAxisSize: MainAxisSize.min,
                   spacing: 6,
                   children: [
-                    if (_hasRunning) _PulseDot(color: p.muted),
+                    if (_hasRunning && !_waitingForCommand)
+                      _PulseDot(color: p.muted),
                     Flexible(
                       child: Text(
                         _summaryTitle(),
@@ -1904,9 +1914,12 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
 String? _commandRefusal(String? output) => switch (output) {
   'Operation refused: ApprovalRejected' => '未获本次授权，命令未运行。',
   'Operation refused: UnknownImpact' => '程序不可用或不符合执行策略，命令未运行。',
+  final String reason when reason.startsWith('Operation refused: ') =>
+    '当前权限不允许执行这条命令。',
   'invalid workspace-relative path' ||
   'use a workspace directory without links' ||
   'File or directory not found.' => '请选择工作区内已有的目录，不能使用链接。',
+  'native read requires a regular non-link file' => '请指定工作区内的普通文件，不能使用链接。',
   'Command requires an authorized executor.' => '当前任务未获执行权限。',
   'Unknown tool or invalid tool arguments.' ||
   'invalid command or execution limits' ||
@@ -1934,6 +1947,7 @@ final class WorkspaceCommandOutput {
     if (code == null) return null;
     final body = text
         .substring(match.end)
+        .replaceAll('\r\n', '\n')
         .replaceAll('[redacted sensitive output]', '〔已隐藏敏感内容〕')
         .replaceAll('[truncated]', '〔输出已截断〕');
     return WorkspaceCommandOutput._(code, match[2]!, body);
@@ -2057,7 +2071,13 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
         result != null && result.exitCode != 0;
 
     final cat = _classifyTool(name, path: raw);
-    final verb = refusal != null
+    final awaitingApproval =
+        isCommand &&
+        running &&
+        widget.session.approval?.callId == widget.callId;
+    final verb = awaitingApproval
+        ? '等待审批'
+        : refusal != null
         ? '未运行'
         : name == 'delegate_task'
         ? (running ? '正在委派' : '委派子任务')
@@ -2103,7 +2123,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                 child: Row(
                   spacing: 8,
                   children: [
-                    if (running)
+                    if (running && !awaitingApproval)
                       FlintSpinner(size: 13, strokeWidth: 1.5, color: p.fg),
                     Text(
                       verb,
@@ -2271,7 +2291,9 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                                   path: isCommand ? null : detail,
                                   isCommand: isCommand,
                                   languageHint: detail,
-                                  text: _cleanDisplayPath(text),
+                                  text: isCommand
+                                      ? text
+                                      : _cleanDisplayPath(text),
                                   isDiff:
                                       !isCommand &&
                                       (artifact.kind == ArtifactKind.diff ||
@@ -2283,7 +2305,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                             },
                     );
                   }
-                  if (artifact?.kind == ArtifactKind.diff) {
+                  if (!isCommand && artifact?.kind == ArtifactKind.diff) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       spacing: 6,
@@ -3784,16 +3806,26 @@ class _CommandDisclosure extends StatelessWidget {
     final image = fields.isEmpty ? '未提供程序路径' : _cleanDisplayPath(fields.first);
     var end = fields.length;
     String? program;
-    if (end > 1 && fields.last.startsWith('program=')) {
-      program = fields.last.substring('program='.length);
-      end--;
-    }
     int? timeout;
-    if (end >= 3 &&
-        fields[end - 1].startsWith('max_output_bytes=') &&
-        fields[end - 2].startsWith('timeout_ms=')) {
-      timeout = int.tryParse(fields[end - 2].substring('timeout_ms='.length));
-      end -= 2;
+    int? maxBytes;
+    final hasProgram = end > 1 && fields.last.startsWith('program=');
+    final limitsEnd = hasProgram ? end - 1 : end;
+    // Only hide a complete, valid host suffix. Preserve every other argument.
+    if (limitsEnd >= 3 &&
+        fields[limitsEnd - 1].startsWith('max_output_bytes=') &&
+        fields[limitsEnd - 2].startsWith('timeout_ms=')) {
+      final ms = int.tryParse(
+        fields[limitsEnd - 2].substring('timeout_ms='.length),
+      );
+      final bytes = int.tryParse(
+        fields[limitsEnd - 1].substring('max_output_bytes='.length),
+      );
+      if (ms != null && ms > 0 && bytes != null && bytes > 0) {
+        timeout = ms;
+        maxBytes = bytes;
+        if (hasProgram) program = fields.last.substring('program='.length);
+        end = limitsEnd - 2;
+      }
     }
     final args = fields.take(end).skip(1);
     final name = (program ?? image.split(RegExp(r'[/\\]')).last).toLowerCase();
@@ -3865,6 +3897,8 @@ class _CommandDisclosure extends StatelessWidget {
             label: '最长运行',
             value: timeout % 1000 == 0 ? '${timeout ~/ 1000} 秒' : '$timeout 毫秒',
           ),
+        if (maxBytes != null)
+          _ApprovalField(label: '输出上限', value: '$maxBytes 字节'),
         _ApprovalField(label: '风险说明', value: risk),
       ],
     );
