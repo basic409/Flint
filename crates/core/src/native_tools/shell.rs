@@ -10,7 +10,51 @@ const MAX_TIMEOUT_MS: u64 = 120_000;
 const DEFAULT_OUTPUT_BYTES: usize = 64 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
+pub struct WorkspaceCommand {
+    pub program: String,
+    pub args: Vec<String>,
+    pub cwd: Option<PathBuf>,
+    pub timeout_ms: Option<u64>,
+    pub max_output_bytes: Option<usize>,
+}
+
+impl WorkspaceCommand {
+    // The approval journal accepts 128 fields. Reserve the image, optional SDK
+    // entry point, two resource limits and the original program name.
+    pub const MAX_ARGS: usize = 128 - 5;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Source {
+    Direct,
+    Executor,
+    ReadOnlyDelegate,
+}
+
 impl NativeTools {
+    /// The model entry point supports one-shot Ask approvals. Keep the
+    /// original native API's stricter Ask and legacy shim behavior intact.
+    pub fn run_model_command(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        command: WorkspaceCommand,
+        read_only: bool,
+    ) -> Result<NativeToolResult, NativeToolError> {
+        if command.args.len() > WorkspaceCommand::MAX_ARGS
+            || command.args.iter().map(String::len).sum::<usize>() > 32 * 1024
+        {
+            return Err(NativeToolError::InvalidInput(
+                "command arguments are too large",
+            ));
+        }
+        let source = if read_only {
+            Source::ReadOnlyDelegate
+        } else {
+            Source::Executor
+        };
+        self.run_command(context, command, source)
+    }
+
     /// Run on a blocking worker. The byte budget covers both captured streams.
     pub fn run_workspace_command(
         &mut self,
@@ -21,6 +65,32 @@ impl NativeTools {
         timeout_ms: Option<u64>,
         max_output_bytes: Option<usize>,
     ) -> Result<NativeToolResult, NativeToolError> {
+        self.run_command(
+            context,
+            WorkspaceCommand {
+                program: program.to_owned(),
+                args,
+                cwd: cwd_rel,
+                timeout_ms,
+                max_output_bytes,
+            },
+            Source::Direct,
+        )
+    }
+
+    fn run_command(
+        &mut self,
+        context: &NativeToolContext<'_>,
+        command: WorkspaceCommand,
+        source: Source,
+    ) -> Result<NativeToolResult, NativeToolError> {
+        let WorkspaceCommand {
+            program,
+            args,
+            cwd: cwd_rel,
+            timeout_ms,
+            max_output_bytes,
+        } = command;
         let _workspace = self.guard_mutation(context)?;
         let timeout_ms = timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS);
         let limit = max_output_bytes.unwrap_or(DEFAULT_OUTPUT_BYTES);
@@ -39,27 +109,48 @@ impl NativeTools {
             Some(path) if path == Path::new(".") => self.workspace_root.to_owned(),
             Some(path) => self.checked_workspace_path(path)?,
         };
-        let _directories = lock_directories(&cwd)?;
+        let _directories = lock_directories(&cwd).map_err(|err| {
+            if source != Source::Direct
+                && matches!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory
+                )
+            {
+                NativeToolError::InvalidInput("use a workspace directory without links")
+            } else {
+                err.into()
+            }
+        })?;
         if !cwd.is_dir() || fs::canonicalize(&cwd)? != cwd {
             return Err(NativeToolError::TargetChanged);
         }
-        let Some(invocation) = shell_policy::prepare(self, &cwd, program, &args)? else {
+        let Some(invocation) = shell_policy::prepare(self, &cwd, &program, &args, source)? else {
             return Ok(NativeToolResult::Denied {
                 reason: PermissionReason::UnknownImpact,
             });
         };
         let kind = NativeToolKind::RunWorkspaceCommand;
         let mut arguments = vec![invocation.image.display().to_string()];
-        arguments.extend(args);
+        // Include any host-supplied SDK entry point in the exact disclosure.
+        arguments.extend(
+            invocation
+                .command
+                .get_args()
+                .map(|arg| arg.to_string_lossy().into_owned()),
+        );
         arguments.push(format!("timeout_ms={timeout_ms}"));
         arguments.push(format!("max_output_bytes={limit}"));
+        if source != Source::Direct {
+            // The resolved image can be a multicall binary such as rustup.
+            arguments.push(format!("program={program}"));
+        }
         let mut identity = invocation.identity()?;
         // The permission evaluator separately binds the canonical cwd and
         // directory identity. No argument can contain the NUL separator.
         identity.update(program.as_bytes()).update(&[0]);
         identity.update(arguments.join("\0").as_bytes());
         let operation = PermissionOperation::new(
-            OperationClass::HighRisk,
+            invocation.class,
             vec![cwd.to_owned()],
             false,
             context.bind(kind, identity.finalize().as_bytes()),

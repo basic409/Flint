@@ -229,9 +229,38 @@ struct Replace {
 struct WorkspaceCommand {
     program: String,
     args: Vec<String>,
+    cwd: Option<String>,
+    timeout_secs: Option<u64>,
+    // Older Windows WHERE calls used the native limits directly.
     cwd_rel: Option<PathBuf>,
     timeout_ms: Option<u64>,
     max_output_bytes: Option<usize>,
+}
+
+impl WorkspaceCommand {
+    fn into_native(self) -> Option<flint_core::WorkspaceCommand> {
+        let legacy =
+            self.cwd_rel.is_some() || self.timeout_ms.is_some() || self.max_output_bytes.is_some();
+        if legacy
+            && (!self.program.eq_ignore_ascii_case("where")
+                && !self.program.eq_ignore_ascii_case("where.exe")
+                || self.cwd.is_some()
+                || self.timeout_secs.is_some())
+        {
+            return None;
+        }
+        let timeout_ms = match self.timeout_secs {
+            Some(seconds) => Some(seconds.checked_mul(1000)?),
+            None => self.timeout_ms,
+        };
+        Some(flint_core::WorkspaceCommand {
+            program: self.program,
+            args: self.args,
+            cwd: self.cwd.map(PathBuf::from).or(self.cwd_rel),
+            timeout_ms,
+            max_output_bytes: self.max_output_bytes,
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -388,16 +417,19 @@ fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConve
             schema(json!({"path":path}), &["path"]),
         );
     }
-    #[cfg(windows)]
-    if executor {
+    if route.role == ModelRole::Executor {
+        let description = if read_only {
+            "Only fixed probes: git or rg --version, which TOOL, or Windows where /? or .:README.md."
+        } else {
+            "Run a workspace development program (cargo, git, flutter, dart, npm, pytest, python, go, etc.) or a fixed probe like git --version. Pass each argument separately, never shell syntax. cwd is workspace-relative. Project code may require one-time approval. Check the exit code."
+        };
         tools.define(
             "run_workspace_command",
-            "Run a fixed read-only Windows where query in a workspace directory.",
+            description,
             schema(json!({
-                "program":{"type":"string","enum":["where"]},
-                "args":{"type":"array","minItems":1,"maxItems":1,"items":{"type":"string","enum":["/?",".:Cargo.toml",".:README.md",".:pubspec.yaml"]}},
-                "cwd_rel":path,"timeout_ms":{"type":"integer","minimum":1,"maximum":120000},
-                "max_output_bytes":{"type":"integer","minimum":1,"maximum":262144}
+                "program":{"type":"string","minLength":1},
+                "args":{"type":"array","maxItems":flint_core::WorkspaceCommand::MAX_ARGS,"items":{"type":"string"}},
+                "cwd":path,"timeout_secs":{"type":"integer","minimum":1,"maximum":120,"default":30}
             }), &["program", "args"]),
         );
     }
@@ -1205,7 +1237,8 @@ impl Turn<'_> {
             plan_approved,
         } = access;
         // An empty delegation has no edit authority, even in FullAuto.
-        // Only the fixed read-only command uses the parent's approval policy.
+        // The native command policy restricts an empty delegation to probes
+        // and legacy WHERE queries, including under FullAuto.
         let mode = match (delegated, scope.is_empty()) {
             (true, true) if call.name == "run_workspace_command" => task.mode,
             (true, true) => AgentMode::Ask,
@@ -1264,7 +1297,8 @@ impl Turn<'_> {
                 Some(request)
             }
             "run_workspace_command"
-                if mode == AgentMode::Ask || (mode == AgentMode::Plan && !plan_approved) =>
+                if (!delegated && self.config.role != ModelRole::Executor)
+                    || (mode == AgentMode::Plan && !plan_approved) =>
             {
                 return Ok((false, "Command requires an authorized executor.".into()));
             }
@@ -1272,7 +1306,7 @@ impl Turn<'_> {
         };
         let mut invoke = |turn: &Self, ctx: NativeToolContext<'_>| match &mut web_request {
             Some(web) => web.dispatch(turn, native, ctx, runtime),
-            None => dispatch(native, &ctx, call),
+            None => dispatch(native, &ctx, call, delegated && scope.is_empty()),
         };
         let mut result = invoke(self, context(now_ms()?));
         while let Ok(NativeToolResult::AwaitingApproval { request, .. }) = result {
@@ -1331,7 +1365,9 @@ impl Turn<'_> {
                         checkpoint_id: snapshot_id,
                     })?;
                 }
-                Ok((true, output))
+                let success =
+                    call.name != "run_workspace_command" || output.starts_with("exit_code=0 ");
+                Ok((success, output))
             }
             Ok(NativeToolResult::Denied { reason }) => {
                 Ok((false, format!("Operation refused: {reason:?}")))
@@ -1716,6 +1752,7 @@ fn dispatch(
     native: &mut NativeTools,
     ctx: &NativeToolContext<'_>,
     call: &ModelCall,
+    read_only: bool,
 ) -> std::result::Result<NativeToolResult, NativeToolError> {
     let args = &call.arguments;
     let invalid = || NativeToolError::InvalidInput("Unknown tool or invalid tool arguments.");
@@ -1777,15 +1814,10 @@ fn dispatch(
             )
         }
         "run_workspace_command" => {
-            let arg: WorkspaceCommand = decode(args).ok_or_else(invalid)?;
-            native.run_workspace_command(
-                ctx,
-                &arg.program,
-                arg.args,
-                arg.cwd_rel,
-                arg.timeout_ms,
-                arg.max_output_bytes,
-            )
+            let command = decode::<WorkspaceCommand>(args)
+                .and_then(WorkspaceCommand::into_native)
+                .ok_or_else(invalid)?;
+            native.run_model_command(ctx, command, read_only)
         }
         "delete_file" => {
             let arg: PathArg = decode(args).ok_or_else(invalid)?;

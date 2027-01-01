@@ -15,6 +15,8 @@ pub enum OperationClass {
     Write,
     Delete,
     HighRisk,
+    /// A policy-checked local program can be approved once even in Ask.
+    WorkspaceCommand,
     Unknown,
 }
 
@@ -152,8 +154,10 @@ pub fn evaluate_permission(
     let changes_workspace = matches!(
         operation.class,
         OperationClass::Write | OperationClass::Delete
-    ) || (operation.class == OperationClass::HighRisk
-        && operation.may_modify_workspace);
+    ) || (matches!(
+        operation.class,
+        OperationClass::HighRisk | OperationClass::WorkspaceCommand
+    ) && operation.may_modify_workspace);
     let snapshot_required = changes_workspace && in_workspace.iter().any(|inside| *inside);
     let approval_matches = context.approved_operation_fingerprint == Some(fingerprint);
     let snapshot_matches = context.snapshot_fingerprint == Some(fingerprint);
@@ -183,7 +187,10 @@ pub fn evaluate_permission(
         && !context.can_intercept_effects
         && matches!(
             operation.class,
-            OperationClass::Write | OperationClass::Delete | OperationClass::HighRisk
+            OperationClass::Write
+                | OperationClass::Delete
+                | OperationClass::HighRisk
+                | OperationClass::WorkspaceCommand
         )
     {
         return denied(
@@ -266,8 +273,8 @@ pub fn evaluate_permission(
                 return require_snapshot(targets, fingerprint);
             }
         }
-        OperationClass::HighRisk => {
-            if context.mode == AgentMode::Ask {
+        OperationClass::HighRisk | OperationClass::WorkspaceCommand => {
+            if context.mode == AgentMode::Ask && operation.class == OperationClass::HighRisk {
                 return denied(
                     PermissionReason::HighRiskOperation,
                     targets,
@@ -394,6 +401,7 @@ fn operation_fingerprint(
         OperationClass::Write => b"write".as_slice(),
         OperationClass::Delete => b"delete".as_slice(),
         OperationClass::HighRisk => b"high-risk".as_slice(),
+        OperationClass::WorkspaceCommand => b"workspace-command".as_slice(),
         OperationClass::Unknown => b"unknown".as_slice(),
     };
     hash_field(&mut hash, class);

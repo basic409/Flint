@@ -30,6 +30,8 @@ mod outline;
 mod shell;
 mod undo;
 
+pub use shell::WorkspaceCommand;
+
 const MAX_READ_RANGE: u64 = 1024 * 1024;
 const MAX_EDIT_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_PATCH_BYTES: usize = 1024 * 1024;
@@ -1126,8 +1128,16 @@ impl NativeTools {
             operation: tool_name(kind).to_owned(),
             target: target.display().to_string(),
             arguments: arguments.to_vec(),
-            impact: permission_impact(reason).to_owned(),
-            risk: permission_risk(reason).to_owned(),
+            impact: if kind == NativeToolKind::RunWorkspaceCommand {
+                "在指定工作目录运行本地程序。".into()
+            } else {
+                permission_impact(reason).to_owned()
+            },
+            risk: if kind == NativeToolKind::RunWorkspaceCommand {
+                "程序可能执行项目代码、修改文件或访问网络。仅在信任此项目时允许。".into()
+            } else {
+                permission_risk(reason).to_owned()
+            },
             created_at_ms,
             expires_at_ms,
             state: PermissionRequestState::Pending,

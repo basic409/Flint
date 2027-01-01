@@ -27,6 +27,9 @@ mod worktree;
 #[path = "workspace_tools.rs"]
 mod workspace_tools;
 
+#[path = "shell_policy.rs"]
+mod shell_policy;
+
 fn workspace(
     client: &mut LocalHistoryClient,
     root: &Path,
@@ -1698,6 +1701,10 @@ fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
                     json!({"path":"note.txt","patch":"@@ -1 +1 @@\n-original\n+changed\n"}),
                 ),
                 ("delete_file", json!({"path":"note.txt"})),
+                (
+                    "run_workspace_command",
+                    json!({"program":"cargo","args":["test"]}),
+                ),
             ];
             let child = respond(&listener, &calls(&edits));
             assert_eq!(child["model"], "local");
@@ -1709,7 +1716,12 @@ fn read_only_delegation_denies_edits_even_in_full_auto() -> Test {
                 .filter(|m| m["role"] == "tool")
                 .collect::<Vec<_>>();
             assert_eq!(errors.len(), edits.len());
-            for error in errors {
+            let (command, edits) = errors.split_last().expect("command result");
+            assert_eq!(
+                command["content"],
+                "Error: Operation refused: UnknownImpact"
+            );
+            for error in edits {
                 assert_eq!(
                     error["content"],
                     "Error: This work mode does not authorize this edit."
