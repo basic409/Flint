@@ -545,6 +545,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       ? _draftCli
       : _activeMeta?.cli == true || _inheritedCli != null;
 
+  bool get _localInput =>
+      _activeCli || (_orchestrating && _settings.routing.plannerCli != null);
+
   String? get _activeEngineId => _selectedSessionId == null
       ? _draftEngineId
       : _activeMeta?.cliEngineId ?? _inheritedCli;
@@ -1070,7 +1073,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       unawaited(_select(null, engineId: executor.id));
       return;
     }
-    if (on && executor == null && _activeModel == null) {
+    if (on &&
+        _activeWorkspace != null &&
+        _currentApprovalMode != AgentMode.ask &&
+        executor == null &&
+        _activeModel == null) {
       setState(() => _sendError = '请先选择执行模型');
       return;
     }
@@ -1368,8 +1375,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final model = planner && _settings.routing.executorCli != null
         ? null
         : _activeModel;
-    if (planner &&
-        _settings.routing.plannerCli != null &&
+    if (_localInput &&
         (_draftImages[_selectedSessionId]?.isNotEmpty ?? false)) {
       setState(() => _sendError = '本地 CLI 暂不支持图片，请移除图片或选择 API 模型');
       return;
@@ -2839,10 +2845,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   String? _clipboardError;
 
   Future<bool> _pasteClipboardImages() async {
-    if (_activeCli ||
-        (_orchestrating && _settings.routing.plannerCli != null)) {
-      return false;
-    }
+    if (_localInput) return false;
     final session = _selectedSessionId;
     final workspace = _activeWorkspace?.workspaceId;
     // Switching away and back can restore the same session ID and selection
@@ -2858,7 +2861,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _composerFocus.hasFocus &&
         session == _selectedSessionId &&
         workspace == _activeWorkspace?.workspaceId &&
-        !_activeCli &&
+        !_localInput &&
         !isComposingText(_composerCtrl.value);
 
     bool reject(String message) {

@@ -13,7 +13,7 @@ fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
             .status()?
             .success()
     );
-    for name in ["planner", "worker", "wait", "broken", "memo"] {
+    for name in ["planner", "worker", "wait", "broken", "memo", "plain"] {
         client.command(&Command::SaveCliEngineProfile {
             profile: CliEngineProfile {
                 id: name.into(),
@@ -102,6 +102,73 @@ fn answer(client: &mut LocalHistoryClient, cursor: &mut SessionCursor, expected:
     Ok(())
 }
 
+fn deny(
+    client: &mut LocalHistoryClient,
+    cursor: &mut SessionCursor,
+    turn: &str,
+    role: &str,
+) -> Test {
+    let mut reply = approval(client, cursor, turn, role)?;
+    let Command::Control {
+        command: BackendControl::Reply { approved, .. },
+        ..
+    } = &mut reply
+    else {
+        panic!("approval reply")
+    };
+    *approved = false;
+    client.command(&reply)?;
+    assert!(client.command(&reply).is_err());
+    let mut denied = false;
+    let mut errors = Vec::new();
+    workflow(client, cursor, |event| {
+        match event {
+            Payload::ApprovalResolved { approved, .. } => {
+                assert!(!approved);
+                denied = true;
+            }
+            Payload::Error { code, .. } => errors.push(code),
+            Payload::TextDelta { .. } | Payload::ApprovalRequested { .. } => {
+                panic!("continued after denial")
+            }
+            Payload::TaskStateChanged {
+                state: TaskState::Failed,
+            } => return true,
+            _ => (),
+        }
+        false
+    })?;
+    assert!(denied);
+    assert_eq!(errors, ["cli_approval_denied"]);
+    Ok(())
+}
+
+#[test]
+fn matrix_without_workspace_accepts_only_the_pending_local_approval() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    register(&mut client, &tmp.path().join("bin"))?;
+    let Reply::Created { session } = client.command(&Command::Create { workspace_id: None })?
+    else {
+        panic!("chat")
+    };
+    let id = session.session_id;
+    let mut cursor = SessionCursor {
+        session_id: id.clone(),
+        after: None,
+    };
+    client.command(&matrix("plain", "worker"))?;
+    client.command(&orchestrate(&id, "deny", "read"))?;
+    deny(&mut client, &mut cursor, "deny", "plain")?;
+    client.command(&orchestrate(&id, "allow", "read"))?;
+    approve(&mut client, &mut cursor, "allow", "plain")?;
+    answer(&mut client, &mut cursor, "plain answer")?;
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
 #[test]
 fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     let tmp = tempfile::tempdir()?;
@@ -118,6 +185,23 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
         after: None,
     };
     let worker = thread::spawn(move || {
+        let api = respond(
+            &listener,
+            &calls(&[(
+                "delegate_task",
+                json!({"description":"inspect once","paths":[],"read_only":true}),
+            )]),
+        );
+        assert!(has_tool(&api, "delegate_task"));
+        let child = respond(&listener, &full_body());
+        assert!(!has_tool(&child, "delegate_task") && has_tool(&child, "read_file"));
+        assert!(child["messages"].to_string().contains("inspect once"));
+        let review = respond(&listener, &full_body());
+        assert!(
+            review["messages"]
+                .to_string()
+                .contains("workspace_verified")
+        );
         let parent = respond(
             &listener,
             &calls(&[(
@@ -136,6 +220,9 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
         assert!(child["messages"].to_string().contains("Review result"));
         respond(&listener, &full_body());
     });
+    client.command(&matrix("api", "api"))?;
+    client.command(&orchestrate(&session, "baseline", "inspect"))?;
+    answer(&mut client, &mut cursor, "你好")?;
     client.command(&matrix("api", "worker"))?;
     client.command(&orchestrate(&session, "read", "inspect"))?;
     approve(&mut client, &mut cursor, "read", "worker")?;
@@ -214,6 +301,12 @@ fn matrix_cancel_reaps_child_and_failure_is_terminal() -> Test {
     };
     assert!(client.command(&matrix("missing", "worker")).is_err());
     client.command(&matrix("planner", "wait"))?;
+    client.command(&orchestrate(&session, "deny", "work"))?;
+    for _ in 0..2 {
+        approve(&mut client, &mut cursor, "deny", "planner")?;
+    }
+    deny(&mut client, &mut cursor, "deny", "wait")?;
+    assert!(!bin.join("ready").exists());
     client.command(&orchestrate(&session, "stale", "work"))?;
     for _ in 0..2 {
         approve(&mut client, &mut cursor, "stale", "planner")?;

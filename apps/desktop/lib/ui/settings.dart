@@ -1816,7 +1816,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                 label: label,
                 options: [for (final item in choices) item.$3],
                 headings: {
-                  if (models.isNotEmpty) offset: 'BYOK 模型',
+                  if (models.isNotEmpty) offset: 'API 模型',
                   if (profiles.isNotEmpty) offset + models.length: '本地订阅 CLI',
                 },
                 index: idx,
@@ -1849,7 +1849,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         if (models.isEmpty && profiles.isEmpty)
           const _EmptySettingsCard(
             title: '请先添加可用引擎',
-            subtitle: '启用 BYOK 模型或本地订阅 CLI 后即可配置角色路由。',
+            subtitle: '启用 API 模型或本地订阅 CLI 后即可为各角色选择引擎。',
           )
         else ...[
           if (settings.plannerName case final planner?)
@@ -2206,7 +2206,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         else
           const _EmptySettingsCard(
             title: 'Codex、Claude Code、Antigravity 与 Gemini CLI',
-            subtitle: '探测会检查本机 PATH 中的程序和版本。请先在官方 CLI 中登录。',
+            subtitle: '探测会运行本机搜索路径中的程序来查询版本。请先确认这些程序可信。',
           ),
         Row(
           children: [

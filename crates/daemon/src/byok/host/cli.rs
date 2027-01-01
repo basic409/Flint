@@ -36,6 +36,13 @@ struct Launch {
     review: Option<review::Review>,
 }
 
+enum Completion {
+    Answer(String),
+    Denied,
+    TimedOut,
+    Failed,
+}
+
 pub(crate) fn capabilities() -> BackendCapabilities {
     BackendCapabilities {
         kind: EngineKind::Cli,
@@ -192,16 +199,16 @@ pub(super) fn run(
             deadline,
             &owner.store,
         )?,
-        _ => None,
+        _ => Completion::Failed,
     };
     seal()?;
     let outcome = if cancellation.is_cancelled() {
         AskOutcome::Cancelled
     } else if !reserved || !allowance.budget.settle(None)? {
         AskOutcome::BudgetExceeded
-    } else if Instant::now() >= deadline {
+    } else if Instant::now() >= deadline || matches!(result, Completion::TimedOut) {
         AskOutcome::TimedOut
-    } else if let Some(text) = &result {
+    } else if let Completion::Answer(text) = &result {
         let mut remaining = if matches!(driver, Driver::Registered(_)) {
             text.as_str()
         } else {
@@ -213,16 +220,21 @@ pub(super) fn run(
             remaining = tail;
         }
         AskOutcome::Answered(text)
+    } else if matches!(result, Completion::Denied) && matches!(driver, Driver::Profile { .. }) {
+        AskOutcome::FailedWith {
+            code: "cli_approval_denied",
+            retryable: false,
+            message: "未批准启动本地 CLI，本轮已停止。".into(),
+        }
     } else {
-        channel.publish(Payload::Error {
-            code: "cli_ask_failed".into(),
+        AskOutcome::FailedWith {
+            code: "cli_ask_failed",
             retryable: false,
             message: match driver {
                 Driver::Profile{..} => "本地 CLI 未获批准、程序核验失败或未返回有效回答。请检查安装版本和本机登录状态。",
                 Driver::Registered(_) => "只读 CLI 未获批准、程序或工作树核验失败，或未返回有效回答。本轮已停止。",
             }.into(),
-        })?;
-        AskOutcome::Failed
+        }
     };
     writer.finish(outcome, now_ms()?)?;
     notify.send_replace(None);
@@ -267,7 +279,7 @@ fn invoke(
     output: &Arc<flint_cli_host::Capture>,
     deadline: Instant,
     store: &Path,
-) -> Result<Option<String>> {
+) -> Result<Completion> {
     let Launch { program, review } = launch;
     let routed = stream
         .as_ref()
@@ -381,7 +393,27 @@ fn invoke(
             approved: false,
         })?;
     }
-    let passed = matches!(outcome?, HookOutcome::Passed { .. }) && runner.answer.is_some();
+    if let Some(stream) = &mut runner.stream {
+        stream.close_tools(runner.channel)?;
+    }
+    // The command limit includes the approval wait and can expire well
+    // before the enclosing turn's deadline.
+    let completion = match (outcome?, runner.answer) {
+        (
+            HookOutcome::TimedOut { .. }
+            | HookOutcome::FailedCheck {
+                result: CheckResult {
+                    timed_out: true, ..
+                },
+            },
+            _,
+        ) => Completion::TimedOut,
+        (HookOutcome::Passed { .. }, Some(answer)) => Completion::Answer(answer),
+        _ if Instant::now() >= expires => Completion::TimedOut,
+        _ if !approved => Completion::Denied,
+        _ => Completion::Failed,
+    };
+    let passed = matches!(completion, Completion::Answer(_));
     runner.channel.writer.record_tool_result(
         call,
         passed,
@@ -392,7 +424,7 @@ fn invoke(
         },
     )?;
     runner.channel.notify.send_replace(None);
-    Ok(runner.answer.filter(|_| passed))
+    Ok(completion)
 }
 
 struct Invocation<'a, 'b, 'w> {

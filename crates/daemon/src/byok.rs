@@ -90,6 +90,10 @@ fn failure_outcome(error: &ExecutionError) -> AskOutcome<'static> {
         }
         ByokError::ProviderError { code, retryable } => {
             let msg = match code.as_str() {
+                "cli_approval_denied" => {
+                    diagnostic = "cli_approval_denied";
+                    "未批准启动本地 CLI，本轮已停止。"
+                }
                 "cli_engine_failed" => {
                     diagnostic = "cli_engine_failed";
                     "本地 CLI 未获批准、程序核验失败或运行异常。请检查配置和本机登录状态。"

@@ -263,6 +263,7 @@ pub struct SessionBackend {
     worker: thread::JoinHandle<Result<()>>,
     workspace: bool,
     cli: bool,
+    accepts_approvals: bool,
 }
 
 fn valid_id(id: &str) -> bool {
@@ -349,6 +350,16 @@ impl SessionBackend {
         workspace: Option<PathBuf>,
     ) -> Result<Self> {
         let cli = !matches!(engine, Engine::Byok(_));
+        // A plain desktop chat can still launch a local planner or summarizer.
+        // Keep the restricted API-only backend's control surface unchanged.
+        let accepts_approvals = workspace.is_some()
+            || match &engine {
+                Engine::Byok(routes) => {
+                    matches!(routes.primary, Route::Local { .. })
+                        || matches!(routes.summarizer, Some(Route::Local { .. }))
+                }
+                _ => true,
+            };
         if !valid_id(session)
             || cli && desktop.is_none()
             || matches!(engine, Engine::Cli { .. }) && workspace.is_none()
@@ -458,6 +469,7 @@ impl SessionBackend {
             worker,
             workspace: has_workspace,
             cli,
+            accepts_approvals,
         })
     }
 
@@ -885,9 +897,9 @@ impl AgentBackend for SessionBackend {
 
     fn control(&self, command: BackendControl) -> BackendFuture<'_, ()> {
         Box::pin(async move {
-            if matches!(command, BackendControl::Reply { .. }) && !self.workspace && !self.cli {
+            if matches!(command, BackendControl::Reply { .. }) && !self.accepts_approvals {
                 return Err(BackendError::Unsupported {
-                    capability: "approval control requires a workspace harness".into(),
+                    capability: "approval control requires a workspace or local CLI".into(),
                 });
             }
             let task_id = match &command {

@@ -47,6 +47,9 @@ pub(crate) struct CliStreamParser {
     dialect: CliStreamDialect,
     line: Vec<u8>,
     discarding: bool,
+    // Display streams can recover from noise. A role that can propose host
+    // tools must never join answer fragments across a damaged record.
+    pub(super) malformed: bool,
     session_id: Option<String>,
     text: String,
     // Claude and Gemini results can omit the name, even for parallel calls.
@@ -59,6 +62,7 @@ impl CliStreamParser {
             dialect,
             line: Vec::new(),
             discarding: false,
+            malformed: false,
             session_id: None,
             text: String::new(),
             tools: HashMap::new(),
@@ -126,7 +130,9 @@ impl CliStreamParser {
                     break;
                 }
             }
-            let text = String::from_utf8_lossy(&self.line[..end]).into_owned();
+            let text = String::from_utf8_lossy(&self.line[..end]);
+            self.malformed |= matches!(text, std::borrow::Cow::Owned(_));
+            let text = text.into_owned();
             self.line.drain(..end);
             self.text_delta(text, events);
             bytes = rest;
@@ -140,7 +146,9 @@ impl CliStreamParser {
             return;
         }
         if self.dialect == CliStreamDialect::PlainText {
-            self.text_delta(String::from_utf8_lossy(&self.line).into_owned(), events);
+            let text = String::from_utf8_lossy(&self.line);
+            self.malformed |= matches!(text, std::borrow::Cow::Owned(_));
+            self.text_delta(text.into_owned(), events);
         } else if let Ok(value) = serde_json::from_slice::<Value>(&self.line)
             && let Some(kind) = value["type"].as_str()
         {
@@ -150,6 +158,8 @@ impl CliStreamParser {
                 CliStreamDialect::AntigravityJsonl => self.antigravity(kind, &value, events),
                 CliStreamDialect::PlainText => {}
             }
+        } else if !self.line.iter().all(u8::is_ascii_whitespace) {
+            self.malformed = true;
         }
         self.line.clear();
     }

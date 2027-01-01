@@ -177,7 +177,7 @@ void main() {
     );
     await tap(tester, find.text('普通会话'));
     await tap(tester, find.text('One'));
-    expect(find.text('BYOK 模型'), findsOneWidget);
+    expect(find.text('API 模型'), findsOneWidget);
     expect(find.text('本地订阅 CLI'), findsOneWidget);
     expect(find.text('Disabled'), findsNothing);
     await tap(tester, find.text('Codex'));

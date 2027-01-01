@@ -199,7 +199,7 @@ class _FlintComposerState extends State<FlintComposer> {
     if (widget.attachedQuotes.isNotEmpty) {
       _lastQuotes = widget.attachedQuotes;
     }
-    if (!widget.useCli && widget.attachedImages.isNotEmpty) {
+    if (widget.attachedImages.isNotEmpty) {
       _lastImages = widget.attachedImages;
     }
   }
@@ -336,7 +336,7 @@ class _FlintComposerState extends State<FlintComposer> {
     if (plannerName != null) {
       final idx = options.length;
       options.add(
-        crossEngine
+        crossEngine && (canDelegate || executorName != null)
             ? '编排 · $plannerName → ${executorName ?? '未选执行模型'}'
             : '编排 · $plannerName',
       );
@@ -358,10 +358,10 @@ class _FlintComposerState extends State<FlintComposer> {
     if (profiles.isNotEmpty && widget.onSelectEngine != null) {
       if (plannerName != null) headings[0] = '编排';
       if (models.isNotEmpty || options.isEmpty) {
-        headings[plannerName == null ? 0 : 1] = 'BYOK 模型';
+        headings[plannerName == null ? 0 : 1] = 'API 模型';
       }
       if (options.isEmpty) {
-        options.add('配置 BYOK 模型');
+        options.add('配置 API 模型');
         actions.add(widget.onOpenSettings);
       }
       headings[options.length] = '本地订阅 CLI';
@@ -518,8 +518,7 @@ class _FlintComposerState extends State<FlintComposer> {
                         ),
                       ),
                       FlintAccordion(
-                        expanded:
-                            !widget.useCli && widget.attachedImages.isNotEmpty,
+                        expanded: widget.attachedImages.isNotEmpty,
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(0, 6, 6, 8),
                           child: Wrap(
@@ -527,8 +526,7 @@ class _FlintComposerState extends State<FlintComposer> {
                             runSpacing: 8,
                             children: [
                               for (final img
-                                  in (!widget.useCli &&
-                                          widget.attachedImages.isNotEmpty)
+                                  in widget.attachedImages.isNotEmpty
                                       ? widget.attachedImages
                                       : _lastImages)
                                 _ImageThumbChip(
@@ -639,6 +637,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                   ),
                                 if (widget.orchestrating &&
                                     !widget.useCli &&
+                                    (canDelegate || executorName != null) &&
                                     plannerName != null)
                                   Tooltip(
                                     message: canDelegate

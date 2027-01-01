@@ -43,13 +43,17 @@ fn clean(text: &str) -> String {
 }
 
 fn clean_chunk(text: &str, hidden: &mut bool) -> String {
+    // Advance multiline redaction even if a control character forces the
+    // display to suppress the entire chunk.
+    let clean =
+        crate::desktop::redact_chunk(&text.replace("\r\n", "\n").replace('\r', ""), &[], hidden);
     if text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
             || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
     }) {
         return "[输出行已隐藏]".into();
     }
-    crate::desktop::redact_chunk(&text.replace("\r\n", "\n").replace('\r', ""), &[], hidden)
+    clean
 }
 
 impl Stream {
@@ -137,6 +141,17 @@ impl Stream {
         Ok(std::mem::take(&mut self.answer))
     }
 
+    // A failed process, decoder error or cancellation can skip finish().
+    // Close display-only tool rows before closing their parent invocation.
+    pub(super) fn close_tools(&mut self, channel: &mut Approval<'_, '_>) -> crate::Result<()> {
+        for (_, id) in self.calls.drain(..) {
+            channel
+                .writer
+                .record_tool_result(&id, false, "本地 CLI 未返回此操作的结果。")?;
+        }
+        Ok(())
+    }
+
     // Join fragmented labels before redaction, including when a JSON delta
     // ends in the middle of a sensitive field. Never journal raw JSON.
     fn flush(
@@ -210,13 +225,13 @@ impl Stream {
     }
 
     fn publish(&mut self, channel: &mut Approval<'_, '_>, events: Vec<Event>) -> io::Result<()> {
+        if self.routed.is_some() && self.parser.malformed {
+            return Err(invalid());
+        }
         for event in events {
             self.count += 1;
             if self.count > 4096 || channel.cancellation.is_cancelled() || self.complete {
                 return Err(invalid());
-            }
-            if !matches!(event, Event::ThinkingDelta(_)) {
-                self.flush(channel, true, true)?;
             }
             match event {
                 Event::SessionStarted { .. } => (),
@@ -229,10 +244,18 @@ impl Stream {
                     self.flush(channel, false, false)?;
                 }
                 Event::TurnCompleted { final_text } => {
-                    if self.parser.accumulated_text().is_empty()
-                        && let Some(text) = final_text
-                    {
-                        self.pending.push_str(&text);
+                    self.flush(channel, true, true)?;
+                    if let Some(text) = final_text {
+                        if self.routed.is_some() {
+                            // An explicit result supersedes any intermediate
+                            // assistant messages, including proposed tools.
+                            self.answer.clear();
+                            self.pending.clear();
+                            self.answer_hidden = false;
+                            self.pending.push_str(&text);
+                        } else if self.parser.accumulated_text().is_empty() {
+                            self.pending.push_str(&text);
+                        }
                     }
                     self.flush(channel, false, true)?;
                     self.complete = true;

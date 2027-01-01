@@ -1013,6 +1013,9 @@ mod tests {
         db.init_desktop()?;
         db.create_chat()?;
         let mut old = serde_json::to_value(DesktopSettings::default()).expect("settings JSON");
+        old.as_object_mut()
+            .expect("settings object")
+            .remove("cli_engines");
         old["routing"] = serde_json::json!({"executor":{"provider_id":"p","model_id":"legacy"}});
         db.db.execute(
             "INSERT INTO desktop_settings VALUES(1,?1)",
@@ -1020,6 +1023,7 @@ mod tests {
         )?;
         let mut settings = db.desktop_settings()?;
         assert!(settings.routing.executor_cli.is_none());
+        assert!(settings.cli_engines.is_empty());
         settings.routing.planner_cli = Some("local".into());
         settings.routing.summarizer_cli = Some("local".into());
         assert!(db.save_desktop_settings(&settings, None).is_err());
@@ -1039,7 +1043,7 @@ mod tests {
         db.select_chat_planner(1, true)?;
         db.save_desktop_settings(&settings, None)?;
         drop(db);
-        let db = History::open(tmp.path())?;
+        let mut db = History::open(tmp.path())?;
         let mixed = db.desktop_settings()?.routing;
         assert_eq!(mixed.planner_cli.as_deref(), Some("local"));
         assert_eq!(mixed.summarizer_cli, mixed.planner_cli);
@@ -1052,6 +1056,31 @@ mod tests {
             Some("legacy")
         );
         assert_eq!(db.chat_sessions(None)?.0[0].planner, None);
+        // Removing just the executor must also disarm orchestration and
+        // clear direct choices. Reusing its identifier cannot rebind them.
+        let mut settings = db.desktop_settings()?;
+        let profile = CliEngineProfile {
+            id: "worker".into(),
+            name: "Worker".into(),
+            kind: flint_protocol::CliEngineKind::Custom,
+            program: "worker".into(),
+            args: vec![],
+            enabled: true,
+            detected_version: None,
+            verified_digest_short: None,
+        };
+        db.save_cli_engine(&profile, [2; 32])?;
+        settings.routing.executor = None;
+        settings.routing.executor_cli = Some(profile.id.clone());
+        db.save_desktop_settings(&settings, None)?;
+        db.select_chat_planner(1, true)?;
+        db.create_chat()?;
+        db.select_chat_cli_engine(2, Some(&profile.id))?;
+        db.remove_cli_engine(&profile.id)?;
+        db.save_cli_engine(&profile, [3; 32])?;
+        assert!(!db.chat_uses_cli(2)?);
+        assert!(!db.chat_uses_planner(1)?);
+        assert!(db.desktop_settings()?.routing.executor_cli.is_none());
         Ok(())
     }
 

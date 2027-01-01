@@ -13,6 +13,15 @@ fn request_approval(
         turn_id: turn.into(),
         prompt: prompt.into(),
     })?;
+    pending_approval(client, cursor, turn, prompt)
+}
+
+fn pending_approval(
+    client: &mut LocalHistoryClient,
+    cursor: &mut SessionCursor,
+    turn: &str,
+    prompt: &str,
+) -> Result<Command, Box<dyn std::error::Error>> {
     let mut request = None;
     workflow(client, cursor, |payload| match payload {
         Payload::ApprovalRequested {
@@ -74,6 +83,33 @@ fn subscription_engines() -> Test {
         );
         for stem in ["claude", "gemini", "plain"] {
             fs::copy(file("codex"), file(stem))?;
+        }
+        // Inherit both output pipes, block on stdin, and hold a file lock.
+        // Neither an early leader exit nor a timeout may strand a descendant.
+        for mode in ["exit-early", "stall"] {
+            let dir = tmp.path().join(mode);
+            fs::create_dir(&dir)?;
+            let mut command = Process::new(file("plain"));
+            command.arg(mode).current_dir(&dir).env_clear();
+            let start = Instant::now();
+            let result = flint_cli_host::stream(
+                command,
+                if mode == "stall" { &[0; 65536] } else { &[] },
+                start + Duration::from_secs(3),
+                || false,
+                |_, _| Ok(()),
+            );
+            if mode == "exit-early" {
+                assert_eq!(result?.code(), Some(2));
+            } else {
+                assert_eq!(
+                    result.expect_err("blocked CLI must time out").kind(),
+                    std::io::ErrorKind::TimedOut
+                );
+            }
+            assert!(start.elapsed() < Duration::from_secs(6));
+            assert!(dir.join("ready").exists());
+            fs::File::open(dir.join("child"))?.try_lock()?;
         }
         assert!(
             Process::new(env::current_exe()?)
@@ -221,17 +257,32 @@ fn subscription_engines() -> Test {
     }));
     start(&mut client, &mut cursor, "split", "split")?;
     let mut redacted = String::new();
+    let mut thinking = String::new();
     workflow(&mut client, &mut cursor, |event| {
         if let Payload::TextDelta { text } = &event {
             redacted.push_str(text);
         }
+        if let Payload::ThinkingDelta { text } = &event {
+            thinking.push_str(text);
+        }
         completed(event)
     })?;
     assert_eq!(redacted, "[redacted sensitive output]");
+    assert_eq!(thinking, redacted);
     start(&mut client, &mut cursor, "error", "error")?;
-    let mut error = false;
+    let mut errors = Vec::new();
+    let mut interrupted = Vec::new();
     workflow(&mut client, &mut cursor, |event| {
-        error |= matches!(event, Payload::Error { .. });
+        match &event {
+            Payload::Error { code, .. } => errors.push(code.clone()),
+            Payload::ToolStarted { call_id, .. }
+            | Payload::ToolCompleted {
+                call_id,
+                success: false,
+                ..
+            } if call_id.starts_with("cli-step-") => interrupted.push(call_id.clone()),
+            _ => (),
+        }
         matches!(
             event,
             Payload::TaskStateChanged {
@@ -239,7 +290,9 @@ fn subscription_engines() -> Test {
             }
         )
     })?;
-    assert!(error);
+    assert_eq!(errors, ["cli_ask_failed"]);
+    assert_eq!(interrupted.len(), 2);
+    assert_eq!(interrupted[0], interrupted[1]);
     start(&mut client, &mut cursor, "cancel", "cancel")?;
     workflow(
         &mut client,
@@ -263,6 +316,45 @@ fn subscription_engines() -> Test {
     })?;
     assert!(before.elapsed() < Duration::from_secs(6));
     file.try_lock()?;
+    client.command(&Command::SetRouting {
+        routing: RoleRouting {
+            planner_cli: Some("gemini".into()),
+            ..Default::default()
+        },
+    })?;
+    client.command(&Command::SelectPlanner {
+        session_id: cursor.session_id.clone(),
+        enabled: true,
+    })?;
+    for turn in ["final-only", "bad-frame"] {
+        client.command(&orchestrate(&cursor.session_id, turn, turn))?;
+        let reply = pending_approval(&mut client, &mut cursor, turn, turn)?;
+        client.command(&reply)?;
+        let mut text = String::new();
+        let mut errors = Vec::new();
+        workflow(&mut client, &mut cursor, |event| {
+            match event {
+                Payload::TextDelta { text: part } => text.push_str(&part),
+                Payload::Error { code, .. } => errors.push(code),
+                Payload::TaskStateChanged {
+                    state: TaskState::Completed,
+                } => return turn == "final-only",
+                Payload::TaskStateChanged {
+                    state: TaskState::Failed,
+                } => return turn == "bad-frame",
+                _ => (),
+            }
+            false
+        })?;
+        if turn == "final-only" {
+            assert_eq!(text, "final reply");
+            assert!(errors.is_empty());
+        } else {
+            assert!(text.is_empty());
+            assert_eq!(errors, ["cli_engine_failed"]);
+        }
+    }
+    client.command(&select("gemini"))?;
     let reply = request_approval(&mut client, &mut cursor, "disabled", "检查")?;
     let mut profile = settings
         .cli_engines

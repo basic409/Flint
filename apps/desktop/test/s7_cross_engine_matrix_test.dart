@@ -61,7 +61,7 @@ void main() {
     expect(find.textContaining('本机官方登录态'), findsOneWidget);
     Future<void> choose(String role, String label) async {
       await tap(tester, find.byKey(ValueKey('routing-$role')));
-      expect(find.text('BYOK 模型'), findsOneWidget);
+      expect(find.text('API 模型'), findsOneWidget);
       expect(find.text('本地订阅 CLI'), findsOneWidget);
       await tap(tester, find.text(label).last);
     }
@@ -135,6 +135,67 @@ void main() {
     expect(composer().orchestrating, isTrue);
     expect(calls.whereType<DesktopCommandSelectPlanner>().last.enabled, isTrue);
     expect(find.text('→ One'), findsOneWidget);
+  });
+
+  testWidgets('无工作区时规划 CLI 可单独问答，切换被拒后仍可重试', (tester) async {
+    final calls = <DesktopCommand>[];
+    var reject = true;
+    await pump(
+      tester,
+      FlintShell(
+        dark: false,
+        onToggleTheme: () {},
+        command: (cmd) async {
+          calls.add(cmd);
+          if (cmd is DesktopCommandSessions) {
+            return DesktopReplySessions(
+              settings: catalog(
+                const RoleRouting(plannerCli: 'first'),
+                byok: false,
+              ),
+              sessions: [
+                ChatSession(
+                  sessionId: 'plain',
+                  label: '问答会话',
+                  after: WireU64('0'),
+                ),
+              ],
+            );
+          }
+          if (cmd is DesktopCommandSelectSessionCliEngine && reject) {
+            reject = false;
+            throw const BackendErrorRejected(reason: '引擎暂不可用');
+          }
+          return const DesktopReplyAccepted();
+        },
+      ),
+    );
+    FlintComposer composer() =>
+        tester.widget<FlintComposer>(find.byType(FlintComposer));
+    await tap(tester, find.text('问答会话'));
+    await tap(tester, find.text('选择引擎'));
+    await tap(tester, find.text('编排 · Codex'));
+    expect(composer().orchestrating, isTrue);
+    expect(find.textContaining('未选执行模型'), findsNothing);
+    await tester.enterText(find.byType(TextField).last, '检查');
+    await tester.pump();
+    await tap(tester, find.byTooltip('发送 (Enter)'));
+    expect(
+      calls.whereType<DesktopCommandSend>().single.role,
+      ModelRole.planner,
+    );
+    for (final retry in [false, true]) {
+      await tap(tester, find.text('编排 · Codex'));
+      await tap(tester, find.text('Claude Code'));
+      expect(composer().syncing, isFalse);
+      expect(composer().useCli, retry);
+      expect(composer().orchestrating, !retry);
+    }
+    expect(composer().cliEngineId, 'second');
+    expect(
+      calls.whereType<DesktopCommandSelectSessionCliEngine>(),
+      hasLength(2),
+    );
   });
 
   testWidgets('仅有 CLI 时可从默认执行引擎开启双 CLI 编排并发送', (tester) async {

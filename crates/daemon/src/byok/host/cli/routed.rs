@@ -115,7 +115,7 @@ impl Step<'_> {
                 self.store,
             )?
         } else {
-            None
+            Completion::Failed
         };
         if channel.cancellation.is_cancelled() {
             return Err(ByokError::Cancelled.into());
@@ -123,7 +123,12 @@ impl Step<'_> {
         if Instant::now() >= deadline {
             return Err(ByokError::TimedOut.into());
         }
-        let answer = result.ok_or_else(|| failure("cli_engine_failed"))?;
+        let answer = match result {
+            Completion::Answer(answer) => answer,
+            Completion::Denied => return Err(failure("cli_approval_denied")),
+            Completion::TimedOut => return Err(ByokError::TimedOut.into()),
+            Completion::Failed => return Err(failure("cli_engine_failed")),
+        };
         channel.publish(Payload::TaskStateChanged {
             state: TaskState::Running,
         })?;
@@ -159,7 +164,9 @@ pub(in crate::byok::host) fn reply(
     if value.get("tool").is_none() {
         return Ok(None);
     }
-    let call: Call = serde_json::from_value(value).map_err(|_| failure("cli_invalid_reply"))?;
+    // Decode from the original frame so duplicate tool or arguments fields
+    // are rejected rather than silently taking the last value.
+    let call: Call = serde_json::from_str(text).map_err(|_| failure("cli_invalid_reply"))?;
     tools
         .local_call(&format!("local-{step}"), &call.tool, call.arguments)
         .map(Some)
@@ -175,6 +182,14 @@ mod tests {
         let mut tools = ToolConversation::new(ProviderFormat::OpenAiCompatible);
         tools.define("read_file", "read", json!({}));
         assert!(reply(&tools, 1, r#"{"tool":"create_file","arguments":{}}"#).is_err());
+        assert!(
+            reply(
+                &tools,
+                1,
+                r#"{"tool":"other","tool":"read_file","arguments":{}}"#
+            )
+            .is_err()
+        );
         assert!(reply(&tools, 1, r#"{"tool":"read_file","arguments":"unfinished"#).is_err());
         assert!(
             reply(

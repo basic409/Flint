@@ -168,6 +168,67 @@ pub(super) fn copy_chunks(
     }
 }
 
+// A worker can exit while a descendant still owns any of the three pipes.
+// Observe the leader independently of pipe EOF and the wrapper's group wait.
+#[cfg(windows)]
+fn poll_leader(job: &mut dyn ChildWrapper) -> io::Result<Option<ExitStatus>> {
+    // ConPty::own wraps the child in JobObject, then KillOnDrop. The
+    // JobObject wrapper itself waits for *all* descendants.
+    let status = job.inner_mut().inner_mut().try_wait()?;
+    if status.is_some() {
+        // The job handle still names the whole tree after the leader exits.
+        job.start_kill()?;
+    }
+    Ok(status)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn leader_exited(pid: u32) -> io::Result<bool> {
+    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
+    use nix::unistd::Pid;
+    let pid = Pid::from_raw(pid as i32);
+    // Keep the zombie until after signalling its group. This prevents
+    // accidentally targeting a recycled process group identifier.
+    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
+    match waitid(Id::Pid(pid), flags) {
+        Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => Ok(false),
+        Ok(_) => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn watch_leader(pid: u32) -> io::Result<impl Fn() -> io::Result<bool>> {
+    use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
+    use nix::sys::time::TimeSpec;
+    // NOTE_EXIT observes the leader without releasing its PID. A fast
+    // command may already have exited before the filter is installed.
+    let queue = Kqueue::new()?;
+    let event = KEvent::new(
+        pid as usize,
+        EventFilter::EVFILT_PROC,
+        EventFlag::EV_ADD | EventFlag::EV_ONESHOT,
+        FilterFlag::NOTE_EXIT,
+        0,
+        0,
+    );
+    let exited = match queue.kevent(&[event], &mut [], None) {
+        Ok(_) => false,
+        Err(nix::errno::Errno::ESRCH) => true,
+        Err(error) => return Err(error.into()),
+    };
+    Ok(move || {
+        if exited {
+            return Ok(true);
+        }
+        match queue.kevent(&[], &mut [event], Some(TimeSpec::new(0, 0))) {
+            Ok(n) => Ok(n != 0),
+            Err(nix::errno::Errno::EINTR) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+}
+
 /// Run one already verified headless command. Only the owner invokes the
 /// decoder, so SQLite writes and event ordering never depend on reader threads.
 pub fn stream(
@@ -182,10 +243,20 @@ pub fn stream(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if cancelled() || Instant::now() >= deadline {
+    if cancelled() {
         return Err(io::ErrorKind::Interrupted.into());
     }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let mut job = owned(command).spawn()?;
+    #[cfg(target_os = "macos")]
+    let exited = watch_leader(job.id())?;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let exited = {
+        let pid = job.id();
+        move || leader_exited(pid)
+    };
     let missing = || io::Error::other("missing CLI pipe");
     let stdin = job.stdin().take().ok_or_else(missing)?;
     let stdout = job.stdout().take().ok_or_else(missing)?;
@@ -228,15 +299,39 @@ pub fn stream(
             let mut status = None;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
-                if cancelled() || remaining.is_zero() {
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if remaining.is_zero() {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
                 if !reaped {
-                    status = job.try_wait()?;
+                    #[cfg(windows)]
+                    {
+                        status = poll_leader(&mut *job)?;
+                    }
+                    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+                    if exited()? {
+                        job.start_kill()?;
+                        status = job.inner_mut().inner_mut().try_wait()?;
+                    }
+                    // On other Unix platforms retain the group identity
+                    // until no descendant can block a pipe on cancellation.
+                    #[cfg(not(any(
+                        windows,
+                        target_os = "linux",
+                        target_os = "android",
+                        target_os = "macos"
+                    )))]
+                    if drained && writer.is_finished() {
+                        status = job.try_wait()?;
+                    }
                     reaped = status.is_some();
                 }
                 if drained {
-                    if let Some(code) = status {
+                    if let Some(code) = status
+                        && writer.is_finished()
+                    {
                         let failed = |_| io::Error::other("CLI pipe failed");
                         writer.join().map_err(failed)??;
                         for reader in readers {

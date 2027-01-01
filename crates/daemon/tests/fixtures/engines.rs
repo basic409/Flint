@@ -23,8 +23,24 @@ fn main() -> io::Result<()> {
         thread::sleep(Duration::from_secs(45));
         return Ok(());
     }
+    if args == ["exit-early"] || args == ["stall"] {
+        let mut child = Command::new(env::current_exe()?).arg("child").spawn()?;
+        while !std::path::Path::new("ready").exists() {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if args == ["exit-early"] {
+            std::process::exit(2);
+        }
+        child.wait()?;
+        return Ok(());
+    }
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
+    if args == ["plain"] {
+        assert!(input.contains("without using any tools") && !input.contains("delegate_task"));
+        print!("plain answer");
+        return Ok(());
+    }
     if args == ["planner"] {
         assert!(input.contains("delegate_task") && !input.contains("create_file"));
         let action = if input.contains("workspace_verified") {
@@ -64,13 +80,25 @@ fn main() -> io::Result<()> {
     let gemini = args.starts_with(&["--output-format".into(), "stream-json".into()]);
     assert!(codex || claude || gemini || args == ["--plain"] || args == ["wait"]);
     if input.trim() == "split" {
+        println!(r#"{{"type":"thought","content":"author"}}"#);
+        println!(r#"{{"type":"usage","input_tokens":1}}"#);
+        println!(r#"{{"type":"thought","content":"ization"}}"#);
         for fragment in ["author", "ization"] {
             println!(r#"{{"type":"message","role":"assistant","content":"{fragment}"}}"#);
         }
         println!(r#"{{"type":"result"}}"#);
         return Ok(());
     }
+    if input.contains("final-only") || input.contains("bad-frame") {
+        println!(r#"{{"type":"message","role":"assistant","content":"intermediate"}}"#);
+        if input.contains("bad-frame") {
+            println!("{{");
+        }
+        println!(r#"{{"type":"result","result":"final reply"}}"#);
+        return Ok(());
+    }
     if input.trim() == "error" {
+        println!(r#"{{"type":"tool_use","tool_id":"c","tool_name":"Read"}}"#);
         println!(r#"{{"type":"error","message":"fixture error"}}"#);
         return Ok(());
     }
