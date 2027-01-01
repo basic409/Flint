@@ -4,8 +4,10 @@ import 'dart:io';
 
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/remote_profiles.dart';
+import 'package:flint/main.dart' show Flint;
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/remote_daemon_panel.dart';
+import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -55,6 +57,45 @@ Future<DaemonProfileStore> _open(File file) async {
   return store;
 }
 
+class _UnreadableFile extends Fake implements File {
+  @override
+  Future<String> readAsString({Encoding encoding = utf8}) async {
+    throw const FileSystemException('read failed');
+  }
+}
+
+class _FullDiskFile extends Fake implements File {
+  _FullDiskFile(this.partial);
+
+  final File partial;
+
+  @override
+  Future<File> create({bool recursive = false, bool exclusive = false}) =>
+      partial.create(recursive: recursive, exclusive: exclusive);
+
+  @override
+  Future<File> writeAsString(
+    String contents, {
+    FileMode mode = FileMode.write,
+    Encoding encoding = utf8,
+    bool flush = false,
+  }) async {
+    expect(flush, isTrue);
+    await partial.writeAsString(contents.substring(0, 1));
+    throw const FileSystemException('disk full');
+  }
+
+  @override
+  Future<FileSystemEntity> delete({bool recursive = false}) => partial.delete();
+}
+
+class _ProbeSocket extends Fake implements Socket {
+  int destroys = 0;
+
+  @override
+  void destroy() => destroys++;
+}
+
 void main() {
   group('Endpoint validation', () {
     test('exact loopback allowlist, decimal port bounds and immutable local defaults', () {
@@ -75,10 +116,16 @@ void main() {
         '127.0.0.2',
         '127.1',
         '::',
+        '[::]',
         '::ffff:127.0.0.1',
+        '::ffff:192.168.1.1',
         'localhost.',
         'LOCALHOST',
         ' localhost',
+        'localhost ',
+        '127.0.0.1\t',
+        'localhost@127.0.0.1',
+        'localhost/path',
         'localhost:80',
         'localhost.invalid',
         '127.0.0.1\n',
@@ -97,10 +144,15 @@ void main() {
         _tcp(name: '  '),
         _tcp(name: 'a' * 65),
         _tcp(name: 'a\u007f'),
+        _tcp(name: 'a\u200f'),
         _tcp(note: 'a\u0080'),
         _tcp(note: 'a\u202e'),
         _tcp(note: 'a\nb'),
         _tcp(note: 'a' * 257),
+        _tcp(name: '密码：'),
+        _tcp(note: 'password='),
+        _tcp(note: '-----BEGIN OPENSSH PRIVATE KEY-----'),
+        _tcp(note: 'ssh-ed25519 '),
         _tcp(path: '/run/flint.sock'),
         const DaemonEndpointProfile(
           id: 'other',
@@ -114,6 +166,7 @@ void main() {
 
     test('Unix sockets require unambiguous local paths shorter than 100 UTF-8 bytes', () {
       expect(validateDaemonEndpointProfile(_unix('/run/flint.sock')), isNull);
+      expect(validateDaemonEndpointProfile(_unix('/${'测' * 32}ab')), isNull);
       expect(validateDaemonEndpointProfile(_unix('/${'a' * 98}')), isNull);
       for (final path in [
         null,
@@ -129,6 +182,7 @@ void main() {
         '/run/socket/',
         '/run/\u0000socket',
         '/run/a\rb',
+        '/${'a' * 10000}',
         '/${'a' * 99}',
         '/${'测' * 33}',
       ]) {
@@ -161,6 +215,10 @@ void main() {
       expect(store.profiles, [_local, tcp, socket]);
       expect(() => store.profiles.removeLast(), throwsUnsupportedError);
       expect(store.active, same(socket));
+      expect(
+        {...tcp.toJson().keys, ...socket.toJson().keys},
+        {'id', 'name', 'kind', 'host', 'port', 'socketPath', 'enabled', 'note'},
+      );
       expect(jsonDecode(await file.readAsString()), {
         'version': 1,
         'activeId': socket.id,
@@ -204,6 +262,67 @@ void main() {
         );
         expect(await file.readAsString(), before);
         expect(store.active, same(saved));
+      },
+    );
+
+    test(
+      'partial write keeps the last file and selection, then retries',
+      () async {
+        final file = await _testFile();
+        final store = await _open(file);
+        final dev = _tcp();
+        await store.upsert(dev);
+        await store.setActive(dev.id);
+        final before = await file.readAsBytes();
+        final partial = File('${file.path}.partial');
+        var notifications = 0;
+        store.addListener(() => notifications++);
+        await expectLater(
+          IOOverrides.runZoned(
+            () => store.remove(dev.id),
+            createFile: (path) {
+              expect(path, endsWith('.tmp'));
+              return _FullDiskFile(partial);
+            },
+          ),
+          throwsA(
+            isA<FileSystemException>().having(
+              (e) => e.message,
+              'message',
+              'disk full',
+            ),
+          ),
+        );
+        expect(await partial.exists(), isFalse);
+        expect(await file.readAsBytes(), before);
+        expect(notifications, 0);
+        expect(store.active, same(dev));
+        await store.remove(dev.id);
+        expect(store.active, same(_local));
+        expect(notifications, 1);
+        expect((await _open(file)).profiles, [_local]);
+      },
+    );
+
+    test(
+      'read errors and unsupported versions prevent destructive saves',
+      () async {
+        final file = await _testFile();
+        final content = jsonEncode({
+          'version': 2,
+          'activeId': 'dev',
+          'profiles': [_tcp()],
+        });
+        await file.writeAsString(content);
+        for (final source in [file, _UnreadableFile()]) {
+          final store = await _open(source);
+          expect(store.warning, isNotNull);
+          expect(store.readOnly, isTrue);
+          expect(store.active, same(_local));
+          await expectLater(store.upsert(_tcp()), throwsFormatException);
+          expect(store.profiles, [_local]);
+          expect(await file.readAsString(), content);
+        }
       },
     );
 
@@ -279,6 +398,39 @@ void main() {
         );
       },
     );
+
+    for (final delayedStart in [false, true]) {
+      test(
+        'timeout cancels the task and destroys a late socket (delayed start: $delayedStart)',
+        () async {
+          final start = Completer<ConnectionTask<Socket>>();
+          final delivery = Completer<Socket>();
+          var cancellations = 0;
+          final task = ConnectionTask.fromSocket(
+            delivery.future,
+            () => cancellations++,
+          );
+          if (!delayedStart) start.complete(task);
+          final result = await IOOverrides.runZoned(
+            () => probeDaemonProfile(
+              _tcp(host: 'localhost'),
+              timeout: const Duration(milliseconds: 10),
+            ),
+            socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) {
+              expect(host, InternetAddress.loopbackIPv4);
+              return start.future;
+            },
+          );
+          expect(result.state, DaemonHealthState.timedOut);
+          if (delayedStart) start.complete(task);
+          final socket = _ProbeSocket();
+          delivery.complete(socket);
+          await Future<void>.delayed(Duration.zero);
+          expect(cancellations, 1);
+          expect(socket.destroys, 1);
+        },
+      );
+    }
 
     test(
       'a real IPv4 listener gets an empty, promptly closed connection',
@@ -386,6 +538,39 @@ void main() {
     );
 
     test(
+      'switching profiles isolates results and stale clicks are ignored',
+      () async {
+        final checks = <String, Completer<DaemonHealth>>{};
+        final store = DaemonProfileStore.memory(
+          probe: (p) => (checks[p.id] = Completer<DaemonHealth>()).future,
+        );
+        final dev = _tcp();
+        await store.upsert(dev);
+        final first = store.probe(_local.id);
+        await store.setActive(dev.id);
+        final second = store.probe(dev.id);
+        const latest = DaemonHealth(DaemonHealthState.reachable, latencyMs: 3);
+        checks[dev.id]!.complete(latest);
+        await second;
+        checks[_local.id]!.complete(
+          const DaemonHealth(DaemonHealthState.unreachable),
+        );
+        await first;
+        expect(store.healthFor(store.active.id), same(latest));
+        await store.remove(dev.id);
+        await store.probe(dev.id);
+        expect(store.healthFor(dev.id).state, DaemonHealthState.untested);
+        final last = store.probe(_local.id);
+        final pending = checks[_local.id]!;
+        store.dispose();
+        pending.complete(latest);
+        await last;
+        await store.probe(_local.id);
+        expect(checks[_local.id], same(pending));
+      },
+    );
+
+    test(
       'deduplicates checks and ignores late responses after edits or deletion',
       () async {
         final checks = <Completer<DaemonHealth>>[];
@@ -419,6 +604,41 @@ void main() {
       },
     );
   });
+
+  testWidgets('desktop window owns the profile store until unmount', (
+    tester,
+  ) async {
+    final store = DaemonProfileStore.memory();
+    await tester.pumpWidget(Flint(desktop: true, createProfiles: () => store));
+    expect(
+      tester.widget<FlintShell>(find.byType(FlintShell)).profiles,
+      same(store),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    expect(() => store.addListener(() {}), throwsFlutterError);
+  });
+
+  testWidgets(
+    'unreadable settings disable edits but keep local checks available',
+    (tester) async {
+      final store = DaemonProfileStore(file: _UnreadableFile());
+      addTearDown(store.dispose);
+      await store.ready;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(body: RemoteDaemonPanel(store: store)),
+        ),
+      );
+      expect(find.text(store.warning!), findsOneWidget);
+      final buttons = tester.widgetList<FlintButton>(find.byType(FlintButton));
+      expect(buttons.singleWhere((b) => b.label == '新增连接').onPressed, isNull);
+      expect(
+        buttons.singleWhere((b) => b.label == '检测连通性').onPressed,
+        isNotNull,
+      );
+    },
+  );
 
   testWidgets('settings manage profiles and share health with the sidebar', (
     tester,
@@ -459,7 +679,8 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    expect(find.text('本机内置 Daemon · 未检测'), findsOneWidget);
+    expect(find.text('本机内置服务 · 未检测'), findsOneWidget);
+    _expectFlatControls(tester, find.byType(DaemonStatusButton));
     await tap('设置');
     final search = find.descendant(
       of: find.byWidgetPredicate((w) => w is FlintField && w.hint == '搜索设置'),
@@ -470,14 +691,15 @@ void main() {
     expect(
       find.descendant(
         of: find.byType(FlintPillTabs),
-        matching: find.text('连接与远端 Daemon'),
+        matching: find.text('连接与远端服务'),
       ),
       findsOneWidget,
     );
     await tester.enterText(search, '');
     await tester.pumpAndSettle();
-    await tap('连接与远端 Daemon');
-    expect(find.text('当前连接 · 本机内置 Daemon'), findsOneWidget);
+    await tap('连接与远端服务');
+    expect(find.text('默认检测连接 · 本机内置服务'), findsOneWidget);
+    _expectFlatControls(tester, find.byType(FlintSettings));
     expect(find.textContaining('请先使用本机 SSH 端口转发'), findsOneWidget);
     expect(find.text('删除'), findsNothing);
     await tap('新增连接');
@@ -498,7 +720,7 @@ void main() {
     expect(find.text('仅用于开发'), findsOneWidget);
     final id = store.profiles.last.id;
     await tap('设为默认');
-    expect(find.text('当前连接 · 开发机'), findsOneWidget);
+    expect(find.text('默认检测连接 · 开发机'), findsOneWidget);
     await tester.tap(
       find.descendant(
         of: find.byKey(ValueKey('daemon-$id')),
@@ -520,16 +742,16 @@ void main() {
     await _fill(tester, '连接名称', '构建机');
     await tap('保存连接');
     expect(store.active.id, id);
-    expect(find.text('当前连接 · 构建机'), findsOneWidget);
+    expect(find.text('默认检测连接 · 构建机'), findsOneWidget);
     expect(store.healthFor(id).state, DaemonHealthState.untested);
     await tap('删除');
     await tap('取消');
     expect(store.profiles.length, 2);
     await tap('删除');
     await tap('确认删除');
-    expect(find.text('当前连接 · 本机内置 Daemon'), findsOneWidget);
+    expect(find.text('默认检测连接 · 本机内置服务'), findsOneWidget);
     await tap('返回应用');
-    expect(find.text('本机内置 Daemon · 未检测'), findsOneWidget);
+    expect(find.text('本机内置服务 · 未检测'), findsOneWidget);
   });
 
   for (final brightness in Brightness.values) {
@@ -559,7 +781,7 @@ void main() {
         await tester.tap(find.text('Unix 套接字'));
         await tester.pumpAndSettle();
         expect(find.text('本机端口'), findsNothing);
-        _expectFlatPanel(tester);
+        _expectFlatControls(tester, find.byType(RemoteDaemonPanel));
         await _fill(tester, '连接名称', '构建服务');
         await _fill(tester, '套接字路径', '/run/flint.sock');
         await tester.tap(find.byType(FlintSwitch));
@@ -586,7 +808,7 @@ void main() {
         await tester.tap(find.text('检测连通性').last);
         await tester.pumpAndSettle();
         expect(find.textContaining('请检查路径和访问权限'), findsOneWidget);
-        _expectFlatPanel(tester);
+        _expectFlatControls(tester, find.byType(RemoteDaemonPanel));
       },
     );
   }
@@ -603,8 +825,7 @@ Future<void> _fill(WidgetTester tester, String label, String text) async {
   await tester.pump();
 }
 
-void _expectFlatPanel(WidgetTester tester) {
-  final panel = find.byType(RemoteDaemonPanel);
+void _expectFlatControls(WidgetTester tester, Finder panel) {
   final elements = find.descendant(
     of: panel,
     matching: find.byWidgetPredicate((_) => true),
@@ -616,7 +837,8 @@ void _expectFlatPanel(WidgetTester tester) {
     expect(color.g, color.b);
   }
 
-  expect(widgets.whereType<DecoratedBox>(), isNotEmpty);
+  expect(widgets.whereType<Text>(), isNotEmpty);
+  expect(widgets.where((w) => w is Material || w is DecoratedBox), isNotEmpty);
   for (final widget in widgets) {
     if (widget is Material) {
       expect(widget.elevation, 0);
@@ -626,6 +848,8 @@ void _expectFlatPanel(WidgetTester tester) {
       expect(box.boxShadow, anyOf(isNull, isEmpty));
       expect(box.gradient, isNull);
       neutral(box.color);
+    } else if (widget is MouseRegion) {
+      expect(widget.cursor, isNot(SystemMouseCursors.forbidden));
     } else if (widget is Text) {
       neutral(widget.style?.color);
     }

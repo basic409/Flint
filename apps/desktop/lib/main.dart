@@ -44,7 +44,7 @@ void main(List<String> arguments) {
     Flint(
       sessions: sessions,
       desktop: arguments.isEmpty,
-      profiles: arguments.isEmpty ? DaemonProfileStore() : null,
+      createProfiles: arguments.isEmpty ? DaemonProfileStore.new : null,
     ),
   );
   for (final (index, session) in sessions.indexed) {
@@ -70,13 +70,13 @@ class Flint extends StatefulWidget {
     this.sessions = const [],
     this.invalidLaunch = false,
     this.desktop = false,
-    this.profiles,
+    this.createProfiles,
   });
 
   final List<SessionController> sessions;
   final bool invalidLaunch;
   final bool desktop;
-  final DaemonProfileStore? profiles;
+  final DaemonProfileStore Function()? createProfiles;
 
   @override
   State<Flint> createState() => _FlintState();
@@ -85,11 +85,19 @@ class Flint extends StatefulWidget {
 class _FlintState extends State<Flint> {
   static const _windowChannel = MethodChannel('flint/window');
   ThemeMode _mode = ThemeMode.light;
+  late final DaemonProfileStore? _profiles;
 
   @override
   void initState() {
     super.initState();
+    _profiles = widget.createProfiles?.call();
     _syncWindowChrome(_mode);
+  }
+
+  @override
+  void dispose() {
+    _profiles?.dispose();
+    super.dispose();
   }
 
   void _syncWindowChrome(ThemeMode next) {
@@ -127,7 +135,7 @@ class _FlintState extends State<Flint> {
           ? FlintShell(
               dark: dark,
               onToggleTheme: _toggleTheme,
-              profiles: widget.profiles,
+              profiles: _profiles,
             )
           : _HistoryTraceShell(
               sessions: widget.sessions,

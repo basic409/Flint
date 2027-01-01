@@ -91,7 +91,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       keywords: 'update version release 检查更新 版本 升级 下载 重启',
     ),
     (
-      label: '连接与远端 Daemon',
+      label: '连接与远端服务',
       icon: FlintGlyph.link,
       keywords: 'remote daemon ssh tcp unix socket 连接管理 本机 端口 转发 套接字 连通性',
     ),

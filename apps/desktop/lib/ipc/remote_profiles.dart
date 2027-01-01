@@ -25,7 +25,7 @@ final class DaemonEndpointProfile {
 
   static const local = DaemonEndpointProfile(
     id: 'local',
-    name: '本机内置 Daemon',
+    name: '本机内置服务',
     kind: DaemonEndpointKind.localDefault,
   );
 
@@ -67,9 +67,27 @@ final class DaemonEndpointProfile {
 }
 
 final _unsafeText = RegExp(
-  r'[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069\ud800-\udfff]',
+  r'[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u206f\ud800-\udfff]',
   unicode: true,
 );
+
+// Names and notes are plain text. Reject recognizable credential declarations
+// without echoing their contents in the settings panel.
+final _credentialMarker = RegExp(
+  r'-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----|'
+  r'(?:^|\s)(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-\S+)\s+|'
+  r'(?:\b(?:password|passwd|passphrase|pwd)|密码|口令)\s*[:=：]|'
+  r'\bssh://[^/\s]*:[^/\s]*@',
+  caseSensitive: false,
+);
+
+// Validation and connection use the same numeric destinations. Never resolve
+// a user-provided host name, including localhost.
+final _loopback = {
+  'localhost': InternetAddress.loopbackIPv4,
+  '127.0.0.1': InternetAddress.loopbackIPv4,
+  '::1': InternetAddress.loopbackIPv6,
+};
 
 /// Returns a user-facing reason on failure. Recheck at both trust boundaries
 /// (loading JSON and opening a socket), independently of the settings form.
@@ -89,6 +107,14 @@ String? validateDaemonEndpointProfile(DaemonEndpointProfile profile) {
     return '请输入连接名称，最多 64 个字符。';
   }
   if (profile.note.length > 256) return '备注最多 256 个字符。';
+  final path = profile.socketPath;
+  // Match DomainSocket::validate before splitting or encoding long input.
+  if (path != null && (path.length >= 100 || utf8.encode(path).length >= 100)) {
+    return '套接字路径过长，UTF-8 编码后需少于 100 字节。';
+  }
+  if ([profile.name, profile.note, ?path].any(_credentialMarker.hasMatch)) {
+    return '请勿在连接信息中填写密码或 SSH 密钥。';
+  }
   const local = DaemonEndpointProfile.local;
   if (profile.kind == DaemonEndpointKind.localDefault) {
     if (profile.id != local.id ||
@@ -104,7 +130,7 @@ String? validateDaemonEndpointProfile(DaemonEndpointProfile profile) {
   }
   if (profile.id == local.id) return '连接标识已由本机内置连接使用。';
   if (profile.kind == DaemonEndpointKind.loopbackTcp) {
-    if (!const {'127.0.0.1', 'localhost', '::1'}.contains(profile.host)) {
+    if (!_loopback.containsKey(profile.host)) {
       return '仅允许本机环回地址 127.0.0.1、localhost 或 ::1。';
     }
     final port = profile.port;
@@ -116,16 +142,11 @@ String? validateDaemonEndpointProfile(DaemonEndpointProfile profile) {
     if (profile.host != null || profile.port != null) {
       return 'Unix 套接字不能同时指定地址或端口。';
     }
-    final path = profile.socketPath;
     if (path == null ||
         !path.startsWith('/') ||
         path.contains(r'\') ||
         path.split('/').skip(1).any(const {'', '.', '..'}.contains)) {
       return '请填写本机 Unix 套接字的绝对路径，去掉重复的斜杠和相对目录。';
-    }
-    // Match DomainSocket::validate in the daemon's local transport.
-    if (utf8.encode(path).length >= 100) {
-      return '套接字路径过长，UTF-8 编码后需少于 100 字节。';
     }
   }
   return null;
@@ -186,9 +207,7 @@ Future<DaemonHealth> probeDaemonProfile(
     } else {
       final InternetAddress address;
       if (profile.kind == DaemonEndpointKind.loopbackTcp) {
-        address = profile.host == '::1'
-            ? InternetAddress.loopbackIPv6
-            : InternetAddress.loopbackIPv4;
+        address = _loopback[profile.host]!;
       } else {
         if (Platform.isWindows) throw UnsupportedError('Unix socket');
         final path =
@@ -202,15 +221,7 @@ Future<DaemonHealth> probeDaemonProfile(
         }
         address = InternetAddress(path, type: InternetAddressType.unix);
       }
-      final task = await Socket.startConnect(address, profile.port ?? 0);
-      final socket = await task.socket.timeout(
-        timeout,
-        onTimeout: () {
-          task.cancel();
-          throw TimeoutException('connect');
-        },
-      );
-      socket.destroy();
+      await _probeSocket(address, profile.port ?? 0, timeout);
     }
     return DaemonHealth(
       DaemonHealthState.reachable,
@@ -226,23 +237,51 @@ Future<DaemonHealth> probeDaemonProfile(
   } on DesktopDaemonMismatch {
     return const DaemonHealth(
       DaemonHealthState.unreachable,
-      reason: '本机 Daemon 与当前应用不匹配。',
+      reason: '本机服务与当前应用不匹配。',
     );
   } on DesktopDaemonMissing {
     return const DaemonHealth(
       DaemonHealthState.unreachable,
-      reason: '未找到本机内置 Daemon。',
+      reason: '未找到本机内置服务。',
     );
   } on Object {
     return DaemonHealth(
       DaemonHealthState.unreachable,
       reason: switch (profile.kind) {
-        DaemonEndpointKind.localDefault => '无法连接本机 Daemon，请检查服务是否正在运行。',
+        DaemonEndpointKind.localDefault => '无法连接本机服务，请检查服务是否正在运行。',
         DaemonEndpointKind.loopbackTcp => '无法连接本机端口，请检查端口号和 SSH 端口转发。',
         DaemonEndpointKind.unixSocket => '无法连接套接字，请检查路径和访问权限。',
       },
     );
   }
+}
+
+Future<void> _probeSocket(InternetAddress address, int port, Duration timeout) {
+  ConnectionTask<Socket>? pending;
+  var expired = false;
+
+  // Keep ownership of the socket inside the timed operation. Cancellation
+  // can race with either startConnect or a successful socket delivery.
+  Future<void> connectAndClose() async {
+    final task = await Socket.startConnect(address, port);
+    pending = task;
+    Socket? socket;
+    try {
+      if (expired) task.cancel();
+      socket = await task.socket;
+    } finally {
+      socket?.destroy();
+    }
+  }
+
+  return connectAndClose().timeout(
+    timeout,
+    onTimeout: () {
+      expired = true;
+      pending?.cancel();
+      throw TimeoutException('connect');
+    },
+  );
 }
 
 /// One owner per desktop window. Only the selected profile and user-defined
@@ -278,23 +317,25 @@ final class DaemonProfileStore extends ChangeNotifier {
   List<DaemonEndpointProfile> _profiles = const [_local];
   DaemonEndpointProfile _active = _local;
   String? _warning;
+  bool _readOnly = false;
 
   List<DaemonEndpointProfile> get profiles => _profiles;
   DaemonEndpointProfile get active => _active;
   String? get warning => _warning;
+  bool get readOnly => _readOnly;
 
   DaemonHealth healthFor(String id) =>
       _health[id] ?? const DaemonHealth(DaemonHealthState.untested);
 
   Future<void> probe(String id) async {
-    final profile = _profiles.firstWhere((p) => p.id == id);
-    if (!profile.enabled || healthFor(id).state == DaemonHealthState.checking) {
-      return;
-    }
+    if (_disposed || healthFor(id).state == DaemonHealthState.checking) return;
+    final profile = _profiles.where((p) => p.id == id).firstOrNull;
+    if (profile == null || !profile.enabled) return;
     // Identity distinguishes two checks even if an id is removed and reused.
     final checking = DaemonHealth(DaemonHealthState.checking);
     _health[id] = checking;
     notifyListeners();
+    if (_disposed) return;
     DaemonHealth result;
     try {
       result = await _probe(profile);
@@ -321,10 +362,13 @@ final class DaemonProfileStore extends ChangeNotifier {
     final file = _file;
     try {
       if (file == null) throw const FileSystemException();
-      if (!await file.exists()) return;
       final data =
           jsonDecode(await file.readAsString()) as Map<String, dynamic>;
-      if (data['version'] != 1) throw const FormatException();
+      final version = data['version'];
+      if (version == null) throw const FormatException();
+      if (version is! int || version != 1) {
+        throw UnsupportedError('profile version');
+      }
       final ids = {_local.id};
       final profiles = [_local];
       for (final entry in data['profiles'] as List) {
@@ -335,10 +379,17 @@ final class DaemonProfileStore extends ChangeNotifier {
         profiles.add(profile);
       }
       _publish(profiles, data['activeId'] as String);
+    } on PathNotFoundException {
+      // First run. Only a missing file is safe to treat as an empty store.
+      return;
     } on FileSystemException {
-      _warning = '无法读取连接配置，已使用本机内置 Daemon。请检查目录权限。';
+      _readOnly = true;
+      _warning = '无法读取连接配置，暂时使用本机服务。请检查目录权限后重启应用。';
+    } on UnsupportedError {
+      _readOnly = true;
+      _warning = '当前应用不支持此配置版本，已保留原文件。请检查应用版本。';
     } on Object {
-      _warning = '连接配置已损坏，已恢复为本机内置 Daemon。';
+      _warning = '连接配置已损坏，暂时使用本机服务。保存新连接将替换损坏的文件。';
     }
     if (!_disposed) notifyListeners();
   }
@@ -390,6 +441,7 @@ final class DaemonProfileStore extends ChangeNotifier {
     String id, {
     String? changed,
   }) async {
+    if (_readOnly) throw FormatException(_warning!);
     if (!next.any((p) => p.id == id && p.enabled)) id = _local.id;
     if (!_memory) {
       final file = _file;
@@ -408,7 +460,11 @@ final class DaemonProfileStore extends ChangeNotifier {
         await temp.writeAsString(content, flush: true);
         await temp.rename(file.path);
       } on Object {
-        await temp.delete();
+        try {
+          await temp.delete();
+        } on FileSystemException {
+          // Preserve the original write/rename failure if cleanup also fails.
+        }
         rethrow;
       }
     }

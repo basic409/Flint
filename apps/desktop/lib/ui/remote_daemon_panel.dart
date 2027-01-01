@@ -8,7 +8,8 @@ extension on DaemonHealth {
   String get label => switch (state) {
     DaemonHealthState.untested => '未检测',
     DaemonHealthState.checking => '检测中…',
-    DaemonHealthState.reachable => '可达 · $latencyMs ms',
+    DaemonHealthState.reachable =>
+      latencyMs == null ? '可达' : '可达 · $latencyMs ms',
     DaemonHealthState.unreachable => '无法连接',
     DaemonHealthState.timedOut => '连接超时',
     DaemonHealthState.disabled => '已停用',
@@ -37,7 +38,7 @@ class DaemonStatusButton extends StatelessWidget {
       return FlintButton(
         label: label,
         icon: FlintGlyph.link,
-        tooltip: '管理默认连接\n$label',
+        tooltip: '管理默认检测连接\n$label',
         expand: true,
         alignment: Alignment.centerLeft,
         height: 30,
@@ -125,7 +126,7 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
                     label: '新增连接',
                     icon: FlintGlyph.plus,
                     primary: true,
-                    onPressed: _saving
+                    onPressed: _saving || store.readOnly
                         ? null
                         : () => _edit(
                             DaemonEndpointProfile(
@@ -140,18 +141,18 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
             ),
             const SizedBox(height: 8),
             Text(
-              '如需连接远端，请先使用本机 SSH 端口转发将远端 Daemon 映射至 127.0.0.1，或使用本机 Unix 套接字。',
+              '如需检测远端服务，请先使用本机 SSH 端口转发，将远端服务映射到 127.0.0.1，或使用本机 Unix 套接字。',
               style: FlintText.style(color: p.muted, height: 1.55),
             ),
             const SizedBox(height: 16),
             if (editing == null) ...[
               Text(
-                '当前连接 · ${store.active.name}',
+                '默认检测连接 · ${store.active.name}',
                 style: FlintText.style(color: p.fg, weight: FontWeight.w600),
               ),
               const SizedBox(height: 4),
               Text(
-                '默认连接用于端点检测。桌面会话仍使用本机内置 Daemon。',
+                '切换默认连接只会改变侧栏显示的检测结果。桌面会话仍使用本机内置服务。',
                 style: FlintText.style(size: 13, color: p.muted),
               ),
               if (_error ?? store.warning case final message?)
@@ -164,7 +165,7 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
             if (editing != null)
               _EndpointEditor(
                 profile: editing,
-                error: _error,
+                error: _error ?? store.warning,
                 saving: _saving,
                 onCancel: () => _edit(null),
                 onSave: (profile) => _save(() => store.upsert(profile)),
@@ -246,7 +247,8 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
                   label: '检测连通性',
                   tonal: true,
                   onPressed:
-                      !profile.enabled ||
+                      _saving ||
+                          !profile.enabled ||
                           health.state == DaemonHealthState.checking
                       ? null
                       : () => store.probe(id),
@@ -371,14 +373,16 @@ class _EndpointEditorState extends State<_EndpointEditor> {
         FlintPillTabs(
           labels: const ['本机端口转发', 'Unix 套接字'],
           index: _tcp ? 0 : 1,
-          onChanged: (i) => setState(() => _tcp = i == 0),
+          onChanged: (i) {
+            if (!widget.saving) setState(() => _tcp = i == 0);
+          },
         ),
         if (_tcp) ...[
           field('本机地址', _host, '127.0.0.1、localhost 或 ::1'),
           field('本机端口', _port, '1 到 65535'),
         ] else
           field('套接字路径', _path, '本机绝对路径'),
-        field('备注', _note, '选填，请勿填写密码或私钥'),
+        field('备注', _note, '选填，明文保存，请勿填写密码或密钥'),
         Row(
           spacing: 12,
           children: [
