@@ -65,11 +65,12 @@ fn block(content: &mut String, text: &str) {
 }
 
 impl Desktop {
-    pub(super) fn export_session(
+    pub(crate) fn export_session(
         &mut self,
         session: String,
         format: ExportFormat,
         cursor: Option<(u32, u32)>,
+        include_thinking: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<DesktopReply> {
         let id = self.idle_chat(&session)?;
@@ -143,10 +144,18 @@ impl Desktop {
                 tools.push(json!({"kind":artifact.kind,"summary":summary}));
             }
             match format {
-                ExportFormat::Json => content.push_str(
-                    &json!({"turn_no":turn.number,"user":user,"assistant":assistant,"tools":tools})
-                        .to_string(),
-                ),
+                ExportFormat::Json => {
+                    let mut item = json!({"turn_no":turn.number,"user":user,"assistant":assistant,"tools":tools});
+                    if include_thinking {
+                        let text = db
+                            .turn_thinking(&session, turn.number)
+                            .map_err(unavailable)?;
+                        if !text.is_empty() {
+                            item["thinking"] = json!(clean(&text));
+                        }
+                    }
+                    content.push_str(&item.to_string());
+                }
                 ExportFormat::Markdown => {
                     content.push_str(&format!("## 第 {} 轮\n\n### 用户\n\n", turn.number));
                     block(&mut content, &user);

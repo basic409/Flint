@@ -1,9 +1,10 @@
 //! Verify newest-first history against the daemon's oldest-first, sanitized export.
 //! Only turn numbers spill to disk. Raw history bodies never enter the formatter.
 use super::{
-    Action, Command, ExportFormat, HistoryPage, HistoryQuery, LocalHistoryClient, LocalIpcError,
-    Path, Reply, Result, display, history_page, next_cursor,
+    Action, Command, HistoryPage, HistoryQuery, LocalHistoryClient, LocalIpcError, Path, Reply,
+    Result, display, history_page, next_cursor,
 };
+use flint_protocol::ExportFormat as WireFormat;
 use serde_json::Value;
 use std::{
     fs::{self, File, OpenOptions},
@@ -13,19 +14,43 @@ use std::{
 
 const PAGE_SIZE: u32 = 20;
 
-pub(super) fn parse<'a>(session: &'a str, args: &[&'a str]) -> Option<Action<'a>> {
-    if session.trim().is_empty() || session.chars().any(char::is_control) {
+#[derive(Clone, Copy)]
+pub(super) enum Format {
+    Markdown,
+    Text,
+    Json,
+}
+
+pub(super) struct Options<'a> {
+    pub session: &'a str,
+    pub format: Format,
+    pub output: Option<&'a Path>,
+    pub replace: bool,
+    pub include_tools: bool,
+    pub include_thinking: bool,
+}
+
+pub(super) fn parse<'a>(session: &'a str, args: &[&'a str], protected: bool) -> Option<Action<'a>> {
+    if session.starts_with('-')
+        || session.trim().is_empty()
+        || session.chars().any(char::is_control)
+    {
         return None;
     }
     let mut format = None;
     let mut output = None;
+    let mut force = false;
+    let mut include_tools = !protected;
+    let mut include_thinking = false;
     let mut flags = args.iter().copied();
     while let Some(flag) = flags.next() {
         match flag {
             "--format" if format.is_none() => {
                 format = Some(match flags.next()? {
-                    "markdown" => ExportFormat::Markdown,
-                    "json" => ExportFormat::Json,
+                    "markdown" => Format::Markdown,
+                    "md" if protected => Format::Markdown,
+                    "txt" if protected => Format::Text,
+                    "json" => Format::Json,
                     _ => return None,
                 });
             }
@@ -43,14 +68,20 @@ pub(super) fn parse<'a>(session: &'a str, args: &[&'a str]) -> Option<Action<'a>
                 }
                 output = Some(path);
             }
+            "--force" if protected && !force => force = true,
+            "--include-tools" if protected && !include_tools => include_tools = true,
+            "--include-thinking" if protected && !include_thinking => include_thinking = true,
             _ => return None,
         }
     }
-    Some(Action::Export {
+    Some(Action::Export(Options {
         session,
-        format: format.unwrap_or(ExportFormat::Markdown),
+        format: format.unwrap_or(Format::Markdown),
         output,
-    })
+        replace: !protected || force,
+        include_tools,
+        include_thinking,
+    }))
 }
 
 fn valid_path(path: &Path) -> bool {
@@ -88,6 +119,7 @@ fn valid_path(path: &Path) -> bool {
 fn temporary(
     directory: &Path,
     publish: Option<&Path>,
+    replace: bool,
     write: impl FnOnce(&mut File) -> Result<()>,
 ) -> Result<()> {
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -100,8 +132,15 @@ fn temporary(
     let result = write(&mut file);
     drop(file);
     let result = match (result, publish) {
-        (Ok(()), Some(target)) => match fs::rename(&path, target) {
+        (Ok(()), Some(target)) if replace => match fs::rename(&path, target) {
             Ok(()) => return Ok(()),
+            Err(error) => Err(error.into()),
+        },
+        (Ok(()), Some(target)) => match fs::hard_link(&path, target) {
+            Ok(()) => {
+                fs::remove_file(&path)?;
+                return Ok(());
+            }
             Err(error) => Err(error.into()),
         },
         (result, _) => result,
@@ -113,6 +152,7 @@ fn temporary(
 fn destination(
     output: Option<&Path>,
     stdout: &mut dyn Write,
+    replace: bool,
     render: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let Some(target) = output else {
@@ -121,11 +161,12 @@ fn destination(
     };
     match target.symlink_metadata() {
         Ok(meta) if !meta.is_file() => return Err("输出路径必须是普通文件".into()),
+        Ok(_) if !replace => return Err("输出文件已存在，请使用 --force 明确覆盖".into()),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
     let parent = target.parent().ok_or("无效的输出路径")?;
-    temporary(parent, Some(target), |file| {
+    temporary(parent, Some(target), replace, |file| {
         let mut out = BufWriter::new(file);
         render(&mut out)?;
         out.flush()?;
@@ -178,7 +219,7 @@ fn chronological<C>(
     }
 
     // Fixed-width reverse index, four bytes per turn, independent of transcript size.
-    temporary(&std::env::temp_dir(), None, |file| {
+    temporary(&std::env::temp_dir(), None, false, |file| {
         let mut writer = BufWriter::new(&mut *file);
         let mut page = (ids, next);
         loop {
@@ -208,82 +249,86 @@ fn chronological<C>(
     })
 }
 
-fn block(out: &mut dyn Write, value: &Value) -> Result<()> {
-    for line in value
-        .as_str()
-        .ok_or(LocalIpcError::InvalidFrame)?
-        .split('\n')
-    {
-        writeln!(out, "    {line}")?;
+fn block(out: &mut dyn Write, format: Format, heading: &str, value: &Value) -> Result<()> {
+    let text = value.as_str().ok_or(LocalIpcError::InvalidFrame)?;
+    if matches!(format, Format::Text) {
+        writeln!(out, "{heading}\n{text}\n")?;
+    } else {
+        if !heading.is_empty() {
+            writeln!(out, "### {heading}\n")?;
+        }
+        for line in text.split('\n') {
+            writeln!(out, "    {line}")?;
+        }
+        writeln!(out)?;
     }
-    writeln!(out)?;
     Ok(())
 }
 
-fn header(out: &mut dyn Write, format: ExportFormat, data: &Value) -> Result<()> {
+fn header(out: &mut dyn Write, format: Format, data: &Value) -> Result<()> {
     match format {
-        ExportFormat::Json => {
+        Format::Json => {
             write!(
                 out,
                 "{{\"session_id\":{},\"title\":{},\"usage\":{},\"turns\":[",
                 data["session_id"], data["title"], data["usage"]
             )?;
         }
-        ExportFormat::Markdown => {
+        Format::Text => {
+            writeln!(out, "Flint")?;
+            block(out, format, "标题", &data["title"])?;
+            writeln!(out, "用量\n{}\n", data["usage"])?;
+        }
+        Format::Markdown => {
             writeln!(out, "# Flint\n")?;
-            block(out, &data["title"])?;
+            block(out, format, "", &data["title"])?;
             writeln!(out, "## 用量\n\n    {}\n", data["usage"])?;
         }
     }
     Ok(())
 }
 
-fn turn(out: &mut dyn Write, format: ExportFormat, data: &Value, first: bool) -> Result<()> {
+fn turn(out: &mut dyn Write, format: Format, data: &Value, first: bool) -> Result<()> {
     match format {
-        ExportFormat::Json => {
+        Format::Json => {
             if !first {
                 out.write_all(b",")?;
             }
             serde_json::to_writer(out, data)?;
+            return Ok(());
         }
-        ExportFormat::Markdown => {
-            writeln!(out, "## 第 {} 轮\n\n### 用户\n", data["turn_no"])?;
-            block(out, &data["user"])?;
-            for tool in data["tools"]
-                .as_array()
-                .ok_or(LocalIpcError::InvalidFrame)?
-            {
-                writeln!(out, "### 工具\n")?;
-                block(out, &tool["summary"])?;
-            }
-            writeln!(out, "### 助手\n")?;
-            block(out, &data["assistant"])?;
-        }
+        Format::Text => writeln!(out, "第 {} 轮", data["turn_no"])?,
+        Format::Markdown => writeln!(out, "## 第 {} 轮\n", data["turn_no"])?,
     }
-    Ok(())
+    block(out, format, "用户", &data["user"])?;
+    if let Some(thinking) = data.get("thinking") {
+        block(out, format, "思考", thinking)?;
+    }
+    for tool in data["tools"]
+        .as_array()
+        .ok_or(LocalIpcError::InvalidFrame)?
+    {
+        block(out, format, "工具", &tool["summary"])?;
+    }
+    block(out, format, "助手", &data["assistant"])
 }
 
 // Each daemon fragment contains one turn, except the empty session. Keep its
 // configured-value masking and idle/snapshot checks, then scrub again locally.
 fn render<C>(
     client: &mut C,
-    session: &str,
-    format: ExportFormat,
+    options: &Options<'_>,
     out: &mut dyn Write,
     fetch: impl FnMut(&mut C, &HistoryQuery) -> Result<HistoryPage>,
-    mut request: impl FnMut(&mut C, Command) -> Result<Reply>,
+    mut request: impl FnMut(&mut C, Option<(u32, u32)>) -> Result<Reply>,
 ) -> Result<()> {
+    let session = options.session;
+    let format = options.format;
     let Reply::Exported {
         mut content,
         next_after,
         through,
-    } = request(
-        client,
-        Command::ExportSession {
-            session_id: session.into(),
-            format: ExportFormat::Json,
-        },
-    )?
+    } = request(client, None)?
     else {
         return Err(LocalIpcError::InvalidFrame.into());
     };
@@ -313,15 +358,7 @@ fn render<C>(
                 content,
                 next_after,
                 through: end,
-            } = request(
-                client,
-                Command::ContinueExport {
-                    session_id: session.into(),
-                    format: ExportFormat::Json,
-                    after,
-                    through,
-                },
-            )?
+            } = request(client, Some((after, through)))?
             else {
                 return Err(LocalIpcError::InvalidFrame.into());
             };
@@ -351,6 +388,14 @@ fn render<C>(
         if after == 0 {
             header(out, format, &data)?;
         }
+        let fields = item.as_object_mut().ok_or(LocalIpcError::InvalidFrame)?;
+        fields.retain(|name, _| {
+            matches!(name.as_str(), "turn_no" | "user" | "assistant" | "tools")
+                || (options.include_thinking && name == "thinking")
+        });
+        if !options.include_tools {
+            fields.insert("tools".into(), Value::Array(Vec::new()));
+        }
         display::redact_export(&mut item);
         turn(out, format, &item, after == 0)?;
         after = number;
@@ -362,7 +407,7 @@ fn render<C>(
     if after == 0 {
         header(out, format, &data)?;
     }
-    if matches!(format, ExportFormat::Json) {
+    if matches!(format, Format::Json) {
         out.write_all(b"]}\n")?;
     }
     Ok(())
@@ -370,20 +415,27 @@ fn render<C>(
 
 pub(super) fn run(
     client: &mut LocalHistoryClient,
-    session: &str,
-    format: ExportFormat,
-    output: Option<&Path>,
+    options: Options<'_>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    destination(output, out, |writer| {
-        render(
-            client,
-            session,
-            format,
-            writer,
-            history_page,
-            |client, command| Ok(client.command(&command)?),
-        )
+    destination(options.output, out, options.replace, |writer| {
+        render(client, &options, writer, history_page, |client, cursor| {
+            if options.include_thinking {
+                return Ok(client.export_with_thinking(options.session, cursor)?);
+            }
+            let session_id = options.session.into();
+            let format = WireFormat::Json;
+            let command = match cursor {
+                None => Command::ExportSession { session_id, format },
+                Some((after, through)) => Command::ContinueExport {
+                    session_id,
+                    format,
+                    after,
+                    through,
+                },
+            };
+            Ok(client.command(&command)?)
+        })
     })
 }
 
@@ -490,12 +542,18 @@ mod tests {
         let mut stdout = Vec::new();
         let result = render(
             &mut (),
-            "chat-1",
-            ExportFormat::Json,
+            &Options {
+                session: "chat-1",
+                format: Format::Json,
+                output: None,
+                replace: false,
+                include_tools: true,
+                include_thinking: false,
+            },
             &mut stdout,
             |_, _| Ok(page(&[3, 2, 1], None)),
             |_, request| {
-                if !matches!(request, Command::ExportSession { .. }) {
+                if request.is_some() {
                     return Err(LocalIpcError::InvalidFrame.into());
                 }
                 let mut content = json!({
@@ -549,12 +607,44 @@ mod tests {
     }
 
     #[test]
+    fn no_clobber_survives_a_race_during_render() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("export.txt");
+        let result = destination(Some(&target), &mut Vec::new(), false, |file| {
+            file.write_all(b"new transcript")?;
+            fs::write(&target, "concurrent writer")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&target)?, "concurrent writer");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn private_paths_are_redacted_in_every_export_field() {
+        let mut data = json!({
+            "title":r"folder C:\Users\Example\repo",
+            "user":"path: /home/example/my repo",
+            "assistant":r"\\host\share\project",
+            "tools":[{"summary":"open ~/folder"}],
+            "ordinary":"check src/file.rs"
+        });
+        display::redact_export(&mut data);
+        for key in ["title", "user", "assistant"] {
+            assert_eq!(data[key], "[redacted]");
+        }
+        assert_eq!(data["tools"][0]["summary"], "[redacted]");
+        assert_eq!(data["ordinary"], "check src/file.rs");
+    }
+
+    #[test]
     fn failed_export_keeps_destination_and_removes_partial_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("saved.json");
         fs::write(&target, "previous")?;
         let mut stdout = Vec::new();
-        let result = destination(Some(&target), &mut stdout, |file| {
+        let result = destination(Some(&target), &mut stdout, true, |file| {
             file.write_all(b"partial")?;
             Err(LocalIpcError::InvalidFrame.into())
         });
@@ -562,7 +652,12 @@ mod tests {
         assert!(stdout.is_empty());
         assert!(fs::read(&target)? == b"previous");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
-        assert!(destination(Some(dir.path()), &mut stdout, |_| panic!("directory")).is_err());
+        assert!(
+            destination(Some(dir.path()), &mut stdout, false, |_| panic!(
+                "directory"
+            ))
+            .is_err()
+        );
         Ok(())
     }
 }

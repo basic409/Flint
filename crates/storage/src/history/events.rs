@@ -5,6 +5,35 @@ use flint_protocol::{EventDelta, Payload, WireU64};
 use rusqlite::{Connection, params};
 
 impl History {
+    /// Concatenate only recorded display deltas for one exported turn. The
+    /// caller must redact the joined text before publishing it, because a
+    /// sensitive span may cross provider frame boundaries.
+    pub fn turn_thinking(&self, session: &str, turn: u32) -> Result<String> {
+        if self.schema_version < 11 {
+            return Ok(String::new());
+        }
+        let mut stmt = self.db.prepare_cached(
+            "SELECT payload_json FROM session_events
+             WHERE session_id=?1 AND turn_no=?2 AND json_extract(payload_json,'$.type')='ThinkingDelta'
+             ORDER BY sequence",
+        )?;
+        let mut rows = stmt.query(params![session, turn])?;
+        let mut result = String::new();
+        while let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            let Payload::ThinkingDelta { text } = serde_json::from_str(&json)
+                .map_err(|_| HistoryError::Invalid("invalid thinking delta"))?
+            else {
+                return Err(HistoryError::Invalid("unexpected thinking event"));
+            };
+            if result.len() + text.len() > 1024 * 1024 {
+                return Err(HistoryError::PageBudget);
+            }
+            result.push_str(&text);
+        }
+        Ok(result)
+    }
+
     pub fn event_head(&self, session: &str) -> Result<u64> {
         if self.schema_version < 11 {
             return Ok(0);

@@ -2,7 +2,7 @@
 
 [English](../CLI.md) &nbsp;|&nbsp; **简体中文**
 
-`flint` 是连接本地常驻 `flint-daemon` 的薄命令行客户端，与桌面端实时共享同一套会话、工作区、审批队列、用量账本和后台任务。所有查询命令默认输出结构化 JSON，便于脚本编排与自动化集成。
+`flint` 是连接本地常驻 `flint-daemon` 的薄命令行客户端，与桌面端实时共享同一套会话、工作区、审批队列、用量账本和后台任务。体检和用量汇总可加 `--json` 供脚本读取。
 
 ---
 
@@ -43,6 +43,7 @@ echo "定位并修复单测失败" | flint send chat-1 --planner --full-auto --t
 
 | 命令 | 说明 |
 | --- | --- |
+| `flint doctor [--json]` | 离线检查存储目录、SQLite、守护进程、Git 和配置数量。出现警告或错误时退出码为 1。 |
 | `flint status` | 检查 Daemon 连通性、版本、活跃会话数与工作区数 |
 | `flint server-info` | 查看运行中 Daemon 的版本、可执行路径与 PID |
 | `flint daemon-stop [--force]` | 优雅停服（有活跃任务时拒绝；加 `--force` 取消任务并停服） |
@@ -61,7 +62,10 @@ echo "定位并修复单测失败" | flint send chat-1 --planner --full-auto --t
 | `flint pin <SESSION> [--undo]` | 置顶或取消置顶会话 |
 | `flint delete <SESSION> --confirm` | 永久删除本地会话记录（保留磁盘源码） |
 | `flint search <QUERY> [--workspace ID] [--limit N] [--text]` | FTS5 全文检索会话标题与内容 |
+| `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | 按时间顺序脱敏导出。默认将 Markdown 写入标准输出，省略工具摘要和已记录的思考内容。 |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | 脱敏导出完整会话记录（默认 Markdown） |
+
+请在会话空闲时使用 `sessions export`。文件写入完成后原子发布，覆盖已有文件需显式指定 `--force`。旧命令 `export` 保留覆盖行为，并默认包含工具摘要。分享前请复核导出内容。
 
 ### 发送、流式订阅与计量
 
@@ -71,8 +75,11 @@ echo "定位并修复单测失败" | flint send chat-1 --planner --full-auto --t
 | `flint history <SESSION> [--before N]` | 分页查看历史轮次 |
 | `flint events <SESSION> [--after N] [--follow]` | 读取或持续订阅会话事件流（JSONL） |
 | `flint terminal <SESSION> <TURN_ID> [--follow]` | 读取或实时追尾托管终端输出 |
+| `flint usage [--days N] [--json]` | 汇总本地会话、消息、请求、Token 和费用。别名 `flint stats` 接受相同选项。 |
 | `flint usage <SESSION>` | 查看会话累计 Token 与费用汇总 |
 | `flint cancel <SESSION> <TASK_ID>` | 请求停止指定任务 |
+
+用量汇总在守护进程停止时也可用。全量统计包含空会话。指定正整数 `--days N` 后，仅统计最近 N × 24 小时内开始的轮次及对应会话，排除没有时间记录的轮次。用户与助手每条非空消息各计一次。每个请求只计最新快照，缺失的 Token 合计显示为 `null`。已知费用按原币种和上报或估算来源分别汇总，包含零费用。未定价请求单独计入 `costs.unknown_pricing_requests`。
 
 **`send` 常用选项：**
 - `--planner` / `--cli`：分别切换为「主编排 + 子执行」模式或已登记的外部 CLI（默认使用执行模型）。

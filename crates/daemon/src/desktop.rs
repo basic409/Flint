@@ -1469,14 +1469,14 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::ExportSession { session_id, format } => {
-                self.export_session(session_id, format, None, cancelled)
+                self.export_session(session_id, format, None, false, cancelled)
             }
             DesktopCommand::ContinueExport {
                 session_id,
                 format,
                 after,
                 through,
-            } => self.export_session(session_id, format, Some((after, through)), cancelled),
+            } => self.export_session(session_id, format, Some((after, through)), false, cancelled),
             DesktopCommand::Sessions { before, archived } => {
                 let (sessions, next_before) = db
                     .chat_sessions_in(before, archived.unwrap_or(false))

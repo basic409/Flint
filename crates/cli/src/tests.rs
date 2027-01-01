@@ -703,6 +703,23 @@ mod windows {
                 .as_array()
                 .is_some_and(|tools| !tools.is_empty())
         );
+        let without_tools = query(
+            &server,
+            &["sessions", "export", "chat-2", "--format", "json"],
+        )?;
+        assert_eq!(without_tools["turns"][0]["tools"], json!([]));
+        let with_tools = query(
+            &server,
+            &[
+                "sessions",
+                "export",
+                "chat-2",
+                "--format",
+                "json",
+                "--include-tools",
+            ],
+        )?;
+        assert_eq!(with_tools["turns"][0]["tools"], json["turns"][0]["tools"]);
         let file = temp.path().join("记录.md");
         std::fs::write(&file, "old")?;
         let args = [
@@ -725,8 +742,15 @@ mod windows {
         let temp = tempfile::tempdir()?;
         let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
         let listener = configure(&server)?;
-        let project = temp.path().join("project");
-        std::fs::create_dir(&project)?;
+        // Direct edits beneath a parent .git are refused. Give the fixture
+        // its own repository when TEMP is nested in a checkout.
+        let project = if temp.path().ancestors().any(|p| p.join(".git").exists()) {
+            super::parity::init_repo(temp.path())?
+        } else {
+            let project = temp.path().join("project");
+            std::fs::create_dir(&project)?;
+            project
+        };
         query(&server, &["add-workspace", project.to_str().expect("path")])?;
         assert_eq!(query(&server, &["new", "1"])?["session_id"], "chat-2");
         assert_eq!(
@@ -736,15 +760,21 @@ mod windows {
             })
         );
         let worker = thread::spawn(move || serve_edits(listener, &["first.txt", "second.txt"]));
-        let send = |prompt| -> Result<String> {
+        let send = |prompt, name: &str| -> Result<_> {
             let events = decode(&invoke(&server, &["send", "chat-2"], prompt)?)?;
-            Ok(events.into_iter().next().expect("start").turn_id)
+            let root = events
+                .iter()
+                .find_map(|event| match &event.payload {
+                    Payload::WorktreeUpdated { path, .. } => Some(Path::new(path)),
+                    _ => None,
+                })
+                .unwrap_or(&project);
+            assert!(root.starts_with(temp.path()));
+            Ok((events[0].turn_id.clone(), root.join(name)))
         };
-        let first = send("create first")?;
-        let second = send("create second")?;
+        let (first, file1) = send("create first", "first.txt")?;
+        let (second, file2) = send("create second", "second.txt")?;
         worker.join().expect("loopback fixture")?;
-        let file1 = project.join("first.txt");
-        let file2 = project.join("second.txt");
         let preview = query(&server, &["undo", "chat-2", &first])?;
         assert_eq!(preview["files"], json!(["first.txt"]));
         assert_eq!(preview["confirmed"], false);
@@ -861,6 +891,86 @@ mod windows {
             query(&server, &["usage", "chat-1"])?["totals"]["request_count"],
             "1"
         );
+        server.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn live_reports_distinguish_free_and_unpriced_requests_and_opt_in_to_thinking() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+        let listener = configure(&server)?;
+        let mut diagnosis = Vec::new();
+        let result = run(
+            parse(&["doctor", "--json"]).expect("doctor"),
+            server.endpoint(),
+            &mut io::empty(),
+            false,
+            &mut diagnosis,
+        )?;
+        let report: Value = serde_json::from_slice(&diagnosis)?;
+        assert_eq!(result, ExitCode::SUCCESS, "{report}");
+        assert_eq!(report["catalog"]["models"]["count"], 1);
+        assert!(!report.to_string().contains("fixture"));
+        assert!(!report.to_string().contains("127.0.0.1"));
+        let worker = thread::spawn(move || -> io::Result<()> {
+            let body = concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"片段\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"合并\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"回答\"}}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"prompt_tokens_details\":{\"cached_tokens\":0}}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            for _ in 0..2 {
+                write!(
+                    request(&listener)?,
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        });
+        invoke(&server, &["send", "chat-1"], "first")?;
+        let mut client = connect(server.endpoint())?;
+        let Reply::Sessions { mut settings, .. } = client.command(&Command::Sessions {
+            before: None,
+            archived: None,
+        })?
+        else {
+            panic!("expected settings");
+        };
+        let mut model = settings.models.remove(0);
+        model.custom_pricing = Some(true);
+        model.input_price = Some("0".into());
+        model.output_price = Some("0".into());
+        model.cache_read_price = Some("0".into());
+        model.cache_write_price = Some("0".into());
+        assert!(matches!(
+            client.command(&Command::SaveModel { model })?,
+            Reply::Settings { .. }
+        ));
+        drop(client);
+        invoke(&server, &["send", "chat-1"], "second")?;
+        worker.join().expect("fixture server")?;
+        let value = query(&server, &["usage", "--days", "1", "--json"])?;
+        assert_eq!(value["sessions"], 1);
+        assert_eq!(value["messages"], 4);
+        assert_eq!(value["requests"], 2);
+        assert_eq!(value["tokens"]["input"], 24);
+        assert_eq!(value["tokens"]["output"], 8);
+        assert_eq!(value["costs"]["unknown_pricing_requests"], 1);
+        assert_eq!(value["costs"]["known"][0]["amount"], "0");
+        assert_eq!(value["costs"]["known"][0]["requests"], 1);
+        let text = String::from_utf8(invoke(&server, &["stats"], "")?)?;
+        assert!(text.contains("0 USD") && text.contains("未定价请求数：1"));
+        for format in ["json", "md", "txt"] {
+            let mut args = vec!["sessions", "export", "chat-1", "--format", format];
+            let compact = String::from_utf8(invoke(&server, &args, "")?)?;
+            assert!(!compact.contains("片段"));
+            args.push("--include-thinking");
+            let expanded = String::from_utf8(invoke(&server, &args, "")?)?;
+            assert_eq!(expanded.matches("片段合并").count(), 2);
+        }
         server.shutdown()?;
         Ok(())
     }
@@ -1006,15 +1116,15 @@ fn send_modes_reach_the_serialized_command_and_conflicts_never_connect() -> Resu
 fn export_arguments_require_unique_flags_and_a_file_name() {
     assert!(matches!(
         parse(&["export", "chat-1"]),
-        Some(Action::Export {
+        Some(Action::Export(ExportOptions {
             format: ExportFormat::Markdown,
             output: None,
             ..
-        })
+        }))
     ));
     assert!(
         matches!(parse(&["export", "chat-1", "--output", "记录 1.json", "--format", "json"]),
-        Some(Action::Export { format: ExportFormat::Json, output: Some(path), .. })
+        Some(Action::Export(ExportOptions { format: ExportFormat::Json, output: Some(path), .. }))
         if path == Path::new("记录 1.json"))
     );
     for args in [
@@ -1046,4 +1156,395 @@ fn export_arguments_require_unique_flags_and_a_file_name() {
     for name in ["NUL.txt", "file:stream", "COM1", "a?.md", "trailing."] {
         assert!(parse(&["export", "chat-1", "--output", name]).is_none());
     }
+}
+
+#[test]
+fn power_tools_parse_doctor_and_stats_options() {
+    assert!(matches!(
+        parse(&["doctor", "--json"]),
+        Some(Action::Doctor { json: true })
+    ));
+    assert!(matches!(
+        parse(&["stats", "--days", "7", "--json"]),
+        Some(Action::Stats {
+            days: Some(7),
+            json: true
+        })
+    ));
+    assert!(matches!(
+        parse(&["usage", "--days", "3"]),
+        Some(Action::Stats {
+            days: Some(3),
+            json: false
+        })
+    ));
+    assert!(parse(&["sessions", "export", "--force"]).is_none());
+    assert!(parse(&["stats", "--days", "0"]).is_none());
+    assert!(parse(&["stats", "--json", "--json"]).is_none());
+    assert!(parse(&["doctor", "--json", "--json"]).is_none());
+}
+
+#[test]
+fn sessions_export_accepts_md_txt_json_and_safety_flags() {
+    assert!(matches!(
+        parse(&["sessions", "export", "chat-1", "--format", "md"]),
+        Some(Action::Export(ExportOptions {
+            format: ExportFormat::Markdown,
+            include_tools: false,
+            replace: false,
+            ..
+        }))
+    ));
+    assert!(matches!(
+        parse(&[
+            "sessions",
+            "export",
+            "chat-1",
+            "--format",
+            "txt",
+            "--include-tools",
+            "--include-thinking",
+            "--force"
+        ]),
+        Some(Action::Export(ExportOptions {
+            format: ExportFormat::Text,
+            include_tools: true,
+            include_thinking: true,
+            replace: true,
+            ..
+        }))
+    ));
+    assert!(parse(&["sessions", "export", "chat-1", "--format", "plain"]).is_none());
+    assert!(parse(&["sessions", "export", "chat-1", "--force", "--force"]).is_none());
+}
+
+#[test]
+fn sessions_export_empty_session_writes_plain_text_and_json() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let text = String::from_utf8(invoke(
+        &server,
+        &["sessions", "export", "chat-1", "--format", "txt"],
+        "",
+    )?)?;
+    assert!(text.contains("Flint") && text.contains("标题") && !text.contains("# Flint"));
+    let data = query(
+        &server,
+        &["sessions", "export", "chat-1", "--format", "json"],
+    )?;
+    assert_eq!(data["session_id"], "chat-1");
+    assert_eq!(data["turns"], json!([]));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn sessions_export_defaults_to_simplified_markdown() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let body = String::from_utf8(invoke(&server, &["sessions", "export", "chat-1"], "")?)?;
+    assert!(body.starts_with("# Flint\n"));
+    assert!(body.contains("## 用量"));
+    assert!(!body.contains("### 工具"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn sessions_export_rejects_existing_output_without_force() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let target = temp.path().join("export.txt");
+    let output = invoke(
+        &server,
+        &[
+            "sessions",
+            "export",
+            "chat-1",
+            "--format",
+            "txt",
+            "--output",
+            target.to_str().expect("target"),
+        ],
+        "",
+    )?;
+    assert!(output.is_empty());
+    let original = std::fs::read_to_string(&target)?;
+    assert!(original.starts_with("Flint"));
+    let mut out = Vec::new();
+    let error = run(
+        parse(&[
+            "sessions",
+            "export",
+            "chat-1",
+            "--format",
+            "txt",
+            "--output",
+            target.to_str().expect("target"),
+        ])
+        .expect("export command"),
+        server.endpoint(),
+        &mut io::empty(),
+        false,
+        &mut out,
+    )
+    .expect_err("existing output must be protected");
+    assert!(error.to_string().contains("--force"));
+    assert_eq!(std::fs::read_to_string(&target)?, original);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn sessions_export_force_publishes_atomically() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let target = temp.path().join("export.md");
+    std::fs::write(&target, "旧内容")?;
+    let output = invoke(
+        &server,
+        &[
+            "sessions",
+            "export",
+            "chat-1",
+            "--output",
+            target.to_str().expect("target"),
+            "--force",
+        ],
+        "",
+    )?;
+    assert!(output.is_empty());
+    let body = std::fs::read_to_string(&target)?;
+    assert!(body.starts_with("# Flint\n") && !body.contains("旧内容"));
+    assert!(!std::fs::read_dir(temp.path())?.any(|entry| {
+        entry
+            .ok()
+            .and_then(|entry| entry.file_name().into_string().ok())
+            .is_some_and(|name| name.starts_with(".flint-") && name.ends_with(".tmp"))
+    }));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn sessions_export_rejects_duplicate_and_directory_outputs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let directory = temp.path().join("directory");
+    std::fs::create_dir(&directory)?;
+    assert!(
+        parse(&[
+            "sessions",
+            "export",
+            "chat-1",
+            "--output",
+            directory.to_str().expect("directory"),
+            "--output",
+            "other"
+        ])
+        .is_none()
+    );
+    let error = run(
+        parse(&[
+            "sessions",
+            "export",
+            "chat-1",
+            "--output",
+            directory.to_str().expect("directory"),
+        ])
+        .expect("export command"),
+        server.endpoint(),
+        &mut io::empty(),
+        false,
+        &mut Vec::new(),
+    )
+    .expect_err("directory output must fail");
+    assert!(error.to_string().contains("普通文件"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn usage_stats_empty_store_has_zero_counts_and_no_unknown_costs() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let value = query(&server, &["usage", "--json"])?;
+    assert_eq!(value["tokens"]["input"], 0);
+    assert_eq!(value["sessions"], 1);
+    assert_eq!(value["messages"], 0);
+    assert_eq!(value["requests"], 0);
+    assert_eq!(value["costs"]["known"], json!([]));
+    assert_eq!(value["costs"]["unknown_pricing_requests"], 0);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn stats_alias_supports_days_and_human_output() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["new"])?;
+    let mut out = Vec::new();
+    let status = run(
+        parse(&["stats", "--days", "30"]).expect("stats command"),
+        server.endpoint(),
+        &mut io::empty(),
+        false,
+        &mut out,
+    )?;
+    assert_eq!(status, ExitCode::SUCCESS);
+    let body = String::from_utf8(out)?;
+    assert!(body.contains("最近 30 天") && body.contains("会话数：0"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn doctor_json_reports_each_offline_check_without_private_paths() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut out = Vec::new();
+    let status = run(
+        parse(&["doctor", "--json"]).expect("doctor command"),
+        server.endpoint(),
+        &mut io::empty(),
+        false,
+        &mut out,
+    )?;
+    assert_eq!(status, ExitCode::FAILURE);
+    let value: Value = serde_json::from_slice(&out)?;
+    assert_eq!(value["ok"], false);
+    assert_eq!(value["checks"].as_array().expect("checks").len(), 5);
+    assert_eq!(value["schema_version"], 11);
+    assert_eq!(value["catalog"]["providers"]["count"], 0);
+    assert!(!value.to_string().contains("history.sqlite3"));
+    assert!(
+        !value
+            .to_string()
+            .contains(temp.path().to_string_lossy().as_ref())
+    );
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn doctor_text_includes_plain_repair_guidance() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut out = Vec::new();
+    let status = run(
+        parse(&["doctor"]).expect("doctor command"),
+        server.endpoint(),
+        &mut io::empty(),
+        false,
+        &mut out,
+    )?;
+    assert_eq!(status, ExitCode::FAILURE);
+    let body = String::from_utf8(out)?;
+    assert!(body.contains("体检结果：需要处理"));
+    assert!(body.contains("建议："));
+    assert!(!body.contains("history.sqlite3"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn doctor_json_missing_store_is_nonzero_and_stays_sanitized() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let missing = temp.path().join("missing");
+    std::fs::create_dir(&missing)?;
+    let endpoint = LocalHistoryEndpoint::for_directory(&missing)?;
+    let mut out = Vec::new();
+    let status = run(
+        parse(&["doctor", "--json"]).expect("doctor command"),
+        &endpoint,
+        &mut io::empty(),
+        false,
+        &mut out,
+    )?;
+    assert_eq!(status, ExitCode::FAILURE);
+    let value: Value = serde_json::from_slice(&out)?;
+    assert_eq!(value["ok"], false);
+    assert_eq!(std::fs::read_dir(&missing)?.count(), 0);
+    assert!(
+        value["checks"]
+            .as_array()
+            .expect("checks")
+            .iter()
+            .any(|check| { check["name"] == "sqlite" && check["status"] == "error" })
+    );
+    assert!(
+        !value
+            .to_string()
+            .contains(temp.path().to_string_lossy().as_ref())
+    );
+    Ok(())
+}
+
+#[test]
+fn doctor_and_stats_parse_reject_unknown_flags_before_connecting() {
+    for args in [
+        &["doctor", "--output", "x"][..],
+        &["usage", "--force"][..],
+        &["stats", "--days"][..],
+        &[
+            "sessions",
+            "export",
+            "chat-1",
+            "--include-thinking",
+            "--include-thinking",
+        ][..],
+    ] {
+        assert_eq!(
+            dispatch(args, |_| panic!("invalid command must not connect")),
+            ExitCode::from(2)
+        );
+    }
+}
+
+#[test]
+fn offline_reports_leave_a_closed_store_untouched() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("store #100%");
+    let server = LocalHistoryServer::desktop(&root)?;
+    query(&server, &["new"])?;
+    let endpoint = server.endpoint().clone();
+    server.shutdown()?;
+    let entries = || -> io::Result<_> {
+        std::fs::read_dir(&root)?
+            .map(|entry| Ok(entry?.file_name()))
+            .collect::<io::Result<std::collections::BTreeSet<_>>>()
+    };
+    let before = entries()?;
+    let db = root.join("history.sqlite3");
+    let original = std::fs::read(&db)?;
+    for command in ["doctor", "stats"] {
+        let mut output = Vec::new();
+        let status = run(
+            parse(&[command, "--json"]).expect("report"),
+            &endpoint,
+            &mut io::empty(),
+            false,
+            &mut output,
+        )?;
+        let value: Value = serde_json::from_slice(&output)?;
+        if command == "doctor" {
+            assert_eq!(status, ExitCode::FAILURE);
+            assert_eq!(value["schema_version"], 11, "{value}");
+            assert_eq!(value["catalog"]["models"]["count"], 0);
+        } else {
+            assert_eq!(status, ExitCode::SUCCESS);
+            assert_eq!(value["sessions"], 1);
+        }
+        assert!(!value.to_string().contains("store #100%"));
+        assert_eq!(entries()?, before);
+        assert!(std::fs::read(&db)? == original);
+    }
+    Ok(())
 }

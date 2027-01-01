@@ -1,8 +1,8 @@
-//! Thin client for the existing desktop owner. No store, provider or process access.
+//! Local daemon client with read-only diagnostics and usage reports.
 use flint_daemon::{LocalHistoryClient, LocalHistoryEndpoint, LocalIpcError};
 use flint_protocol::{
-    AgentMode, BackendControl, DesktopCommand as Command, DesktopReply as Reply, ExportFormat,
-    HistoryPage, HistoryQuery, ModelRole, Payload, WireU64,
+    AgentMode, BackendControl, DesktopCommand as Command, DesktopReply as Reply, HistoryPage,
+    HistoryQuery, ModelRole, Payload, WireU64,
 };
 use std::{
     env,
@@ -13,9 +13,13 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod diagnostics;
 mod display;
 mod events;
 mod export;
+#[cfg(test)]
+use export::Format as ExportFormat;
+use export::Options as ExportOptions;
 mod manage;
 mod review;
 #[cfg(test)]
@@ -23,7 +27,7 @@ mod tests;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const HELP: &str = "\
-flint · 连接当前用户已启动的 flint-daemon
+flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
 
   flint status                              服务连通性、CLI 版本、会话数与工作区数
   flint server-info                         服务端版本、可执行路径与进程号
@@ -40,6 +44,9 @@ flint · 连接当前用户已启动的 flint-daemon
   flint remove-workspace ID --confirm      解除登记并保留本地目录
   flint export SESSION [--format markdown|json] [--output FILE]
                                             脱敏导出，默认 Markdown 到标准输出
+  flint sessions export SESSION [--format md|txt|json] [--output FILE] [--force]
+                         [--include-tools] [--include-thinking]
+                                            默认简洁 Markdown，覆盖文件需 --force
   flint new [WORKSPACE_ID]                  创建会话，省略工作区时只对话
   flint history SESSION [--before N]        最近 20 轮
   flint changes SESSION [--before N]        变更和工作树
@@ -63,7 +70,10 @@ flint · 连接当前用户已启动的 flint-daemon
   flint mcp register ID ABS_PROGRAM [--workspace ID] [--read-only] [--arg VAL]... [--approve | --deny]
   flint mcp remove ID --confirm              解除服务登记
   flint terminal SESSION TURN_ID [--follow] 读取或追尾终端日志
-  flint usage SESSION                       会话用量和费用
+  flint usage SESSION                       单个会话用量和费用
+  flint usage [--days N] [--json]             本地用量、消息和已知费用汇总
+  flint stats [--days N] [--json]             本地用量、消息和已知费用汇总
+  flint doctor [--json]                       离线检查本机环境
   flint events SESSION [--after N] [--follow]
                                             读取一页事件或持续订阅
   flint send SESSION [--planner|--cli] [--full-auto|--mode MODE] [--detach] [--text]
@@ -79,7 +89,7 @@ MODE 可选 ask、plan、sandbox-auto、full-auto。--full-auto 等同于 --mode
 任务审批可在桌面逐次处理。--detach 只返回提交回执。Ctrl+C 断开订阅，任务继续。
 Git 写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒绝并返回非零。
 仅 --approve 批准本次操作。discard 的 --confirm 不能代替 --approve。
-查询输出 JSON，订阅逐行输出 EventDelta。--version 显示版本。";
+体检和汇总可加 --json，订阅逐行输出 EventDelta。--version 显示版本。";
 
 enum Action<'a> {
     Status,
@@ -100,11 +110,7 @@ enum Action<'a> {
         approve: bool,
     },
     Manage(Command),
-    Export {
-        session: &'a str,
-        format: ExportFormat,
-        output: Option<&'a Path>,
-    },
+    Export(ExportOptions<'a>),
     New(Option<u32>),
     History(&'a str, Option<u32>),
     Changes(&'a str, Option<u32>),
@@ -114,6 +120,13 @@ enum Action<'a> {
         confirm: bool,
     },
     Usage(&'a str),
+    Stats {
+        days: Option<u32>,
+        json: bool,
+    },
+    Doctor {
+        json: bool,
+    },
     Events(&'a str, WireU64, bool),
     Send {
         session: &'a str,
@@ -166,10 +179,12 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["git" | "mcp", ..] => return review::parse(args),
         _ => {}
     }
-    if !matches!(args.first(), Some(&"sessions" | &"new" | &"daemon-stop"))
-        && args
-            .get(1)
-            .is_some_and(|id| id.is_empty() || id.starts_with('-'))
+    if !matches!(
+        args.first(),
+        Some(&"sessions" | &"new" | &"daemon-stop" | &"doctor" | &"stats" | &"usage")
+    ) && args
+        .get(1)
+        .is_some_and(|id| id.is_empty() || id.starts_with('-'))
     {
         return None;
     }
@@ -180,6 +195,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["daemon-stop", "--force"] | ["daemon", "stop", "--force"] => Action::Shutdown(true),
         ["workspaces"] => Action::Workspaces,
         ["add-workspace", path] if Path::new(path).is_absolute() => Action::AddWorkspace(path),
+        ["sessions", "export", id, rest @ ..] => return export::parse(id, rest, true),
         ["sessions", "--archived", rest @ ..] => Action::Sessions(before(rest)?, true),
         ["sessions", rest @ ..] => Action::Sessions(before(rest)?, false),
         ["rename", id, title] => Action::Manage(Command::RenameSession {
@@ -200,7 +216,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["remove-workspace", id, "--confirm"] => Action::Manage(Command::RemoveWorkspace {
             workspace_id: positive(id)?,
         }),
-        ["export", id, rest @ ..] => return export::parse(id, rest),
+        ["export", id, rest @ ..] => return export::parse(id, rest, false),
         ["new"] => Action::New(None),
         ["new", n] => Action::New(Some(positive(n)?)),
         ["history", id, rest @ ..] => Action::History(id, before(rest)?),
@@ -218,7 +234,13 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
                 },
             }
         }
-        ["usage", id] => Action::Usage(id),
+        ["usage", id] if !id.starts_with('-') && !id.trim().is_empty() => Action::Usage(id),
+        ["usage" | "stats", rest @ ..] => {
+            let (days, json) = diagnostics::parse_stats(rest)?;
+            Action::Stats { days, json }
+        }
+        ["doctor"] => Action::Doctor { json: false },
+        ["doctor", "--json"] => Action::Doctor { json: true },
         ["cancel", id, task] => Action::Cancel(id, task),
         ["approve", session, task, request, flag]
             if [session, task, request]
@@ -729,11 +751,7 @@ fn run_with_err(
             }
             line(out, &reply)?;
         }
-        Action::Export {
-            session,
-            format,
-            output,
-        } => export::run(&mut connect(endpoint)?, session, format, output, out)?,
+        Action::Export(options) => export::run(&mut connect(endpoint)?, options, out)?,
         Action::Search {
             query,
             workspace_id,
@@ -830,8 +848,14 @@ fn run_with_err(
             if !matches!(&reply, Reply::UsageTotals { session_id, .. } if session_id == id) {
                 return Err(LocalIpcError::InvalidFrame.into());
             }
-            line(out, &reply)?;
+            let mut data = serde_json::to_value(&reply)?;
+            display::redact_export(&mut data);
+            line(out, &data)?;
         }
+        Action::Stats { days, json } => {
+            diagnostics::stats(endpoint, days, json, out)?;
+        }
+        Action::Doctor { json } => return diagnostics::doctor(endpoint, json, out),
         Action::Cancel(id, task) => {
             let reply = command(Command::Cancel {
                 session_id: id.into(),
@@ -969,10 +993,20 @@ fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>)
         eprintln!("参数无效。请运行 flint --help");
         return ExitCode::from(2);
     };
+    let reporting = matches!(
+        action,
+        Action::Usage(_) | Action::Stats { .. } | Action::Doctor { .. } | Action::Export(_)
+    );
     match execute(action) {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("flint: {error}");
+            if reporting {
+                let mut message = serde_json::Value::String(error.to_string());
+                display::redact_export(&mut message);
+                eprintln!("flint: {}", message.as_str().unwrap_or_default());
+            } else {
+                eprintln!("flint: {error}");
+            }
             ExitCode::FAILURE
         }
     }
