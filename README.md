@@ -154,6 +154,8 @@ bash scripts/package-unix.sh --version 0.1.0-alpha
 
 The first five shortcuts below are defaults. Change them in Settings → General & Shortcuts (常规与快捷键). Saving or restoring defaults takes effect immediately. When a text field has focus, editing shortcuts such as paste take precedence over conflicting custom bindings.
 
+If a partial CLI override takes another action's default, the desktop swaps the two shortcuts. For example, `flint shortcuts set search=Ctrl+N` assigns `Ctrl+N` to search and `Ctrl+K` to new sessions. Settings shows the resulting bindings.
+
 | Shortcut | Action |
 | --- | --- |
 | `Ctrl + N` | New session |

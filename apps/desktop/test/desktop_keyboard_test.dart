@@ -96,6 +96,49 @@ void main() {
   });
 
   testWidgets(
+    'a partial search override takes Ctrl+N and frees Ctrl+K for new session',
+    (tester) async {
+      await _mount(
+        tester,
+        saved: const [ShortcutBinding(action: 'search', chord: 'Ctrl+N')],
+      );
+      expect(find.byTooltip('全局搜索与快捷命令 (Ctrl+N)'), findsOneWidget);
+      await _ctrl(tester, LogicalKeyboardKey.keyN);
+      expect(_palette, findsOneWidget);
+      await _ctrl(tester, LogicalKeyboardKey.keyK);
+      expect(_palette, findsNothing);
+
+      await _ctrl(tester, LogicalKeyboardKey.comma);
+      await tester.tap(find.text('常规与快捷键'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<TextField>(_fields.at(1)).controller!.text,
+        'Ctrl+K',
+      );
+      expect(
+        tester.widget<TextField>(_fields.at(2)).controller!.text,
+        'Ctrl+N',
+      );
+    },
+    variant: windows,
+  );
+
+  test('chained overrides compare modifiers by meaning, not spelling', () {
+    const saved = [
+      ShortcutBinding(action: 'toggle_left', chord: 'Alt+cTrL+b'),
+      ShortcutBinding(action: 'search', chord: 'Ctrl+B'),
+    ];
+    for (final items in [saved, saved.reversed.toList()]) {
+      final bindings = DesktopShortcuts(items);
+      expect(bindings[FlintShortcut.search], 'Ctrl+B');
+      expect(bindings[FlintShortcut.toggleLeft], 'Alt+cTrL+b');
+      expect(bindings[FlintShortcut.toggleRight], 'Ctrl+K');
+      expect(bindings[FlintShortcut.newSession], 'Ctrl+N');
+      expect(bindings[FlintShortcut.openSettings], 'Ctrl+,');
+    }
+  });
+
+  testWidgets(
     'saved mixed-case modifier chords replace defaults and update hints',
     (tester) async {
       await _mount(
