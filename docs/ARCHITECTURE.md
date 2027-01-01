@@ -61,7 +61,7 @@ flowchart TB
 1. Start the Windows app or run `flint-daemon desktop-serve`. Windows restricts the named pipe to the user's SID. Unix uses a socket with mode `0600` in a private `0700` directory. These client connections use no TCP listener.
 2. The [dispatcher](../crates/daemon/src/desktop.rs) checks the session, selected engine and saved policy. It accepts one active generation per session and up to four concurrent generations across sessions. A chat without a workspace is read-only.
 3. The daemon resolves the enabled model and credential, assembles context and calls the [configured provider](PROTOCOLS.md). For orchestration, the planner delegates explicit file scopes. The executor works within the turn policy and the delegated scope.
-4. [Permission checks](../crates/core/src/permission.rs) evaluate the operation and resolved targets. Git editing tasks use an isolated worktree. Invalid repository boundaries, including subfolders of a repository, block direct editing. A standalone non-Git folder is edited in place. See [approval and undo limits](SECURITY.md).
+4. [Permission checks](../crates/core/src/permission.rs) evaluate the operation and resolved targets. Flint’s built-in editing tools use a separate worktree in a Git repository. Invalid repository boundaries, including subfolders of a repository, block direct editing. A standalone non-Git folder is edited in place. See [approval and undo limits](SECURITY.md).
 5. Clients follow sequenced events for output, tools, plans, approvals and usage. They can resume reads from a cursor after disconnecting. Inspect the event stream before resubmitting an unconfirmed mutation. Hosted terminal capture retains the last 5,000,000 bytes and reports gaps to readers.
 
 ## Storage and recovery

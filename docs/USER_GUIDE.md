@@ -18,7 +18,7 @@ These steps use the [Windows x64 app](../README.md#quick-start). Chinese labels 
 1. Press `Ctrl+,` and open **厂商与密钥**. Select **添加厂商**, choose the protocol, enter a name and base URL, supply your own API key in the key field and save. See [endpoint rules](PROTOCOLS.md).
 2. In **模型与费率**, select the provider and choose **获取模型**. Add and enable a model. If the catalog is unavailable, use **添加模型** with the exact upstream ID. Check the context limit and rates before overriding defaults.
 3. In **编排与路由**, set **默认执行模型**. For a small edit, select a model directly in the composer. For multi-step work, also set **编排模型** and choose **编排** from the model menu in a workspace session.
-4. Give a verifiable goal such as “Add a test for blank search input and report the result.” The planner inspects the project, delegates a file scope to the executor and reviews its report. Follow the steps in **计划**. Both roles may receive project context and incur charges.
+4. Give a verifiable goal such as “Add a test for blank search input and report the result.” The planner can inspect the project, delegate edits within a file scope to the executor and review its report. Follow the steps in **计划**. Both roles may receive project context and incur charges.
 5. Click the circular usage indicator. Compare the two roles when both have usage. During streaming, **裁剪工具输出释放上下文** can mark eligible tool results for summaries in later requests. Local history is preserved. If the control is absent or context is still full, start a new session with a concise summary and relevant file names.
 
 ## Session permissions
@@ -32,7 +32,7 @@ In an **idle** workspace session using a model, open the permission menu in the 
 
 In **审批**, check the session, target, arguments and effect. Choose **仅允许一次** for this request or **拒绝**. Check pending requests when a task appears stuck.
 
-Chat without a workspace stays read-only. Existing read-only and plan-approval sessions keep their policy. A registered read-only CLI has separate launch approvals. See [security](SECURITY.md) and [CLI modes](CLI.md#sending-streaming-and-metering).
+Chat without a workspace stays read-only. Existing read-only and plan-approval sessions keep their policy. A registered read-only CLI requires approval for each launch. See [security](SECURITY.md) and [CLI modes](CLI.md#sending-streaming-and-metering).
 
 ## Review a turn
 
@@ -41,7 +41,7 @@ Open the Inspector with `Ctrl+Alt+B`.
 1. In **变更**, locate the turn and expand a file to read its diff. Use **继续读取** for a long diff and **加载更早变更** for older entries. On a file read, **侧栏查看** opens a preview in **文件** or jumps to the related change.
 2. **终端** shows read-only output from supported hosted processes. Check the final task state too. Older lines may roll out of the buffer. To follow elsewhere, substitute the task IDs in `flint terminal SESSION TURN_ID --follow`.
 3. For Git edits, check the branch and worktree in **Git** before committing or merging. A completed turn leaves the worktree for review. For non-Git projects, inspect the files in the original folder.
-4. Choose **撤销本轮** in the Inspector or **撤销** on the turn card to undo recorded changes. Preview in the CLI with `flint undo SESSION TURN_ID` without `--confirm`. If files changed again, preserve those edits and review conflicts first. Only the desktop turn card offers **恢复更改** when restoration is available.
+4. Choose **撤销本轮** in the Inspector or **撤销** on the turn card to undo recorded changes. Preview in the CLI with `flint undo SESSION TURN_ID` without `--confirm`. If files changed again, preserve those edits and review conflicts first. When restoration is available, choose **恢复本轮** in the Inspector or **恢复更改** on the turn card.
 
 ## Navigation and shortcuts
 
@@ -54,6 +54,6 @@ Open the Inspector with `Ctrl+Alt+B`.
 
 1. For a readable copy, wait for a session to finish and choose **导出 Markdown** or **导出 JSON** from its menu. Paste the clipboard contents into a private file. The [CLI](CLI.md#workspaces-and-sessions) can export directly to a file.
 2. For a backup, finish tasks, fully exit Flint from the tray and stop any standalone daemon. Copy the entire [private directory](FAQ.md#where-are-my-data-and-keys) to protected storage, including `history.sqlite3`, sidecar files and `blobs`. Back up project files and Git worktrees separately. Transcripts cannot restore the store. Another account may require key re-entry.
-3. Windows builds with the updater check GitHub Releases at startup. In **设置 → 应用更新**, review any available notes and choose **下载更新**. Flint checks the portable ZIP against `SHA256SUMS.txt`. Finish tasks and approvals before **重启并更新**. Both installer and portable copies update in place and retain per-user data.
+3. Windows builds with the updater check GitHub Releases at startup. In **设置 → 应用更新**, review any available notes and choose **下载更新**. Flint checks the portable ZIP against `SHA256SUMS.txt` from the same release. This integrity check relies on the release source. Finish tasks and approvals before **重启并更新**. Both installer and portable copies update in place and retain per-user data.
 
 If startup, downloads or approvals fail, check the [FAQ](FAQ.md) before removing files or submitting a task again.

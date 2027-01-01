@@ -53,11 +53,11 @@ python scripts/test_check_docs.py
 git diff --check
 ```
 
-The [checker](scripts/check-docs.py) uses Python 3.10+ and the standard library. It compares the README indexes and page pairs, then checks local links, images and heading fragments offline, including links in vendored Markdown. It scans Markdown, including code examples, for internal terminology, private document names, machine paths and likely credentials. Full digests are also flagged outside vendored source notes. It reports file and line numbers and returns a nonzero exit code on errors. Review wording, translation and external destinations separately.
+The [checker](scripts/check-docs.py) uses Python 3.10+ and the standard library. It compares the two README indexes, heading levels, local navigation, table keys, inline code and shell examples across translations. Keep the same literal commands and shortcuts in both languages. It checks local links, images and heading fragments offline, including links in vendored Markdown. It compares external URLs as text without visiting them. It scans Markdown, including code examples, for internal terminology, private document and account names, machine paths and likely credentials. Full digests are also flagged outside vendored source notes. It reports file and line numbers and returns a nonzero exit code on errors. Review wording, translated headings, external destinations and any unusual Markdown syntax separately.
 
 ## Packaging and performance
 
-- For a Windows test bundle, run `pwsh -NoProfile -File scripts/package-release.ps1 -Version local` with PowerShell 7.3 or later. The [installer script](scripts/build-installer.ps1) uses NSIS.
+- For a Windows test bundle, run `pwsh -NoProfile -File scripts/package-release.ps1 -Version 0.0.0-local` with PowerShell 7.3 or later. The [installer script](scripts/build-installer.ps1) uses NSIS.
 - On Linux or macOS, run `bash scripts/package-unix.sh --version local` to build the daemon and CLI bundle. See the [release workflow](.github/workflows/release.yml) for published artifact types.
 - [Packaging templates](packaging) cover Linux AppDir and Debian packages, macOS disk images, Winget, Scoop and Homebrew. Desktop packaging needs the corresponding build inputs. Check manifest templates with `python packaging/render-manifests.py --dry-run`. Template validation does not publish packages.
 - Run the [performance checks](benches/perf-gate.md) for storage or PTY changes. The [workflow](.github/workflows/perf-gate.yml) runs weekly and on manual dispatch.

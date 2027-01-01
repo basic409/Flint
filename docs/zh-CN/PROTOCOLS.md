@@ -15,7 +15,7 @@
 | 协议 | 适用范围 | 默认对话路径 | 模型目录路径 |
 | --- | --- | --- | --- |
 | **OpenAI Chat Completions** | OpenAI 及各类兼容中转 / 网关 | `/v1/chat/completions` | `/v1/models` |
-| **OpenAI Responses** | OpenAI 新一代 Responses 接口 | `/v1/responses` | `/v1/models` |
+| **OpenAI Responses** | OpenAI Responses 接口 | `/v1/responses` | `/v1/models` |
 | **Anthropic Messages** | Claude 官方及兼容代理 | `/v1/messages` | `/v1/models` |
 | **Google Gemini** | Gemini 官方及兼容网关 | `/v1beta/models/{model}:streamGenerateContent?alt=sse` | `/v1beta/models` |
 
@@ -38,7 +38,7 @@
 
 ## 图片
 
-选择文件或用 `Ctrl+V` 粘贴截图。桌面端每轮最多接受四张 PNG、JPEG 或 WebP 图片，单张不超过 10 MiB。请使用支持图片的模型，发送前移除私密信息。所选厂商会收到图片。
+在 Windows 桌面端选择模型后，用 `Ctrl+V` 粘贴复制的图片文件或截图，并输入文字提示。只读 CLI 适配器只接受文本。桌面端每轮最多接受四张 PNG、JPEG 或 WebP 图片，单张不超过 10 MiB。请使用支持图片的模型，发送前移除私密信息。所选厂商会收到图片。
 
 ## 用量与费用
 
@@ -53,4 +53,4 @@ Flint 按固定顺序组织工作区规则和工具定义，可向支持的官�
 显示费用 = 原币费用 × 汇率 × 倍率
 ```
 
-按上游模型 ID 核对内置参考价。部分费率取决于上下文长度。若网关另行定价，开启自定义定价并核对倍率。缺少单价时费用可能显示为未知，实际结算以厂商账单为准。
+当前桌面端使用美元计价，汇率为 1。按上游模型 ID 核对内置参考价。部分费率取决于上下文长度。若网关另行定价，开启自定义定价并核对倍率。缺少单价时费用可能显示为未知，实际结算以厂商账单为准。

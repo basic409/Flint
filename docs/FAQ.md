@@ -8,7 +8,7 @@
 
 1. On Windows, start the desktop app and run `.\bin\flint.exe status` from the app folder. The top-level `flint.exe` opens the GUI. If you added `bin` to `PATH` during setup, open a fresh terminal.
 2. For a standalone installation, keep `flint-daemon desktop-serve` running in one terminal and run `flint status` in another under the same OS account. The CLI connects to an existing service.
-3. Compare `flint --version` with `flint server-info`. The latter identifies the running daemon and its location. If several builds are installed, finish work and fully exit the old one before launching the intended copy.
+3. Check the executable path and PID in `flint server-info`. Its version and `flint --version` report package versions, which may differ from the release number in **设置 → 应用更新**. If several builds are installed, finish work and fully exit the old one before launching the intended copy.
 
 ## Why does private storage fail on Windows 10?
 
@@ -16,7 +16,7 @@ On Windows 10 build 19045, opening a drive root could report `STATUS_REPARSE_POI
 
 - Check the Windows build with `winver` and record the Flint version. Confirm that the current user's local application data directory is on a local disk. A substituted directory or network drive does not qualify for this retry.
 - If the app cannot start, fully exit it and use a build containing the fix when available. Changing the portable app folder alone leaves the data directory unchanged.
-- If the error persists, check folder ownership, available space and redirected folders with your administrator. The checks on child directories and permissions still apply. Keep the original store intact and private.
+- If the error persists, check available space, folder redirection and whether your local user account owns the data directory. The checks on child directories and permissions still apply. Keep the original store intact and private.
 
 ## Where are my data and keys?
 

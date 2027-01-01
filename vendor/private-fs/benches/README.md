@@ -42,7 +42,7 @@ but were not measured locally because no native macOS runtime is available.
 ## Capability overhaul measurements, 2026-10-14
 
 The new cases enumerate 102 entries, remove an existing nested file, and read
-64 KiB in 1 KiB chunks. Streaming cases include acquisition and explicit
+65,536 bytes in 1 KiB chunks. Streaming cases include acquisition and explicit
 verification before and after the complete read under both policies.
 
 Short release-build measurements used `--sample-count 20 --min-time 0.01

@@ -38,7 +38,7 @@ The daemon decodes server-sent events into text, reasoning, tool calls, usage an
 
 ## Images
 
-Attach a file or paste a screenshot with `Ctrl+V`. The desktop accepts up to four PNG, JPEG or WebP images per turn, each at most 10 MiB. Use a model with vision support and remove private details before sending. The selected provider receives the images.
+In the Windows model composer, paste a copied image file or screenshot with `Ctrl+V` and include a text prompt. The read-only CLI adapter accepts text only. The desktop accepts up to four PNG, JPEG or WebP images per turn, each at most 10 MiB. Use a model with vision support and remove private details before sending. The selected provider receives the images.
 
 ## Usage and costs
 
@@ -53,4 +53,4 @@ native_cost  = (uncached_input * input_price + cache_read * cache_read_price
 display_cost = native_cost * exchange_rate * multiplier
 ```
 
-Check the upstream model ID against the built-in reference rates. Some rates depend on context length. For gateway-specific prices, enable custom pricing and verify the multiplier. Missing rates can leave costs unknown. Use your provider's invoice for billing.
+The current desktop routes use USD and an exchange rate of 1. Check the upstream model ID against the built-in reference rates. Some rates depend on context length. For gateway-specific prices, enable custom pricing and verify the multiplier. Missing rates can leave costs unknown. Use your provider's invoice for billing.

@@ -16,7 +16,7 @@ flint history chat-1
 flint usage chat-1
 ```
 
-`send` 交互时读取一行，管道输入最多接受 65,536 字节的 UTF-8 文本。若列表返回 `next_before`，将其值传给 `--before` 可翻页。用 `flint --help` 核对当前安装版本的语法。
+`send` 交互时读取一行，管道输入最多接受 65,536 字节的 UTF-8 文本。若列表返回 `next_before`，将其值传给 `--before` 可翻页。用 `flint --help`（或 `flint -h`）核对当前安装版本的语法，用 `flint --version` 查看 CLI 包版本。
 
 ## 命令一览
 
@@ -24,9 +24,9 @@ flint usage chat-1
 
 | 命令 | 说明 |
 | --- | --- |
-| `flint status` | 检查 Daemon 连通性、版本、活跃会话数与工作区数 |
-| `flint server-info` | 查看运行中 Daemon 的版本、可执行路径与 PID |
-| `flint daemon-stop [--force]` | 优雅停服（有活跃任务时拒绝。加 `--force` 取消任务并停服） |
+| `flint status` | 检查后台服务连通性、CLI 包版本、未归档会话数与工作区数 |
+| `flint server-info` | 查看运行中服务的包版本、可执行路径与 PID |
+| `flint daemon-stop [--force]` | 停止后台服务。有任务运行时拒绝停服，加 `--force` 可取消任务并停服。 |
 
 ### 工作区与会话
 
@@ -48,17 +48,17 @@ flint usage chat-1
 
 | 命令 | 说明 |
 | --- | --- |
-| `flint send <SESSION> [--planner\|--cli] [--full-auto\|--mode MODE] [--detach] [--text]` | 从标准输入读取提示词并发送任务 |
+| `flint send <SESSION> [--planner\|--cli] [--full-auto\|--mode MODE] [--detach] [--text]` | 从标准输入（`stdin`）读取提示词并发送任务 |
 | `flint history <SESSION> [--before N]` | 分页查看历史轮次 |
 | `flint events <SESSION> [--after N] [--follow]` | 读取一页 JSON，加 `--follow` 后每行输出一个事件 |
-| `flint terminal <SESSION> <TURN_ID> [--follow]` | 读取或实时追尾托管终端输出 |
+| `flint terminal <SESSION> <TURN_ID> [--follow]` | 读取或持续查看托管终端输出 |
 | `flint usage <SESSION>` | 查看会话累计 Token 与费用汇总 |
 | `flint cancel <SESSION> <TASK_ID>` | 请求停止指定任务 |
 
 执行方式与权限分别选择。
 
-- `--planner` 使用已配置的编排模型在工作区派发任务。默认使用执行模型。两种方式都遵守会话权限。
-- `--cli` 要求已在桌面会话中选择登记过的只读适配器。此选项与 `--planner` 和模式参数互斥，启动时仍需审批。
+- `--planner` 使用已配置的编排模型。工作区会话允许编辑时，编排模型可以向执行模型派发任务。默认使用执行模型。两种方式都遵守会话权限。
+- `--cli` 要求已在 Windows 桌面会话中选择[登记过的适配器](../../crates/cli-host/README.md)。此选项与 `--planner` 和模式参数互斥。每次启动均需审批，使用工作树的适配器还要单独审批工作树准备操作。
 - `--mode` 仅作用于本轮模型请求。与会话已保存的模式冲突时请求会被拒绝。无工作区时始终只读。
 
 | 模式 | 作用 |
@@ -87,7 +87,7 @@ flint usage chat-1
 
 | 命令 | 说明 |
 | --- | --- |
-| `flint git branches <WORKSPACE_ID>` | 列出本地与远端分支 |
+| `flint git branches <WORKSPACE_ID>` | 列出本地分支和远程跟踪分支 |
 | `flint git remotes <WORKSPACE_ID>` | 列出脱敏后的远端地址 |
 | `flint git summary <SESSION> <TURN_ID>` | 查看任务工作树的提交数、变更统计与快进状态 |
 | `flint git switch <WORKSPACE_ID> <BRANCH> [--create] [--approve \| --deny]` | 切换或新建分支 |
@@ -117,4 +117,4 @@ flint usage chat-1
 | `0` | 命令执行成功（同步 `send` 已完成，或 `--detach` 已成功受理） |
 | `1` | 运行时错误（无法连接 Daemon、输入为空或超限、服务拒绝、停服时存在活跃任务等） |
 | `2` | 参数或选项组合错误 |
-| `3` | 同步跟随 `send` 期间任务以失败、取消或超出预算结束 |
+| `3` | 同步 `send` 的任务状态为失败（`Failed`）、取消（`Cancelled`）或超出预算（`BudgetExceeded`） |

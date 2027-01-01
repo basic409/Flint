@@ -16,7 +16,7 @@ flint history chat-1
 flint usage chat-1
 ```
 
-`send` reads one interactive line or up to 65,536 bytes of piped UTF-8. For lists with `next_before`, pass its value to `--before`. Use `flint --help` for the installed syntax.
+`send` reads one interactive line or up to 65,536 bytes of piped UTF-8. For lists with `next_before`, pass its value to `--before`. Use `flint --help` (or `flint -h`) for the installed syntax and `flint --version` for the CLI package version.
 
 ## Command reference
 
@@ -24,9 +24,9 @@ flint usage chat-1
 
 | Command | Description |
 | --- | --- |
-| `flint status` | Check daemon connectivity, CLI version, active session count, and workspace count |
-| `flint server-info` | Print running daemon version, executable path, and PID |
-| `flint daemon-stop [--force]` | Gracefully stop the daemon (refuses if tasks are active unless `--force` is passed) |
+| `flint status` | Check daemon connectivity, CLI package version, unarchived session count and workspace count |
+| `flint server-info` | Print the running daemon’s package version, executable path and PID |
+| `flint daemon-stop [--force]` | Stop the daemon. Active tasks block shutdown unless `--force` cancels them. |
 
 ### Workspaces and sessions
 
@@ -42,7 +42,7 @@ flint usage chat-1
 | `flint pin <SESSION> [--undo]` | Pin or unpin a session |
 | `flint delete <SESSION> --confirm` | Permanently delete local session history (preserves disk files) |
 | `flint search <QUERY> [--workspace ID] [--limit N] [--text]` | FTS5 full-text search across session titles and messages |
-| `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted session transcript (defaults to Markdown) |
+| `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted transcript after the task finishes (default format is Markdown) |
 
 ### Sending, streaming and metering
 
@@ -57,8 +57,8 @@ flint usage chat-1
 
 Select the execution route and permission policy separately.
 
-- `--planner` uses the configured planner for workspace delegation. The default route uses the executor. Either route follows the session policy.
-- `--cli` requires the registered read-only adapter to be selected in the desktop session. It excludes `--planner` and mode flags and requires launch review.
+- `--planner` uses the configured planner. It can delegate work to the executor in a workspace when the mode permits edits. The default route uses the executor. Either route follows the session policy.
+- `--cli` requires a [registered adapter](../crates/cli-host/README.md) selected in the Windows desktop session. It excludes `--planner` and mode flags. Review each launch and, for adapters that use a worktree, approve its preparation separately.
 - `--mode` applies to one model turn. A conflicting saved session policy is rejected. Sessions without a workspace remain read-only.
 
 | Mode | Effect |
@@ -87,7 +87,7 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 
 | Command | Description |
 | --- | --- |
-| `flint git branches <WORKSPACE_ID>` | List local and remote branches |
+| `flint git branches <WORKSPACE_ID>` | List local and remote-tracking branches |
 | `flint git remotes <WORKSPACE_ID>` | List redacted remote URLs |
 | `flint git summary <SESSION> <TURN_ID>` | Inspect worktree commits, diff stats, and fast-forward status |
 | `flint git switch <WORKSPACE_ID> <BRANCH> [--create] [--approve \| --deny]` | Switch or create a branch |
