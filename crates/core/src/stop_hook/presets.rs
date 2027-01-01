@@ -1,6 +1,10 @@
 use super::StopHookPreset;
 use crate::path_guard::lock_directories;
-use std::{fs, io, path::Path, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 struct Template {
     markers: &'static [&'static str],
@@ -60,6 +64,30 @@ const TEMPLATES: &[Template] = &[
     },
 ];
 
+fn marker_path(project: &Path, template: &Template) -> io::Result<Option<PathBuf>> {
+    for name in template.markers {
+        let path = project.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !redirected(&meta) => return Ok(Some(path)),
+            Ok(_) => (),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(None)
+}
+
+// Recheck after approval under the launch directory locks and keep the
+// marker in place while the adapter runs. Detection only reads metadata.
+pub(super) fn lock_marker(project: &Path, program: &str) -> io::Result<fs::File> {
+    let template = TEMPLATES
+        .iter()
+        .find(|template| template.program == program)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let path = marker_path(project, template)?.ok_or(io::ErrorKind::NotFound)?;
+    crate::path_guard::open_regular(fs::File::options().read(true), &path)
+}
+
 pub(super) fn detect(root: &Path) -> io::Result<Vec<StopHookPreset>> {
     let root = std::path::absolute(root)?;
     #[cfg(not(windows))]
@@ -82,15 +110,7 @@ pub(super) fn detect(root: &Path) -> io::Result<Vec<StopHookPreset>> {
 
 fn scan(dir: &Path, relative: &str, depth: u8, out: &mut Vec<StopHookPreset>) -> io::Result<()> {
     for template in TEMPLATES {
-        for marker in template.markers {
-            let metadata = match fs::symlink_metadata(dir.join(marker)) {
-                Ok(metadata) => metadata,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            if !metadata.is_file() || redirected(&metadata) {
-                continue;
-            }
+        if marker_path(dir, template)?.is_some() {
             let id = if depth == 0 {
                 template.id.to_owned()
             } else {
@@ -106,8 +126,6 @@ fn scan(dir: &Path, relative: &str, depth: u8, out: &mut Vec<StopHookPreset>) ->
                 description_en: template.en,
                 enabled: false,
             });
-            // Multiple markers for one stack in the same directory are equivalent.
-            break;
         }
     }
     if depth == 2 {
@@ -118,7 +136,11 @@ fn scan(dir: &Path, relative: &str, depth: u8, out: &mut Vec<StopHookPreset>) ->
         let name = child.file_name();
         let Some(name) = name.to_str() else { continue };
         if name.starts_with('.')
-            || name.chars().any(char::is_control)
+            // The relative name appears in the approval dialog. Exclude
+            // invisible line breaks and directional formatting controls.
+            || name.chars().any(|c| {
+                c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
             || [
                 "node_modules",
                 "target",

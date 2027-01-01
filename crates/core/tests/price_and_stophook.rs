@@ -59,6 +59,24 @@ fn catalog_exposes_exact_versioned_quotes_and_vendor_aliases() {
     assert!(PriceBook::catalog_entry("google", "gpt-4o").is_none());
 }
 
+#[test]
+fn automatic_estimates_respect_known_providers_and_never_guess_versions() {
+    let quote = PriceBook::reference_for_provider;
+    assert_eq!(quote("google", "OpenAI", "gpt-4o"), None);
+    assert_eq!(quote("local", "Google", "openai/gpt-4o"), None);
+    assert_eq!(quote("local", "OpenAI", "openai /gpt-4o"), None);
+    assert_eq!(quote("local", "OpenAI", "gpt-4o-next"), None);
+    assert_eq!(quote("local", "Other", "gpt-4o-next"), None);
+    assert_eq!(
+        quote("local", "Other", "gpt-4o"),
+        PriceBook::reference("gpt-4o")
+    );
+    assert_eq!(
+        quote("local", " Alibaba ", "QWEN/qwen-plus"),
+        PriceBook::reference("qwen-plus")
+    );
+}
+
 fn usage(input: u32, read: u32, write: u32, output: u32) -> Usage {
     Usage {
         request_id: "priced-request".into(),
@@ -196,6 +214,10 @@ fn mixed_workspace_keeps_subproject_paths_out_of_the_command() -> io::Result<()>
     let root = temp.path();
     fs::create_dir_all(root.join("apps/desktop"))?;
     fs::create_dir(root.join("ui & docs"))?;
+    for name in ["line\u{2028}break", "dir\u{202e}name", "bidi\u{2066}"] {
+        fs::create_dir(root.join(name))?;
+        fs::write(root.join(name).join("go.mod"), [])?;
+    }
     fs::write(root.join("Cargo.toml"), [])?;
     fs::write(root.join("apps/desktop/pubspec.yaml"), [])?;
     fs::write(
@@ -243,6 +265,8 @@ fn ignores_external_marker_links_and_redirected_subprojects() -> io::Result<()> 
             .args(["/D", "/C", "mklink", "/J", "redirect", r"..\other"])
             .output()?;
         assert!(result.status.success(), "junction creation failed");
+        assert!(StopHook::detect_presets(&root.join("redirect")).is_err());
+        assert!(StopHook::detect_presets(&root.join("redirect/nested")).is_err());
     }
     let suggestions = StopHook::detect_presets(&root)?;
     assert_eq!(suggestions.len(), 1);

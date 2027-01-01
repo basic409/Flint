@@ -48,12 +48,13 @@ Future<void> _open(
   Future<DesktopReply> Function(DesktopCommand) command, {
   List<ModelConfig> models = const [],
   int? activeWorkspaceId = 7,
+  bool dark = false,
 }) async {
   await tester.binding.setSurfaceSize(const Size(1040, 940));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     MaterialApp(
-      theme: buildFlintTheme(Brightness.light),
+      theme: buildFlintTheme(dark ? Brightness.dark : Brightness.light),
       home: Scaffold(
         body: FlintSettings(
           settings: DesktopSettings(
@@ -83,7 +84,7 @@ Future<void> _open(
             Workspace(workspaceId: 7, name: '客户端', rootPath: 'client'),
           ],
           activeWorkspaceId: activeWorkspaceId,
-          dark: false,
+          dark: dark,
           onToggleTheme: () {},
           onClose: () {},
           onCommand: command,
@@ -123,6 +124,16 @@ void _expectFlat(WidgetTester tester) {
   expect(boxes, isNotEmpty);
   for (final box in boxes) {
     expect(box.boxShadow, isNull);
+    expect(box.gradient, isNull);
+    if (box.color case final color?) {
+      expect(color.r, color.g);
+      expect(color.g, color.b);
+    }
+  }
+  for (final button in tester.widgetList<FlintButton>(
+    find.byType(FlintButton),
+  )) {
+    expect(button.danger, isFalse);
   }
 }
 
@@ -136,8 +147,11 @@ void main() {
           const DesktopReplyStopHook(verifierRegistered: false),
         DesktopCommandDetectStopHookPresets() =>
           const DesktopReplyStopHookPresets(presets: [_rust, _flutter]),
-        DesktopCommandSaveStopHook() => const DesktopReplyStopHook(
-          preset: _flutter,
+        DesktopCommandSaveStopHook(:final timeoutSecs) => DesktopReplyStopHook(
+          preset: StopHookPresetInfo.fromJson({
+            ..._flutter.toJson(),
+            'timeout_secs': timeoutSecs,
+          }),
           verifierRegistered: false,
         ),
         _ => throw StateError('Unexpected command'),
@@ -167,10 +181,49 @@ void main() {
     expect(save.workspaceId, 7);
     expect(save.presetId, _flutter.id);
     expect(save.timeoutSecs, 240);
+    expect(find.text('240'), findsOneWidget);
+    expect(find.textContaining('240 秒 · apps/desktop'), findsOneWidget);
     expect(find.textContaining('尚未注册验证程序'), findsOneWidget);
     await _tap(tester, '关闭已保存的预设');
     expect(calls.last, isA<DesktopCommandClearStopHook>());
     expect(find.text('保存验证预设'), findsNothing);
+  });
+
+  testWidgets('重新检测移除失效草稿，仍可关闭已保存的预设', (tester) async {
+    final calls = <DesktopCommand>[];
+    await _open(tester, '项目验证', (command) async {
+      calls.add(command);
+      return switch (command) {
+        DesktopCommandGetStopHook() => const DesktopReplyStopHook(
+          preset: _rust,
+          verifierRegistered: true,
+        ),
+        DesktopCommandDetectStopHookPresets() =>
+          const DesktopReplyStopHookPresets(presets: []),
+        DesktopCommandClearStopHook() => const DesktopReplyStopHook(
+          verifierRegistered: true,
+        ),
+        _ => throw StateError('Unexpected command'),
+      };
+    }, dark: true);
+    expect(find.text('项目根目录'), findsOneWidget);
+    var previous = '300';
+    for (final invalid in ['3601', '0x10', '1.5']) {
+      await tester.enterText(find.widgetWithText(TextField, previous), invalid);
+      await _tap(tester, '保存验证预设');
+      expect(find.textContaining('超时时间应为'), findsOneWidget);
+      expect(calls, hasLength(1));
+      previous = invalid;
+    }
+    await _tap(tester, '检测项目验证预设');
+    expect(find.text('保存验证预设'), findsNothing);
+    expect(find.textContaining('原预设已不可用'), findsOneWidget);
+    expect(find.textContaining('已保存 · Rust'), findsOneWidget);
+    _expectFlat(tester);
+    await _tap(tester, '关闭已保存的预设');
+    expect((calls.last as DesktopCommandClearStopHook).workspaceId, 7);
+    expect(calls, hasLength(3));
+    expect(find.textContaining('已保存 · Rust'), findsNothing);
   });
 
   testWidgets('未选工作区时禁用检测，切换项目清空原有表单', (tester) async {
@@ -228,7 +281,13 @@ void main() {
       of: _field('例如 deepseek-chat / gpt-5.4 / claude-sonnet-4-6'),
       matching: find.byType(TextField),
     );
-    for (final id in ['gpt-4o-mini-next', 'other/gpt-4o-mini', 'unknown']) {
+    for (final id in [
+      'gpt-4o-mini-next',
+      'other/gpt-4o-mini',
+      'unknown',
+      'openai /gpt-4o-mini',
+      'openai/openai/gpt-4o-mini',
+    ]) {
       await tester.enterText(model, id);
       await tester.pumpAndSettle();
       expect(find.text('填入参考价'), findsNothing);
@@ -260,6 +319,49 @@ void main() {
     expect(_value(tester, r'输入 $/1M'), isEmpty);
     expect(_value(tester, r'输出 $/1M'), '3.25');
     expect(_value(tester, r'缓存读 $/1M'), isEmpty);
+  });
+
+  testWidgets('旧版定价可继续编辑，未收录的缓存写入价不会被清空', (tester) async {
+    ModelConfig? saved;
+    await _open(
+      tester,
+      '模型与费率',
+      (command) async {
+        if (command is DesktopCommandSaveModel) {
+          saved = command.model;
+          return const DesktopReplyAccepted();
+        }
+        return _catalog;
+      },
+      models: const [
+        ModelConfig(
+          providerId: 'p-local',
+          modelId: 'gpt-4o-mini',
+          displayName: 'Mini',
+          cacheWritePrice: '0.125',
+          multiplier: '1',
+          enabled: true,
+        ),
+      ],
+    );
+    await _tap(tester, '编辑');
+    await _tap(tester, '填入参考价');
+    expect(_value(tester, r'缓存写 $/1M'), '0.125');
+    final model = find.descendant(
+      of: _field('例如 deepseek-chat / gpt-5.4 / claude-sonnet-4-6'),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(model, 'gpt-4o-mini-next');
+    await tester.pumpAndSettle();
+    expect(find.text('填入参考价'), findsNothing);
+    expect(_value(tester, r'输入 $/1M'), isEmpty);
+    expect(_value(tester, r'输出 $/1M'), isEmpty);
+    expect(_value(tester, r'缓存读 $/1M'), isEmpty);
+    await _tap(tester, '保存模型');
+    expect(saved?.customPricing, isTrue);
+    expect(saved?.cacheWritePrice, '0.125');
+    expect(saved?.inputPrice, isNull);
+    expect(saved?.modelId, 'gpt-4o-mini-next');
   });
 
   testWidgets('编辑已有模型时保留手填价格和倍率，直到用户选择参考价', (tester) async {

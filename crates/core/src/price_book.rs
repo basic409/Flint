@@ -370,6 +370,17 @@ impl PriceBook {
         Self::lookup(model).map(|entry| entry.prices.clone())
     }
 
+    /// Preserve model-based estimates for opaque local routes. If the route
+    /// identifies a catalog vendor, never charge another vendor's quote.
+    pub fn reference_for_provider(id: &str, name: &str, model: &str) -> Option<PriceSnapshot> {
+        let vendor = [id, name]
+            .into_iter()
+            .find_map(|s| provider_id(&s.trim().to_ascii_lowercase()));
+        Self::lookup(model)
+            .filter(|entry| vendor.is_none_or(|id| entry.provider == id))
+            .map(|entry| entry.prices.clone())
+    }
+
     /// Family defaults may be available even when there is no exact quote.
     pub fn default_context_limit(model: &str) -> Option<u32> {
         let lower = model.trim().to_ascii_lowercase();

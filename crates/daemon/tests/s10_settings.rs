@@ -140,10 +140,17 @@ fn only_explicit_save_persists_a_current_workspace_preset() -> Test {
     let id = "go-test@service";
     assert!(client.command(&save("go-test@../service", 60)).is_err());
     assert!(client.command(&save(id, 0)).is_err());
+    assert!(client.command(&save(id, 3601)).is_err());
     assert!(matches!(
         client.command(&get)?,
         Reply::StopHook { preset: None, .. }
     ));
+    for seconds in [1, 3600] {
+        assert!(matches!(
+            client.command(&save(id, seconds))?,
+            Reply::StopHook { preset: Some(item), .. } if item.timeout_secs == seconds
+        ));
+    }
     let Reply::StopHook {
         preset: Some(saved),
         verifier_registered: false,
@@ -159,6 +166,10 @@ fn only_explicit_save_persists_a_current_workspace_preset() -> Test {
     let server = LocalHistoryServer::desktop(&store)?;
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     fs::remove_file(&marker)?;
+    assert!(matches!(
+        client.command(&Command::DetectStopHookPresets { workspace_id })?,
+        Reply::StopHookPresets { presets } if presets.is_empty()
+    ));
     assert!(client.command(&save(id, 30)).is_err());
     assert!(
         matches!(client.command(&get)?, Reply::StopHook { preset: Some(item), .. } if item == saved)
@@ -176,6 +187,44 @@ fn only_explicit_save_persists_a_current_workspace_preset() -> Test {
         client.command(&Command::GetStopHook {
             workspace_id: readded
         })?,
+        Reply::StopHook { preset: None, .. }
+    ));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn replaced_workspace_ancestor_blocks_detection_and_save_but_allows_clear() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let parent = tmp.path().join("parent");
+    let root = parent.join("project");
+    fs::create_dir_all(&root)?;
+    fs::write(root.join("go.mod"), [])?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let workspace_id = register(&mut client, &root)?;
+    let save = Command::SaveStopHook {
+        workspace_id,
+        preset_id: "go-test".into(),
+        timeout_secs: 20,
+    };
+    client.command(&save)?;
+    fs::rename(&parent, tmp.path().join("moved"))?;
+    let result = std::process::Command::new("cmd.exe")
+        .current_dir(tmp.path())
+        .args(["/D", "/C", "mklink", "/J", "parent", "moved"])
+        .output()?;
+    assert!(result.status.success());
+    assert!(
+        client
+            .command(&Command::DetectStopHookPresets { workspace_id })
+            .is_err()
+    );
+    assert!(client.command(&save).is_err());
+    assert!(matches!(
+        client.command(&Command::ClearStopHook { workspace_id })?,
         Reply::StopHook { preset: None, .. }
     ));
     drop(client);

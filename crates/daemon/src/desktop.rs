@@ -435,7 +435,7 @@ fn configure_model(settings: &mut DesktopSettings, model: ModelConfig) -> Result
     Ok(())
 }
 
-fn pricing(model: &ModelConfig) -> Result<Option<AskPricing>> {
+fn pricing(provider: &ProviderConfig, model: &ModelConfig) -> Result<Option<AskPricing>> {
     let custom = model.custom_pricing.unwrap_or_else(|| {
         model.multiplier != "1"
             || model.input_price.is_some()
@@ -460,7 +460,9 @@ fn pricing(model: &ModelConfig) -> Result<Option<AskPricing>> {
             PricePriority::UserOverride,
             model.multiplier.clone(),
         )
-    } else if let Some(prices) = PriceBook::reference(&model.model_id) {
+    } else if let Some(prices) =
+        PriceBook::reference_for_provider(&provider.id, &provider.name, &model.model_id)
+    {
         (prices, PricePriority::Community, "1".into())
     } else {
         return Ok(None);
@@ -557,7 +559,7 @@ fn routes(
             max_tokens: output_limit(context_limit, budget)?,
             timeout: Duration::from_secs(600),
             context_limit,
-            pricing: pricing(model)?,
+            pricing: pricing(provider, model)?,
         })
     };
     let primary = build(choice, role)?;

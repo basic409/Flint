@@ -204,6 +204,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void didUpdateWidget(FlintSettings oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.settings.providers != widget.settings.providers) {
+      _discardStaleQuote();
+    }
     if (oldWidget.settings.shortcuts != widget.settings.shortcuts) {
       _syncShortcutControllers(widget.settings.shortcuts);
     }
@@ -314,7 +317,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       _flash(e.reason, error: true);
       return null;
     } on Object {
-      _flash('请求失败，请检查 Daemon 连接与参数', error: true);
+      _flash('请求失败，请检查本地服务和填写的内容', error: true);
       return null;
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -447,6 +450,15 @@ class _FlintSettingsState extends State<FlintSettings> {
   static int _formatIndex(ByokFormat format) =>
       _formats.indexWhere((item) => item.format == format);
 
+  // Older settings omit the switch. Keep their overrides when editing a model.
+  static bool _hasCustomPricing(ModelConfig model) =>
+      model.customPricing ??
+      (model.multiplier != '1' ||
+          model.inputPrice != null ||
+          model.outputPrice != null ||
+          model.cacheReadPrice != null ||
+          model.cacheWritePrice != null);
+
   void _openModelEditor({ModelConfig? existing, RemoteModel? fromRemote}) {
     setState(() {
       _filledQuote = null;
@@ -465,7 +477,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           '';
       _modelReasoning = existing?.supportsReasoning ?? true;
       _modelEnabled = existing?.enabled ?? true;
-      _customPricing = existing?.customPricing ?? false;
+      _customPricing = existing != null && _hasCustomPricing(existing);
       _inPrice.text = existing?.inputPrice ?? '';
       _outPrice.text = existing?.outputPrice ?? '';
       _cacheReadPrice.text = existing?.cacheReadPrice ?? '';
@@ -500,7 +512,13 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   // Use the same exact vendor aliases and optional model prefix as PriceBook.
-  static String _vendor(String value) => switch (value.trim().toLowerCase()) {
+  static String _catalogKey(String value) {
+    final key = value.trim();
+    // PriceBook only folds ASCII. Unicode case folding can create false matches.
+    return key.codeUnits.any((c) => c > 127) ? key : key.toLowerCase();
+  }
+
+  static String _vendor(String value) => switch (_catalogKey(value)) {
     'alibaba' => 'qwen',
     'zai' => 'zhipu',
     'x-ai' => 'xai',
@@ -515,9 +533,11 @@ class _FlintSettingsState extends State<FlintSettings> {
     final vendor = catalog.any((entry) => entry.provider == id)
         ? id
         : _vendor(provider.name);
-    final parts = modelId.trim().toLowerCase().split('/');
+    final parts = _catalogKey(modelId).split('/');
     if (parts.length > 2 ||
-        parts.length == 2 && _vendor(parts.first) != vendor) {
+        parts.length == 2 &&
+            (parts.first.trim() != parts.first ||
+                _vendor(parts.first) != vendor)) {
       return null;
     }
     return catalog
@@ -568,14 +588,23 @@ class _FlintSettingsState extends State<FlintSettings> {
             ),
             FlintButton(
               label: '填入参考价',
+              tooltip: '按每百万个词元的美元价格填入，未收录的单价保留原值。保存模型后生效。',
               height: 30,
               tonal: true,
               onPressed: () {
                 _filledQuote = quote;
-                _inPrice.text = quote.inputPrice ?? '';
-                _outPrice.text = quote.outputPrice ?? '';
-                _cacheReadPrice.text = quote.cacheReadPrice ?? '';
-                _cacheWritePrice.text = quote.cacheWritePrice ?? '';
+                if (quote.inputPrice case final rate?) {
+                  _inPrice.text = rate;
+                }
+                if (quote.outputPrice case final rate?) {
+                  _outPrice.text = rate;
+                }
+                if (quote.cacheReadPrice case final rate?) {
+                  _cacheReadPrice.text = rate;
+                }
+                if (quote.cacheWritePrice case final rate?) {
+                  _cacheWritePrice.text = rate;
+                }
               },
             ),
           ],
@@ -817,7 +846,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           padding: const EdgeInsets.fromLTRB(28, 16, 28, 0),
                           child: DecoratedBox(
                             decoration: BoxDecoration(
-                              color: _bannerError ? p.dangerBg : p.surface,
+                              color: _bannerError ? p.elevated : p.surface,
                               borderRadius: BorderRadius.circular(10),
                             ),
                             child: Padding(
@@ -832,7 +861,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                                       _banner ?? _lastBanner,
                                       style: FlintText.style(
                                         size: 13,
-                                        color: _bannerError ? p.dangerFg : p.fg,
+                                        color: p.fg,
+                                        weight: _bannerError
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
                                       ),
                                     ),
                                   ),
@@ -1241,7 +1273,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                   FlintButton(
                     icon: FlintGlyph.trash,
                     tooltip: '删除厂商',
-                    danger: true,
                     height: 32,
                     iconSize: 15,
                     onPressed: _busy
@@ -1546,7 +1577,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                             m.modelId,
                             if (m.contextLimit case final c?)
                               '${(c / 1000).round()}K 上下文',
-                            if (m.customPricing == true)
+                            if (_hasCustomPricing(m))
                               '自定义定价 · ${m.multiplier}x'
                             else
                               '自动匹配价格',
@@ -1612,7 +1643,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                   FlintButton(
                     icon: FlintGlyph.trash,
                     tooltip: '删除模型',
-                    danger: true,
                     height: 32,
                     iconSize: 15,
                     onPressed: _busy
@@ -1709,7 +1739,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
           _ToggleRow(
             title: '自定义单价与倍率',
-            subtitle: '默认关闭，自动按内置参考价目表计费。',
+            subtitle: '关闭时自动匹配参考价。未收录的模型显示费用未知。',
             value: _customPricing,
             onChanged: () {
               setState(() => _customPricing = !_customPricing);
@@ -1779,7 +1809,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                   ),
                   _ToggleRow(
                     title: '启用输入阶梯定价',
-                    subtitle: '当单次输入超过阈值 Token 时整笔按第二档计费。',
+                    subtitle: '单次输入达到起始数量时，整笔按第二档计费。',
                     value: _useTier,
                     onChanged: () => setState(() => _useTier = !_useTier),
                   ),
@@ -2208,7 +2238,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                   margin: const EdgeInsets.only(bottom: 14),
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: p.dangerBg,
+                    color: p.elevated,
                     borderRadius: BorderRadius.circular(14),
                   ),
                   child: Column(
@@ -2220,7 +2250,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                         style: FlintText.style(
                           size: 14,
                           weight: FontWeight.w600,
-                          color: p.dangerFg,
+                          color: p.fg,
                         ),
                       ),
                       Text(
@@ -2252,7 +2282,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                       ),
                       Text(
                         '风险提示：${_pendingMcpApproval!.risk}',
-                        style: FlintText.style(size: 12, color: p.dangerFg),
+                        style: FlintText.style(
+                          size: 12,
+                          color: p.fg,
+                          weight: FontWeight.w600,
+                        ),
                       ),
                       const SizedBox(height: 6),
                       Row(
@@ -2268,7 +2302,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                           ),
                           FlintButton(
                             label: '批准登记',
-                            danger: true,
                             onPressed: _busy
                                 ? null
                                 : () => unawaited(_resolveMcpApproval(true)),
@@ -2391,10 +2424,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
         ),
         if (_loadingMcp && !_mcpLoaded)
-          _EmptySettingsCard(
-            title: '正在加载 MCP 服务…',
-            subtitle: '正在从本地 Daemon 读取已登记列表。',
-          )
+          _EmptySettingsCard(title: '正在加载 MCP 服务…', subtitle: '正在从本地服务读取已登记列表。')
         else if (_mcpServers.isEmpty)
           _EmptySettingsCard(
             title: '尚未登记任何 MCP 服务',
@@ -2470,7 +2500,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                   FlintButton(
                     icon: FlintGlyph.trash,
                     tooltip: '解绑 MCP 服务',
-                    danger: true,
                     height: 32,
                     iconSize: 15,
                     onPressed: _busy ? null : () => unawaited(_removeMcp(srv)),

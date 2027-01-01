@@ -333,6 +333,7 @@ impl PinnedVerifier {
         if !cfg!(windows)
             || !adapter.is_absolute()
             || adapter.starts_with(root)
+            || !(1..=3600).contains(&selected.timeout_secs)
             || adapter.file_name().is_none_or(|name| name != "test.exe")
         {
             return Err("invalid test adapter");
@@ -482,9 +483,19 @@ impl PinnedVerifier {
             cancelled: false,
             summary: reason.into(),
         };
-        let Ok(_locks) = lock_launch_paths(&self.root, path) else {
+        let Ok(mut locks) = lock_launch_paths(&self.root, path) else {
             return Ok(blocked("verification denied: cannot lock launch paths"));
         };
+        if check.id == "test"
+            && let Some(program) = check.args.get(1)
+        {
+            let Ok(marker) = super::presets::lock_marker(&self.root, program) else {
+                return Ok(blocked(
+                    "verification denied: project marker unavailable or unsafe",
+                ));
+            };
+            locks.push(marker);
+        }
         if request.target != check.program
             || request.arguments != check.args
             || request.operation != check.id

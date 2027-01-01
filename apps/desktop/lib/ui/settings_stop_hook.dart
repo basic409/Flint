@@ -23,6 +23,7 @@ class _StopHookSectionState extends State<_StopHookSection> {
   StopHookPresetInfo? _saved;
   bool? _verifierRegistered;
   StopHookPresetInfo? _draft;
+  final _scroll = ScrollController();
   final _program = TextEditingController();
   final _args = TextEditingController();
   final _timeout = TextEditingController();
@@ -46,6 +47,7 @@ class _StopHookSectionState extends State<_StopHookSection> {
 
   @override
   void dispose() {
+    _scroll.dispose();
     _program.dispose();
     _args.dispose();
     _timeout.dispose();
@@ -60,6 +62,27 @@ class _StopHookSectionState extends State<_StopHookSection> {
     _program.text = preset?.program ?? '';
     _args.text = preset?.args.join(' ') ?? '';
     _timeout.text = preset?.timeoutSecs.toString() ?? '';
+  }
+
+  void _choose(StopHookPresetInfo preset) {
+    setState(() {
+      _message = null;
+      _fill(preset);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients || _draft != preset) return;
+      if (MediaQuery.disableAnimationsOf(context)) {
+        _scroll.jumpTo(_scroll.position.maxScrollExtent);
+        return;
+      }
+      unawaited(
+        _scroll.animateTo(
+          _scroll.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 180),
+          curve: FlintMotion.easeOut,
+        ),
+      );
+    });
   }
 
   void _selectWorkspace(int index) {
@@ -88,6 +111,10 @@ class _StopHookSectionState extends State<_StopHookSection> {
       setState(() {
         if (reply is DesktopReplyStopHookPresets) {
           _results = reply.presets;
+          if (_draft != null && !reply.presets.any((p) => p.id == _draft!.id)) {
+            _fill(null);
+            _message = '原预设已不可用，请检查项目目录或重新选择。';
+          }
         } else if (reply is DesktopReplyStopHook) {
           _saved = reply.preset;
           _verifierRegistered = reply.verifierRegistered;
@@ -108,7 +135,7 @@ class _StopHookSectionState extends State<_StopHookSection> {
   }
 
   void _save() {
-    final secs = int.tryParse(_timeout.text.trim());
+    final secs = int.tryParse(_timeout.text.trim(), radix: 10);
     if (secs == null || secs < 1 || secs > 3600) {
       setState(() => _message = '超时时间应为 1 至 3600 秒');
       return;
@@ -155,14 +182,9 @@ class _StopHookSectionState extends State<_StopHookSection> {
             children: [
               FlintButton(
                 label: _title(preset),
-                tooltip: preset.descriptionZh,
+                tooltip: '填充预设。${preset.descriptionZh}',
                 selected: _draft?.id == preset.id,
-                onPressed: _busy
-                    ? null
-                    : () => setState(() {
-                        _message = null;
-                        _fill(preset);
-                      }),
+                onPressed: _busy ? null : () => _choose(preset),
               ),
               Text(
                 '${preset.timeoutSecs} 秒 · ${preset.relativeWorkdir}',
@@ -182,11 +204,12 @@ class _StopHookSectionState extends State<_StopHookSection> {
     final projects = widget.workspaces;
     final index = projects.indexWhere((w) => w.workspaceId == _workspaceId);
     return ListView(
+      controller: _scroll,
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
       children: [
         const _SectionHeader(
-          title: 'Stop Hook 验证',
-          subtitle: '预设默认关闭，点击后仅填充到表单，保存后生效。检测只查看项目文件标记，不会运行脚本。',
+          title: '任务结束前验证',
+          subtitle: '预设默认关闭，点击后仅填充到表单，保存后生效。检测只查看项目文件名，不会运行脚本。',
         ),
         if (projects.isEmpty)
           const _EmptySettingsCard(
@@ -211,11 +234,24 @@ class _StopHookSectionState extends State<_StopHookSection> {
                     onSelected: _busy ? null : _selectWorkspace,
                   ),
                 ),
-                if (_saved case final saved?)
+                if (_saved case final saved?) ...[
                   Text(
                     '已保存 · ${_title(saved)} · ${saved.timeoutSecs} 秒 · ${saved.relativeWorkdir}',
                     style: note,
                   ),
+                  FlintButton(
+                    label: '关闭已保存的预设',
+                    onPressed: _busy || index < 0
+                        ? null
+                        : () => unawaited(
+                            _request(
+                              DesktopCommandClearStopHook(
+                                workspaceId: _workspaceId!,
+                              ),
+                            ),
+                          ),
+                  ),
+                ],
                 FlintButton(
                   icon: FlintGlyph.search,
                   tonal: true,
@@ -230,7 +266,11 @@ class _StopHookSectionState extends State<_StopHookSection> {
                           ),
                         ),
                 ),
-                if (_results case final results?) _suggestions(results, note),
+                if (_results case final results?) ...[
+                  if (results.isNotEmpty)
+                    Text('点击命令填充预设，再确认项目目录和超时时间。', style: note),
+                  _suggestions(results, note),
+                ],
               ],
             ),
           ),
@@ -246,7 +286,12 @@ class _StopHookSectionState extends State<_StopHookSection> {
                 ),
                 _FormRow(
                   label: '相对目录',
-                  child: Text(preset.relativeWorkdir, style: note),
+                  child: Text(
+                    preset.relativeWorkdir == '.'
+                        ? '项目根目录'
+                        : preset.relativeWorkdir,
+                    style: note,
+                  ),
                 ),
                 _FormRow(
                   label: '程序',
@@ -280,29 +325,13 @@ class _StopHookSectionState extends State<_StopHookSection> {
                       : '仅供能识别预设参数的受信验证程序使用，每次运行仍需审批。',
                   style: note,
                 ),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  children: [
-                    FlintButton(
-                      label: '保存验证预设',
-                      primary: true,
-                      onPressed: _busy ? null : _save,
-                    ),
-                    if (_saved != null)
-                      FlintButton(
-                        label: '关闭已保存的预设',
-                        onPressed: _busy
-                            ? null
-                            : () => unawaited(
-                                _request(
-                                  DesktopCommandClearStopHook(
-                                    workspaceId: _workspaceId!,
-                                  ),
-                                ),
-                              ),
-                      ),
-                  ],
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FlintButton(
+                    label: '保存验证预设',
+                    primary: true,
+                    onPressed: _busy ? null : _save,
+                  ),
                 ),
               ],
             ),

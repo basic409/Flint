@@ -1,7 +1,8 @@
 //! Read-only suggestions. Only an explicit save can change a workspace preference.
 use super::{Desktop, DesktopReply, PriceBook, Result, rejected, unavailable};
-use flint_core::StopHook;
+use flint_core::{StopHook, lock_directories};
 use flint_protocol::{PriceCatalogEntry, StopHookPresetInfo};
+use std::path::Path;
 
 pub(super) fn price_catalog() -> DesktopReply {
     DesktopReply::PriceCatalog {
@@ -36,8 +37,20 @@ impl Desktop {
     }
 
     pub(super) fn detect_stop_hooks(&self, workspace: u32) -> Result<Vec<StopHookPresetInfo>> {
-        // Resolve the registered local root and exclude private stores and worktrees.
-        // Core holds path_guard locks throughout the metadata-only scan.
+        // Check the registered path before git_root canonicalizes it. A replaced
+        // ancestor must not redirect even that first lookup through a junction.
+        let project = self
+            .owner
+            .history
+            .workspace(workspace)
+            .map_err(unavailable)?
+            .ok_or_else(|| rejected("工作区不存在"))?;
+        let path = Path::new(&project.root_path);
+        if !super::workspace::local(path) {
+            return Err(rejected("请选择本地项目文件夹"));
+        }
+        let _guards = lock_directories(path)
+            .map_err(|_| rejected("无法安全读取项目目录，请检查路径与访问权限"))?;
         let root = self.git_root(workspace)?;
         StopHook::detect_presets(&root)
             .map_err(|_| rejected("无法安全读取项目目录，请检查路径与访问权限"))?
