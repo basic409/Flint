@@ -20,6 +20,116 @@ final class DesktopDaemonMissing extends PipeDisconnected {
   const DesktopDaemonMissing();
 }
 
+const int maxIpcFrameBytes = 16 * 1024 * 1024;
+const int maxIpcRequestBytes = 1024;
+const int maxDesktopIpcRequestBytes = 400 * 1024;
+const int maxUnixEndpointBytes = 104;
+
+Uint8List encodeLengthFrame(
+  List<int> payload, {
+  int maxBytes = maxIpcFrameBytes,
+}) {
+  _validateFrameBudget(maxBytes);
+  if (payload.isEmpty || payload.length > maxBytes) {
+    throw const FormatException('Invalid frame length');
+  }
+  if (payload.any((byte) => byte < 0 || byte > 255)) {
+    throw const FormatException('Invalid frame byte');
+  }
+  final frame = Uint8List(payload.length + 4);
+  ByteData.sublistView(frame).setUint32(0, payload.length, Endian.big);
+  frame.setRange(4, frame.length, payload);
+  return frame;
+}
+
+final class LengthFrameDecoder {
+  LengthFrameDecoder({this.maxBytes = maxIpcFrameBytes}) {
+    _validateFrameBudget(maxBytes);
+  }
+
+  final int maxBytes;
+  final Uint8List _header = Uint8List(4);
+  int _headerLength = 0;
+  int? _expectedLength;
+  int _payloadLength = 0;
+  Uint8List? _payload;
+
+  List<Uint8List> add(Iterable<int> chunk) {
+    final frames = <Uint8List>[];
+    for (final byte in chunk) {
+      if (byte < 0 || byte > 255) {
+        throw const FormatException('Invalid frame byte');
+      }
+      if (_expectedLength == null) {
+        _header[_headerLength++] = byte;
+        if (_headerLength == _header.length) {
+          final length = ByteData.sublistView(_header).getUint32(0, Endian.big);
+          if (length == 0 || length > maxBytes) {
+            throw const FormatException('Invalid frame length');
+          }
+          _expectedLength = length;
+          _payloadLength = 0;
+          _payload = Uint8List(length);
+          _headerLength = 0;
+        }
+        continue;
+      }
+
+      _payload![_payloadLength++] = byte;
+      if (_payloadLength == _expectedLength) {
+        frames.add(_payload!);
+        _expectedLength = null;
+        _payloadLength = 0;
+        _payload = null;
+      }
+    }
+    return frames;
+  }
+
+  void finish() {
+    if (_headerLength != 0 || _expectedLength != null) {
+      throw const FormatException('Truncated frame');
+    }
+  }
+
+  void reset() {
+    _headerLength = 0;
+    _expectedLength = null;
+    _payloadLength = 0;
+    _payload = null;
+  }
+}
+
+void validateUnixEndpoint(String path) => _validateUnixEndpointPath(path);
+
+void _validateUnixEndpointPath(String path) {
+  final bytes = utf8.encode(path);
+  if (!path.startsWith('/') ||
+      bytes.length > maxUnixEndpointBytes ||
+      path.runes.any((rune) => rune < 0x20 || (rune >= 0x7f && rune <= 0x9f)) ||
+      path.split('/').contains('..')) {
+    throw const FormatException('Invalid Unix history endpoint');
+  }
+}
+
+String defaultUnixEndpoint() => _defaultUnixEndpointPath();
+
+String _defaultUnixEndpointPath() {
+  final home = Platform.environment['HOME'];
+  if (home == null || home.isEmpty) {
+    throw const FormatException('Missing Unix home directory');
+  }
+  final path = '$home/.flint/history.sock';
+  _validateUnixEndpointPath(path);
+  return path;
+}
+
+void _validateFrameBudget(int maxBytes) {
+  if (maxBytes <= 0 || maxBytes > maxIpcFrameBytes) {
+    throw ArgumentError.value(maxBytes, 'maxBytes');
+  }
+}
+
 // Exactly one request may be outstanding. Keep both blocking Windows I/O and
 // the bounded JSON decode on a long-lived worker, including on reconnect.
 final class HistoryPipe {
@@ -40,19 +150,32 @@ final class HistoryPipe {
     }
   }
 
+  static void validateUnixEndpoint(String path) =>
+      // Keep endpoint helpers available through HistoryPipe for callers that
+      // already use the Windows validator on this class.
+      _validateUnixEndpointPath(path);
+
+  static String defaultUnixEndpoint() => _defaultUnixEndpointPath();
+
   static const desktop = 'flint:desktop';
 
   static Future<HistoryPipe> connect(String endpoint) async {
-    if (endpoint != desktop) validateEndpoint(endpoint);
+    if (endpoint == desktop) {
+      if (!Platform.isWindows) defaultUnixEndpoint();
+    } else if (endpoint.startsWith(_prefix)) {
+      if (!Platform.isWindows) {
+        throw const FormatException('Invalid local history endpoint');
+      }
+      validateEndpoint(endpoint);
+    } else {
+      validateUnixEndpoint(endpoint);
+    }
     final port = ReceivePort();
     final replies = StreamIterator(port);
     try {
       await Isolate.spawn(
         _serve,
-        (
-          endpoint == desktop ? desktop : endpoint.substring(_prefix.length),
-          port.sendPort,
-        ),
+        (endpoint, port.sendPort),
         onExit: port.sendPort,
         onError: port.sendPort,
         debugName: 'flint-history',
@@ -211,24 +334,49 @@ final class DesktopReviewSession {
   }
 }
 
+abstract interface class _HistoryTransport {
+  FutureOr<Object> exchange(Object request);
+
+  void dispose();
+}
+
 void _serve((String, SendPort) init) async {
-  final (suffix, output) = init;
-  final transport = _WindowsPipe();
+  final (endpoint, output) = init;
+  _HistoryTransport? transport;
   final requests = ReceivePort();
   try {
-    transport.connect(suffix);
+    if (Platform.isWindows &&
+        (endpoint == HistoryPipe.desktop ||
+            endpoint.startsWith(HistoryPipe._prefix))) {
+      final pipe = _WindowsPipe();
+      pipe.connect(
+        endpoint == HistoryPipe.desktop
+            ? HistoryPipe.desktop
+            : endpoint.substring(HistoryPipe._prefix.length),
+      );
+      transport = pipe;
+    } else {
+      final socket = _UnixSocketPipe();
+      await socket.connect(
+        endpoint == HistoryPipe.desktop ? defaultUnixEndpoint() : endpoint,
+      );
+      transport = socket;
+    }
     output.send(requests.sendPort);
     await for (final request in requests) {
       if (request == null) break;
       if (request case (DesktopCommandReadTerminal query,)) {
         try {
-          final batch = await TerminalBatch.read(query, transport.exchange);
+          final batch = await TerminalBatch.read(
+            query,
+            (query) => transport!.exchange(query),
+          );
           output.send((batch,));
         } on BackendError catch (error) {
           output.send(error);
         }
       } else {
-        output.send(transport.exchange(request));
+        output.send(await transport.exchange(request));
       }
     }
   } on PipeDisconnected catch (error) {
@@ -240,12 +388,105 @@ void _serve((String, SendPort) init) async {
   } on FormatException {
     output.send(const FormatException('Invalid history frame'));
   } finally {
-    transport.dispose();
+    transport?.dispose();
     requests.close();
   }
 }
 
-final class _WindowsPipe {
+final class _UnixSocketPipe implements _HistoryTransport {
+  Socket? _socket;
+  StreamIterator<List<int>>? _chunks;
+  final LengthFrameDecoder _decoder = LengthFrameDecoder();
+  final List<Uint8List> _frames = [];
+
+  Future<void> connect(String path) async {
+    validateUnixEndpoint(path);
+    try {
+      final socket = await Socket.connect(
+        InternetAddress(path, type: InternetAddressType.unix),
+        0,
+      );
+      _socket = socket;
+      _chunks = StreamIterator(socket);
+    } on SocketException catch (error) {
+      throw _mapConnectError(error);
+    } on UnsupportedError {
+      throw const PipeDisconnected();
+    }
+  }
+
+  @override
+  Future<Object> exchange(Object request) async {
+    final socket = _socket;
+    if (socket == null) throw const PipeDisconnected();
+    final bytes = utf8.encode(jsonEncode(request));
+    final maxBytes = request is DesktopCommand
+        ? maxDesktopIpcRequestBytes
+        : maxIpcRequestBytes;
+    try {
+      final requestFrame = encodeLengthFrame(bytes, maxBytes: maxBytes);
+      try {
+        socket.add(requestFrame);
+        await socket.flush();
+      } finally {
+        if (request is DesktopCommandSaveProvider) {
+          bytes.fillRange(0, bytes.length, 0);
+          requestFrame.fillRange(0, requestFrame.length, 0);
+        }
+      }
+      final responseFrame = await _readFrame();
+      if (responseFrame.length < 2) {
+        throw const FormatException('Invalid response length');
+      }
+      final value = jsonDecode(utf8.decode(responseFrame.sublist(1)));
+      return switch (responseFrame[0]) {
+        0 when request is DesktopCommand => DesktopReply.fromJson(value),
+        0 =>
+          request is HistoryQuery
+              ? HistoryPage.fromJson(value)
+              : EventPage.fromJson(value),
+        1 => BackendError.fromJson(value),
+        _ => throw const FormatException('Unknown frame status'),
+      };
+    } on SocketException {
+      throw const PipeDisconnected();
+    }
+  }
+
+  Future<Uint8List> _readFrame() async {
+    while (_frames.isEmpty) {
+      final chunks = _chunks;
+      if (chunks == null || !await chunks.moveNext()) {
+        _decoder.finish();
+        throw const PipeDisconnected();
+      }
+      _frames.addAll(_decoder.add(chunks.current));
+    }
+    return _frames.removeAt(0);
+  }
+
+  @override
+  void dispose() {
+    final chunks = _chunks;
+    _chunks = null;
+    if (chunks != null) unawaited(chunks.cancel());
+    _socket?.destroy();
+    _socket = null;
+  }
+}
+
+PipeDisconnected _mapConnectError(SocketException error) {
+  final code = error.osError?.errorCode;
+  final message = error.message.toLowerCase();
+  if (code == 2 ||
+      message.contains('no such file') ||
+      message.contains('cannot find')) {
+    return const DesktopDaemonMissing();
+  }
+  return const PipeDisconnected();
+}
+
+final class _WindowsPipe implements _HistoryTransport {
   // Only load the library installed beside the application executable.
   static final _dll = DynamicLibrary.open(
     File(Platform.resolvedExecutable).parent.uri
