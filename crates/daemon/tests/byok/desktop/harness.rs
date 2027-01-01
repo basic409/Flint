@@ -18,6 +18,9 @@ mod mcp;
 #[path = "engines.rs"]
 mod engines;
 
+#[path = "matrix.rs"]
+mod matrix;
+
 #[path = "summary.rs"]
 mod summary;
 
@@ -671,6 +674,7 @@ fn restarted_conversation_receives_cancelled_progress_after_a_fresh_summary() ->
             executor: Some(reference("p", "local")),
             planner: None,
             summarizer: Some(reference("p", "summary")),
+            ..RoleRouting::default()
         },
     })?;
     client.command(&send(&id, "fourth", "继续任务"))?;
@@ -842,6 +846,7 @@ fn explicit_planner_requires_both_models_and_keeps_the_summary_route() -> Test {
             planner: Some(reference("p", "planner")),
             executor,
             summarizer: Some(reference("p", "memo")),
+            ..RoleRouting::default()
         },
     };
     client.command(&routing(None))?;

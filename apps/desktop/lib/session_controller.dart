@@ -344,10 +344,8 @@ final class TurnActivity extends ChangeNotifier {
         // The primary request can be reserved before a summarizer runs.
         // Context belongs to the latest event, not the last inserted key.
         latestUsage = usage;
-        if (usage.role != ModelRole.summarizer) {
-          _activeRole = usage.role;
-          _activeModel = usage.model;
-        }
+        _activeRole = usage.role;
+        _activeModel = usage.model;
         _summary = null;
         metaRevision.value++;
       case PayloadApprovalRequested():

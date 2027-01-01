@@ -221,7 +221,7 @@ pub(super) fn save(owner: &ExecutionWorker, mut profile: CliEngineProfile) -> Re
     })
 }
 
-pub(super) fn driver(owner: &ExecutionWorker, id: &str) -> Result<Engine> {
+pub(super) fn driver(owner: &ExecutionWorker, id: &str) -> Result<Profile> {
     let db = &owner.history;
     let (mut profile, digest) = db
         .cli_engine(id)
@@ -238,5 +238,5 @@ pub(super) fn driver(owner: &ExecutionWorker, id: &str) -> Result<Engine> {
         .to_str()
         .ok_or_else(|| rejected("无效程序路径"))?
         .into();
-    Ok(Engine::Profile { profile, digest })
+    Ok(Profile { profile, digest })
 }

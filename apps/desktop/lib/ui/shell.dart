@@ -356,7 +356,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _restoreSessions(reply.sessions);
         _nextSessionsBefore = reply.nextBefore;
         _draftWorkspace ??= _workspaces.firstOrNull;
-        _draftModel ??= _defaultModelFor(settings);
+        _applyDraftDefaults();
       });
       if (_draftWorkspace case final ws?) {
         unawaited(_refreshBranch(ws.workspaceId));
@@ -385,6 +385,17 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _connecting = false;
         _statusMessage = '未连接到本地 Daemon，确认服务运行后点击重试。';
       });
+    }
+  }
+
+  void _applyDraftDefaults() {
+    if (_draftCli || _draftModel != null || _plannerSessions.contains(null)) {
+      return;
+    }
+    final engine = _settings.resolveCli(_settings.routing.executorCli);
+    if (engine != null) {
+      _draftCli = true;
+      _draftEngineId = engine.id;
     }
   }
 
@@ -517,11 +528,26 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     return _draftModel ?? _defaultModelFor(_settings);
   }
 
-  bool get _activeCli =>
-      _selectedSessionId == null ? _draftCli : _activeMeta?.cli == true;
+  // Older chats without an explicit model follow the current default.
+  // Bind a default CLI to the session before sending its first question.
+  String? get _inheritedCli {
+    final meta = _activeMeta;
+    if (meta == null ||
+        _orchestrating ||
+        meta.cli == true ||
+        meta.model != null) {
+      return null;
+    }
+    return _settings.resolveCli(_settings.routing.executorCli)?.id;
+  }
 
-  String? get _activeEngineId =>
-      _selectedSessionId == null ? _draftEngineId : _activeMeta?.cliEngineId;
+  bool get _activeCli => _selectedSessionId == null
+      ? _draftCli
+      : _activeMeta?.cli == true || _inheritedCli != null;
+
+  String? get _activeEngineId => _selectedSessionId == null
+      ? _draftEngineId
+      : _activeMeta?.cliEngineId ?? _inheritedCli;
 
   bool _hasEngine(String id) =>
       _settings.cliEngines.any((p) => p.enabled && p.id == id);
@@ -632,7 +658,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (targetWs != null) {
         _chooseWorkspace(targetWs);
       }
-      _draftModel ??= _defaultModelFor(_settings);
+      _applyDraftDefaults();
     });
     if (targetWs != null) {
       if (!_branches.containsKey(targetWs.workspaceId)) {
@@ -1039,7 +1065,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   void _togglePlanner(bool on) {
     if (_changing || _sendingHere) return;
-    if (on && _activeCli && _activeModel == null) {
+    final executor = _settings.resolveCli(_settings.routing.executorCli);
+    if (!on && executor != null) {
+      unawaited(_select(null, engineId: executor.id));
+      return;
+    }
+    if (on && executor == null && _activeModel == null) {
       setState(() => _sendError = '请先选择执行模型');
       return;
     }
@@ -1048,7 +1079,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       unawaited(
         _confirmSelection(
           meta,
-          model: on && _activeCli && _settings.routing.executor == null
+          model: on && executor == null && meta.model == null
               ? _activeModel
               : null,
           planner: on,
@@ -1066,7 +1097,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   void _restoreSessions(Iterable<ChatSession> sessions) {
-    final available = _settings.resolveModel(_settings.routing.planner) != null;
+    final available = _settings.plannerName != null;
     if (!available) _plannerSessions.clear();
     for (final session in sessions) {
       if (session.sessionId == _selectedSessionId) _activeMeta = session;
@@ -1149,20 +1180,18 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   /// Keep the confirmed choice visible while the daemon validates a switch.
-  Future<void> _select(ModelRef? model, {String? engineId}) async {
+  Future<void> _select(
+    ModelRef? model, {
+    String? engineId,
+    bool effortOnly = false,
+  }) async {
     if (_changing ||
         _sendingHere ||
         (model == null &&
             (engineId == null ? !_canUseCli : !_hasEngine(engineId)))) {
       return;
     }
-    // EffortPicker and the model menu share this callback.
-    final current = _activeModel;
-    final keepPlanner =
-        _orchestrating &&
-        model != null &&
-        model.providerId == current?.providerId &&
-        model.modelId == current?.modelId;
+    final keepPlanner = _orchestrating && effortOnly;
     final meta = _activeMeta;
     if (meta == null) {
       setState(() {
@@ -1336,7 +1365,15 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       return;
     }
     final planner = !cli && _orchestrating;
-    final model = _activeModel;
+    final model = planner && _settings.routing.executorCli != null
+        ? null
+        : _activeModel;
+    if (planner &&
+        _settings.routing.plannerCli != null &&
+        (_draftImages[_selectedSessionId]?.isNotEmpty ?? false)) {
+      setState(() => _sendError = '本地 CLI 暂不支持图片，请移除图片或选择 API 模型');
+      return;
+    }
     // Capture the displayed policy before creating a chat or uploading images.
     // A conflicting saved policy must be rejected, even after switching tabs.
     final sendMode = !cli && _activeWorkspace != null
@@ -1393,6 +1430,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           );
           if (!mounted || !confirmed) return;
         }
+      } else if (cli && _inheritedCli != null) {
+        final confirmed = await _confirmSelection(
+          _activeMeta!,
+          cli: true,
+          engineId: engineId,
+        );
+        if (!mounted || !confirmed) return;
       }
       final turnId =
           't-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
@@ -1920,15 +1964,26 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
                             setState(() {
+                              final previousExecutor =
+                                  _settings.routing.executorCli;
                               _settings = next;
                               _clearUnavailableEngines();
-                              if (next.resolveModel(next.routing.planner) ==
-                                  null) {
+                              if (next.plannerName == null ||
+                                  (previousExecutor != null &&
+                                      next.executorName == null)) {
                                 _plannerSessions.clear();
                               }
                               if (next.resolveModel(_draftModel) == null) {
-                                _draftModel = _defaultModelFor(next);
+                                _draftModel = null;
                               }
+                              if (_draftEngineId == previousExecutor &&
+                                  previousExecutor != null &&
+                                  previousExecutor !=
+                                      next.routing.executorCli) {
+                                _draftCli = false;
+                                _draftEngineId = null;
+                              }
+                              _applyDraftDefaults();
                             });
                           },
                           onClose: _closeSettings,
@@ -2306,7 +2361,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       content = _FlintWelcome(
         key: ValueKey(stageKey),
         workspace: activeWs,
-        hasModels: _activeCli || _settings.availableModels.isNotEmpty,
+        hasModels:
+            _activeCli ||
+            _orchestrating ||
+            _settings.availableModels.isNotEmpty,
         onPrompt: (text) {
           _composerCtrl.text = text;
           _composerCtrl.selection = TextSelection.collapsed(
@@ -2327,7 +2385,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             }
             return _FlintWelcome(
               workspace: activeWs,
-              hasModels: _activeCli || _settings.availableModels.isNotEmpty,
+              hasModels:
+                  _activeCli ||
+                  _orchestrating ||
+                  _settings.availableModels.isNotEmpty,
               onPrompt: (text) {
                 _composerCtrl.text = text;
                 _composerCtrl.selection = TextSelection.collapsed(
@@ -2339,6 +2400,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             );
           }
           return FlintTranscript(
+            settings: _settings,
             session: activeCtrl,
             bottomPadding: _composerHeight.value + 16,
             onOpenInspector: () => _setRightOpen(true, tab: 2),
@@ -2514,6 +2576,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               onSend: () => unawaited(_send()),
               onStop: busy ? _stopActive : null,
               onSelectModel: (ref) => unawaited(_select(ref)),
+              onChangeEffort: (ref) =>
+                  unawaited(_select(ref, effortOnly: true)),
               onSelectCli: () => unawaited(_select(null)),
               cliEngineId: _activeEngineId,
               onSelectEngine: (id) => unawaited(_select(null, engineId: id)),
@@ -2775,7 +2839,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   String? _clipboardError;
 
   Future<bool> _pasteClipboardImages() async {
-    if (_activeCli) return false;
+    if (_activeCli ||
+        (_orchestrating && _settings.routing.plannerCli != null)) {
+      return false;
+    }
     final session = _selectedSessionId;
     final workspace = _activeWorkspace?.workspaceId;
     // Switching away and back can restore the same session ID and selection

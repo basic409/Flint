@@ -9,10 +9,16 @@ use std::{collections::VecDeque, io};
 
 const MAX_TEXT: usize = flint_cli_host::ask::MAX_ANSWER;
 
+pub(super) struct Routed {
+    pub call: String,
+    pub planner: bool,
+    pub keys: Vec<flint_core::ApiKey>,
+}
+
 pub(super) struct Stream {
     parser: CliStreamParser,
     kind: CliEngineKind,
-    usage: Usage,
+    pub(super) usage: Usage,
     digest: [u8; 32],
     answer: String,
     pending: String,
@@ -23,6 +29,9 @@ pub(super) struct Stream {
     count: usize,
     bytes: usize,
     complete: bool,
+    // Routed stdout is private to the host until a whole reply has been
+    // validated. Native CLI tool events never authorize Flint operations.
+    pub(super) routed: Option<Routed>,
 }
 
 fn invalid() -> io::Error {
@@ -65,6 +74,7 @@ impl Stream {
             count: 0,
             bytes: 0,
             complete: false,
+            routed: None,
         }
     }
 
@@ -78,11 +88,23 @@ impl Stream {
         let Some(chat) = crate::desktop::chat_number(session) else {
             return Ok(false);
         };
-        let Some(id) = db.chat_cli_engine(chat)? else {
-            return Ok(false);
+        let id = &self.usage.model;
+        let selected = if let Some(route) = &self.routed {
+            db.desktop_settings()?
+                .routing
+                .target(self.usage.role.clone())
+                .1
+                == Some(id.as_str())
+                && !db.chat_uses_cli(chat)?
+                && db.chat_uses_planner(chat)? == route.planner
+                && (route.planner
+                    || self.usage.role != flint_protocol::ModelRole::Executor
+                    || db.chat_model(chat)?.is_none())
+        } else {
+            db.chat_cli_engine(chat)?.as_ref() == Some(id)
         };
-        Ok(id == self.usage.model
-            && db.cli_engine(&id)?.is_some_and(|(profile, digest)| {
+        Ok(selected
+            && db.cli_engine(id)?.is_some_and(|(profile, digest)| {
                 profile.enabled
                     && profile.kind == self.kind
                     && digest == self.digest
@@ -151,6 +173,9 @@ impl Stream {
                 return Err(invalid());
             }
         }
+        if self.routed.is_some() {
+            return Ok(());
+        }
         let mut tail = text.as_str();
         while !tail.is_empty() {
             let (part, rest) = tail.split_at(tail.floor_char_boundary(8192));
@@ -212,6 +237,8 @@ impl Stream {
                     self.flush(channel, false, true)?;
                     self.complete = true;
                 }
+                Event::ToolStarted { .. } | Event::ToolCompleted { .. }
+                    if self.routed.is_some() => {}
                 Event::ToolStarted {
                     call_id,
                     name,
@@ -263,7 +290,14 @@ impl Stream {
                         .map(count)
                         .transpose()?
                         .or(usage.output_tokens);
-                    channel.writer.record_usage(usage).map_err(|_| invalid())?;
+                    if self.routed.is_some() {
+                        channel
+                            .writer
+                            .record_step_usage(usage)
+                            .map_err(|_| invalid())?;
+                    } else {
+                        channel.writer.record_usage(usage).map_err(|_| invalid())?;
+                    }
                     channel.notify.send_replace(None);
                 }
                 Event::Error(_) => return Err(invalid()),

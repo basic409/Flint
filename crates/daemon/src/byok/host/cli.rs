@@ -15,6 +15,7 @@ use std::time::Instant;
 mod engines;
 pub(crate) mod parsers;
 mod review;
+pub(super) mod routed;
 
 pub(super) enum Driver {
     Registered(Adapter),
@@ -268,10 +269,14 @@ fn invoke(
     store: &Path,
 ) -> Result<Option<String>> {
     let Launch { program, review } = launch;
+    let routed = stream
+        .as_ref()
+        .and_then(|s| s.routed.as_ref())
+        .map(|r| r.call.clone());
     let call = match (&review, program.codex_route()) {
         (Some(_), Some(_)) => "cli-codex",
         (Some(_), None) => "cli-review",
-        (None, None) if stream.is_some() => "cli-engine",
+        (None, None) if stream.is_some() => routed.as_deref().unwrap_or("cli-engine"),
         (None, None) => "cli-ask",
         (None, Some(_)) => return Err(ExecutionError::Workspace),
     };
@@ -291,6 +296,14 @@ fn invoke(
             "Codex 以当前用户身份执行。只批准已审阅的原生程序和可信的本机离线模型服务。该服务可记录或转发问题，请先核对监听端口。无操作系统级隔离保证，费用未知。"
         ),
         (Some(review),None) => (review.impact(), offline_risk),
+        (None,_) if routed.is_some() => (
+            format!("{}将通过标准输入接收任务、相关历史或摘要及工具结果。仅授权本次启动。", match stream.as_ref().map(|s| &s.usage.role) {
+                Some(ModelRole::Planner) => "主力规划 CLI",
+                Some(ModelRole::Summarizer) => "后台摘要 CLI",
+                _ => "执行 CLI",
+            }),
+            "程序复用本机登录态，可联网并访问本机文件。Flint 无法拦截其内部操作，请核对程序和启动参数。"
+        ),
         (None,_) if stream.is_some() => (
             "仅通过标准输入发送本轮问题。程序可使用本机登录态，回答和用量会保存在本机。".into(),
             "程序以当前用户身份运行，可联网并访问本机文件。Flint 无法拦截其内部操作，请核对程序和启动参数。"
@@ -343,7 +356,11 @@ fn invoke(
         &mut runner,
         audit,
         &StopHookRunIdentity {
-            run_id: format!("{}:{}", task.session_id, task.task_id),
+            run_id: if routed.is_some() {
+                request.request_id.clone()
+            } else {
+                format!("{}:{}", task.session_id, task.task_id)
+            },
             session_id: task.session_id.clone(),
             task_id: task.task_id.clone(),
             turn_id: task.turn_id.clone(),
@@ -383,7 +400,7 @@ struct Invocation<'a, 'b, 'w> {
     program: Option<PinnedCli>,
     review: Option<review::Review>,
     task: &'a StartTask,
-    call: &'static str,
+    call: &'a str,
     request: &'a PermissionRequestRecord,
     channel: &'a mut harness::Approval<'b, 'w>,
     output: &'a Arc<flint_cli_host::Capture>,
@@ -457,13 +474,19 @@ impl StopHookRunner for Invocation<'_, '_, '_> {
             },
             None => None,
         };
+        let keys = self
+            .stream
+            .as_ref()
+            .and_then(|s| s.routed.as_ref())
+            .map(|r| r.keys.clone())
+            .unwrap_or_default();
         let hidden = Mutex::new(false);
         let (result, answer) =
             program.launch_observed(&mut db, self.request, deadline, stop, self, move |line| {
                 let mut state = hidden
                     .lock()
                     .map_err(|_| std::io::Error::other("CLI display unavailable"))?;
-                sink.line(&crate::desktop::redact_chunk(line, &[], &mut state))
+                sink.line(&crate::desktop::redact_chunk(line, &keys, &mut state))
             })?;
         self.channel
             .publish(Payload::TaskStateChanged {

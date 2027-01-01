@@ -549,19 +549,19 @@ class _FlintSettingsState extends State<FlintSettings> {
     }
   }
 
-  Future<void> _updateRouting({
-    ModelRef? planner,
-    bool clearPlanner = false,
-    ModelRef? executor,
-    bool clearExecutor = false,
-    ModelRef? summarizer,
-    bool clearSummarizer = false,
-  }) async {
+  Future<void> _updateRouting(
+    ModelRole role,
+    ModelRef? model,
+    String? cli,
+  ) async {
     final cur = widget.settings.routing;
     final next = RoleRouting(
-      planner: clearPlanner ? null : (planner ?? cur.planner),
-      executor: clearExecutor ? null : (executor ?? cur.executor),
-      summarizer: clearSummarizer ? null : (summarizer ?? cur.summarizer),
+      planner: role == ModelRole.planner ? model : cur.planner,
+      plannerCli: role == ModelRole.planner ? cli : cur.plannerCli,
+      executor: role == ModelRole.executor ? model : cur.executor,
+      executorCli: role == ModelRole.executor ? cli : cur.executorCli,
+      summarizer: role == ModelRole.summarizer ? model : cur.summarizer,
+      summarizerCli: role == ModelRole.summarizer ? cli : cur.summarizerCli,
     );
     await _run(DesktopCommandSetRouting(routing: next), okMessage: '已更新角色路由配置');
   }
@@ -1760,27 +1760,32 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   Widget _buildRoutingSection(FlintPalette p) {
     final models = widget.settings.availableModels.toList();
-    final routing = widget.settings.routing;
-
+    final settings = widget.settings;
+    final routing = settings.routing;
+    final profiles = settings.cliEngines.where((p) => p.enabled).toList();
     Widget roleRow({
       required String title,
       required String subtitle,
+      required ModelRole role,
       required ModelRef? current,
-      required bool optional,
-      required ValueChanged<ModelRef?> onChanged,
+      required String? cli,
     }) {
-      final opts = [
-        if (optional) '未启用',
-        for (final m in models) widget.settings.displayModel(m),
+      final optional = role != ModelRole.executor;
+      final choices = <(ModelRef?, String?, String)>[
+        if (optional) (null, null, '未启用'),
+        for (final m in models) (m.modelRef, null, settings.displayModel(m)),
+        for (final profile in profiles) (null, profile.id, profile.name),
       ];
-      final currentCfg = widget.settings.resolveModel(current);
-      final idx = currentCfg == null
-          ? (optional ? 0 : -1)
-          : models.indexOf(currentCfg) + (optional ? 1 : 0);
-      final label = currentCfg == null
-          ? (optional ? '未启用' : '未选择')
-          : widget.settings.displayModel(currentCfg);
-
+      final currentCfg = settings.resolveModel(current);
+      final idx = choices.indexWhere(
+        (item) =>
+            item.$2 == cli &&
+            (item.$1 == null
+                ? current == null
+                : currentCfg?.matchesRef(item.$1) == true),
+      );
+      final label = idx < 0 ? '未选择' : choices[idx].$3;
+      final offset = optional ? 1 : 0;
       return _SettingsCard(
         child: Row(
           spacing: 12,
@@ -1805,23 +1810,30 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ],
               ),
             ),
-            FlintPopoverMenu(
-              label: label,
-              options: opts,
-              index: idx,
-              onSelected: _busy
-                  ? null
-                  : (i) {
-                      if (optional && i == 0) {
-                        onChanged(null);
-                      } else {
-                        final m = models[optional ? i - 1 : i];
-                        onChanged(m.modelRef);
-                      }
-                    },
+            Flexible(
+              child: FlintPopoverMenu(
+                key: ValueKey('routing-${role.name}'),
+                label: label,
+                options: [for (final item in choices) item.$3],
+                headings: {
+                  if (models.isNotEmpty) offset: 'BYOK 模型',
+                  if (profiles.isNotEmpty) offset + models.length: '本地订阅 CLI',
+                },
+                index: idx,
+                onSelected: _busy
+                    ? null
+                    : (i) => unawaited(
+                        _updateRouting(role, choices[i].$1, choices[i].$2),
+                      ),
+              ),
             ),
             if (current != null && currentCfg?.supportsReasoning != false)
-              EffortPicker(model: current, onChanged: _busy ? null : onChanged),
+              EffortPicker(
+                model: current,
+                onChanged: _busy
+                    ? null
+                    : (ref) => unawaited(_updateRouting(role, ref, null)),
+              ),
           ],
         ),
       );
@@ -1832,40 +1844,45 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         const _SectionHeader(
           title: '编排与路由',
-          subtitle: '默认由单执行模型完成任务；配置编排模型后，可在输入框模型菜单中一键切换「编排」模式。',
+          subtitle: '在输入框的模型菜单中切换编排或单个引擎。CLI 复用本机官方登录态，每次启动均需审批。',
         ),
-        if (models.isEmpty)
+        if (models.isEmpty && profiles.isEmpty)
           const _EmptySettingsCard(
-            title: '请先添加可用模型',
-            subtitle: '在「模型与费率」中启用至少一个模型后即可配置角色路由。',
+            title: '请先添加可用引擎',
+            subtitle: '启用 BYOK 模型或本地订阅 CLI 后即可配置角色路由。',
           )
         else ...[
+          if (settings.plannerName case final planner?)
+            _SettingsCard(
+              child: Text(
+                '规划：$planner → 执行：${settings.executorName ?? '未选择'}',
+                style: FlintText.style(
+                  size: 14,
+                  weight: FontWeight.w500,
+                  color: p.fg,
+                ),
+              ),
+            ),
           roleRow(
-            title: '编排模型（可选）',
-            subtitle: '负责只读勘察、任务拆解与预算封顶终审，派发子任务给执行模型。',
+            role: ModelRole.planner,
+            title: '主力规划（可选）',
+            subtitle: '只读勘察、拆解并复核任务。需绑定工作区并退出只读问答才能派发子任务。',
             current: routing.planner,
-            optional: true,
-            onChanged: (ref) => unawaited(
-              _updateRouting(planner: ref, clearPlanner: ref == null),
-            ),
+            cli: routing.plannerCli,
           ),
           roleRow(
+            role: ModelRole.executor,
             title: '默认执行模型',
-            subtitle: '新建会话默认使用的代码分析与修改执行模型。',
+            subtitle: '执行子任务，文件修改遵循工作区审批设置。',
             current: routing.executor,
-            optional: false,
-            onChanged: (ref) => unawaited(
-              _updateRouting(executor: ref, clearExecutor: ref == null),
-            ),
+            cli: routing.executorCli,
           ),
           roleRow(
+            role: ModelRole.summarizer,
             title: '后台摘要模型（可选）',
-            subtitle: '长对话上下文接近预算时自动进行增量摘要。',
+            subtitle: '长对话接近上下文上限时生成增量摘要。',
             current: routing.summarizer,
-            optional: true,
-            onChanged: (ref) => unawaited(
-              _updateRouting(summarizer: ref, clearSummarizer: ref == null),
-            ),
+            cli: routing.summarizerCli,
           ),
         ],
       ],

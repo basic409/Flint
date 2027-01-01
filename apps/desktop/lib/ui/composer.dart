@@ -104,6 +104,7 @@ class FlintComposer extends StatefulWidget {
     required this.onSend,
     required this.onStop,
     required this.onSelectModel,
+    this.onChangeEffort,
     required this.onSelectCli,
     this.cliEngineId,
     this.onSelectEngine,
@@ -140,6 +141,7 @@ class FlintComposer extends StatefulWidget {
   final VoidCallback onSend;
   final VoidCallback? onStop;
   final ValueChanged<ModelRef> onSelectModel;
+  final ValueChanged<ModelRef>? onChangeEffort;
   final VoidCallback onSelectCli;
   final String? cliEngineId;
   final ValueChanged<String>? onSelectEngine;
@@ -319,9 +321,25 @@ class _FlintComposerState extends State<FlintComposer> {
     final actions = <VoidCallback>[];
     var selectedIdx = -1;
 
-    if (activePlanner != null) {
+    final routing = widget.settings.routing;
+    final plannerName = widget.settings.plannerName;
+    final currentConfig = widget.settings.resolveModel(widget.selectedModel);
+    final localExecutor = widget.settings.resolveCli(routing.executorCli);
+    final executorName =
+        localExecutor?.name ??
+        currentConfig?.displayName ??
+        widget.settings.executorName;
+    final crossEngine = routing.plannerCli != null || localExecutor != null;
+    final canDelegate =
+        widget.selectedWorkspace != null &&
+        widget.approvalMode != AgentMode.ask;
+    if (plannerName != null) {
       final idx = options.length;
-      options.add('编排 · ${activePlanner.displayName}');
+      options.add(
+        crossEngine
+            ? '编排 · $plannerName → ${executorName ?? '未选执行模型'}'
+            : '编排 · $plannerName',
+      );
       actions.add(() => widget.onToggleOrchestration(!widget.orchestrating));
       if (widget.orchestrating && !widget.useCli) selectedIdx = idx;
     }
@@ -338,7 +356,10 @@ class _FlintComposerState extends State<FlintComposer> {
     }
 
     if (profiles.isNotEmpty && widget.onSelectEngine != null) {
-      headings[0] = 'BYOK 模型';
+      if (plannerName != null) headings[0] = '编排';
+      if (models.isNotEmpty || options.isEmpty) {
+        headings[plannerName == null ? 0 : 1] = 'BYOK 模型';
+      }
       if (options.isEmpty) {
         options.add('配置 BYOK 模型');
         actions.add(widget.onOpenSettings);
@@ -360,14 +381,13 @@ class _FlintComposerState extends State<FlintComposer> {
       if (widget.useCli && widget.cliEngineId == null) selectedIdx = idx;
     }
 
-    final currentConfig = widget.settings.resolveModel(widget.selectedModel);
     final modelLabel = widget.syncing
         ? '正在确认引擎…'
         : widget.useCli
         ? activeEngine?.name ??
               (widget.cliEngineId == null ? '只读 CLI' : '引擎不可用')
-        : widget.orchestrating && activePlanner != null
-        ? '编排 · ${activePlanner.displayName}'
+        : widget.orchestrating && plannerName != null
+        ? '编排 · $plannerName'
         : currentConfig != null
         ? currentConfig.displayName
         : models.isEmpty
@@ -378,6 +398,7 @@ class _FlintComposerState extends State<FlintComposer> {
 
     final showEffort =
         !widget.useCli &&
+        !(widget.orchestrating && localExecutor != null) &&
         widget.selectedModel != null &&
         currentConfig?.supportsReasoning != false;
 
@@ -618,10 +639,11 @@ class _FlintComposerState extends State<FlintComposer> {
                                   ),
                                 if (widget.orchestrating &&
                                     !widget.useCli &&
-                                    activePlanner != null)
+                                    plannerName != null)
                                   Tooltip(
-                                    message:
-                                        '主编排模型「${activePlanner.displayName}」拆解与轻量复核，子任务派发给执行模型「${(currentConfig ?? widget.settings.resolveModel(widget.settings.routing.executor))?.displayName ?? '未指定'}」执行（点击调整路由）',
+                                    message: canDelegate
+                                        ? '规划：$plannerName → 执行：${executorName ?? '未选择'}（点击调整路由）'
+                                        : '当前仅由 $plannerName 回答。绑定工作区并退出只读问答后可派发子任务。',
                                     waitDuration: const Duration(
                                       milliseconds: 400,
                                     ),
@@ -633,8 +655,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                         key: const ValueKey(
                                           'orchestrator-executor-badge',
                                         ),
-                                        label:
-                                            '→ ${(currentConfig ?? widget.settings.resolveModel(widget.settings.routing.executor))?.displayName ?? '未选执行模型'}',
+                                        label: '→ ${executorName ?? '未选执行模型'}',
                                         height: 28,
                                         fontSize: 11.5,
                                         padding: const EdgeInsets.symmetric(
@@ -651,7 +672,9 @@ class _FlintComposerState extends State<FlintComposer> {
                                     child: EffortPicker(
                                       model: widget.selectedModel!,
                                       above: true,
-                                      onChanged: widget.onSelectModel,
+                                      onChanged:
+                                          widget.onChangeEffort ??
+                                          widget.onSelectModel,
                                     ),
                                   ),
                                 if (!widget.useCli &&
@@ -710,50 +733,25 @@ class _FlintComposerState extends State<FlintComposer> {
                               primaryLabel: widget.useCli
                                   ? modelLabel
                                   : widget.orchestrating
-                                  ? activePlanner?.displayName
-                                  : (currentConfig?.displayName ??
-                                        widget.settings
-                                            .resolveModel(
-                                              widget.settings.routing.executor,
-                                            )
-                                            ?.displayName),
+                                  ? plannerName
+                                  : currentConfig?.displayName,
                               model: widget.orchestrating
-                                  ? widget.settings.routing.planner
-                                  : widget.selectedModel ??
-                                        widget.settings.routing.executor,
+                                  ? routing.planner
+                                  : widget.selectedModel ?? routing.executor,
                               configuredLimit: widget.orchestrating
                                   ? activePlanner?.contextLimit
-                                  : widget.selectedModel != null
-                                  ? currentConfig?.contextLimit
-                                  : widget.settings
-                                        .resolveModel(
-                                          widget.settings.routing.executor,
-                                        )
-                                        ?.contextLimit,
-                              secondaryModel: widget.orchestrating
-                                  ? (widget.selectedModel ??
-                                        widget.settings.routing.executor)
+                                  : currentConfig?.contextLimit,
+                              secondaryModel:
+                                  widget.orchestrating && localExecutor == null
+                                  ? widget.selectedModel ?? routing.executor
                                   : null,
                               secondaryRole: ModelRole.executor,
                               secondaryLabel: widget.orchestrating
-                                  ? (currentConfig?.displayName ??
-                                        widget.settings
-                                            .resolveModel(
-                                              widget.settings.routing.executor,
-                                            )
-                                            ?.displayName)
+                                  ? executorName
                                   : null,
-                              secondaryConfiguredLimit: widget.orchestrating
-                                  ? (widget.selectedModel != null
-                                        ? currentConfig?.contextLimit
-                                        : widget.settings
-                                              .resolveModel(
-                                                widget
-                                                    .settings
-                                                    .routing
-                                                    .executor,
-                                              )
-                                              ?.contextLimit)
+                              secondaryConfiguredLimit:
+                                  widget.orchestrating && localExecutor == null
+                                  ? currentConfig?.contextLimit
                                   : null,
                             ),
                           ),
@@ -943,7 +941,10 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
   bool _open = false;
 
   ContextMeter get _meter {
-    if (widget.useCli) return const ContextMeter();
+    if (widget.useCli ||
+        (widget.role == ModelRole.planner && widget.model == null)) {
+      return const ContextMeter();
+    }
     final limit = widget.configuredLimit;
     return widget.session?.contextMeter(
           model: widget.model,
@@ -956,7 +957,10 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
   }
 
   ContextMeter? get _secondaryMeter {
-    if (widget.useCli || widget.secondaryModel == null) return null;
+    if (widget.useCli) return null;
+    if (widget.secondaryModel == null) {
+      return widget.secondaryLabel == null ? null : const ContextMeter();
+    }
     final limit = widget.secondaryConfiguredLimit;
     return widget.session?.contextMeter(
           model: widget.secondaryModel,

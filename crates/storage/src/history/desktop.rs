@@ -454,19 +454,44 @@ impl History {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    // A role must never follow a changed executable, even if its ID is reused.
+    fn detach_cli_roles(tx: &rusqlite::Transaction<'_>, id: &str) -> Result<()> {
+        tx.execute(
+            "UPDATE desktop_sessions SET planner=0 WHERE planner=1 AND EXISTS (
+                SELECT 1 FROM desktop_settings WHERE data->>'$.routing.planner_cli'=?1
+                   OR data->>'$.routing.executor_cli'=?1)",
+            [id],
+        )?;
+        for field in ["planner_cli", "executor_cli", "summarizer_cli"] {
+            tx.execute(
+                "UPDATE desktop_settings SET data=json_remove(data,?1)
+                 WHERE json_extract(data,?1)=?2",
+                params![format!("$.routing.{field}"), id],
+            )?;
+        }
+        Ok(())
+    }
+
     /// The digest never crosses desktop IPC. Invalidate existing bindings when
     /// the program or its arguments change, even if the profile ID is reused.
     pub fn save_cli_engine(&self, profile: &CliEngineProfile, digest: [u8; 32]) -> Result<()> {
         let data = serde_json::to_string(profile)
             .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?;
         let tx = self.db.unchecked_transaction()?;
-        tx.execute(
-            "DELETE FROM desktop_cli_choices WHERE profile_id=?1 AND
-             (NOT ?2 OR EXISTS(SELECT 1 FROM desktop_cli_engines WHERE id=?1 AND
+        let changed = tx.query_row(
+            "SELECT NOT ?2 OR EXISTS(SELECT 1 FROM desktop_cli_engines WHERE id=?1 AND
               (digest<>?3 OR profile->>'program'<>?4 OR profile->>'kind'<>?5->>'kind'
-               OR profile->>'args'<>?5->>'args')))",
+               OR profile->>'args'<>?5->>'args'))",
             params![profile.id, profile.enabled, digest, profile.program, data],
+            |row| row.get::<_, bool>(0),
         )?;
+        if changed {
+            tx.execute(
+                "DELETE FROM desktop_cli_choices WHERE profile_id=?1",
+                [&profile.id],
+            )?;
+            Self::detach_cli_roles(&tx, &profile.id)?;
+        }
         tx.execute(
             "INSERT INTO desktop_cli_engines VALUES(?1,?2,?3)
              ON CONFLICT(id) DO UPDATE SET profile=excluded.profile,digest=excluded.digest",
@@ -477,8 +502,10 @@ impl History {
     }
 
     pub fn remove_cli_engine(&self, id: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM desktop_cli_engines WHERE id=?1", [id])?;
+        let tx = self.db.unchecked_transaction()?;
+        Self::detach_cli_roles(&tx, id)?;
+        tx.execute("DELETE FROM desktop_cli_engines WHERE id=?1", [id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -551,6 +578,15 @@ impl History {
         tx.execute("UPDATE desktop_sessions SET planner=0 WHERE id=?1", [id])?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// An outstanding launch approval cannot survive switching out of the matrix.
+    pub fn chat_uses_planner(&self, id: u32) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT planner FROM desktop_sessions WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?)
     }
 
     pub fn select_chat_planner(&self, id: u32, enabled: bool) -> Result<()> {
@@ -683,6 +719,17 @@ impl History {
         let data = serde_json::to_string(settings)
             .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
         let tx = self.db.transaction()?;
+        use flint_protocol::ModelRole::*;
+        for role in [Planner, Executor, Summarizer] {
+            if let (model, Some(id)) = settings.routing.target(role)
+                && (model.is_some() || !tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM desktop_cli_engines WHERE id=?1 AND profile->>'enabled'=1)",
+                    [id], |row| row.get::<_,bool>(0),
+                )?)
+            {
+                return Err(HistoryError::Invalid("invalid CLI role target"));
+            }
+        }
         tx.execute("INSERT INTO desktop_settings VALUES (1,json_remove(?1,'$.cli_engines')) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [&data])?;
         if let Some((id, protected)) = rotation {
             tx.execute("INSERT INTO desktop_secrets VALUES (?1,?2) ON CONFLICT(provider_id) DO UPDATE SET protected=excluded.protected",params![id,protected])?;
@@ -699,17 +746,19 @@ impl History {
              WHERE m.value->>'enabled' AND p.value->>'enabled')",
             [&data],
         )?;
-        if !settings.routing.planner.as_ref().is_some_and(|choice| {
-            settings
-                .providers
-                .iter()
-                .any(|p| p.enabled && p.id == choice.provider_id)
-                && settings.models.iter().any(|m| {
-                    m.enabled
-                        && m.provider_id == choice.provider_id
-                        && m.model_id == choice.model_id
-                })
-        }) {
+        if settings.routing.planner_cli.is_none()
+            && !settings.routing.planner.as_ref().is_some_and(|choice| {
+                settings
+                    .providers
+                    .iter()
+                    .any(|p| p.enabled && p.id == choice.provider_id)
+                    && settings.models.iter().any(|m| {
+                        m.enabled
+                            && m.provider_id == choice.provider_id
+                            && m.model_id == choice.model_id
+                    })
+            })
+        {
             tx.execute("UPDATE desktop_sessions SET planner=0 WHERE planner=1", [])?;
         }
         tx.commit()?;
@@ -954,6 +1003,55 @@ mod tests {
         db.remove_cli_engine("reader")?;
         assert!(db.desktop_settings()?.cli_engines.is_empty());
         assert!(db.chat_uses_cli(1)?);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_and_mixed_routes_reopen_and_detach_atomically() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.create_chat()?;
+        let mut old = serde_json::to_value(DesktopSettings::default()).expect("settings JSON");
+        old["routing"] = serde_json::json!({"executor":{"provider_id":"p","model_id":"legacy"}});
+        db.db.execute(
+            "INSERT INTO desktop_settings VALUES(1,?1)",
+            [old.to_string()],
+        )?;
+        let mut settings = db.desktop_settings()?;
+        assert!(settings.routing.executor_cli.is_none());
+        settings.routing.planner_cli = Some("local".into());
+        settings.routing.summarizer_cli = Some("local".into());
+        assert!(db.save_desktop_settings(&settings, None).is_err());
+        db.save_cli_engine(
+            &CliEngineProfile {
+                id: "local".into(),
+                name: "Local".into(),
+                kind: flint_protocol::CliEngineKind::Custom,
+                program: "reader".into(),
+                args: vec![],
+                enabled: true,
+                detected_version: None,
+                verified_digest_short: None,
+            },
+            [1; 32],
+        )?;
+        db.select_chat_planner(1, true)?;
+        db.save_desktop_settings(&settings, None)?;
+        drop(db);
+        let db = History::open(tmp.path())?;
+        let mixed = db.desktop_settings()?.routing;
+        assert_eq!(mixed.planner_cli.as_deref(), Some("local"));
+        assert_eq!(mixed.summarizer_cli, mixed.planner_cli);
+        assert_eq!(db.chat_sessions(None)?.0[0].planner, Some(true));
+        db.remove_cli_engine("local")?;
+        let cleaned = db.desktop_settings()?.routing;
+        assert!(cleaned.planner_cli.is_none() && cleaned.summarizer_cli.is_none());
+        assert_eq!(
+            cleaned.executor.as_ref().map(|m| m.model_id.as_str()),
+            Some("legacy")
+        );
+        assert_eq!(db.chat_sessions(None)?.0[0].planner, None);
         Ok(())
     }
 

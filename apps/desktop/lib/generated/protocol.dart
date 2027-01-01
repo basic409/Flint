@@ -1209,19 +1209,42 @@ final class RoleRouting {
   final ModelRef? planner;
   final ModelRef? executor;
   final ModelRef? summarizer;
-  const RoleRouting({this.planner, this.executor, this.summarizer});
+  final String? plannerCli;
+  final String? executorCli;
+  final String? summarizerCli;
+  const RoleRouting({
+    this.planner,
+    this.executor,
+    this.summarizer,
+    this.plannerCli,
+    this.executorCli,
+    this.summarizerCli,
+  });
   factory RoleRouting.fromJson(Object? value) {
-    final json = _object(value, const {'planner', 'executor', 'summarizer'});
+    final json = _object(value, const {
+      'planner',
+      'executor',
+      'summarizer',
+      'planner_cli',
+      'executor_cli',
+      'summarizer_cli',
+    });
     return RoleRouting(
       planner: _optional(json['planner'], ModelRef.fromJson),
       executor: _optional(json['executor'], ModelRef.fromJson),
       summarizer: _optional(json['summarizer'], ModelRef.fromJson),
+      plannerCli: _optional(json['planner_cli'], _string),
+      executorCli: _optional(json['executor_cli'], _string),
+      summarizerCli: _optional(json['summarizer_cli'], _string),
     );
   }
   Map<String, Object?> toJson() => {
     'planner': planner?.toJson(),
     'executor': executor?.toJson(),
     'summarizer': summarizer?.toJson(),
+    'planner_cli': _optional(plannerCli, _string),
+    'executor_cli': _optional(executorCli, _string),
+    'summarizer_cli': _optional(summarizerCli, _string),
   };
 }
 

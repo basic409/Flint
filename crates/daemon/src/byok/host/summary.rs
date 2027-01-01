@@ -25,13 +25,7 @@ impl Allowance {
 pub(super) fn attach(chat: &mut ChatRequest, context: Vec<(String, String)>, routes: &TurnRoutes) {
     // Storage has no credential access. Catch even unlabelled keys from the
     // active routes before replaying either half of a historical pair.
-    let contains_key = |text: &str| {
-        std::iter::once(&routes.primary.api_key)
-            .chain(routes.executor.iter().map(|route| &route.api_key))
-            .chain(routes.summarizer.iter().map(|route| &route.api_key))
-            .chain(&routes.mcp.keys)
-            .any(|key| key.occurs_in(text))
-    };
+    let contains_key = |text: &str| routes.mcp.keys.iter().any(|key| key.occurs_in(text));
     let clean = |text: String| {
         if !contains_key(&text) {
             return text;
@@ -62,7 +56,9 @@ pub(super) fn attach(chat: &mut ChatRequest, context: Vec<(String, String)>, rou
 
 pub(super) struct Job<'a> {
     pub task: &'a StartTask,
-    pub route: &'a AskConfig,
+    pub route: &'a Route,
+    pub desktop: DesktopTurn<'a>,
+    pub approval: &'a harness::Inbox,
     pub routes: &'a TurnRoutes,
     pub capacity: usize,
     pub cancellation: &'a CancellationToken,
@@ -74,7 +70,7 @@ pub(super) struct Job<'a> {
 pub(super) fn prepare(
     history: &History,
     task: &StartTask,
-    route: &AskConfig,
+    route: &Route,
     capacity: usize,
 ) -> Result<Option<(ChatRequest, SummaryBatch)>> {
     let mut chat = route.chat(task);
@@ -90,7 +86,13 @@ pub(super) fn prepare(
     // Keep the existing 1 KiB reserve, or the actual provider envelope if
     // larger (e.g. an unusually long, escaped model identifier).
     chat.messages[0].content.clear();
-    let limit = if let Some(limit) = route.context_limit {
+    let limit = if let Route::Local { .. } = route {
+        route.input_capacity()
+    } else if let Route::Api(AskConfig {
+        context_limit: Some(limit),
+        ..
+    }) = route
+    {
         let overhead = chat
             .prepare_step(&ToolConversation::new(chat.format), None, false)?
             .bytes();
@@ -112,12 +114,21 @@ impl Job<'_> {
         allowance: &mut Allowance,
     ) -> Result<()> {
         chat.messages[0].content.push_str(batch.input());
-        let prepared = chat.prepare_step(&ToolConversation::new(chat.format), None, false)?;
+        let prepared = self.route.prepare(
+            &chat,
+            &ToolConversation::new(chat.format),
+            &[],
+            false,
+            &self.routes.mcp.keys,
+        )?;
         let meter = self.route.meter(&chat, crate::now_ms()?)?;
-        if self
-            .route
-            .context_limit
-            .is_some_and(|n| prepared.bytes() > n.saturating_sub(chat.max_tokens) as usize)
+        let over_limit = match self.route {
+            Route::Api(config) => config
+                .context_limit
+                .is_some_and(|n| prepared.bytes() > n.saturating_sub(chat.max_tokens) as usize),
+            Route::Local { .. } => false,
+        };
+        if over_limit
             || !allowance.budget.reserve(
                 meter.initial.cost.as_ref(),
                 prepared.bytes(),
@@ -127,21 +138,56 @@ impl Job<'_> {
             return Ok(());
         }
         allowance.summary_bytes = prepared.bytes();
+        writer.record_step_usage(&meter.initial)?;
         writer.record_workflow(&Payload::ToolStarted {
             call_id: "context-summary".into(),
             tool: "summarize_context".into(),
             detail: None,
         })?;
-        writer.record_step_usage(&meter.initial)?;
         let mut db = History::open(self.store)?;
-        db.record_prompt_prefix(
-            &chat.request_id,
-            &prepared.route,
-            prepared.prefix.sections(),
-        )?;
         self.notify.send_replace(None);
         let mut cost = None;
-        let result = self.collect(prepared, allowance.deadline, &meter, writer, &mut cost);
+        let result = match prepared {
+            Prepared::Api(request) => {
+                db.record_prompt_prefix(
+                    &chat.request_id,
+                    &request.route,
+                    request.prefix.sections(),
+                )?;
+                self.collect(request, allowance.deadline, &meter, writer, &mut cost)
+            }
+            Prepared::Local(driver, input) => {
+                let mut channel = harness::Approval {
+                    inbox: self.approval,
+                    cancellation: self.cancellation,
+                    writer,
+                    notify: self.notify,
+                };
+                cli::routed::Step {
+                    driver,
+                    planner: *self.routes.primary.role() == ModelRole::Planner,
+                    task: self.task,
+                    desktop: self.desktop,
+                    store: self.store,
+                    keys: &self.routes.mcp.keys,
+                    deadline: allowance.deadline,
+                }
+                .run(
+                    &mut channel,
+                    &mut db,
+                    meter.initial,
+                    &input,
+                    "cli-summary".into(),
+                )
+                .and_then(|memo| {
+                    if memo.len() <= 4096 {
+                        Ok(memo)
+                    } else {
+                        Err(ByokError::EventBurst.into())
+                    }
+                })
+            }
+        };
         if !allowance.budget.settle(cost.as_deref())? {
             writer.record_tool_result("context-summary", false, "Summary budget exceeded.")?;
             return Err(ByokError::BudgetExceeded.into());
@@ -180,7 +226,11 @@ impl Job<'_> {
                 writer.record_tool_result(
                     "context-summary",
                     false,
-                    "Summary incomplete. Kept the previous memo and original history.",
+                    if matches!(self.route, Route::Local { .. }) {
+                        "摘要 CLI 未获批准或运行失败，已保留原文和进度。"
+                    } else {
+                        "Summary incomplete. Kept the previous memo and original history."
+                    },
                 )?;
             }
             Err(error) => return Err(error),

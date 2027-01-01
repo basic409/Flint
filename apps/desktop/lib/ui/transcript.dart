@@ -111,6 +111,7 @@ class FlintTranscript extends StatefulWidget {
   const FlintTranscript({
     super.key,
     required this.session,
+    this.settings,
     this.bottomPadding = 160,
     this.onOpenInspector,
     this.onOpenChanges,
@@ -119,6 +120,7 @@ class FlintTranscript extends StatefulWidget {
     this.onRetry,
   });
 
+  final DesktopSettings? settings;
   final SessionController session;
   final double bottomPadding;
   final VoidCallback? onOpenInspector;
@@ -497,6 +499,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                   child: Padding(
                                     padding: const EdgeInsets.only(bottom: 24),
                                     child: _TurnSection(
+                                      settings: widget.settings,
                                       key: ValueKey(
                                         '${turn.number}:${turn.turnId ?? ''}',
                                       ),
@@ -805,6 +808,7 @@ class _TurnSection extends StatelessWidget {
   const _TurnSection({
     super.key,
     required this.session,
+    this.settings,
     required this.turn,
     required this.isHead,
     this.onOpenInspector,
@@ -813,6 +817,7 @@ class _TurnSection extends StatelessWidget {
     this.onRetry,
   });
 
+  final DesktopSettings? settings;
   final SessionController session;
   final HistoryTurn turn;
   final bool isHead;
@@ -831,6 +836,7 @@ class _TurnSection extends StatelessWidget {
         if (turn.userText.isNotEmpty) _UserBubble(text: turn.userText),
         if (live != null)
           _LiveTurnBody(
+            settings: settings,
             session: session,
             turn: turn,
             live: live,
@@ -1015,6 +1021,7 @@ class _HistoryTurnBody extends StatelessWidget {
 class _LiveTurnBody extends StatefulWidget {
   const _LiveTurnBody({
     required this.session,
+    this.settings,
     required this.turn,
     required this.live,
     required this.isHead,
@@ -1024,6 +1031,7 @@ class _LiveTurnBody extends StatefulWidget {
     this.onRetry,
   });
 
+  final DesktopSettings? settings;
   final SessionController session;
   final HistoryTurn turn;
   final TurnActivity live;
@@ -1153,6 +1161,12 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
               FlintPlanCard(
                 key: ObjectKey(live),
                 activity: live,
+                executorName: _actorName(
+                  widget.settings,
+                  live,
+                  ModelRole.executor,
+                  live.executorModel,
+                ),
                 steps: live.steps.values.toList(growable: false),
                 toolCount: live.tools.length,
                 durationLabel: durationLabel,
@@ -1168,6 +1182,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
             for (var i = 0; i < segments.length; i++)
               if (segments[i].workflow case final wfStages?)
                 _WorkflowGroupCard(
+                  settings: widget.settings,
                   key: ValueKey('wf-group-$i'),
                   changes: changes,
                   session: session,
@@ -1291,6 +1306,7 @@ class _WorkflowGroupCard extends StatefulWidget {
     super.key,
     required this.changes,
     required this.session,
+    this.settings,
     required this.turn,
     required this.live,
     required this.stages,
@@ -1300,6 +1316,7 @@ class _WorkflowGroupCard extends StatefulWidget {
     this.onOpenFilePreview,
   });
 
+  final DesktopSettings? settings;
   final SessionController session;
   final HistoryTurn turn;
   final TurnActivity live;
@@ -1311,6 +1328,27 @@ class _WorkflowGroupCard extends StatefulWidget {
 
   @override
   State<_WorkflowGroupCard> createState() => _WorkflowGroupCardState();
+}
+
+String? _actorName(
+  DesktopSettings? settings,
+  TurnActivity live,
+  ModelRole? role,
+  String? model,
+) {
+  final usage = live.usage.values
+      .where((u) => u.role == role && u.model == model)
+      .firstOrNull;
+  if (usage == null) return model;
+  if (usage.provider == 'local-cli') {
+    return settings?.cliEngines.where((p) => p.id == model).firstOrNull?.name ??
+        'CLI · $model';
+  }
+  return settings?.models
+          .where((m) => m.modelId == model && m.providerId == usage.provider)
+          .firstOrNull
+          ?.displayName ??
+      model;
 }
 
 class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
@@ -1331,7 +1369,7 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
     return false;
   }
 
-  static String _actorLabel(ModelRole? role, String? model) {
+  String _actorLabel(ModelRole? role, String? model) {
     final prefix = switch (role) {
       ModelRole.planner => '主力规划',
       ModelRole.executor => '执行模型',
@@ -1339,9 +1377,22 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
       null => null,
     };
     if (prefix != null && model != null && model.isNotEmpty) {
-      return '$prefix · $model';
+      return '$prefix · ${_actorName(widget.settings, widget.live, role, model)}';
     }
     return prefix ?? model ?? '';
+  }
+
+  String? _pairLabel() {
+    String? name(ModelRole role) {
+      final entry = widget.live.usage.values
+          .where((u) => u.role == role)
+          .firstOrNull;
+      return _actorName(widget.settings, widget.live, role, entry?.model);
+    }
+
+    final planner = name(ModelRole.planner);
+    final executor = name(ModelRole.executor);
+    return planner == null || executor == null ? null : '$planner → $executor';
   }
 
   String _headerTitle() {
@@ -1361,7 +1412,8 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
         '用时 $d'
       else if (widget.running)
         (multi && activeActor.isNotEmpty ? '$activeActor 正在执行…' : '正在思考与执行…'),
-      if (multi && !widget.running) '双模型协作',
+      if (multi && !widget.running)
+        if (_pairLabel() case final pair?) '双模型协作 · $pair' else '多角色协作',
       if (thinkCount > 0) '$thinkCount 次思考',
       if (toolCalls > 0) '$toolCalls 项工具活动',
     ];
@@ -1463,7 +1515,12 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
                             ),
                             child: _ModelActorBanner(
                               role: stage.role,
-                              model: stage.model,
+                              model: _actorName(
+                                widget.settings,
+                                widget.live,
+                                stage.role,
+                                stage.model,
+                              ),
                               active:
                                   widget.running &&
                                   i == widget.stages.length - 1,
@@ -1531,38 +1588,44 @@ class _ModelActorBanner extends StatelessWidget {
       child: Row(
         spacing: 6,
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-            decoration: BoxDecoration(
-              color: active ? p.active : p.hover,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 5,
-              children: [
-                if (active)
-                  FlintSpinner(size: 11, strokeWidth: 1.4, color: p.fg)
-                else
-                  FlintIcon(icon, size: 11.5, color: p.fg),
-                Text(
-                  roleLabel,
-                  style: FlintText.style(
-                    size: 11.5,
-                    weight: FontWeight.w600,
-                    color: p.fg,
-                  ),
-                ),
-                if (model != null && model!.isNotEmpty)
+          Flexible(
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+              decoration: BoxDecoration(
+                color: active ? p.active : p.hover,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  if (active)
+                    FlintSpinner(size: 11, strokeWidth: 1.4, color: p.fg)
+                  else
+                    FlintIcon(icon, size: 11.5, color: p.fg),
                   Text(
-                    model!,
+                    roleLabel,
                     style: FlintText.style(
                       size: 11.5,
-                      color: p.muted,
-                      monospace: true,
+                      weight: FontWeight.w600,
+                      color: p.fg,
                     ),
                   ),
-              ],
+                  if (model != null && model!.isNotEmpty)
+                    Flexible(
+                      child: Text(
+                        model!,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 11.5,
+                          color: p.muted,
+                          monospace: true,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
           ),
           Expanded(
@@ -3848,6 +3911,7 @@ class FlintPlanCard extends StatefulWidget {
     super.key,
     required this.steps,
     this.activity,
+    this.executorName,
     this.toolCount = 0,
     this.durationLabel,
     this.running = false,
@@ -3856,6 +3920,7 @@ class FlintPlanCard extends StatefulWidget {
 
   final List<PayloadPlanUpdated> steps;
   final TurnActivity? activity;
+  final String? executorName;
   final int toolCount;
   final String? durationLabel;
   final bool running;
@@ -4047,6 +4112,7 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
                         key: ValueKey('plan-step-${step.stepId}'),
                         step: step,
                         activity: widget.activity,
+                        executorName: widget.executorName,
                         expanded: _expandedSteps.contains(step.stepId),
                         onToggle: () => setState(() {
                           if (!_expandedSteps.remove(step.stepId)) {
@@ -4096,12 +4162,14 @@ class _PlanStepRow extends StatefulWidget {
     super.key,
     required this.step,
     required this.activity,
+    this.executorName,
     required this.expanded,
     required this.onToggle,
   });
 
   final PayloadPlanUpdated step;
   final TurnActivity? activity;
+  final String? executorName;
   final bool expanded;
   final VoidCallback onToggle;
 
@@ -4244,7 +4312,11 @@ class _PlanStepRowState extends State<_PlanStepRow> {
                       ),
                     ),
                   for (final id in calls)
-                    _ExecutionRecord(activity: widget.activity!, callId: id),
+                    _ExecutionRecord(
+                      activity: widget.activity!,
+                      callId: id,
+                      executorName: widget.executorName,
+                    ),
                 ],
               ),
             ),
@@ -4256,7 +4328,13 @@ class _PlanStepRowState extends State<_PlanStepRow> {
 }
 
 class _ExecutionRecord extends StatelessWidget {
-  const _ExecutionRecord({required this.activity, required this.callId});
+  const _ExecutionRecord({
+    required this.activity,
+    required this.callId,
+    this.executorName,
+  });
+
+  final String? executorName;
 
   final TurnActivity activity;
   final String callId;
@@ -4288,7 +4366,7 @@ class _ExecutionRecord extends StatelessWidget {
     final duration = _formatDuration(activity.toolDurationMs(callId));
     final label = [
       '执行模型',
-      ?activity.executorModel,
+      ?(executorName ?? activity.executorModel),
       statusLabel,
       ?duration,
     ].join(' · ');

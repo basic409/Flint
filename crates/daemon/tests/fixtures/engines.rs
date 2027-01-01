@@ -25,10 +25,44 @@ fn main() -> io::Result<()> {
     }
     let mut input = String::new();
     io::stdin().read_to_string(&mut input)?;
+    if args == ["planner"] {
+        assert!(input.contains("delegate_task") && !input.contains("create_file"));
+        let action = if input.contains("workspace_verified") {
+            assert!(input.contains("你好") || input.contains("local report"));
+            "reviewed"
+        } else if input.contains("Outline recorded") {
+            r#"{"tool":"delegate_task","arguments":{"description":"write the file","paths":["result.txt"],"outline_step_id":"edit"}}"#
+        } else {
+            r#"{"tool":"set_plan_outline","arguments":{"steps":[{"id":"edit","title":"Write result"},{"id":"check","title":"Review result"}]}}"#
+        };
+        print!("{action}");
+        return Ok(());
+    }
+    if args == ["worker"] {
+        if input.contains("read task") {
+            assert!(!input.contains("create_file") && input.contains("read_only"));
+            print!("read only report");
+        } else {
+            assert!(input.contains("Review result") && input.contains("write the file"));
+            if input.contains("tool_call_id") {
+                print!("local report");
+            } else {
+                print!("{}",r#"{"tool":"create_file","arguments":{"path":"result.txt","text":"via host"}}"#);
+            }
+        }
+        return Ok(());
+    }
+    if args == ["memo"] {
+        assert!(input.contains("Summarize") && !input.contains("create_file"));
+        print!("local memo");
+        return Ok(());
+    }
+    if args == ["broken"] { std::process::exit(2); }
+    if args == ["wait"] {input = "cancel".into();}
     let codex = args.starts_with(&["exec".into(), "--json".into()]);
     let claude = args.starts_with(&["-p".into(), "--output-format".into(), "stream-json".into()]);
     let gemini = args.starts_with(&["--output-format".into(), "stream-json".into()]);
-    assert!(codex || claude || gemini || args == ["--plain"]);
+    assert!(codex || claude || gemini || args == ["--plain"] || args == ["wait"]);
     if input.trim() == "split" {
         for fragment in ["author", "ization"] {
             println!(r#"{{"type":"message","role":"assistant","content":"{fragment}"}}"#);

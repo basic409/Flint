@@ -2,7 +2,7 @@
 //! reads and publication belong to the independent Ask owner, never a socket.
 use crate::{
     ExecutionWorker,
-    byok::{AskConfig, AskPricing, Engine, SessionBackend, cli_capabilities},
+    byok::{AskConfig, AskPricing, Engine, Profile, Route, SessionBackend, cli_capabilities},
 };
 use flint_core::{
     ApiKey, ChargeGroups, CostConversion, EffectivePrice, PriceBook, PricePriority, PriceSnapshot,
@@ -338,12 +338,20 @@ fn resolve<'a>(
     Ok((provider, model))
 }
 
-fn planner_model(settings: &DesktopSettings) -> Result<&ModelRef> {
-    settings
-        .routing
-        .planner
-        .as_ref()
-        .ok_or_else(|| rejected("请先在设置中配置编排模型"))
+fn validate_target(
+    settings: &DesktopSettings,
+    target: (Option<&ModelRef>, Option<&str>),
+) -> Result<()> {
+    match target {
+        (Some(model), None) => {
+            resolve(settings, model)?;
+        }
+        (None, Some(id)) if settings.cli_engines.iter().any(|p| p.enabled && p.id == id) => {}
+        (None, Some(_)) => return Err(rejected("CLI 已停用或删除")),
+        (Some(_), Some(_)) => return Err(rejected("每个角色只能选择一个模型或 CLI")),
+        (None, None) => return Err(rejected("请先在设置中配置编排模型")),
+    }
+    Ok(())
 }
 
 fn configure_provider(
@@ -517,22 +525,33 @@ fn routes(
         )
     };
     let selected = db.chat_model(id).map_err(unavailable)?;
-    let execution_model = || {
-        selected
-            .as_ref()
-            .or(settings.routing.executor.as_ref())
-            .ok_or_else(|| rejected("请为当前会话选择模型或设置默认执行模型"))
-    };
-    let choice = match role {
-        ModelRole::Executor => execution_model()?,
-        ModelRole::Planner => planner_model(&settings)?,
-        ModelRole::Summarizer => settings
-            .routing
-            .summarizer
-            .as_ref()
-            .ok_or_else(|| rejected("请先在设置中配置摘要模型"))?,
-    };
-    let build = |choice: &ModelRef, role: ModelRole| -> Result<AskConfig> {
+    let orchestrating = role == ModelRole::Planner;
+    let build = |role: ModelRole| -> Result<Route> {
+        let configured = settings.routing.target(role.clone());
+        // Single-model choices override the default outside orchestration.
+        // A local executor explicitly paired with a planner keeps its role
+        // even if this chat previously selected a single API model.
+        let (model, cli) = match (role.clone(), &selected) {
+            (ModelRole::Executor, Some(model)) if !orchestrating || configured.1.is_none() => {
+                (Some(model), None)
+            }
+            _ => configured,
+        };
+        if let Some(id) = cli {
+            validate_target(&settings, (model, cli))?;
+            return Ok(Route::Local {
+                driver: engines::driver(owner, id)?,
+                role,
+                system: system.clone(),
+            });
+        }
+        let choice = model.ok_or_else(|| {
+            rejected(match role {
+                ModelRole::Executor => "请为当前会话选择模型或设置默认执行模型",
+                ModelRole::Planner => "请先在设置中配置编排模型",
+                ModelRole::Summarizer => "请先在设置中配置摘要模型",
+            })
+        })?;
         let (provider, model) = resolve(&settings, choice)?;
         let reasoning_effort = choice
             .reasoning_effort
@@ -545,7 +564,7 @@ fn routes(
         let context_limit = model
             .context_limit
             .or_else(|| PriceBook::default_context_limit(&model.model_id));
-        Ok(AskConfig {
+        Ok(Route::Api(AskConfig {
             format: format_of(provider),
             endpoint: endpoint(provider)?,
             api_key: key_for(db, provider)?,
@@ -558,34 +577,31 @@ fn routes(
             timeout: Duration::from_secs(600),
             context_limit,
             pricing: pricing(model)?,
-        })
+        }))
     };
-    let primary = build(choice, role)?;
-    // A configured planner is opt-in per turn. Only its child inherits the
-    // session's execution model, and read-only turns never spawn a child.
-    let executor = if primary.role == ModelRole::Planner && policy != AgentMode::Ask {
-        Some(build(execution_model()?, ModelRole::Executor)?)
-    } else {
-        None
-    };
-    let summarizer = if primary.role == ModelRole::Executor || executor.is_some() {
-        settings
-            .routing
-            .summarizer
-            .as_ref()
-            .filter(|choice| resolve(&settings, choice).is_ok())
-            .map(|choice| build(choice, ModelRole::Summarizer))
-            .transpose()?
-    } else {
-        None
-    };
+    let primary = build(role.clone())?;
+    if role == ModelRole::Executor
+        && matches!(primary, Route::Local { .. })
+        && policy != AgentMode::Ask
+    {
+        return Err(rejected("单独使用本地 CLI 时请先选择该引擎并使用只读问答"));
+    }
+    let executor = (role == ModelRole::Planner && policy != AgentMode::Ask)
+        .then(|| build(ModelRole::Executor))
+        .transpose()?;
+    let summarizer = ((role == ModelRole::Executor || executor.is_some())
+        && settings.routing.target(ModelRole::Summarizer) != (None, None))
+        .then(|| build(ModelRole::Summarizer))
+        .transpose()?;
     let mut mcp = mcp::Registrations::load(db, id, policy)?;
-    // Web tools use the same outbound filter even without an MCP server.
-    if policy != AgentMode::Ask && mcp.keys.is_empty() {
-        mcp.keys.push(primary.api_key.clone());
-        if let Some(route) = &executor {
-            mcp.keys.push(route.api_key.clone());
-        }
+    if mcp.keys.is_empty() {
+        mcp.keys.extend(
+            std::iter::once(&primary)
+                .chain(&executor)
+                .chain(&summarizer)
+                .filter_map(Route::key)
+                .cloned(),
+        );
     }
     Ok(crate::byok::TurnRoutes {
         chat_id: Some(id),
@@ -844,11 +860,15 @@ impl Desktop {
                 .models
                 .retain(|m| m.provider_id != model.provider_id || m.model_id != model.model_id),
             DesktopCommand::SetRouting { routing } => {
-                for choice in [&routing.planner, &routing.executor, &routing.summarizer]
-                    .into_iter()
-                    .flatten()
-                {
-                    resolve(&settings, choice)?;
+                for role in [
+                    ModelRole::Planner,
+                    ModelRole::Executor,
+                    ModelRole::Summarizer,
+                ] {
+                    let target = routing.target(role);
+                    if target != (None, None) {
+                        validate_target(&settings, target)?;
+                    }
                 }
                 settings.routing = routing;
             }
@@ -1582,7 +1602,7 @@ impl Desktop {
                 let id = self.chat_id(&session_id)?;
                 if enabled {
                     let settings = db.desktop_settings().map_err(unavailable)?;
-                    resolve(&settings, planner_model(&settings)?)?;
+                    validate_target(&settings, settings.routing.target(ModelRole::Planner))?;
                 }
                 db.select_chat_planner(id, enabled).map_err(unavailable)?;
                 Ok(DesktopReply::Accepted {})
@@ -1695,7 +1715,8 @@ impl Desktop {
                 };
                 let config =
                     if cli && let Some(profile) = db.chat_cli_engine(id).map_err(unavailable)? {
-                        engines::driver(&self.owner, &profile)?
+                        let Profile { profile, digest } = engines::driver(&self.owner, &profile)?;
+                        Engine::Profile { profile, digest }
                     } else if cli {
                         let workspace = db
                             .chat_workspace(id)
@@ -1713,6 +1734,9 @@ impl Desktop {
                     } else {
                         let mut routes = routes(&self.owner, id, role, policy)?;
                         if let Some(ids) = images {
+                            if matches!(routes.primary, Route::Local { .. }) {
+                                return Err(rejected("本地 CLI 暂不支持图片，请选择 API 模型"));
+                            }
                             routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
                         }
                         Engine::Byok(Box::new(routes))

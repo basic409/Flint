@@ -281,6 +281,13 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"SaveProvider","provider":provider}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SaveModel","model":model}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SetRouting","routing":routing}))?;
+    for mixed in [
+        json!({"planner":reference, "executor_cli":"local", "summarizer_cli":"memo"}),
+        json!({"planner_cli":"local", "executor":reference, "summarizer":reference}),
+        json!({"planner_cli":"local", "executor_cli":"worker"}),
+    ] {
+        cases.valid::<DesktopCommand>(json!({"type":"SetRouting","routing":mixed}))?;
+    }
     cases.valid::<DesktopCommand>(
         json!({"type":"SelectModel","session_id":"chat-1","model":reference}),
     )?;

@@ -64,6 +64,24 @@ pub struct RoleRouting {
     pub planner: Option<ModelRef>,
     pub executor: Option<ModelRef>,
     pub summarizer: Option<ModelRef>,
+    /// Each role selects either its legacy model or an enabled CLI profile.
+    #[serde(default)]
+    pub planner_cli: Option<String>,
+    #[serde(default)]
+    pub executor_cli: Option<String>,
+    #[serde(default)]
+    pub summarizer_cli: Option<String>,
+}
+
+impl RoleRouting {
+    pub fn target(&self, role: ModelRole) -> (Option<&ModelRef>, Option<&str>) {
+        let (model, cli) = match role {
+            ModelRole::Planner => (&self.planner, &self.planner_cli),
+            ModelRole::Executor => (&self.executor, &self.executor_cli),
+            ModelRole::Summarizer => (&self.summarizer, &self.summarizer_cli),
+        };
+        (model.as_ref(), cli.as_deref())
+    }
 }
 
 #[derive(Serialize, Deserialize)]

@@ -1,5 +1,5 @@
 //! Workspace BYOK tool loop, owned by the session's dedicated blocking worker.
-use super::{AskConfig, Meter};
+use super::{DesktopTurn, Meter, Prepared, Route, cli::routed};
 use crate::{ExecutionError, Result, now_ms};
 use flint_core::{
     ByokClient, ByokError, CancellationToken, ChatRequest, CheckCommand, CheckResult, HookLimits,
@@ -143,10 +143,10 @@ pub(super) struct Turn<'a> {
     pub workspace: Workspace<'a>,
     pub store: &'a Path,
     pub task: &'a StartTask,
-    pub config: &'a AskConfig,
+    pub config: &'a Route,
     pub rules: &'a [flint_core::PrefixEntry],
     pub mcp: &'a crate::desktop::Registrations,
-    pub executor: Option<(&'a AskConfig, Meter<'a>)>,
+    pub executor: Option<(&'a Route, Meter<'a>)>,
     pub chat: ChatRequest,
     pub approval: Inbox,
     pub trim: Trim,
@@ -316,8 +316,14 @@ fn decode<'a, T: Deserialize<'a>>(args: &'a Value) -> Option<T> {
     T::deserialize(args).ok()
 }
 
-fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConversation {
-    let mut tools = ToolConversation::with_input_capacity(route.format, route.input_capacity());
+fn definitions(route: &Route, mode: AgentMode, read_only: bool) -> ToolConversation {
+    let mut tools = ToolConversation::with_input_capacity(
+        match route {
+            Route::Api(c) => c.format,
+            Route::Local { .. } => flint_core::ProviderFormat::OpenAiCompatible,
+        },
+        route.input_capacity(),
+    );
     let path = json!({"type":"string"});
     let schema = |properties, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     tools.define("read_file", "Read a UTF-8 byte range. Paths are relative to the workspace.", schema(json!({"path":path,"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}), &["path"]));
@@ -359,7 +365,7 @@ fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConve
         "List declaration line numbers, kinds, names and nesting levels in a workspace-relative Rust, Dart, TS/JS, Python, C/C++ or Markdown file. Use read_lines for details.",
         schema(json!({"path":path,"max_symbols":{"type":"integer","minimum":1,"maximum":500,"default":200}}), &["path"]),
     );
-    let executor = mode != AgentMode::Ask && route.role == ModelRole::Executor;
+    let executor = mode != AgentMode::Ask && *route.role() == ModelRole::Executor;
     if executor && !read_only {
         tools.define(
             "apply_patch",
@@ -545,7 +551,7 @@ impl Turn<'_> {
         let mut delegations = orchestration::Delegations::default();
         let mut conversation = definitions(self.config, self.task.mode, false);
         peers.discover(self, deadline)?;
-        if self.config.role == ModelRole::Executor {
+        if *self.config.role() == ModelRole::Executor {
             peers.define(&mut conversation);
         }
         if executor.is_some() {
@@ -600,14 +606,21 @@ impl Turn<'_> {
             } else {
                 conversation.compact_requested()?;
             }
-            let (chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
-                (Some(child), Some((_, meter))) => (
+            let (route, chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
+                (Some(child), Some((route, meter))) => (
+                    *route,
                     &child.step.chat,
                     meter,
                     &child.step.transcript,
                     &mut executor_writes,
                 ),
-                _ => (&self.chat, self.meter, &conversation, &mut planner_writes),
+                _ => (
+                    self.config,
+                    &self.chat,
+                    self.meter,
+                    &conversation,
+                    &mut planner_writes,
+                ),
             };
             let quote = meter.initial.cost.as_ref();
             // A one-shot question should never pay an explicit cache write.
@@ -616,7 +629,8 @@ impl Turn<'_> {
                 && chat.format == flint_core::ProviderFormat::Anthropic
                 && writes.allow(review.is_some())
                 && cache_write_pays_off(quote)?;
-            let prepared = chat.prepare_with_rules(transcript, self.rules, allow_write)?;
+            let prepared =
+                route.prepare(chat, transcript, self.rules, allow_write, &self.mcp.keys)?;
             if (executor.is_some() && prepared.bytes() > remaining_bytes)
                 || !self
                     .allowance
@@ -632,140 +646,180 @@ impl Turn<'_> {
             if executor.is_some() {
                 remaining_bytes -= prepared.bytes();
             }
+            let mut initial = meter.initial.clone();
+            initial.request_id.clone_from(&chat.request_id);
             if step != 0 {
-                let mut initial = meter.initial.clone();
-                initial.request_id.clone_from(&chat.request_id);
                 self.writer.record_step_usage(&initial)?;
             }
-            audit.record_prompt_prefix(
-                &chat.request_id,
-                &prepared.route,
-                prepared.prefix.sections(),
-            )?;
-            let end = tokio::time::Instant::from_std(deadline);
             let mut step_text = String::new();
-            // After a write or with a required preset, a completion claim is
-            // provisional until the host has actually verified this revision.
-            let staged = verification.configured() || edited || !failed_operations.is_empty();
+            // CLI output must be parsed before publication. Edits and
+            // configured checks also require host verification first.
+            let staged = matches!(prepared, Prepared::Local(..))
+                || verification.configured()
+                || edited
+                || !failed_operations.is_empty();
             let answer_start = answer.len();
             let mut last_usage = None;
-            let mut attempt = 0_u8;
-            let (round, finish_reason) = loop {
-                let mut stream = runtime
-                    .block_on(async {
-                        tokio::time::timeout_at(
-                            end,
-                            prepared.open_with_retry(self.client, self.cancellation.clone()),
-                        )
-                        .await
-                    })
-                    .map_err(|_| ByokError::TimedOut)??;
-                step_text.clear();
-                let mut round = None;
-                let mut finish_reason: Option<String> = None;
-                let mut step_published_text = false;
-                let step_result: Result<()> = loop {
-                    let event = match runtime
-                        .block_on(async { tokio::time::timeout_at(end, stream.next_event()).await })
-                    {
-                        Ok(Ok(Some(event))) => event,
-                        Ok(Ok(None)) => break Err(ByokError::Incomplete.into()),
-                        Ok(Err(error)) => break Err(error.into()),
-                        Err(_) => break Err(ByokError::TimedOut.into()),
+            let (round, finish_reason) = match prepared {
+                Prepared::Local(driver, input) => {
+                    let mut channel = Approval {
+                        inbox: &self.approval,
+                        cancellation: &self.cancellation,
+                        writer: &mut self.writer,
+                        notify: self.notify,
                     };
-                    match event {
-                        ProviderEvent::TextDelta(text) => {
-                            bytes = bytes.saturating_add(text.len());
-                            if bytes > super::super::MAX_OUTPUT_BYTES {
-                                break Err(ByokError::EventBurst.into());
-                            }
-                            if delegated || staged {
-                                step_text.push_str(&text);
-                            } else {
-                                step_published_text = true;
-                                answer.push_str(&text);
-                                self.writer.record_workflow(&Payload::TextDelta { text })?;
-                                self.notify.send_replace(None);
-                            }
-                        }
-                        ProviderEvent::ThinkingDelta(text) => {
-                            bytes = bytes.saturating_add(text.len());
-                            if bytes > super::super::MAX_OUTPUT_BYTES {
-                                break Err(ByokError::EventBurst.into());
-                            }
-                            self.writer
-                                .record_workflow(&Payload::ThinkingDelta { text })?;
-                            self.notify.send_replace(None);
-                        }
-                        ProviderEvent::Usage(mut usage) => {
-                            meter.measure(&mut usage)?;
-                            if step == 0 {
-                                self.writer.record_usage(&usage)?;
-                            } else {
-                                self.writer.record_step_usage(&usage)?;
-                            }
-                            last_usage = Some(usage);
-                            self.notify.send_replace(None);
-                        }
-                        ProviderEvent::ToolRound(turn) => round = Some(turn),
-                        ProviderEvent::Finished { reason } => {
-                            finish_reason = reason;
-                            break Ok(());
-                        }
-                        ProviderEvent::Error {
-                            code, retryable, ..
-                        } => {
-                            let transient = retryable
-                                || matches!(
-                                    code.as_str(),
-                                    "server_error"
-                                        | "upstream_error"
-                                        | "overloaded_error"
-                                        | "rate_limit_exceeded"
-                                        | "response.failed"
-                                        | "response.error"
-                                );
-                            break Err(ByokError::ProviderError {
-                                code,
-                                retryable: transient,
-                            }
-                            .into());
-                        }
-                    }
-                };
-                match step_result {
-                    Ok(()) => break (round, finish_reason),
-                    Err(ExecutionError::Byok(
-                        ByokError::Incomplete
-                        | ByokError::Transport
-                        | ByokError::HttpStatus {
-                            retryable: true, ..
-                        }
-                        | ByokError::ProviderError {
-                            retryable: true, ..
+                    step_text = routed::Step {
+                        driver,
+                        planner: *self.config.role() == ModelRole::Planner,
+                        task: self.task,
+                        store: self.store,
+                        keys: &self.mcp.keys,
+                        deadline,
+                        desktop: DesktopTurn {
+                            workspace: Some(self.workspace.root()),
+                            output: self.output,
                         },
-                    )) if !step_published_text && last_usage.is_none() && attempt < 2 => {
-                        let delay_ms = if attempt == 0 { 800 } else { 2000 };
-                        attempt += 1;
-                        let waited = runtime.block_on(async {
-                            tokio::time::timeout_at(
-                                end,
-                                tokio::time::sleep(Duration::from_millis(delay_ms)),
-                            )
-                            .await
-                        });
-                        if self.cancellation.is_cancelled() {
-                            return Err(ByokError::Cancelled.into());
-                        }
-                        if waited.is_err() {
-                            return Err(ByokError::TimedOut.into());
-                        }
-                        continue;
                     }
-                    Err(error) => return Err(error),
+                    .run(
+                        &mut channel,
+                        &mut audit,
+                        initial,
+                        &input,
+                        format!("cli-role-{step}"),
+                    )?;
+                    bytes = bytes.saturating_add(step_text.len());
+                    if bytes > super::super::MAX_OUTPUT_BYTES {
+                        return Err(ByokError::EventBurst.into());
+                    }
+                    (routed::reply(transcript, step, &step_text)?, None)
+                }
+                Prepared::Api(prepared) => {
+                    audit.record_prompt_prefix(
+                        &chat.request_id,
+                        &prepared.route,
+                        prepared.prefix.sections(),
+                    )?;
+                    let end = tokio::time::Instant::from_std(deadline);
+                    let mut attempt = 0_u8;
+                    loop {
+                        let mut stream = runtime
+                            .block_on(async {
+                                tokio::time::timeout_at(
+                                    end,
+                                    prepared
+                                        .open_with_retry(self.client, self.cancellation.clone()),
+                                )
+                                .await
+                            })
+                            .map_err(|_| ByokError::TimedOut)??;
+                        step_text.clear();
+                        let mut round = None;
+                        let mut finish_reason: Option<String> = None;
+                        let mut step_published_text = false;
+                        let step_result: Result<()> = loop {
+                            let event = match runtime.block_on(async {
+                                tokio::time::timeout_at(end, stream.next_event()).await
+                            }) {
+                                Ok(Ok(Some(event))) => event,
+                                Ok(Ok(None)) => break Err(ByokError::Incomplete.into()),
+                                Ok(Err(error)) => break Err(error.into()),
+                                Err(_) => break Err(ByokError::TimedOut.into()),
+                            };
+                            match event {
+                                ProviderEvent::TextDelta(text) => {
+                                    bytes = bytes.saturating_add(text.len());
+                                    if bytes > super::super::MAX_OUTPUT_BYTES {
+                                        break Err(ByokError::EventBurst.into());
+                                    }
+                                    if delegated || staged {
+                                        step_text.push_str(&text);
+                                    } else {
+                                        step_published_text = true;
+                                        answer.push_str(&text);
+                                        self.writer
+                                            .record_workflow(&Payload::TextDelta { text })?;
+                                        self.notify.send_replace(None);
+                                    }
+                                }
+                                ProviderEvent::ThinkingDelta(text) => {
+                                    bytes = bytes.saturating_add(text.len());
+                                    if bytes > super::super::MAX_OUTPUT_BYTES {
+                                        break Err(ByokError::EventBurst.into());
+                                    }
+                                    self.writer
+                                        .record_workflow(&Payload::ThinkingDelta { text })?;
+                                    self.notify.send_replace(None);
+                                }
+                                ProviderEvent::Usage(mut usage) => {
+                                    meter.measure(&mut usage)?;
+                                    if step == 0 {
+                                        self.writer.record_usage(&usage)?;
+                                    } else {
+                                        self.writer.record_step_usage(&usage)?;
+                                    }
+                                    last_usage = Some(usage);
+                                    self.notify.send_replace(None);
+                                }
+                                ProviderEvent::ToolRound(turn) => round = Some(turn),
+                                ProviderEvent::Finished { reason } => {
+                                    finish_reason = reason;
+                                    break Ok(());
+                                }
+                                ProviderEvent::Error {
+                                    code, retryable, ..
+                                } => {
+                                    let transient = retryable
+                                        || matches!(
+                                            code.as_str(),
+                                            "server_error"
+                                                | "upstream_error"
+                                                | "overloaded_error"
+                                                | "rate_limit_exceeded"
+                                                | "response.failed"
+                                                | "response.error"
+                                        );
+                                    break Err(ByokError::ProviderError {
+                                        code,
+                                        retryable: transient,
+                                    }
+                                    .into());
+                                }
+                            }
+                        };
+                        match step_result {
+                            Ok(()) => break (round, finish_reason),
+                            Err(ExecutionError::Byok(
+                                ByokError::Incomplete
+                                | ByokError::Transport
+                                | ByokError::HttpStatus {
+                                    retryable: true, ..
+                                }
+                                | ByokError::ProviderError {
+                                    retryable: true, ..
+                                },
+                            )) if !step_published_text && last_usage.is_none() && attempt < 2 => {
+                                let delay_ms = if attempt == 0 { 800 } else { 2000 };
+                                attempt += 1;
+                                let waited = runtime.block_on(async {
+                                    tokio::time::timeout_at(
+                                        end,
+                                        tokio::time::sleep(Duration::from_millis(delay_ms)),
+                                    )
+                                    .await
+                                });
+                                if self.cancellation.is_cancelled() {
+                                    return Err(ByokError::Cancelled.into());
+                                }
+                                if waited.is_err() {
+                                    return Err(ByokError::TimedOut.into());
+                                }
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
             };
-            drop(prepared);
             let transcript = match work {
                 Some(child) => &mut child.step.transcript,
                 None => &mut conversation,
@@ -1024,7 +1078,7 @@ impl Turn<'_> {
                 let id = format!("tool-{ordinal}");
                 let peer = peers.find(&call.name).filter(|_| match work.as_ref() {
                     Some(child) => !child.step.read_only(),
-                    None => self.config.role == ModelRole::Executor,
+                    None => *self.config.role() == ModelRole::Executor,
                 });
                 let tool_name = if peer.is_some() {
                     call.name.to_owned()
@@ -1093,7 +1147,7 @@ impl Turn<'_> {
                     // coordinator the child's write authority.
                     let edit_scope: &[PathBuf] = match work.as_ref() {
                         Some(child) => &child.step.scope,
-                        None if self.config.role == ModelRole::Planner => &[],
+                        None if *self.config.role() == ModelRole::Planner => &[],
                         None => &scope,
                     };
                     self.execute(
@@ -1210,7 +1264,7 @@ impl Turn<'_> {
             (true, true) if call.name == "run_workspace_command" => task.mode,
             (true, true) => AgentMode::Ask,
             (true, false) if task.mode != AgentMode::FullAuto => AgentMode::Plan,
-            (false, _) if self.config.role == ModelRole::Planner => AgentMode::Ask,
+            (false, _) if *self.config.role() == ModelRole::Planner => AgentMode::Ask,
             _ => task.mode,
         };
         let cancellation = self.cancellation.native().clone();
@@ -1365,7 +1419,7 @@ impl Turn<'_> {
     ) -> Result<bool> {
         // In orchestration the approval discloses paths, while delegation
         // owns the progress rows. Do not count the approval as extra work.
-        if self.config.role != ModelRole::Planner {
+        if *self.config.role() != ModelRole::Planner {
             for (index, step) in plan.steps.iter().enumerate() {
                 self.publish(Payload::PlanUpdated {
                     step_id: format!("{call}-{index}"),

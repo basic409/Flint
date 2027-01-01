@@ -48,15 +48,126 @@ pub struct AskPricing {
     pub conversion: CostConversion,
 }
 
-/// Both routes are resolved from one settings snapshot before admitting a turn.
+pub(crate) struct Profile {
+    pub profile: flint_protocol::CliEngineProfile,
+    pub digest: [u8; 32],
+}
+
+pub(crate) enum Route {
+    Api(AskConfig),
+    Local {
+        driver: Profile,
+        role: ModelRole,
+        system: Option<String>,
+    },
+}
+
+enum Prepared<'a> {
+    Api(flint_core::PreparedStep<'a>),
+    Local(&'a Profile, String),
+}
+
+impl Prepared<'_> {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Api(step) => step.bytes(),
+            Self::Local(_, prompt) => prompt.len(),
+        }
+    }
+}
+
+impl Route {
+    fn prepare<'a>(
+        &'a self,
+        chat: &'a ChatRequest,
+        tools: &flint_core::ToolConversation,
+        rules: &[flint_core::PrefixEntry],
+        allow_write: bool,
+        keys: &[ApiKey],
+    ) -> Result<Prepared<'a>> {
+        Ok(match self {
+            Self::Api(_) => Prepared::Api(chat.prepare_with_rules(tools, rules, allow_write)?),
+            Self::Local { driver, .. } => {
+                Prepared::Local(driver, cli::routed::prompt(chat, tools, keys)?)
+            }
+        })
+    }
+
+    fn role(&self) -> &ModelRole {
+        match self {
+            Self::Api(config) => &config.role,
+            Self::Local { role, .. } => role,
+        }
+    }
+
+    pub(crate) fn key(&self) -> Option<&ApiKey> {
+        match self {
+            Self::Api(config) => Some(&config.api_key),
+            Self::Local { .. } => None,
+        }
+    }
+
+    fn input_capacity(&self) -> usize {
+        match self {
+            Self::Api(config) => config.input_capacity(),
+            Self::Local { .. } => 32 * 1024,
+        }
+    }
+
+    fn brief_tokens(&self) -> u32 {
+        match self {
+            Self::Api(config) => config.brief_tokens(),
+            Self::Local { .. } => 1024,
+        }
+    }
+
+    fn meter(&self, chat: &ChatRequest, now: u64) -> Result<Meter<'_>> {
+        match self {
+            Self::Api(config) => config.meter(chat, now),
+            Self::Local { .. } => Ok(Meter::prepare(chat, None, None)?),
+        }
+    }
+
+    fn chat(&self, task: &StartTask) -> ChatRequest {
+        match self {
+            Self::Api(config) => config.chat(task),
+            // Share the in-memory message and usage representation. Local
+            // requests have neither an endpoint nor an HTTP credential.
+            Self::Local {
+                driver,
+                role,
+                system,
+            } => ChatRequest {
+                format: ProviderFormat::OpenAiCompatible,
+                endpoint: String::new(),
+                api_key: ApiKey::new(String::new()),
+                request_id: format!(
+                    "ask:{}:{}:{}",
+                    task.session_id.len(),
+                    task.session_id,
+                    task.turn_id
+                ),
+                provider: "local-cli".into(),
+                model: driver.profile.id.clone(),
+                role: role.clone(),
+                system: system.clone(),
+                reasoning_effort: None,
+                messages: vec![ChatMessage::new(MessageRole::User, &task.prompt)],
+                max_tokens: flint_cli_host::ask::MAX_ANSWER as u32,
+            },
+        }
+    }
+}
+
+/// Resolve all roles from one settings snapshot before admitting a turn.
 pub(crate) struct TurnRoutes {
     pub chat_id: Option<u32>,
     pub mcp: crate::desktop::Registrations,
     pub rules: Vec<flint_core::PrefixEntry>,
     pub images: Vec<flint_storage::TurnImage>,
-    pub primary: AskConfig,
-    pub summarizer: Option<AskConfig>,
-    pub executor: Option<AskConfig>,
+    pub primary: Route,
+    pub summarizer: Option<Route>,
+    pub executor: Option<Route>,
 }
 
 impl AskConfig {
@@ -183,7 +294,7 @@ impl SessionBackend {
             session,
             Engine::Byok(Box::new(TurnRoutes {
                 chat_id: None,
-                primary: config,
+                primary: Route::Api(config),
                 mcp: Default::default(),
                 rules: Vec::new(),
                 images: Vec::new(),
@@ -244,15 +355,14 @@ impl SessionBackend {
         {
             return Err(ExecutionError::State);
         }
-        if let Engine::Byok(routes) = &engine {
-            let config = &routes.primary;
-            if config.max_tokens == 0
+        if let Engine::Byok(routes) = &engine
+            && let Route::Api(config) = &routes.primary
+            && (config.max_tokens == 0
                 || config.context_limit == Some(0)
                 || config.timeout.is_zero()
-                || config.timeout > Duration::from_secs(3600)
-            {
-                return Err(ExecutionError::State);
-            }
+                || config.timeout > Duration::from_secs(3600))
+        {
+            return Err(ExecutionError::State);
         }
         let store = store.to_owned();
         let worker_session = session.to_owned();
@@ -433,6 +543,7 @@ async fn join(worker: thread::JoinHandle<Result<()>>) -> Result<()> {
         .map_err(|_| ExecutionError::Worker)?
 }
 
+#[derive(Clone, Copy)]
 struct DesktopTurn<'a> {
     output: &'a Arc<flint_cli_host::Capture>,
     workspace: Option<&'a Path>,
@@ -485,7 +596,10 @@ fn run_job(
         .last_mut()
         .ok_or(ExecutionError::State)?
         .attach_images(&routes.images)?;
-    let mut allowance = summary::Allowance::new(config.timeout);
+    let mut allowance = summary::Allowance::new(match config {
+        Route::Api(config) => config.timeout,
+        Route::Local { .. } => Duration::from_secs(600),
+    });
     // Classify the selected root before admission and any network wait,
     // including a background summary. Provision Git only if tools are needed.
     let workspace = desktop
@@ -554,6 +668,8 @@ fn run_job(
     let summary = (|| -> Result<()> {
         if let (Some(route), Some(batch)) = (&routes.summarizer, batch) {
             summary::Job {
+                desktop: desktop.ok_or(ExecutionError::State)?,
+                approval: &approval,
                 task: &task,
                 route,
                 routes,
@@ -565,6 +681,15 @@ fn run_job(
             }
             .run(batch, &mut writer, &mut chat, &mut allowance)?;
         }
+        if routes.executor.is_some()
+            || allowance.summary_bytes > 0
+            || matches!(config, Route::Local { .. })
+        {
+            writer.record_workflow(&flint_protocol::Payload::UsageUpdated {
+                usage: Box::new(meter.initial.clone()),
+            })?;
+            notify.send_replace(None);
+        }
         Ok(())
     })();
     // Serialize once on this blocking owner. The exact bytes reserved for
@@ -573,8 +698,13 @@ fn run_job(
         if workspace.is_some() {
             return Ok(None);
         }
-        let step =
-            chat.prepare_step(&flint_core::ToolConversation::new(chat.format), None, false)?;
+        let step = config.prepare(
+            &chat,
+            &flint_core::ToolConversation::new(chat.format),
+            &[],
+            false,
+            &routes.mcp.keys,
+        )?;
         if include_context
             && !allowance.budget.reserve(
                 meter.initial.cost.as_ref(),
@@ -628,12 +758,60 @@ fn run_job(
             result => result,
         };
     }
+    let prepared = match plain.ok_or(ExecutionError::State)? {
+        Prepared::Api(request) => request,
+        Prepared::Local(driver, input) => {
+            let mut channel = harness::Approval {
+                inbox: &approval,
+                cancellation: &cancellation,
+                writer: &mut writer,
+                notify,
+            };
+            let result = cli::routed::Step {
+                driver,
+                planner: *config.role() == ModelRole::Planner,
+                task: &task,
+                desktop: desktop.ok_or(ExecutionError::State)?,
+                store: &owner.store,
+                keys: &routes.mcp.keys,
+                deadline: allowance.deadline,
+            }
+            .run(
+                &mut channel,
+                &mut flint_storage::History::open(&owner.store)?,
+                meter.initial.clone(),
+                &input,
+                "cli-role-0".into(),
+            );
+            seal()?;
+            let outcome = match &result {
+                _ if cancellation.is_cancelled() => flint_storage::AskOutcome::Cancelled,
+                Ok(text) => {
+                    let mut tail = text.as_str();
+                    while !tail.is_empty() {
+                        let (part, rest) = tail.split_at(tail.floor_char_boundary(8192));
+                        channel
+                            .publish(flint_protocol::Payload::TextDelta { text: part.into() })?;
+                        tail = rest;
+                    }
+                    flint_storage::AskOutcome::Answered(text)
+                }
+                Err(err) => super::failure_outcome(err),
+            };
+            writer.finish(outcome, crate::now_ms()?)?;
+            notify.send_replace(None);
+            return match result {
+                Ok(_) | Err(ExecutionError::Byok(_)) => Ok(()),
+                Err(err) => Err(err),
+            };
+        }
+    };
     match runner.run_admitted(
         Admitted {
             writer,
             meter: &meter,
         },
-        Ok(plain.ok_or(ExecutionError::State)?),
+        Ok(prepared),
         allowance
             .deadline
             .saturating_duration_since(std::time::Instant::now()),
