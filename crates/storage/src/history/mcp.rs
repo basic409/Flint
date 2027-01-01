@@ -74,6 +74,7 @@ impl History {
 
     /// Policy is mutable independently of the exact, approved registration bytes.
     pub fn set_mcp_tool_policy(&self, id: &str, disabled: &BTreeSet<String>) -> Result<()> {
+        validate_policy(id, disabled)?;
         let data = serde_json::to_string(disabled)
             .map_err(|_| HistoryError::Invalid("invalid MCP tool policy"))?;
         if self.db.execute(
@@ -92,7 +93,10 @@ impl History {
             [id],
             |row| row.get(0),
         )?;
-        serde_json::from_str(&data).map_err(|_| HistoryError::Invalid("invalid MCP tool policy"))
+        let disabled = serde_json::from_str(&data)
+            .map_err(|_| HistoryError::Invalid("invalid MCP tool policy"))?;
+        validate_policy(id, &disabled)?;
+        Ok(disabled)
     }
 
     pub fn remove_mcp(&self, id: &str) -> Result<()> {
@@ -105,6 +109,18 @@ impl History {
         }
         Ok(())
     }
+}
+
+fn validate_policy(id: &str, disabled: &BTreeSet<String>) -> Result<()> {
+    if !McpServer::valid_id(id)
+        || disabled.len() > McpServer::MAX_DISABLED_TOOLS
+        || disabled
+            .iter()
+            .any(|name| !McpServer::valid_tool_name(id, name))
+    {
+        return Err(HistoryError::Invalid("invalid MCP tool policy"));
+    }
+    Ok(())
 }
 
 pub fn mcp_binding(server: &McpServer, digest: [u8; 32]) -> Result<[u8; 32]> {
@@ -199,6 +215,14 @@ mod tests {
         db.init_desktop()?;
         assert_eq!(db.mcp_disabled_tools("calc")?, disabled);
         assert_eq!(db.mcp_servers()?[0].1, digest);
+        let invalid = BTreeSet::from(["reset ".to_owned()]);
+        assert!(db.set_mcp_tool_policy("calc", &invalid).is_err());
+        assert_eq!(db.mcp_disabled_tools("calc")?, disabled);
+        db.db.execute(
+            "UPDATE desktop_mcp SET disabled_tools=?1 WHERE id='calc'",
+            [r#"["reset "]"#],
+        )?;
+        assert!(db.mcp_disabled_tools("calc").is_err());
         db.set_mcp_tool_policy("calc", &BTreeSet::new())?;
         assert!(db.mcp_disabled_tools("calc")?.is_empty());
         let saved: String = db.db.query_row(

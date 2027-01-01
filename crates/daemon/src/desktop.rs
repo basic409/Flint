@@ -496,6 +496,7 @@ fn output_limit(context_limit: Option<u32>, thinking: u32) -> Result<u32> {
 
 fn routes(
     owner: &ExecutionWorker,
+    permits: &mcp::CallPermits,
     id: u32,
     role: ModelRole,
     policy: AgentMode,
@@ -578,7 +579,7 @@ fn routes(
     } else {
         None
     };
-    let mut mcp = mcp::Registrations::load(db, id, policy)?;
+    let mut mcp = mcp::Registrations::load(db, id, policy, permits)?;
     // Web tools use the same outbound filter even without an MCP server.
     if policy != AgentMode::Ask && mcp.keys.is_empty() {
         mcp.keys.push(primary.api_key.clone());
@@ -603,6 +604,7 @@ pub(crate) struct Desktop {
     owner: ExecutionWorker,
     git: git::Pending,
     mcp: mcp::Pending,
+    mcp_permits: mcp::CallPermits,
     uploads: images::Uploads,
     active: HashMap<String, SessionBackend>,
     terminals: VecDeque<(String, String, flint_cli_host::Terminal)>,
@@ -680,6 +682,7 @@ impl Desktop {
             updater: updater::Updater::default(),
             git: git::Pending::default(),
             mcp: mcp::Pending::default(),
+            mcp_permits: mcp::CallPermits::default(),
             uploads: images::Uploads::default(),
             active: HashMap::new(),
             terminals: VecDeque::new(),
@@ -1693,7 +1696,7 @@ impl Desktop {
                         kind: db.cli_adapter(workspace).map_err(unavailable)?,
                     }
                 } else {
-                    let mut routes = routes(&self.owner, id, role, policy)?;
+                    let mut routes = routes(&self.owner, &self.mcp_permits, id, role, policy)?;
                     if let Some(ids) = images {
                         routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
                     }

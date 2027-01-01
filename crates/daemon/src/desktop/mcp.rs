@@ -6,7 +6,10 @@ use flint_protocol::{McpServer, McpServerHealth, McpServerStatus, McpToolInfo};
 use flint_storage::{
     PermissionRequestRecord, PermissionRequestState, PermissionRevocation, mcp_binding,
 };
-use std::{fs, sync::Weak};
+use std::{
+    fs,
+    sync::{Arc, Mutex, Weak},
+};
 
 const RISK: &str = "只登记已审查、不会访问或修改项目及敏感资源的本地服务。程序以当前用户身份启动，进程组不隔离文件或网络。每轮自动发现工具，工具定义和调用结果可能发给模型。只读授权仅适用于无副作用、封闭且明确标注只读的工具，其余调用逐次审批。";
 const SSE_RISK: &str = "仅登记可信的本机回环服务。摘要只绑定地址，端口可能由其他进程接管。每轮自动连接并发现工具，调用参数会发给该服务，定义和结果可能发给模型。只读授权仅适用于无副作用、封闭且明确标注只读的工具，其余调用逐次审批。";
@@ -84,15 +87,39 @@ pub(crate) fn mcp_filter<'a>(
     }
 }
 
+/// One live generation per tool shared by all turns in this desktop. Disabling
+/// a tool drops its generation, so re-enabling cannot revive a pending approval.
+#[derive(Clone, Default)]
+pub(super) struct CallPermits(Arc<Mutex<HashMap<String, Arc<()>>>>);
+
 #[derive(Default)]
 pub(crate) struct Registrations {
     pub servers: Vec<(McpServer, [u8; 32])>,
     pub keys: Vec<ApiKey>,
+    permits: CallPermits,
 }
 
 impl Registrations {
-    pub(super) fn load(db: &History, id: u32, policy: AgentMode) -> Result<Self> {
-        let mut result = Self::default();
+    pub(crate) fn watch_tool(&self, wire: &str) -> crate::Result<Weak<()>> {
+        let mut live = self
+            .permits
+            .0
+            .lock()
+            .map_err(|_| crate::ExecutionError::Worker)?;
+        live.retain(|_, generation| Arc::weak_count(generation) > 0);
+        Ok(Arc::downgrade(live.entry(wire.to_owned()).or_default()))
+    }
+
+    pub(super) fn load(
+        db: &History,
+        id: u32,
+        policy: AgentMode,
+        permits: &CallPermits,
+    ) -> Result<Self> {
+        let mut result = Self {
+            permits: permits.clone(),
+            ..Self::default()
+        };
         if matches!(policy, AgentMode::SandboxAuto | AgentMode::FullAuto)
             && let Some(workspace) = db.chat_workspace(id).map_err(unavailable)?
         {
@@ -341,10 +368,10 @@ impl Desktop {
     ) -> Result<DesktopReply> {
         let db = &self.owner.history;
         if !valid_id(id)
-            || disabled.len() > 256
+            || disabled.len() > McpServer::MAX_DISABLED_TOOLS
             || disabled
                 .iter()
-                .any(|name| tool_wire_name(id, name).is_none())
+                .any(|name| !McpServer::valid_tool_name(id, name))
             || !db
                 .mcp_servers()
                 .map_err(unavailable)?
@@ -353,8 +380,14 @@ impl Desktop {
         {
             return Err(rejected("请检查 MCP 服务和工具名称"));
         }
-        db.set_mcp_tool_policy(id, &disabled.into_iter().collect())
-            .map_err(unavailable)?;
+        let disabled = disabled.into_iter().collect();
+        let mut live = self.mcp_permits.0.lock().map_err(unavailable)?;
+        db.set_mcp_tool_policy(id, &disabled).map_err(unavailable)?;
+        for name in &disabled {
+            if let Some(wire) = tool_wire_name(id, name) {
+                live.remove(&wire);
+            }
+        }
         Ok(DesktopReply::Accepted {})
     }
 
@@ -400,7 +433,13 @@ impl Desktop {
         let sse = server.endpoint.is_some();
         let workspaces = db.workspaces().map_err(unavailable)?;
         let roots = workspaces.iter().map(|w| Path::new(&w.root_path));
-        let safe = mcp_filter(&keys, roots.chain([self.owner.store.as_path()]));
+        let program_dir = Path::new(&server.program).parent().map(Path::to_owned);
+        let safe = mcp_filter(
+            &keys,
+            roots
+                .chain([self.owner.store.as_path()])
+                .chain(program_dir.as_deref()),
+        );
         let start = Instant::now();
         // Client::discover pins the approved target and only initializes and lists tools.
         let mut client =
@@ -454,7 +493,6 @@ impl Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     #[test]
     fn sse_review_pins_canonical_target_and_expires_on_both_clocks() -> crate::Result<()> {

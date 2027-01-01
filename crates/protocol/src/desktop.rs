@@ -94,6 +94,25 @@ pub struct McpServer {
 }
 
 impl McpServer {
+    pub const MAX_DISABLED_TOOLS: usize = 256;
+
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 20
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+
+    /// Tool names are case-sensitive identifiers. Keep the exact spelling from
+    /// discovery through policy storage and dispatch, including the wire limit.
+    pub fn valid_tool_name(id: &str, name: &str) -> bool {
+        Self::valid_id(id)
+            && !name.is_empty()
+            && name.len() <= 64 - "mcp__".len() - id.len() - "__".len()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    }
+
     pub fn target(&self) -> &str {
         self.endpoint.as_deref().unwrap_or(&self.program)
     }

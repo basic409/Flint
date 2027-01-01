@@ -19,6 +19,7 @@ class _Service {
   final disabled = <String>{'archived'};
   var inspections = 0;
   var offline = false;
+  Completer<DesktopReply>? inspection;
   Completer<DesktopReply>? pending;
 
   Future<DesktopReply> command(DesktopCommand command) async {
@@ -27,6 +28,7 @@ class _Service {
         return const DesktopReplyMcpServers(servers: [_server]);
       case DesktopCommandInspectMcpServer(:final id):
         inspections++;
+        if (inspection case final response?) return response.future;
         if (offline) {
           return DesktopReplyMcpServerHealth(
             health: McpServerHealth(
@@ -114,6 +116,13 @@ Future<void> _open(
 
 Finder _tool(String name) => find.byKey(ValueKey('mcp-docs-$name'));
 
+FlintButton _button(WidgetTester tester, String text) =>
+    tester.widget<FlintButton>(
+      find.byWidgetPredicate(
+        (w) => w is FlintButton && (w.label == text || w.tooltip == text),
+      ),
+    );
+
 void main() {
   for (final brightness in Brightness.values) {
     testWidgets(
@@ -154,6 +163,14 @@ void main() {
             }
           }
         }
+        for (final text in tester.widgetList<Text>(
+          find.descendant(of: row, matching: find.byType(Text)),
+        )) {
+          if (text.style?.color case final color?) {
+            expect(color.r, color.g);
+            expect(color.g, color.b);
+          }
+        }
 
         await tester.tap(_tool('edit'));
         await tester.pumpAndSettle();
@@ -176,27 +193,71 @@ void main() {
     );
   }
 
-  testWidgets(
-    'MCP rolls back a failed save and clears stale tools on timeout',
-    (tester) async {
-      final service = _Service()..pending = Completer<DesktopReply>();
-      await _open(tester, service, Brightness.light);
-      await _tap(tester, '测试连接');
-      await _tap(tester, '工具列表');
-      await tester.tap(_tool('search'));
-      await tester.pumpAndSettle();
-      expect(tester.widget<FlintSwitch>(_tool('search')).value, isFalse);
-      expect(tester.widget<FlintSwitch>(_tool('edit')).onChanged, isNull);
-      service.pending!.completeError(StateError('save failed'));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('未能保存'), findsOneWidget);
-      expect(tester.widget<FlintSwitch>(_tool('search')).value, isTrue);
-      service.offline = true;
-      await _tap(tester, '测试连接');
-      expect(find.text('离线'), findsOneWidget);
-      expect(find.textContaining('连接超时'), findsOneWidget);
-      expect(find.text('工具列表'), findsNothing);
-      expect(find.byType(FlintSwitch), findsNothing);
-    },
-  );
+  testWidgets('MCP serializes repeated clicks and ignores a mismatched reply', (
+    tester,
+  ) async {
+    final service = _Service();
+    await _open(tester, service, Brightness.light);
+    await _tap(tester, '测试连接');
+    await _tap(tester, '工具列表');
+    service.inspection = Completer<DesktopReply>();
+    final inspect = _button(tester, '测试连接').onPressed!;
+    await tester.tap(find.text('测试连接'));
+    inspect();
+    await tester.pumpAndSettle();
+    expect(service.inspections, 2);
+    expect(_button(tester, '测试中…').onPressed, isNull);
+    expect(_button(tester, '刷新 MCP 列表').onPressed, isNull);
+    expect(_button(tester, '解绑 MCP 服务').onPressed, isNull);
+    expect(tester.widget<FlintSwitch>(_tool('edit')).onChanged, isNull);
+    service.inspection!.complete(
+      const DesktopReplyMcpServerHealth(
+        health: McpServerHealth(id: 'other', status: McpServerStatus.online),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('未能获取连接状态，请重试'), findsOneWidget);
+    expect(find.byType(FlintSwitch), findsNothing);
+    expect(_button(tester, '测试连接').onPressed, isNotNull);
+    expect(_button(tester, '刷新 MCP 列表').onPressed, isNotNull);
+    expect(service.saved, isEmpty);
+  });
+
+  testWidgets('MCP rolls back a failed save and clears stale tools on timeout', (
+    tester,
+  ) async {
+    final service = _Service()..pending = Completer<DesktopReply>();
+    await _open(tester, service, Brightness.light);
+    await _tap(tester, '测试连接');
+    await _tap(tester, '工具列表');
+    final toggle = tester.widget<FlintSwitch>(_tool('search')).onChanged!;
+    await tester.tap(_tool('search'));
+    toggle();
+    await tester.pumpAndSettle();
+    expect(service.saved.single, ['archived', 'search']);
+    expect(_button(tester, '测试连接').onPressed, isNull);
+    expect(_button(tester, '刷新 MCP 列表').onPressed, isNull);
+    expect(tester.widget<FlintSwitch>(_tool('search')).value, isFalse);
+    expect(tester.widget<FlintSwitch>(_tool('edit')).onChanged, isNull);
+    service.pending!.completeError(StateError('save failed'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('未能保存'), findsOneWidget);
+    expect(tester.widget<FlintSwitch>(_tool('search')).value, isTrue);
+    expect(tester.widget<FlintSwitch>(_tool('edit')).onChanged, isNull);
+    // A lost reply can follow a committed save. Reconcile before another edit.
+    service.pending = null;
+    service.disabled.add('search');
+    await _tap(tester, '测试连接');
+    expect(find.textContaining('未能保存'), findsNothing);
+    expect(tester.widget<FlintSwitch>(_tool('search')).value, isFalse);
+    await tester.tap(_tool('edit'));
+    await tester.pumpAndSettle();
+    expect(service.saved.last, ['archived', 'edit', 'search']);
+    service.offline = true;
+    await _tap(tester, '测试连接');
+    expect(find.text('离线'), findsOneWidget);
+    expect(find.textContaining('连接超时'), findsOneWidget);
+    expect(find.text('工具列表'), findsNothing);
+    expect(find.byType(FlintSwitch), findsNothing);
+  });
 }

@@ -189,20 +189,11 @@ pub struct Client {
 }
 
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    McpServer::valid_id(id)
 }
 
 pub fn tool_wire_name(server: &str, name: &str) -> Option<String> {
-    if name.is_empty()
-        || name.len() > 64
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-    {
-        return None;
-    }
-    let wire = format!("mcp__{server}__{name}");
-    (wire.len() <= 64).then_some(wire)
+    McpServer::valid_tool_name(server, name).then(|| format!("mcp__{server}__{name}"))
 }
 
 impl Client {
@@ -246,12 +237,24 @@ impl Client {
             let mut page = client.rpc("tools/list", params, deadline, cancelled)?;
             let tools = page["tools"].as_array_mut().ok_or_else(invalid)?;
             for tool in tools {
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 let raw = tool.to_string();
                 total += raw.len();
-                if total > 65536 || client.tools.len() >= 32 || !safe(&raw) {
+                // Check the decoded display strings as well as their JSON encoding.
+                if total > 65536
+                    || client.tools.len() >= 32
+                    || !safe(&raw)
+                    || tool["name"].as_str().is_some_and(|name| !safe(name))
+                    || tool["description"].as_str().is_some_and(|text| !safe(text))
+                {
                     return Err(invalid());
                 }
                 client.insert(tool)?;
+            }
+            if cancelled() || Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
             match &page["nextCursor"] {
                 Value::Null => return Ok(client),

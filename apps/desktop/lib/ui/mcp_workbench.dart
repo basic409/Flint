@@ -5,12 +5,14 @@ class _McpWorkbench extends StatefulWidget {
     super.key,
     required this.server,
     required this.scope,
+    required this.locked,
     required this.onCommand,
     required this.onRemove,
   });
 
   final McpServer server;
   final String scope;
+  final bool locked;
   final Future<DesktopReply> Function(DesktopCommand) onCommand;
   final VoidCallback? onRemove;
 
@@ -30,7 +32,12 @@ class _McpWorkbenchState extends State<_McpWorkbench>
   @override
   bool get wantKeepAlive => true;
 
-  bool get _busy => _testing || _saving;
+  bool get _busy => widget.locked || _testing || _saving;
+
+  // A lost reply may follow a successful write. Refresh before replacing
+  // the full list again, including exclusions absent from the current catalog.
+  bool get _canToggle =>
+      !_busy && _saveError == null && _health?.status == McpServerStatus.online;
 
   Future<void> _inspect() async {
     if (_busy) return;
@@ -71,7 +78,7 @@ class _McpWorkbenchState extends State<_McpWorkbench>
   }
 
   Future<void> _toggle(String name) async {
-    if (_busy) return;
+    if (!_canToggle) return;
     final previous = _disabled;
     final next = {...previous};
     if (!next.remove(name)) next.add(name);
@@ -263,7 +270,7 @@ class _McpWorkbenchState extends State<_McpWorkbench>
         child: FlintSwitch(
           key: ValueKey('mcp-${widget.server.id}-${tool.name}'),
           value: !_disabled.contains(tool.name),
-          onChanged: _busy ? null : () => unawaited(_toggle(tool.name)),
+          onChanged: _canToggle ? () => unawaited(_toggle(tool.name)) : null,
         ),
       ),
     ],

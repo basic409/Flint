@@ -102,8 +102,10 @@ impl Turn<'_> {
         let refused = || Ok((false, "MCP operation refused.".into()));
         let task = self.task;
         let tool = peer.tool(&call.name).ok_or(ExecutionError::State)?;
+        let permit = self.mcp.watch_tool(&call.name)?;
         let disabled = |db: &History| -> Result<bool> {
-            Ok(db.mcp_disabled_tools(&peer.server.id)?.contains(&tool.name))
+            Ok(db.mcp_disabled_tools(&peer.server.id)?.contains(&tool.name)
+                || permit.strong_count() == 0)
         };
         let blocked = || Ok((false, "MCP tool disabled by user.".into()));
         if disabled(audit)? {

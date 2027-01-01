@@ -155,6 +155,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   bool _mcpLoaded = false;
   bool _loadingMcp = false;
   bool _addingMcp = false;
+  final _mcpInFlight = <String>{};
   final _mcpId = TextEditingController();
   final _mcpIdFocus = FocusNode();
   final _mcpProgram = TextEditingController();
@@ -1857,8 +1858,23 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
+  bool get _mcpLocked => _busy || _loadingMcp || _pendingMcpApproval != null;
+
+  Future<DesktopReply> _workbenchCommand(String id, DesktopCommand cmd) async {
+    // The section can be rebuilt while a row is awaiting a reply.
+    if (_mcpLocked || _mcpInFlight.contains(id)) {
+      throw StateError('MCP operation in progress');
+    }
+    setState(() => _mcpInFlight.add(id));
+    try {
+      return await widget.onCommand(cmd);
+    } finally {
+      if (mounted) setState(() => _mcpInFlight.remove(id));
+    }
+  }
+
   Future<void> _loadMcpServers() async {
-    if (_loadingMcp) return;
+    if (_loadingMcp || _mcpInFlight.isNotEmpty) return;
     setState(() => _loadingMcp = true);
     try {
       final reply = await widget.onCommand(const DesktopCommandMcpServers());
@@ -1879,6 +1895,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _proposeRegisterMcp() async {
+    if (_mcpLocked || _mcpInFlight.isNotEmpty) return;
     final id = _mcpId.text.trim();
     final program = _mcpUseSse ? '' : _mcpProgram.text.trim();
     final endpoint = _mcpUseSse ? _mcpEndpoint.text.trim() : null;
@@ -1891,7 +1908,6 @@ class _FlintSettingsState extends State<FlintSettings> {
       );
       return;
     }
-    if (_busy) return;
     final rawArgs = _mcpUseSse ? '' : _mcpArgs.text.trim();
     final args = rawArgs.isEmpty
         ? const <String>[]
@@ -2005,6 +2021,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _removeMcp(McpServer server) async {
+    if (_mcpLocked || _mcpInFlight.isNotEmpty) return;
     final reply = await _run(
       DesktopCommandRemoveMcp(id: server.id),
       okMessage: '已解绑 MCP 服务「${server.id}」',
@@ -2037,6 +2054,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildMcpSection(FlintPalette p) {
+    final listLocked = _mcpLocked || _mcpInFlight.isNotEmpty;
     final wsNames = {
       for (final w in widget.workspaces) w.workspaceId: w.displayName,
     };
@@ -2064,7 +2082,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                 icon: FlintGlyph.refresh,
                 tooltip: '刷新 MCP 列表',
                 tonal: true,
-                onPressed: _loadingMcp
+                onPressed: listLocked
                     ? null
                     : () => unawaited(_loadMcpServers()),
               ),
@@ -2072,7 +2090,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                 icon: FlintGlyph.plus,
                 label: '添加服务',
                 primary: true,
-                onPressed: () => setState(() => _addingMcp = !_addingMcp),
+                onPressed: _mcpLocked
+                    ? null
+                    : () => setState(() => _addingMcp = !_addingMcp),
               ),
             ],
           ),
@@ -2257,7 +2277,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                     FlintButton(
                       label: '发起审批登记',
                       primary: true,
-                      onPressed: _busy
+                      onPressed: listLocked
                           ? null
                           : () => unawaited(_proposeRegisterMcp()),
                     ),
@@ -2282,8 +2302,9 @@ class _FlintSettingsState extends State<FlintSettings> {
               scope: srv.workspaceId == null
                   ? '全局'
                   : (wsNames[srv.workspaceId] ?? '工作区 #${srv.workspaceId}'),
-              onCommand: widget.onCommand,
-              onRemove: _busy ? null : () => unawaited(_removeMcp(srv)),
+              locked: _mcpLocked || _mcpInFlight.contains(srv.id),
+              onCommand: (cmd) => _workbenchCommand(srv.id, cmd),
+              onRemove: listLocked ? null : () => unawaited(_removeMcp(srv)),
             ),
       ],
     );
