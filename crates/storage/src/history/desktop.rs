@@ -2,7 +2,8 @@
 use super::HistoryError;
 use super::{History, Result, WorktreeRecord};
 use flint_protocol::{
-    AgentMode, ChatSession, DesktopSettings, ModelRef, ReasoningEffort, WireU64, Workspace,
+    AgentMode, ChatSession, DesktopSettings, ModelRef, ReasoningEffort, StopHookPresetInfo,
+    WireU64, Workspace,
 };
 use rusqlite::{OptionalExtension, params};
 
@@ -89,6 +90,9 @@ impl History {
                 request_id TEXT NOT NULL REFERENCES usage_snapshots(request_id),
                 body TEXT NOT NULL,
                 FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_stop_hooks (
+                workspace_id INTEGER PRIMARY KEY REFERENCES desktop_workspaces(id) ON DELETE CASCADE,
+                preset TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_verifiers (
                 workspace_id INTEGER PRIMARY KEY REFERENCES desktop_workspaces(id),
                 directory TEXT NOT NULL, build BLOB NOT NULL CHECK(length(build)=32),
@@ -259,6 +263,45 @@ impl History {
             return Err(HistoryError::UsageIdentity);
         }
         Ok(())
+    }
+
+    /// A saved preference is independent of executable registration and approval.
+    pub fn set_stop_hook_preset(
+        &self,
+        workspace: u32,
+        preset: Option<&StopHookPresetInfo>,
+    ) -> Result<()> {
+        if let Some(preset) = preset {
+            let data = serde_json::to_string(preset)
+                .map_err(|_| HistoryError::Invalid("invalid verification preset"))?;
+            self.db.execute(
+                "INSERT INTO desktop_stop_hooks(workspace_id,preset) VALUES (?1,?2)
+                 ON CONFLICT(workspace_id) DO UPDATE SET preset=excluded.preset",
+                params![workspace, data],
+            )?;
+        } else {
+            self.db.execute(
+                "DELETE FROM desktop_stop_hooks WHERE workspace_id=?1",
+                [workspace],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn stop_hook_preset(&self, workspace: u32) -> Result<Option<StopHookPresetInfo>> {
+        let data: Option<String> = self
+            .db
+            .query_row(
+                "SELECT preset FROM desktop_stop_hooks WHERE workspace_id=?1",
+                [workspace],
+                |row| row.get(0),
+            )
+            .optional()?;
+        data.map(|data| {
+            serde_json::from_str(&data)
+                .map_err(|_| HistoryError::Invalid("invalid verification preset"))
+        })
+        .transpose()
     }
 
     /// Host registration only. Desktop settings and model tools cannot modify this table.

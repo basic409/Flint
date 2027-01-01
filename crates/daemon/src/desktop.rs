@@ -30,6 +30,7 @@ pub(crate) fn redact_git_subject(text: &str) -> String {
 mod images;
 mod mcp;
 mod preferences;
+mod presets;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
@@ -1054,6 +1055,23 @@ impl Desktop {
         self.uploads.expire();
         let db = &self.owner.history;
         match command {
+            DesktopCommand::GetPriceCatalog {} => Ok(presets::price_catalog()),
+            DesktopCommand::DetectStopHookPresets { workspace_id } => {
+                Ok(DesktopReply::StopHookPresets {
+                    presets: self.detect_stop_hooks(workspace_id)?,
+                })
+            }
+            DesktopCommand::GetStopHook { workspace_id } => self.stop_hook_status(workspace_id),
+            DesktopCommand::SaveStopHook {
+                workspace_id,
+                preset_id,
+                timeout_secs,
+            } => self.save_stop_hook(workspace_id, &preset_id, timeout_secs),
+            DesktopCommand::ClearStopHook { workspace_id } => {
+                db.set_stop_hook_preset(workspace_id, None)
+                    .map_err(unavailable)?;
+                self.stop_hook_status(workspace_id)
+            }
             #[cfg(windows)]
             DesktopCommand::CheckUpdate {} => self.updater.check(),
             #[cfg(windows)]

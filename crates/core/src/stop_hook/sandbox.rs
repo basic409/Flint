@@ -320,6 +320,59 @@ pub struct PinnedVerifier {
 }
 
 impl PinnedVerifier {
+    /// The reviewed test adapter receives the guarded project directory followed
+    /// by the static program and its arguments as separate data. Never resolve or
+    /// launch the suggested program on the host.
+    pub fn pin_test_preset(
+        root: &Path,
+        adapter: &Path,
+        selected: &flint_protocol::StopHookPresetInfo,
+        stop: &NativeToolCancellationToken,
+        deadline: Instant,
+    ) -> Result<Self, &'static str> {
+        if !cfg!(windows)
+            || !adapter.is_absolute()
+            || adapter.starts_with(root)
+            || adapter.file_name().is_none_or(|name| name != "test.exe")
+        {
+            return Err("invalid test adapter");
+        }
+        // Re-resolve in the actual checkout. A persisted path is never a launch root.
+        let preset = StopHook::detect_presets(root)
+            .map_err(|_| "cannot inspect verification project")?
+            .into_iter()
+            .find(|p| {
+                p.id == selected.id
+                    && p.program == selected.program
+                    && p.args == selected.args
+                    && p.working_directory.to_str() == Some(&selected.relative_workdir)
+            })
+            .ok_or("verification preset no longer matches this project")?;
+        let mut project = root.to_owned();
+        for component in preset.working_directory.components() {
+            match component {
+                std::path::Component::Normal(name) => project.push(name),
+                std::path::Component::CurDir => (),
+                _ => return Err("invalid verification directory"),
+            }
+        }
+        let mut args = vec![
+            project.to_str().ok_or("invalid project path")?.to_owned(),
+            preset.program.into(),
+        ];
+        args.extend(preset.args.iter().map(|&arg| arg.to_owned()));
+        let check = CheckCommand::new(
+            "test",
+            adapter.to_str().ok_or("invalid test adapter")?,
+            args,
+        );
+        Self::bind(&project, &check, stop, deadline)
+    }
+
+    pub fn command(&self) -> &CheckCommand {
+        &self.command
+    }
+
     pub fn pin(
         root: &Path,
         check: &CheckCommand,

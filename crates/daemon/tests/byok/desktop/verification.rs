@@ -253,6 +253,83 @@ fn patch(before: &str, after: &str) -> Vec<u8> {
 }
 
 #[test]
+fn saved_preset_is_frozen_for_the_reviewed_adapter_and_still_needs_approval() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("工作区");
+    let store = tmp.path().join("private");
+    let project = root.join("apps/service");
+    fs::create_dir_all(&project)?;
+    fs::write(project.join("go.mod"), [])?;
+    fs::write(project.join("src.rs"), source("2"))?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&Command::SaveStopHook {
+        workspace_id: 1,
+        preset_id: "go-test@apps/service".into(),
+        timeout_secs: 120,
+    })?;
+    drop(client);
+    server.shutdown()?;
+    install(&store, &root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    assert!(matches!(
+        client.command(&Command::GetStopHook { workspace_id: 1 })?,
+        Reply::StopHook {
+            preset: Some(_),
+            verifier_registered: true
+        }
+    ));
+    let worker = thread::spawn(move || {
+        respond(&listener, &create("1"));
+        respond(&listener, &full_body());
+    });
+    client.command(&send(&session, "preset", "edit"))?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    approve_check(&mut client, &mut cursor, "preset", "build", true)?;
+    let mut pending = None;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::ApprovalRequested {
+            operation,
+            target,
+            arguments,
+            request_id,
+            impact,
+            ..
+        } = event
+        {
+            assert_eq!(operation, "test");
+            assert!(target.ends_with("test.exe"));
+            assert!(Path::new(&arguments[0]).ends_with("apps/service"));
+            assert_eq!(arguments[1..], ["go", "test", "./..."]);
+            assert!(impact.contains("120"));
+            pending = Some(request_id);
+            return true;
+        }
+        false
+    })?;
+    client.command(&Command::ClearStopHook { workspace_id: 1 })?;
+    client.command(&Command::Control {
+        session_id: session,
+        command: BackendControl::Reply {
+            task_id: "preset".into(),
+            request_id: pending.ok_or("approval")?,
+            approved: true,
+        },
+    })?;
+    workflow(&mut client, &mut cursor, completed)?;
+    worker.join().expect("provider");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn direct_planner_answers_require_the_registered_checks_and_honor_repair_limits() -> Test {
     use flint_storage::{StopHookCheckState, StopHookRunState};
     let tmp = tempfile::tempdir()?;
