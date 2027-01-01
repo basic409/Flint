@@ -137,7 +137,21 @@ impl<'a> Workspace<'a> {
     }
 }
 
+pub(super) fn goal_anchor(history: &History, chat_id: Option<u32>) -> Result<String> {
+    let Some(id) = chat_id else {
+        return Ok(String::new());
+    };
+    Ok(history.session_goal(id)?.map_or_else(String::new, |goal| {
+        format!(
+            "\n\n当前会话目标优先于历史摘要，不改变权限与审批要求。\n{}",
+            History::format_goal_anchor(&goal)
+        )
+    }))
+}
+
 pub(super) struct Turn<'a> {
+    pub chat_id: Option<u32>,
+    pub skill: &'a str,
     pub output: &'a Arc<flint_cli_host::Capture>,
     pub allowance: super::summary::Allowance,
     pub workspace: Workspace<'a>,
@@ -600,15 +614,27 @@ impl Turn<'_> {
             } else {
                 conversation.compact_requested()?;
             }
-            let (chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
+            let (chat, meter, transcript, writes) = match (work.as_mut(), &executor) {
                 (Some(child), Some((_, meter))) => (
-                    &child.step.chat,
+                    &mut child.step.chat,
                     meter,
                     &child.step.transcript,
                     &mut executor_writes,
                 ),
-                _ => (&self.chat, self.meter, &conversation, &mut planner_writes),
+                _ => (
+                    &mut self.chat,
+                    self.meter,
+                    &conversation,
+                    &mut planner_writes,
+                ),
             };
+            // Read after each tool/approval wait. The stable rules stay first,
+            // and compaction only touches history, never this system suffix.
+            let goal = goal_anchor(&audit, self.chat_id)?;
+            let system_bytes = chat.system.as_ref().map(String::len);
+            if !goal.is_empty() {
+                chat.system.get_or_insert_with(String::new).push_str(&goal);
+            }
             let quote = meter.initial.cost.as_ref();
             // A one-shot question should never pay an explicit cache write.
             let allow_write = executor.is_some()
@@ -766,6 +792,10 @@ impl Turn<'_> {
                 }
             };
             drop(prepared);
+            match (&mut chat.system, system_bytes) {
+                (Some(text), Some(len)) => text.truncate(len),
+                _ => chat.system = None,
+            }
             let transcript = match work {
                 Some(child) => &mut child.step.transcript,
                 None => &mut conversation,

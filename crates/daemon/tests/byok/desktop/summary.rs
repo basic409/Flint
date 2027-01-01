@@ -847,6 +847,7 @@ fn incremental_summary_keeps_the_first_constraint_across_one_hundred_turns() -> 
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let session = workspace(&mut client, &root, &listener)?;
+    super::s38::set_goal(&mut client, &session)?;
     configure_summary(&mut client)?;
     let worker = thread::spawn(move || {
         let mut count = 0;
@@ -855,6 +856,11 @@ fn incremental_summary_keeps_the_first_constraint_across_one_hundred_turns() -> 
         while count < 100 {
             let (mut stream, _) = listener.accept().expect("loopback");
             let body: Value = serde_json::from_slice(&read_request(&mut stream)).expect("request");
+            assert!(
+                body["messages"][0]["content"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("- [ ] test 保留记录"))
+            );
             if body["model"] == "summary" {
                 assert!(body["tools"].is_null());
                 let payload = body["messages"]

@@ -11,6 +11,8 @@ import 'primitives.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
+enum SettingsPage { providers, routing, skills, updates }
+
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
 /// `FlintPillTabs` navigation, single-child `FlintFadeIn(offsetY: 0)` section
 /// transitions (zero ghosting / zero vertical jump), and downward `FlintAccordion`
@@ -27,6 +29,8 @@ class FlintSettings extends StatefulWidget {
     this.reviewCommand,
     this.updates,
     this.showUpdates = false,
+    this.initialPage = SettingsPage.providers,
+    this.workspaceId,
     required this.onCommand,
     required this.onSettingsUpdated,
     required this.onClose,
@@ -35,6 +39,8 @@ class FlintSettings extends StatefulWidget {
   final DesktopSettings settings;
   final FlintUpdates? updates;
   final bool showUpdates;
+  final SettingsPage initialPage;
+  final int? workspaceId;
   final bool dark;
   final VoidCallback onToggleTheme;
   final bool hideToTray;
@@ -81,6 +87,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       label: '应用更新',
       icon: FlintGlyph.download,
       keywords: 'update version release 检查更新 版本 升级 下载 重启',
+    ),
+    (
+      label: '本地技能',
+      icon: FlintGlyph.spark,
+      keywords: 'skills skill.md 本地 技能 工作区',
     ),
   ];
 
@@ -179,7 +190,12 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void initState() {
     super.initState();
-    if (widget.showUpdates && widget.updates != null) _section = 5;
+    _section = switch (widget.initialPage) {
+      SettingsPage.skills => 6,
+      SettingsPage.routing => 2,
+      SettingsPage.updates when widget.updates != null => 5,
+      _ => widget.showUpdates && widget.updates != null ? 5 : 0,
+    };
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _syncShortcutControllers(widget.settings.shortcuts);
@@ -635,7 +651,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              itemHeight: 38,
+                              itemHeight: 32,
                               fontSize: 14,
                               onChanged: (pos) {
                                 final next = visible[pos];
@@ -746,6 +762,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
                               5 => _buildUpdatesSection(p, widget.updates!),
+                              6 => _SkillsSection(
+                                key: ValueKey(widget.workspaceId),
+                                workspaceId: widget.workspaceId,
+                                command: widget.onCommand,
+                              ),
                               _ => _buildGeneralSection(p),
                             },
                           ),
@@ -2491,6 +2512,147 @@ class _FlintSettingsState extends State<FlintSettings> {
             ],
           ),
         ),
+      ],
+    );
+  }
+}
+
+class _SkillsSection extends StatefulWidget {
+  const _SkillsSection({
+    super.key,
+    required this.workspaceId,
+    required this.command,
+  });
+  final int? workspaceId;
+  final Future<DesktopReply> Function(DesktopCommand) command;
+
+  @override
+  State<_SkillsSection> createState() => _SkillsSectionState();
+}
+
+class _SkillsSectionState extends State<_SkillsSection> {
+  List<SkillMeta> _skills = const [];
+  bool _loading = true;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    try {
+      final result = await widget.command(
+        DesktopCommandListSkills(workspaceId: widget.workspaceId),
+      );
+      if (result is! DesktopReplySkills) throw const FormatException();
+      if (mounted) {
+        setState(() {
+          _skills = result.skills;
+          _failed = false;
+        });
+      }
+    } on Object {
+      if (mounted) setState(() => _failed = true);
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return ListView(
+      padding: const EdgeInsets.all(28),
+      children: [
+        _SectionHeader(
+          title: '本地技能',
+          subtitle:
+              '在消息开头输入 /skill:技能名 即可使用。技能正文只作为本轮任务约束发送给模型，不会自动放行命令或扩大文件访问范围。',
+          trailing: FlintButton(
+            key: const ValueKey('skills-refresh'),
+            icon: FlintGlyph.refresh,
+            label: _loading ? '读取中…' : '刷新',
+            onPressed: _loading
+                ? null
+                : () {
+                    setState(() => _loading = true);
+                    unawaited(_load());
+                  },
+          ),
+        ),
+        _SettingsCard(
+          child: Text(
+            '工作区目录  .flint/skills/技能目录/SKILL.md\n用户目录  Flint 用户数据目录下的 skills/技能目录/SKILL.md\n'
+            '${widget.workspaceId == null ? '当前未选择工作区，仅显示用户技能。' : '同名技能优先使用当前工作区的版本。'}',
+            style: FlintText.style(size: 13, height: 1.7, color: p.muted),
+          ),
+        ),
+        if (_failed)
+          const _EmptySettingsCard(title: '未能读取技能', subtitle: '请检查目录权限后刷新。')
+        else if (!_loading && _skills.isEmpty)
+          const _EmptySettingsCard(
+            title: '尚未发现技能',
+            subtitle: '添加带有名称和简介的 SKILL.md 后刷新。',
+          )
+        else
+          for (final skill in _skills)
+            _SettingsCard(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                spacing: 7,
+                children: [
+                  Row(
+                    spacing: 8,
+                    children: [
+                      Flexible(
+                        child: Text(
+                          skill.name,
+                          style: FlintText.style(
+                            size: 15,
+                            weight: FontWeight.w600,
+                            color: p.fg,
+                          ),
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 3,
+                        ),
+                        decoration: BoxDecoration(
+                          color: p.bg,
+                          border: Border.all(color: p.divider),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          skill.source == SkillSource.workspace ? '工作区' : '用户',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        ),
+                      ),
+                      if (!skill.enabled)
+                        Text(
+                          '已停用',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        ),
+                    ],
+                  ),
+                  Text(
+                    skill.description,
+                    style: FlintText.style(size: 14, height: 1.5, color: p.fg),
+                  ),
+                  Text(
+                    skill.relativePath,
+                    style: FlintText.style(
+                      size: 12,
+                      monospace: true,
+                      color: p.muted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
       ],
     );
   }

@@ -42,9 +42,10 @@ pub(super) fn run(
     notify: &watch::Sender<Option<u64>>,
     desktop: DesktopTurn<'_>,
     adapter: &Adapter,
+    skill: &str,
 ) -> Result<()> {
     let Job {
-        task,
+        mut task,
         cancellation,
         admitted,
         approval,
@@ -83,6 +84,10 @@ pub(super) fn run(
             .ok_or(ExecutionError::State)?;
         Ok(())
     };
+    let goal = harness::goal_anchor(
+        &owner.history,
+        crate::desktop::chat_number(&task.session_id),
+    )?;
     let mut writer = match owner.history.start_streamed_ask(
         &task.session_id,
         &task.task_id,
@@ -116,6 +121,9 @@ pub(super) fn run(
     let root = desktop.workspace.ok_or(ExecutionError::Workspace)?;
     let deadline = allowance.deadline;
     let mut audit = History::open(&owner.store)?;
+    // Pin and approve the actual expanded question, retaining the draft in history.
+    task.prompt.push_str(skill);
+    task.prompt.push_str(&goal);
     let reserved = allowance.budget.reserve(
         None,
         task.prompt.len(),
@@ -430,6 +438,7 @@ mod tests {
         std::fs::create_dir(&project)?;
         let owner = ExecutionWorker::acquire(&temp.path().join("store"))?;
         owner.history.init_desktop()?;
+        owner.history.create_chat()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

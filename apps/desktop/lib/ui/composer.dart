@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -9,6 +10,8 @@ import '../session_controller.dart';
 import '../usage_summary.dart';
 import 'primitives.dart';
 import 'tokens.dart';
+
+part 'composer_menu.dart';
 
 const int kMaxVisionImagesPerTurn = 4;
 const int kMaxVisionImageBytes = 10 * 1024 * 1024;
@@ -117,6 +120,9 @@ class FlintComposer extends StatefulWidget {
     this.approvalMode = AgentMode.sandboxAuto,
     this.onSelectApprovalMode,
     this.promptTemplates = const [],
+    this.command,
+    this.onMention,
+    this.onSlash,
   });
 
   final TextEditingController controller;
@@ -154,6 +160,9 @@ class FlintComposer extends StatefulWidget {
   final AgentMode approvalMode;
   final ValueChanged<AgentMode>? onSelectApprovalMode;
   final List<PromptTemplate> promptTemplates;
+  final Future<DesktopReply> Function(DesktopCommand)? command;
+  final ValueChanged<String>? onMention;
+  final ValueChanged<SlashCommand>? onSlash;
 
   @override
   State<FlintComposer> createState() => _FlintComposerState();
@@ -174,6 +183,7 @@ class _PasteAction extends Action<PasteTextIntent> {
 }
 
 class _FlintComposerState extends State<FlintComposer> {
+  final _menu = GlobalKey<_ComposerMenuState>();
   bool _focused = false;
   bool _pasting = false;
   List<PendingQuote> _lastQuotes = const [];
@@ -286,6 +296,13 @@ class _FlintComposerState extends State<FlintComposer> {
     }
     final hw = HardwareKeyboard.instance;
     final key = event.logicalKey;
+    if (!hw.isAltPressed &&
+        !hw.isControlPressed &&
+        !hw.isMetaPressed &&
+        !hw.isShiftPressed &&
+        (_menu.currentState?.handle(key) ?? false)) {
+      return KeyEventResult.handled;
+    }
     if (key != LogicalKeyboardKey.enter &&
         key != LogicalKeyboardKey.numpadEnter) {
       return KeyEventResult.ignored;
@@ -379,61 +396,7 @@ class _FlintComposerState extends State<FlintComposer> {
               spacing: 7,
               children: [
                 if (showWorkspaceStrip) _buildWorkspaceStrip(p),
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: widget.controller,
-                  builder: (context, val, _) {
-                    final raw = val.text;
-                    final showSlash =
-                        widget.promptTemplates.isNotEmpty &&
-                        raw.startsWith('/') &&
-                        !raw.contains(RegExp(r'\s'));
-                    final query = showSlash
-                        ? raw.substring(1).toLowerCase()
-                        : '';
-                    final matched = showSlash
-                        ? [
-                            for (final t in widget.promptTemplates)
-                              if (query.isEmpty ||
-                                  t.name.toLowerCase().contains(query))
-                                t,
-                          ]
-                        : const <PromptTemplate>[];
-                    return FlintAccordion(
-                      expanded: matched.isNotEmpty,
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 4),
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: p.popover,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final t in matched.take(6))
-                              FlintButton(
-                                key: ValueKey('slash-tpl-${t.name}'),
-                                label: '/${t.name}',
-                                expand: true,
-                                alignment: Alignment.centerLeft,
-                                height: 32,
-                                fontSize: 13,
-                                onPressed: () {
-                                  widget.controller.text = t.content;
-                                  widget.controller.selection =
-                                      TextSelection.collapsed(
-                                        offset: t.content.length,
-                                      );
-                                  widget.focusNode.requestFocus();
-                                },
-                              ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                _ComposerMenu(key: _menu, composer: widget),
                 Container(
                   key: const ValueKey('composer-card'),
                   decoration: BoxDecoration(

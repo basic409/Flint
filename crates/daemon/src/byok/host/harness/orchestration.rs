@@ -395,6 +395,7 @@ impl Work {
                 MessageRole::User,
                 json!({"assignment":assignment.description,"paths":paths}).to_string(),
             )];
+            chat.messages[0].content.push_str(turn.skill);
             let child_mode = if turn.task.mode == AgentMode::FullAuto {
                 AgentMode::FullAuto
             } else {

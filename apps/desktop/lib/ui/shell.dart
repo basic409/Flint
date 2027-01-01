@@ -14,6 +14,7 @@ import '../session_controller.dart';
 import 'choice_prompt.dart';
 import 'composer.dart';
 import 'desktop_shortcuts.dart';
+import 'goal_card.dart';
 import 'inspector.dart';
 import 'primitives.dart';
 import 'search_palette.dart';
@@ -99,7 +100,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   int _activeFileIndex = 0;
   String? _focusChangePath;
   bool _showSettings = false;
-  bool _showUpdates = false;
+  SettingsPage _settingsPage = SettingsPage.providers;
+  bool _goalEditing = false;
+  final _goalFocus = FocusNode();
+  final _failedGoalDrafts = <String, SessionGoal>{};
   late final _updates = FlintUpdates(
     _exec,
     () => _hasActiveTasks,
@@ -244,6 +248,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     _composerCtrl.dispose();
     _composerHeight.dispose();
     _composerFocus.dispose();
+    _goalFocus.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
     _topTitleCtrl.dispose();
@@ -467,6 +472,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   Future<void> _refreshPromptTemplates(int? workspaceId) async {
     if (_promptTemplatesLoaded && _promptTemplatesWsId == workspaceId) return;
     _promptTemplatesWsId = workspaceId;
+    _promptTemplates = const [];
+    _promptTemplatesLoaded = false;
     try {
       final reply = await _exec(
         DesktopCommandPromptTemplates(workspaceId: workspaceId),
@@ -551,14 +558,35 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   void _setRightOpen(bool open, {int? tab}) {
     setState(() {
       _rightOpen = open;
+      if (!open || (tab != null && tab != 0)) _goalEditing = false;
       if (tab != null) _inspectorTab = tab;
     });
     _springDrawer(_rightDrawer, open);
   }
 
-  void _openSettings({bool updates = false}) {
+  void _onSlash(SlashCommand command) {
+    switch (command) {
+      case SlashCommand.goal:
+        _goalEditing = true;
+        _setRightOpen(true, tab: 0);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _goalEditing) _goalFocus.requestFocus();
+        });
+      case SlashCommand.newChat:
+        _newSession();
+      case SlashCommand.mode:
+        _openSettings(page: SettingsPage.routing);
+      case SlashCommand.diff:
+        _focusChangePath = null;
+        _setRightOpen(true, tab: 1);
+      case SlashCommand.skills:
+        _openSettings(page: SettingsPage.skills);
+    }
+  }
+
+  void _openSettings({SettingsPage page = SettingsPage.providers}) {
     if (_showSettings) return;
-    _showUpdates = updates;
+    _settingsPage = page;
     setState(() => _showSettings = true);
     if (MediaQuery.disableAnimationsOf(context)) {
       _settingsAnim.value = 1.0;
@@ -590,6 +618,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final id = session?.sessionId;
     final old = _selectedSessionId;
     if (old != id) {
+      _goalEditing = false;
       _renamingTopTitle = false;
       _openedFiles.clear();
       _activeFileIndex = 0;
@@ -868,6 +897,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _drafts.remove(target.sessionId);
       _draftImages.remove(target.sessionId);
       _draftQuotes.remove(target.sessionId);
+      _failedGoalDrafts.remove(target.sessionId);
       _selectionErrors.remove(target.sessionId);
       _plannerSessions.remove(target.sessionId);
       _approvalModes.remove(target.sessionId);
@@ -985,6 +1015,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           if (_selectedSessionId == null) _chooseWorkspace(ws);
         });
         unawaited(_refreshBranch(ws.workspaceId));
+        if (_selectedSessionId == null) {
+          unawaited(_refreshPromptTemplates(ws.workspaceId));
+        }
       }
     } on BackendErrorRejected catch (e) {
       if (mounted) setState(() => _sendError = e.reason);
@@ -997,6 +1030,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (_draftWorkspace?.workspaceId != ws?.workspaceId) {
       _draftCli = false;
       _draftApprovalMode = AgentMode.sandboxAuto;
+      _draftQuotes[null]?.removeWhere((q) => q.isFile);
     }
     _draftWorkspace = ws;
   }
@@ -1273,6 +1307,91 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     );
   }
 
+  Future<void> _saveDraftGoal(SessionGoal goal) async {
+    if (_selectedSessionId != null || _sendingHere || _updates.applying) {
+      throw StateError('会话已变化');
+    }
+    setState(() => _sending.add(null));
+    try {
+      await _createDraft(goal: goal);
+    } finally {
+      if (mounted) setState(() => _sending.remove(null));
+    }
+  }
+
+  Future<String?> _createDraft({SessionGoal? goal}) async {
+    final cli = _draftCli;
+    final planner = !cli && _orchestrating;
+    final model = _activeModel;
+    final sendMode = !cli && _activeWorkspace != null
+        ? _currentApprovalMode
+        : null;
+    final workspace = _draftWorkspace?.workspaceId;
+    final created = await _exec(DesktopCommandCreate(workspaceId: workspace));
+    if (!mounted) return null;
+    if (created is! DesktopReplyCreated ||
+        created.session.workspaceId != workspace) {
+      throw const FormatException('Unexpected create reply');
+    }
+    final meta = created.session;
+    final id = meta.sessionId;
+    bool saveFailed = false;
+    if (goal != null) {
+      try {
+        final saved = await _exec(
+          DesktopCommandSetSessionGoal(chatId: id, goal: goal),
+        );
+        if (saved is! DesktopReplySessionGoal ||
+            saved.chatId != id ||
+            saved.goal == null) {
+          throw const FormatException();
+        }
+      } on Object {
+        saveFailed = true;
+      }
+      if (!mounted) return null;
+    }
+    setState(() {
+      _sessions = [meta, ..._sessions];
+      _sending.remove(null);
+      if (goal == null) {
+        _sending.add(id);
+      } else if (saveFailed) {
+        _failedGoalDrafts[id] = goal;
+      }
+      _draftCli = false;
+      _draftApprovalMode = AgentMode.sandboxAuto;
+      _plannerSessions.remove(null);
+      if (_selectedSessionId == null) {
+        _activeMeta = meta;
+        _goalEditing = saveFailed;
+      } else if (_drafts.remove(null) case final draft?) {
+        _drafts[id] = draft;
+      }
+      if (_draftImages.remove(null) case final imgs?) {
+        _draftImages[id] = imgs;
+      }
+      if (_draftQuotes.remove(null) case final qs?) {
+        _draftQuotes[id] = qs;
+      }
+    });
+    _ensureController(meta);
+    if (cli || model != null || planner || sendMode != null) {
+      final confirmed = await _confirmSelection(
+        meta,
+        cli: cli,
+        model: cli ? null : model,
+        planner: planner ? true : null,
+        mode: sendMode,
+      );
+      if (!mounted || !confirmed) {
+        if (mounted) setState(() => _sending.remove(id));
+        return null;
+      }
+    }
+    return id;
+  }
+
   Future<void> _send() async {
     if (_updates.applying) return;
     final text = _composerCtrl.text;
@@ -1291,7 +1410,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       return;
     }
     final planner = !cli && _orchestrating;
-    final model = _activeModel;
     // Capture the displayed policy before creating a chat or uploading images.
     // A conflicting saved policy must be rejected, even after switching tabs.
     final sendMode = !cli && _activeWorkspace != null
@@ -1305,47 +1423,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     });
     try {
       if (id == null) {
-        final workspace = _draftWorkspace?.workspaceId;
-        final created = await _exec(
-          DesktopCommandCreate(workspaceId: workspace),
-        );
-        if (!mounted) return;
-        if (created is! DesktopReplyCreated ||
-            created.session.workspaceId != workspace) {
-          throw const FormatException('Unexpected create reply');
-        }
-        final meta = created.session;
-        id = meta.sessionId;
-        setState(() {
-          _sessions = [meta, ..._sessions];
-          _sending.remove(null);
-          _sending.add(id);
-          _draftCli = false;
-          _draftApprovalMode = AgentMode.sandboxAuto;
-          _plannerSessions.remove(null);
-          if (_selectedSessionId == null) {
-            _activeMeta = meta;
-          } else if (_drafts.remove(null) case final draft?) {
-            _drafts[id] = draft;
-          }
-          if (_draftImages.remove(null) case final imgs?) {
-            _draftImages[id] = imgs;
-          }
-          if (_draftQuotes.remove(null) case final qs?) {
-            _draftQuotes[id] = qs;
-          }
-        });
-        _ensureController(meta);
-        if (cli || model != null || planner || sendMode != null) {
-          final confirmed = await _confirmSelection(
-            meta,
-            cli: cli,
-            model: cli ? null : model,
-            planner: planner ? true : null,
-            mode: sendMode,
-          );
-          if (!mounted || !confirmed) return;
-        }
+        id = await _createDraft();
+        if (!mounted || id == null) return;
       }
       final turnId =
           't-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
@@ -1353,9 +1432,19 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           ? List<PendingImage>.of(_draftImages[id] ?? const [])
           : const <PendingImage>[];
       final quotes = List<PendingQuote>.of(_draftQuotes[id] ?? const []);
+      final references = [
+        for (final q in quotes)
+          q.isFile
+              ? q.text.endsWith('/')
+                    ? '[针对目录 ${q.text}]'
+                    : '[针对文件 ${q.text}]'
+              : '[引用]\n${q.text}',
+      ].join('\n\n');
       final effectivePrompt = quotes.isEmpty
           ? prompt
-          : '${[for (final q in quotes) q.isFile ? '[针对文件 ${q.text}]' : '[引用]\n${q.text}'].join('\n\n')}\n\n$prompt';
+          : prompt.startsWith('/skill:')
+          ? '$prompt\n\n$references'
+          : '$references\n\n$prompt';
       final uploadedIds = <String>[];
       final DesktopReply reply;
       if (cli) {
@@ -1665,7 +1754,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                             unawaited(_removeWorkspaceNow(w)),
                         onOpenSettings: _openSettings,
                         updates: _updates,
-                        onOpenUpdates: () => _openSettings(updates: true),
+                        onOpenUpdates: () =>
+                            _openSettings(page: SettingsPage.updates),
                         onToggleTheme: widget.onToggleTheme,
                       ),
                     ),
@@ -1799,6 +1889,21 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     child: RepaintBoundary(
                       child: FlintInspector(
                         session: activeCtrl,
+                        goalCard: GoalCard(
+                          key: ValueKey(_selectedSessionId),
+                          chatId: _selectedSessionId,
+                          command: _exec,
+                          editing: _goalEditing,
+                          failedDraft: _failedGoalDrafts[_selectedSessionId],
+                          onEditingChanged: (editing) => setState(() {
+                            _goalEditing = editing;
+                            if (!editing) {
+                              _failedGoalDrafts.remove(_selectedSessionId);
+                            }
+                          }),
+                          onSaveDraft: _saveDraftGoal,
+                          titleFocus: _goalFocus,
+                        ),
                         toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
                         workspace: activeWs,
                         directWorkspace:
@@ -1831,6 +1936,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         visible: _rightOpen && !_showSettings,
                         onTabChanged: (t) => setState(() {
                           if (t != 1) _focusChangePath = null;
+                          if (t != 0) _goalEditing = false;
                           _inspectorTab = t;
                         }),
                         onClose: () => _setRightOpen(false),
@@ -1860,9 +1966,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       opacity: _settingsOpacity,
                       child: RepaintBoundary(
                         child: FlintSettings(
-                          key: ValueKey(_showUpdates),
+                          key: ValueKey(_settingsPage),
                           updates: _updates,
-                          showUpdates: _showUpdates,
+                          initialPage: _settingsPage,
+                          workspaceId: activeWs?.workspaceId,
                           settings: _settings,
                           dark: widget.dark,
                           onToggleTheme: widget.onToggleTheme,
@@ -2428,15 +2535,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final needsSync = _needsSync.contains(_selectedSessionId);
     final direct =
         activeWs != null && _directWorkspaces[activeWs.workspaceId] == true;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          stops: const [0.0, 0.14, 1.0],
-          colors: [p.bg.withValues(alpha: 0.0), p.bg, p.bg],
-        ),
-      ),
+    return ColoredBox(
+      color: p.bg,
       child: Padding(
         padding: const EdgeInsets.only(top: 22),
         child: Column(
@@ -2488,7 +2588,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               onRemoveQuote: _removeQuote,
               approvalMode: _currentApprovalMode,
               onSelectApprovalMode: _selectApprovalMode,
-              promptTemplates: _promptTemplates,
+              command: _exec,
+              onMention: _attachFileQuote,
+              onSlash: _onSlash,
+              promptTemplates: _promptTemplatesWsId == activeWs?.workspaceId
+                  ? _promptTemplates
+                  : const [],
             ),
           ],
         ),
@@ -2518,7 +2623,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final clean = path.trim();
     if (clean.isEmpty) return;
     final parts = clean.split(RegExp(r'[/\\]'));
-    final label = parts.last.isNotEmpty ? parts.last : clean;
+    final label = parts.last.isNotEmpty
+        ? parts.last
+        : parts.length > 1
+        ? '${parts[parts.length - 2]}/'
+        : clean;
     final key = _selectedSessionId;
     final current = List<PendingQuote>.of(_draftQuotes[key] ?? const []);
     setState(() {

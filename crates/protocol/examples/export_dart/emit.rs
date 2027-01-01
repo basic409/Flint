@@ -223,11 +223,18 @@ fn record(
         }
         write!(params, "this.{ident},")?;
         write!(keys, "'{key}',")?;
-        write!(
-            decode,
-            "{ident}: {},",
-            codec.decode(&format!("json['{key}']"))
-        )?;
+        let mut value = codec.decode(&format!("json['{key}']"));
+        if !field.attrs.default().is_none() && !matches!(codec, Codec::Optional(_)) {
+            let fallback = match &codec {
+                Codec::List(_) => "const []",
+                Codec::Primitive("bool", _) => "false",
+                Codec::Primitive("String", _) => "''",
+                Codec::Model(ty) if ty == "GoalStatus" => "GoalStatus.active",
+                _ => return Err(format!("unsupported default {name}.{key}").into()),
+            };
+            value = format!("json.containsKey('{key}') ? {value} : {fallback}");
+        }
+        write!(decode, "{ident}: {value},")?;
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
     if fields.is_empty() {

@@ -90,11 +90,23 @@ pub fn discover_skills(
 ) -> Result<SkillDiscovery, SkillError> {
     let (workspace, _guards) = guarded_root(workspace_root)?;
     let local = workspace.join(".flint").join("skills");
+    discover_sources(Some(&local), user_skills_dir)
+}
+
+/// A chat without a project must not scan the process working directory.
+pub fn discover_user_skills(user_skills_dir: &Path) -> Result<SkillDiscovery, SkillError> {
+    discover_sources(None, Some(user_skills_dir))
+}
+
+fn discover_sources(
+    local: Option<&Path>,
+    user_skills_dir: Option<&Path>,
+) -> Result<SkillDiscovery, SkillError> {
     let mut skills = BTreeMap::new();
     let mut diagnostics = Vec::new();
     let mut remaining = MAX_CANDIDATES;
     for (source, dir) in [
-        (SkillSource::Workspace, Some(local.as_path())),
+        (SkillSource::Workspace, local),
         (SkillSource::User, user_skills_dir),
     ] {
         let Some(dir) = dir else { continue };

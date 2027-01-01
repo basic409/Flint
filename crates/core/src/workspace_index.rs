@@ -18,6 +18,8 @@ pub struct WorkspaceEntry {
     /// Slash-separated path relative to the supplied workspace.
     pub relative_path: String,
     pub is_dir: bool,
+    /// Exact matches score six, fuzzy path matches one.
+    pub score: u32,
 }
 
 // The skill loader uses the same admission checks. Guard the *original*
@@ -362,7 +364,8 @@ pub fn search_workspace_entries(
         .best
         .into_sorted_vec()
         .into_iter()
-        .map(|(_, _, _, relative_path, is_dir)| WorkspaceEntry {
+        .map(|(rank, _, _, relative_path, is_dir)| WorkspaceEntry {
+            score: 6 - u32::from(rank),
             relative_path,
             is_dir,
         })

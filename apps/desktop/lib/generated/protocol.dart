@@ -1386,75 +1386,344 @@ enum UpdatePhase {
   String toJson() => _wire;
 }
 
+enum SkillSource {
+  workspace('workspace'),
+  user('user');
+
+  const SkillSource(this._wire);
+  final String _wire;
+  factory SkillSource.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('SkillSource'),
+  );
+  String toJson() => _wire;
+}
+
+final class SkillMeta {
+  final String name;
+  final String description;
+  final SkillSource source;
+  final String relativePath;
+  final bool enabled;
+  final List<String> tags;
+  final List<String> triggers;
+  const SkillMeta({
+    required this.name,
+    required this.description,
+    required this.source,
+    required this.relativePath,
+    required this.enabled,
+    required this.tags,
+    required this.triggers,
+  });
+  factory SkillMeta.fromJson(Object? value) {
+    final json = _object(value, const {
+      'name',
+      'description',
+      'source',
+      'relative_path',
+      'enabled',
+      'tags',
+      'triggers',
+    });
+    return SkillMeta(
+      name: _string(json['name']),
+      description: _string(json['description']),
+      source: SkillSource.fromJson(json['source']),
+      relativePath: _string(json['relative_path']),
+      enabled: _boolean(json['enabled']),
+      tags: json.containsKey('tags') ? _list(json['tags'], _string) : const [],
+      triggers: json.containsKey('triggers')
+          ? _list(json['triggers'], _string)
+          : const [],
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'name': _string(name),
+    'description': _string(description),
+    'source': source.toJson(),
+    'relative_path': _string(relativePath),
+    'enabled': _boolean(enabled),
+    'tags': tags.map((v) => _string(v)).toList(growable: false),
+    'triggers': triggers.map((v) => _string(v)).toList(growable: false),
+  };
+}
+
+final class WorkspaceFileEntry {
+  final String relativePath;
+  final bool isDir;
+  final int score;
+  const WorkspaceFileEntry({
+    required this.relativePath,
+    required this.isDir,
+    required this.score,
+  });
+  factory WorkspaceFileEntry.fromJson(Object? value) {
+    final json = _object(value, const {'relative_path', 'is_dir', 'score'});
+    return WorkspaceFileEntry(
+      relativePath: _string(json['relative_path']),
+      isDir: _boolean(json['is_dir']),
+      score: _u32(json['score']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'relative_path': _string(relativePath),
+    'is_dir': _boolean(isDir),
+    'score': _u32(score),
+  };
+}
+
+enum GoalStatus {
+  active('active'),
+  completed('completed');
+
+  const GoalStatus(this._wire);
+  final String _wire;
+  factory GoalStatus.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('GoalStatus'),
+  );
+  String toJson() => _wire;
+}
+
+final class GoalCriterion {
+  final String id;
+  final String text;
+  final bool done;
+  const GoalCriterion({
+    required this.id,
+    required this.text,
+    required this.done,
+  });
+  factory GoalCriterion.fromJson(Object? value) {
+    final json = _object(value, const {'id', 'text', 'done'});
+    return GoalCriterion(
+      id: _string(json['id']),
+      text: _string(json['text']),
+      done: json.containsKey('done') ? _boolean(json['done']) : false,
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'id': _string(id),
+    'text': _string(text),
+    'done': _boolean(done),
+  };
+}
+
+final class SessionGoal {
+  final String objective;
+  final List<GoalCriterion> criteria;
+  final GoalStatus status;
+  const SessionGoal({
+    required this.objective,
+    required this.criteria,
+    required this.status,
+  });
+  factory SessionGoal.fromJson(Object? value) {
+    final json = _object(value, const {'objective', 'criteria', 'status'});
+    return SessionGoal(
+      objective: _string(json['objective']),
+      criteria: json.containsKey('criteria')
+          ? _list(json['criteria'], GoalCriterion.fromJson)
+          : const [],
+      status: json.containsKey('status')
+          ? GoalStatus.fromJson(json['status'])
+          : GoalStatus.active,
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'objective': _string(objective),
+    'criteria': criteria.map((v) => v.toJson()).toList(growable: false),
+    'status': status.toJson(),
+  };
+}
+
 sealed class DesktopCommand {
   const DesktopCommand();
   Map<String, Object?> toJson();
-  factory DesktopCommand.fromJson(Object? value) =>
-      switch (_object(value)['type']) {
-        'McpServers' => DesktopCommandMcpServers._decode(value),
-        'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
-        'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
-        'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
-        'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
-        'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
-        'ServerInfo' => DesktopCommandServerInfo._decode(value),
-        'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
-        'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
-        'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
-        'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
-        'Shutdown' => DesktopCommandShutdown._decode(value),
-        'Sessions' => DesktopCommandSessions._decode(value),
-        'SearchHistory' => DesktopCommandSearchHistory._decode(value),
-        'RenameSession' => DesktopCommandRenameSession._decode(value),
-        'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
-        'PinSession' => DesktopCommandPinSession._decode(value),
-        'DeleteSession' => DesktopCommandDeleteSession._decode(value),
-        'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
-        'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
-        'ExportSession' => DesktopCommandExportSession._decode(value),
-        'ContinueExport' => DesktopCommandContinueExport._decode(value),
-        'Create' => DesktopCommandCreate._decode(value),
-        'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
-        'GitBranches' => DesktopCommandGitBranches._decode(value),
-        'GitRemotes' => DesktopCommandGitRemotes._decode(value),
-        'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
-        'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
-        'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
-        'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
-        'GitPush' => DesktopCommandGitPush._decode(value),
-        'ResolveGit' => DesktopCommandResolveGit._decode(value),
-        'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
-        'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
-        'SaveProvider' => DesktopCommandSaveProvider._decode(value),
-        'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
-        'TestProvider' => DesktopCommandTestProvider._decode(value),
-        'FetchModels' => DesktopCommandFetchModels._decode(value),
-        'SaveModel' => DesktopCommandSaveModel._decode(value),
-        'RemoveModel' => DesktopCommandRemoveModel._decode(value),
-        'SetRouting' => DesktopCommandSetRouting._decode(value),
-        'SelectModel' => DesktopCommandSelectModel._decode(value),
-        'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
-        'SelectCli' => DesktopCommandSelectCli._decode(value),
-        'SetWidths' => DesktopCommandSetWidths._decode(value),
-        'SelectMode' => DesktopCommandSelectMode._decode(value),
-        'Control' => DesktopCommandControl._decode(value),
-        'ReadArtifact' => DesktopCommandReadArtifact._decode(value),
-        'ReadTerminal' => DesktopCommandReadTerminal._decode(value),
-        'ReadUsage' => DesktopCommandReadUsage._decode(value),
-        'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
-        'Changes' => DesktopCommandChanges._decode(value),
-        'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
-        'Undo' => DesktopCommandUndo._decode(value),
-        'Redo' => DesktopCommandRedo._decode(value),
-        'TrimTools' => DesktopCommandTrimTools._decode(value),
-        'SendCli' => DesktopCommandSendCli._decode(value),
-        'UploadImage' => DesktopCommandUploadImage._decode(value),
-        'DropImage' => DesktopCommandDropImage._decode(value),
-        'SendWithImages' => DesktopCommandSendWithImages._decode(value),
-        'Send' => DesktopCommandSend._decode(value),
-        'Cancel' => DesktopCommandCancel._decode(value),
-        _ => _invalid('DesktopCommand tag'),
-      };
+  factory DesktopCommand.fromJson(Object? value) => switch (_object(
+    value,
+  )['type']) {
+    'ListWorkspaceFiles' => DesktopCommandListWorkspaceFiles._decode(value),
+    'ListSkills' => DesktopCommandListSkills._decode(value),
+    'GetSessionGoal' => DesktopCommandGetSessionGoal._decode(value),
+    'SetSessionGoal' => DesktopCommandSetSessionGoal._decode(value),
+    'ToggleGoalCriterion' => DesktopCommandToggleGoalCriterion._decode(value),
+    'McpServers' => DesktopCommandMcpServers._decode(value),
+    'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
+    'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
+    'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
+    'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
+    'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
+    'ServerInfo' => DesktopCommandServerInfo._decode(value),
+    'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
+    'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
+    'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
+    'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
+    'Shutdown' => DesktopCommandShutdown._decode(value),
+    'Sessions' => DesktopCommandSessions._decode(value),
+    'SearchHistory' => DesktopCommandSearchHistory._decode(value),
+    'RenameSession' => DesktopCommandRenameSession._decode(value),
+    'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
+    'PinSession' => DesktopCommandPinSession._decode(value),
+    'DeleteSession' => DesktopCommandDeleteSession._decode(value),
+    'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
+    'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
+    'ExportSession' => DesktopCommandExportSession._decode(value),
+    'ContinueExport' => DesktopCommandContinueExport._decode(value),
+    'Create' => DesktopCommandCreate._decode(value),
+    'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
+    'GitBranches' => DesktopCommandGitBranches._decode(value),
+    'GitRemotes' => DesktopCommandGitRemotes._decode(value),
+    'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
+    'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
+    'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
+    'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
+    'GitPush' => DesktopCommandGitPush._decode(value),
+    'ResolveGit' => DesktopCommandResolveGit._decode(value),
+    'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
+    'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
+    'SaveProvider' => DesktopCommandSaveProvider._decode(value),
+    'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
+    'TestProvider' => DesktopCommandTestProvider._decode(value),
+    'FetchModels' => DesktopCommandFetchModels._decode(value),
+    'SaveModel' => DesktopCommandSaveModel._decode(value),
+    'RemoveModel' => DesktopCommandRemoveModel._decode(value),
+    'SetRouting' => DesktopCommandSetRouting._decode(value),
+    'SelectModel' => DesktopCommandSelectModel._decode(value),
+    'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
+    'SelectCli' => DesktopCommandSelectCli._decode(value),
+    'SetWidths' => DesktopCommandSetWidths._decode(value),
+    'SelectMode' => DesktopCommandSelectMode._decode(value),
+    'Control' => DesktopCommandControl._decode(value),
+    'ReadArtifact' => DesktopCommandReadArtifact._decode(value),
+    'ReadTerminal' => DesktopCommandReadTerminal._decode(value),
+    'ReadUsage' => DesktopCommandReadUsage._decode(value),
+    'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
+    'Changes' => DesktopCommandChanges._decode(value),
+    'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
+    'Undo' => DesktopCommandUndo._decode(value),
+    'Redo' => DesktopCommandRedo._decode(value),
+    'TrimTools' => DesktopCommandTrimTools._decode(value),
+    'SendCli' => DesktopCommandSendCli._decode(value),
+    'UploadImage' => DesktopCommandUploadImage._decode(value),
+    'DropImage' => DesktopCommandDropImage._decode(value),
+    'SendWithImages' => DesktopCommandSendWithImages._decode(value),
+    'Send' => DesktopCommandSend._decode(value),
+    'Cancel' => DesktopCommandCancel._decode(value),
+    _ => _invalid('DesktopCommand tag'),
+  };
+}
+
+final class DesktopCommandListWorkspaceFiles extends DesktopCommand {
+  final int workspaceId;
+  final String query;
+  final int limit;
+  const DesktopCommandListWorkspaceFiles({
+    required this.workspaceId,
+    required this.query,
+    required this.limit,
+  });
+  factory DesktopCommandListWorkspaceFiles._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'workspace_id',
+      'query',
+      'limit',
+    });
+    return DesktopCommandListWorkspaceFiles(
+      workspaceId: _u32(json['workspace_id']),
+      query: json.containsKey('query') ? _string(json['query']) : '',
+      limit: _u32(json['limit']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListWorkspaceFiles',
+    'workspace_id': _u32(workspaceId),
+    'query': _string(query),
+    'limit': _u32(limit),
+  };
+}
+
+final class DesktopCommandListSkills extends DesktopCommand {
+  final int? workspaceId;
+  const DesktopCommandListSkills({this.workspaceId});
+  factory DesktopCommandListSkills._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandListSkills(
+      workspaceId: _optional(json['workspace_id'], _u32),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListSkills',
+    'workspace_id': _optional(workspaceId, _u32),
+  };
+}
+
+final class DesktopCommandGetSessionGoal extends DesktopCommand {
+  final String chatId;
+  const DesktopCommandGetSessionGoal({required this.chatId});
+  factory DesktopCommandGetSessionGoal._decode(Object? value) {
+    final json = _object(value, const {'type', 'chat_id'});
+    return DesktopCommandGetSessionGoal(chatId: _string(json['chat_id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'GetSessionGoal',
+    'chat_id': _string(chatId),
+  };
+}
+
+final class DesktopCommandSetSessionGoal extends DesktopCommand {
+  final String chatId;
+  final SessionGoal? goal;
+  const DesktopCommandSetSessionGoal({required this.chatId, this.goal});
+  factory DesktopCommandSetSessionGoal._decode(Object? value) {
+    final json = _object(value, const {'type', 'chat_id', 'goal'});
+    return DesktopCommandSetSessionGoal(
+      chatId: _string(json['chat_id']),
+      goal: _optional(json['goal'], SessionGoal.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetSessionGoal',
+    'chat_id': _string(chatId),
+    'goal': goal?.toJson(),
+  };
+}
+
+final class DesktopCommandToggleGoalCriterion extends DesktopCommand {
+  final String chatId;
+  final String criterionId;
+  final bool done;
+  const DesktopCommandToggleGoalCriterion({
+    required this.chatId,
+    required this.criterionId,
+    required this.done,
+  });
+  factory DesktopCommandToggleGoalCriterion._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'chat_id',
+      'criterion_id',
+      'done',
+    });
+    return DesktopCommandToggleGoalCriterion(
+      chatId: _string(json['chat_id']),
+      criterionId: _string(json['criterion_id']),
+      done: _boolean(json['done']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ToggleGoalCriterion',
+    'chat_id': _string(chatId),
+    'criterion_id': _string(criterionId),
+    'done': _boolean(done),
+  };
 }
 
 final class DesktopCommandMcpServers extends DesktopCommand {
@@ -3200,6 +3469,9 @@ sealed class DesktopReply {
   Map<String, Object?> toJson();
   factory DesktopReply.fromJson(Object? value) =>
       switch (_object(value)['type']) {
+        'WorkspaceFiles' => DesktopReplyWorkspaceFiles._decode(value),
+        'Skills' => DesktopReplySkills._decode(value),
+        'SessionGoal' => DesktopReplySessionGoal._decode(value),
         'UpdateState' => DesktopReplyUpdateState._decode(value),
         'McpServers' => DesktopReplyMcpServers._decode(value),
         'McpApproval' => DesktopReplyMcpApproval._decode(value),
@@ -3232,6 +3504,57 @@ sealed class DesktopReply {
         'Accepted' => DesktopReplyAccepted._decode(value),
         _ => _invalid('DesktopReply tag'),
       };
+}
+
+final class DesktopReplyWorkspaceFiles extends DesktopReply {
+  final List<WorkspaceFileEntry> entries;
+  const DesktopReplyWorkspaceFiles({required this.entries});
+  factory DesktopReplyWorkspaceFiles._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorkspaceFiles(
+      entries: _list(json['entries'], WorkspaceFileEntry.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorkspaceFiles',
+    'entries': entries.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplySkills extends DesktopReply {
+  final List<SkillMeta> skills;
+  const DesktopReplySkills({required this.skills});
+  factory DesktopReplySkills._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySkills(
+      skills: _list(json['skills'], SkillMeta.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'Skills',
+    'skills': skills.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplySessionGoal extends DesktopReply {
+  final String chatId;
+  final SessionGoal? goal;
+  const DesktopReplySessionGoal({required this.chatId, this.goal});
+  factory DesktopReplySessionGoal._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySessionGoal(
+      chatId: _string(json['chat_id']),
+      goal: _optional(json['goal'], SessionGoal.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SessionGoal',
+    'chat_id': _string(chatId),
+    'goal': goal?.toJson(),
+  };
 }
 
 final class DesktopReplyUpdateState extends DesktopReply {

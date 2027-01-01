@@ -1,0 +1,427 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import '../generated/protocol.dart';
+import 'primitives.dart';
+import 'tokens.dart';
+
+/// The inspector keys this card by session. Replies from a closed card can
+/// never replace another chat's checklist.
+class GoalCard extends StatefulWidget {
+  const GoalCard({
+    super.key,
+    required this.chatId,
+    required this.command,
+    required this.editing,
+    this.failedDraft,
+    required this.onEditingChanged,
+    required this.onSaveDraft,
+    required this.titleFocus,
+  });
+
+  final String? chatId;
+  final Future<DesktopReply> Function(DesktopCommand) command;
+  final bool editing;
+  final SessionGoal? failedDraft;
+  final ValueChanged<bool> onEditingChanged;
+  final Future<void> Function(SessionGoal) onSaveDraft;
+  final FocusNode titleFocus;
+
+  @override
+  State<GoalCard> createState() => _GoalCardState();
+}
+
+class _GoalCardState extends State<GoalCard> {
+  SessionGoal? _goal;
+  bool _busy = false;
+  bool _loaded = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    final id = widget.chatId;
+    if (id == null) {
+      _loaded = true;
+    } else {
+      unawaited(_run(DesktopCommandGetSessionGoal(chatId: id)));
+    }
+  }
+
+  Future<void> _run(DesktopCommand command) async {
+    if (_busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final reply = await widget.command(command);
+      if (!mounted) return;
+      if (reply is! DesktopReplySessionGoal || reply.chatId != widget.chatId) {
+        throw const FormatException();
+      }
+      setState(() {
+        _loaded = true;
+        _goal = reply.goal;
+      });
+      if (command is DesktopCommandSetSessionGoal) {
+        widget.onEditingChanged(false);
+      }
+    } on Object {
+      if (mounted) setState(() => _error = _loaded ? '保存失败，请重试' : '无法读取会话目标');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _save(SessionGoal value) async {
+    final id = widget.chatId;
+    if (id != null) {
+      await _run(DesktopCommandSetSessionGoal(chatId: id, goal: value));
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      await widget.onSaveDraft(value);
+    } on Object {
+      if (mounted) setState(() => _error = '未能保存目标，请重试');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final goal = _goal;
+    final id = widget.chatId;
+    void edit(bool editing) {
+      setState(() => _error = null);
+      widget.onEditingChanged(editing);
+    }
+
+    void toggle(GoalCriterion item) {
+      if (_busy || id == null) return;
+      unawaited(
+        _run(
+          DesktopCommandToggleGoalCriterion(
+            chatId: id,
+            criterionId: item.id,
+            done: !item.done,
+          ),
+        ),
+      );
+    }
+
+    return Container(
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: p.bg,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: p.divider),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          if (_error != null)
+            Text(_error!, style: FlintText.style(size: 12, color: p.muted))
+          else if (widget.failedDraft != null)
+            Text(
+              '目标保存未确认，草稿已保留',
+              style: FlintText.style(size: 12, color: p.muted),
+            ),
+          if (!_loaded)
+            FlintButton(
+              label: _busy ? '正在读取目标…' : '重新读取目标',
+              icon: FlintGlyph.refresh,
+              onPressed: _busy
+                  ? null
+                  : () => _run(DesktopCommandGetSessionGoal(chatId: id!)),
+            )
+          else if (widget.editing)
+            _GoalEditor(
+              goal: widget.failedDraft ?? goal,
+              busy: _busy,
+              onCancel: () => edit(false),
+              onSave: _save,
+              titleFocus: widget.titleFocus,
+            )
+          else if (goal == null || id == null)
+            FlintButton(
+              key: const ValueKey('goal-add'),
+              label: '设定本会话目标',
+              icon: FlintGlyph.plus,
+              alignment: Alignment.centerLeft,
+              expand: true,
+              height: 28,
+              fontSize: 13,
+              onPressed: () => edit(true),
+            )
+          else ...[
+            Row(
+              spacing: 4,
+              children: [
+                Expanded(
+                  child: Text(
+                    goal.status == GoalStatus.completed ? '会话目标 · 已完成' : '会话目标',
+                    style: FlintText.style(size: 12, color: p.muted),
+                  ),
+                ),
+                FlintButton(
+                  key: const ValueKey('goal-edit'),
+                  tooltip: '编辑目标',
+                  icon: FlintGlyph.edit,
+                  height: 26,
+                  onPressed: _busy ? null : () => edit(true),
+                ),
+                FlintButton(
+                  key: const ValueKey('goal-clear'),
+                  tooltip: '清空目标',
+                  icon: FlintGlyph.trash,
+                  height: 26,
+                  onPressed: _busy
+                      ? null
+                      : () => _run(DesktopCommandSetSessionGoal(chatId: id)),
+                ),
+              ],
+            ),
+            Text(
+              goal.objective,
+              style: FlintText.style(
+                size: 15,
+                height: 1.45,
+                weight: FontWeight.w600,
+                color: p.fg,
+              ),
+            ),
+            if (goal.criteria.isNotEmpty)
+              Text(
+                '验收清单  ${goal.criteria.where((c) => c.done).length} / ${goal.criteria.length}',
+                style: FlintText.style(size: 12, color: p.muted),
+              ),
+            for (final item in goal.criteria)
+              Row(
+                children: [
+                  Checkbox(
+                    key: ValueKey('goal-check-${item.id}'),
+                    activeColor: p.fg,
+                    checkColor: p.bg,
+                    side: BorderSide(color: p.muted),
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    value: item.done,
+                    onChanged: _busy ? null : (_) => toggle(item),
+                  ),
+                  Expanded(
+                    child: MouseRegion(
+                      cursor: SystemMouseCursors.click,
+                      child: GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: _busy ? null : () => toggle(item),
+                        child: Text(
+                          item.text,
+                          style: FlintText.style(
+                            size: 13,
+                            height: 1.4,
+                            color: item.done ? p.muted : p.fg,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _GoalEditor extends StatefulWidget {
+  const _GoalEditor({
+    required this.goal,
+    required this.busy,
+    required this.onCancel,
+    required this.onSave,
+    required this.titleFocus,
+  });
+  final SessionGoal? goal;
+  final bool busy;
+  final VoidCallback onCancel;
+  final ValueChanged<SessionGoal> onSave;
+  final FocusNode titleFocus;
+
+  @override
+  State<_GoalEditor> createState() => _GoalEditorState();
+}
+
+class _GoalEditorState extends State<_GoalEditor> {
+  final _form = GlobalKey<FormState>();
+  late String _title = widget.goal?.objective ?? '';
+  late bool _completed = widget.goal?.status == GoalStatus.completed;
+  late final _items = [...?widget.goal?.criteria];
+  int _sequence = 0;
+
+  void _add() {
+    String id;
+    do {
+      id = 'c${++_sequence}';
+    } while (_items.any((c) => c.id == id));
+    setState(() => _items.add(GoalCriterion(id: id, text: '', done: false)));
+  }
+
+  void _save() {
+    if (!_form.currentState!.validate()) return;
+    widget.onSave(
+      SessionGoal(
+        objective: _title.trim(),
+        status: _completed ? GoalStatus.completed : GoalStatus.active,
+        criteria: [
+          for (final c in _items)
+            GoalCriterion(id: c.id, text: c.text.trim(), done: c.done),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    Widget field(
+      String key,
+      String initial,
+      String hint,
+      int limit,
+      ValueChanged<String> changed, {
+      bool title = false,
+    }) {
+      return TextFormField(
+        key: ValueKey(key),
+        initialValue: initial,
+        enabled: !widget.busy,
+        focusNode: title ? widget.titleFocus : null,
+        autofocus: title,
+        minLines: 1,
+        maxLines: 4,
+        cursorColor: p.fg,
+        style: FlintText.style(size: 13, color: p.fg),
+        decoration: InputDecoration(
+          hintText: hint,
+          filled: true,
+          fillColor: p.surface,
+          isDense: true,
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(8),
+            borderSide: BorderSide.none,
+          ),
+          errorStyle: FlintText.style(size: 12, color: p.muted),
+        ),
+        onChanged: changed,
+        validator: (value) {
+          final text = value?.trim() ?? '';
+          if (text.isEmpty) return '请输入$hint';
+          if (text.runes.length > limit) return '请控制在 $limit 个字以内';
+          if (RegExp(r'[\x00-\x09\x0b\x0c\x0e-\x1f\x7f]').hasMatch(text)) {
+            return '请移除特殊控制字符';
+          }
+          return null;
+        },
+      );
+    }
+
+    return Form(
+      key: _form,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          Text(
+            '会话目标',
+            style: FlintText.style(
+              size: 13,
+              weight: FontWeight.w600,
+              color: p.fg,
+            ),
+          ),
+          field(
+            'goal-title',
+            _title,
+            '目标',
+            512,
+            (value) => _title = value,
+            title: true,
+          ),
+          for (var i = 0; i < _items.length; i++)
+            Row(
+              key: ValueKey(_items[i].id),
+              children: [
+                Expanded(
+                  child: field('goal-item-$i', _items[i].text, '验收项', 256, (
+                    value,
+                  ) {
+                    final old = _items[i];
+                    _items[i] = GoalCriterion(
+                      id: old.id,
+                      text: value,
+                      done: old.done,
+                    );
+                  }),
+                ),
+                FlintButton(
+                  icon: FlintGlyph.close,
+                  height: 26,
+                  tooltip: '移除验收项',
+                  onPressed: widget.busy
+                      ? null
+                      : () => setState(() => _items.removeAt(i)),
+                ),
+              ],
+            ),
+          if (_items.length < 20)
+            FlintButton(
+              label: '添加验收项',
+              icon: FlintGlyph.plus,
+              fontSize: 13,
+              onPressed: widget.busy ? null : _add,
+            ),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '目标已完成',
+                  style: FlintText.style(size: 13, color: p.muted),
+                ),
+              ),
+              FlintSwitch(
+                value: _completed,
+                onChanged: widget.busy
+                    ? null
+                    : () => setState(() => _completed = !_completed),
+              ),
+            ],
+          ),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            spacing: 6,
+            children: [
+              FlintButton(
+                label: '取消',
+                fontSize: 13,
+                onPressed: widget.busy ? null : widget.onCancel,
+              ),
+              FlintButton(
+                key: const ValueKey('goal-save'),
+                label: '保存目标',
+                primary: true,
+                fontSize: 13,
+                onPressed: widget.busy ? null : _save,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}

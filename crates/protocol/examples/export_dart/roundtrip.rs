@@ -84,6 +84,33 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         events.push(envelope);
     }
     cases.valid::<EventPage>(json!({"head":u64::MAX.to_string(), "events":events}))?;
+    let goal = json!({"objective":"发布","criteria":[{"id":"a","text":"验收","done":true}],"status":"completed"});
+    for command in [
+        json!({"type":"ListWorkspaceFiles","workspace_id":1,"query":"src","limit":12}),
+        json!({"type":"ListWorkspaceFiles","workspace_id":1,"limit":10}),
+        json!({"type":"ListSkills","workspace_id":1}),
+        json!({"type":"ListSkills"}),
+        json!({"type":"GetSessionGoal","chat_id":"chat-1"}),
+        json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":goal}),
+        json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":null}),
+        json!({"type":"ToggleGoalCriterion","chat_id":"chat-1","criterion_id":"a","done":true}),
+    ] {
+        cases.valid::<DesktopCommand>(command)?;
+    }
+    cases.invalid::<DesktopCommand>(json!({"type":"ListSkills","workspace_id":1,"path":"."}));
+    cases.invalid::<DesktopCommand>(json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":{"objective":"x","status":"unknown"}}));
+    cases.valid::<DesktopReply>(json!({"type":"WorkspaceFiles","entries":[{"relative_path":"src","is_dir":true,"score":6}]}))?;
+    for source in ["workspace", "user"] {
+        cases.valid::<DesktopReply>(json!({"type":"Skills","skills":[{"name":"review","description":"审查","source":source,"relative_path":"review/SKILL.md","enabled":true}]}))?;
+    }
+    for value in [
+        goal,
+        json!({"objective":"测试","criteria":[{"id":"b","text":"检查"}]}),
+        json!(null),
+    ] {
+        cases
+            .valid::<DesktopReply>(json!({"type":"SessionGoal","chat_id":"chat-1","goal":value}))?;
+    }
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
     cases.valid::<DesktopCommand>(json!({"type":"CheckUpdate"}))?;
     cases.valid::<DesktopCommand>(json!({"type":"UpdateStatus"}))?;
