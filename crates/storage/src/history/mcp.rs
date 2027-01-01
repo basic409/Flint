@@ -1,6 +1,7 @@
 use super::{History, HistoryError, Result};
 use flint_protocol::McpServer;
 use rusqlite::params;
+use std::collections::BTreeSet;
 
 impl History {
     pub fn mcp_request_id(&self) -> Result<String> {
@@ -71,6 +72,29 @@ impl History {
         Ok(servers)
     }
 
+    /// Policy is mutable independently of the exact, approved registration bytes.
+    pub fn set_mcp_tool_policy(&self, id: &str, disabled: &BTreeSet<String>) -> Result<()> {
+        let data = serde_json::to_string(disabled)
+            .map_err(|_| HistoryError::Invalid("invalid MCP tool policy"))?;
+        if self.db.execute(
+            "UPDATE desktop_mcp SET disabled_tools=?2 WHERE id=?1",
+            params![id, data],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("unknown MCP registration"));
+        }
+        Ok(())
+    }
+
+    pub fn mcp_disabled_tools(&self, id: &str) -> Result<BTreeSet<String>> {
+        let data: String = self.db.query_row(
+            "SELECT disabled_tools FROM desktop_mcp WHERE id=?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        serde_json::from_str(&data).map_err(|_| HistoryError::Invalid("invalid MCP tool policy"))
+    }
+
     pub fn remove_mcp(&self, id: &str) -> Result<()> {
         if self
             .db
@@ -124,8 +148,10 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let mut db = History::open(temp.path())?;
         db.init_desktop()?;
-        db.db
-            .execute_batch("ALTER TABLE desktop_mcp DROP COLUMN transport")?;
+        db.db.execute_batch(
+            "ALTER TABLE desktop_mcp DROP COLUMN transport;
+                            ALTER TABLE desktop_mcp DROP COLUMN disabled_tools",
+        )?;
         let data = r#"{"id":"calc","workspace_id":null,"program":"/trusted/calc","arguments":[],"read_only":false}"#;
         let digest = [7_u8; 32];
         let bytes = format!(r#"["register_mcp",{data},{}]"#, serde_json::json!(digest));
@@ -163,6 +189,18 @@ mod tests {
         assert_eq!(servers[0].0.target(), "/trusted/calc");
         assert!(servers[0].0.endpoint.is_none());
         assert_eq!(servers[0].1, digest);
+        assert!(db.mcp_disabled_tools("calc")?.is_empty());
+        let disabled = BTreeSet::from(["reset".to_owned(), "save".to_owned()]);
+        assert!(db.set_mcp_tool_policy("unknown", &disabled).is_err());
+        db.set_mcp_tool_policy("calc", &disabled)?;
+        db.set_mcp_tool_policy("calc", &disabled)?;
+        drop(db);
+        let db = History::open(temp.path())?;
+        db.init_desktop()?;
+        assert_eq!(db.mcp_disabled_tools("calc")?, disabled);
+        assert_eq!(db.mcp_servers()?[0].1, digest);
+        db.set_mcp_tool_policy("calc", &BTreeSet::new())?;
+        assert!(db.mcp_disabled_tools("calc")?.is_empty());
         let saved: String = db.db.query_row(
             "SELECT data FROM desktop_mcp WHERE transport='stdio'",
             [],

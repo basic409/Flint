@@ -99,6 +99,42 @@ impl McpServer {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The server's declaration, independent of the user's approval.
+    #[serde(default)]
+    pub read_only_hint: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpServerStatus {
+    Online,
+    Offline,
+    ConfigError,
+    PendingApproval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerHealth {
+    pub id: String,
+    pub status: McpServerStatus,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub tool_count: u32,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    /// Keep exclusions even when a tool is temporarily absent from tools/list.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopSettings {
@@ -145,6 +181,13 @@ pub enum UpdatePhase {
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum DesktopCommand {
     McpServers {},
+    InspectMcpServer {
+        id: String,
+    },
+    SetMcpToolPolicy {
+        server_id: String,
+        disabled_tools: Vec<String>,
+    },
     RegisterMcp {
         server: McpServer,
     },
@@ -537,6 +580,9 @@ pub enum DesktopReply {
     },
     McpServers {
         servers: Vec<McpServer>,
+    },
+    McpServerHealth {
+        health: McpServerHealth,
     },
     McpApproval {
         request_id: String,

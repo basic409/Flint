@@ -1,7 +1,9 @@
 use super::*;
-use flint_protocol::{McpServer, ShortcutBinding};
+use flint_protocol::{McpServer, McpServerStatus, ShortcutBinding};
 use std::{io::Read, net::TcpStream, time::Instant};
 
+#[path = "mcp_policy.rs"]
+mod policy;
 #[path = "workbench.rs"]
 mod workbench;
 
@@ -148,6 +150,10 @@ fn event_chunk(stream: &mut TcpStream, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn sse_discovery(listener: &TcpListener) -> std::io::Result<TcpStream> {
+    sse_discovery_with(listener, json!([]))
+}
+
+fn sse_discovery_with(listener: &TcpListener, first_page: Value) -> std::io::Result<TcpStream> {
     let (mut stream, body) = mcp_http(listener, b"GET /sse HTTP/1.1\r\n")?;
     assert!(body.is_empty());
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\n\r\n")?;
@@ -187,7 +193,7 @@ fn sse_discovery(listener: &TcpListener) -> std::io::Result<TcpStream> {
                     &mut stream,
                     b"data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
                 )?;
-                json!({"tools":[],"nextCursor":"more","_meta":{"padding":"x".repeat(512 * 1024)}})
+                json!({"tools":first_page,"nextCursor":"more","_meta":{"padding":"x".repeat(512 * 1024)}})
             }
             _ => {
                 assert_eq!(request["params"]["cursor"], "more");
@@ -698,6 +704,32 @@ fn stdio_reviews_pin_discovery_calls_blobs_and_cancel_the_tree() -> Test {
     let register = approve(propose(&mut client, &program, false)?);
     client.command(&register)?;
     assert!(client.command(&register).is_err());
+    let inspect = Command::InspectMcpServer { id: "calc".into() };
+    let Reply::McpServerHealth { health } = client.command(&inspect)? else {
+        panic!("expected stdio health")
+    };
+    assert_eq!(health.status, McpServerStatus::Online);
+    assert_eq!(health.tools[0].name, "echo");
+    assert!(!bin.join("calls").exists());
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&program)?
+        .write_all(b"changed")?;
+    let Reply::McpServerHealth { health } = client.command(&inspect)? else {
+        panic!("expected changed image status")
+    };
+    assert_eq!(health.status, McpServerStatus::ConfigError);
+    assert!(health.tools.is_empty());
+    assert!(
+        !health
+            .last_error
+            .ok_or("missing config error")?
+            .contains("calculator.exe")
+    );
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&program)?
+        .set_len(bytes)?;
     drop(client);
     server.shutdown()?;
 

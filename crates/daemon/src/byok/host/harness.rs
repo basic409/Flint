@@ -545,9 +545,6 @@ impl Turn<'_> {
         let mut delegations = orchestration::Delegations::default();
         let mut conversation = definitions(self.config, self.task.mode, false);
         peers.discover(self, deadline)?;
-        if self.config.role == ModelRole::Executor {
-            peers.define(&mut conversation);
-        }
         if executor.is_some() {
             orchestration::configure(&mut self.chat, &mut conversation);
         }
@@ -597,8 +594,14 @@ impl Turn<'_> {
             }
             if let Some(child) = work {
                 child.step.transcript.compact_requested()?;
+                if !child.step.read_only() {
+                    peers.define(&mut child.step.transcript, &audit)?;
+                }
             } else {
                 conversation.compact_requested()?;
+                if self.config.role == ModelRole::Executor {
+                    peers.define(&mut conversation, &audit)?;
+                }
             }
             let (chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
                 (Some(child), Some((_, meter))) => (
@@ -1010,11 +1013,6 @@ impl Turn<'_> {
                     &mut delegations,
                     assignment,
                 )?);
-                if let Some(child) = work
-                    && !child.step.read_only()
-                {
-                    peers.define(&mut child.step.transcript);
-                }
                 continue;
             }
             let mut summaries = Vec::new();

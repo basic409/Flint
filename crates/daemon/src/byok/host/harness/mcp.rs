@@ -43,10 +43,15 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn define(&self, conversation: &mut ToolConversation) {
+    pub(super) fn define(
+        &self,
+        conversation: &mut ToolConversation,
+        audit: &History,
+    ) -> Result<()> {
         for peer in &self.0 {
-            peer.define(conversation);
+            peer.define_enabled(conversation, &audit.mcp_disabled_tools(&peer.server.id)?);
         }
+        Ok(())
     }
     pub(super) fn find(&mut self, wire: &str) -> Option<&mut Client> {
         self.0.iter_mut().find(|peer| peer.tool(wire).is_some())
@@ -63,31 +68,12 @@ impl Catalog {
 impl Turn<'_> {
     fn mcp_filter(&self, sse: bool) -> impl Fn(&str) -> bool {
         // Include the source repository even after binding an isolated checkout.
-        fn normalize(s: &str) -> String {
-            let mut path = s.replace('\\', "/").to_lowercase();
-            let mut separator = false;
-            path.retain(|ch| {
-                let repeat = separator && ch == '/';
-                separator = ch == '/';
-                !repeat
-            });
-            path
-        }
-        let path = |p: &Path| normalize(&dunce::simplified(p).to_string_lossy());
-        let root = path(self.workspace.root());
+        let root = sse.then(|| self.workspace.root());
         let repository = match &self.workspace {
-            Workspace::Isolated(tree) => Some(path(tree.repository())),
+            Workspace::Isolated(tree) if sse => Some(tree.repository()),
             _ => None,
         };
-        move |s| {
-            if !sse {
-                return redact(s, &self.mcp.keys) == s;
-            }
-            let normalized = normalize(s);
-            !normalized.contains(&root)
-                && !repository.as_ref().is_some_and(|r| normalized.contains(r))
-                && redact(s, &self.mcp.keys) == s
-        }
+        crate::desktop::mcp_filter(&self.mcp.keys, root.into_iter().chain(repository))
     }
 
     pub(super) fn outbound_arguments_safe(&self, args: &Value) -> bool {
@@ -116,6 +102,13 @@ impl Turn<'_> {
         let refused = || Ok((false, "MCP operation refused.".into()));
         let task = self.task;
         let tool = peer.tool(&call.name).ok_or(ExecutionError::State)?;
+        let disabled = |db: &History| -> Result<bool> {
+            Ok(db.mcp_disabled_tools(&peer.server.id)?.contains(&tool.name))
+        };
+        let blocked = || Ok((false, "MCP tool disabled by user.".into()));
+        if disabled(audit)? {
+            return blocked();
+        }
         let args = call.arguments.to_string();
         if !matches!(task.mode, AgentMode::SandboxAuto | AgentMode::FullAuto)
             || !call.arguments.is_object()
@@ -202,7 +195,10 @@ impl Turn<'_> {
                 };
                 let granted =
                     self.confirm(audit, id, &request, TaskState::AwaitingApproval, deadline)?;
+                // A settings change during the human wait supersedes this approval.
+                let now_disabled = disabled(audit)?;
                 let valid = granted
+                    && !now_disabled
                     && !self.cancellation.is_cancelled()
                     && Instant::now() < deadline
                     && self.workspace_valid()
@@ -236,11 +232,18 @@ impl Turn<'_> {
                 self.publish(Payload::TaskStateChanged {
                     state: TaskState::Running,
                 })?;
+                if now_disabled {
+                    return blocked();
+                }
                 if !approved {
                     return refused();
                 }
             }
             _ => return refused(),
+        }
+        // Workspace verification can take time even for an auto-approved tool.
+        if disabled(audit)? {
+            return blocked();
         }
         let result = peer.call(
             &call.name,

@@ -11,7 +11,7 @@ use flint_cli_host::StdioPeer;
 use flint_protocol::McpServer;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     path::Path,
@@ -80,8 +80,9 @@ impl Image {
 
 pub struct Tool {
     pub name: String,
+    pub read_only_hint: bool,
+    pub description: String,
     read_only: bool,
-    description: String,
     schema: Value,
 }
 
@@ -191,6 +192,19 @@ pub fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+pub fn tool_wire_name(server: &str, name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return None;
+    }
+    let wire = format!("mcp__{server}__{name}");
+    (wire.len() <= 64).then_some(wire)
+}
+
 impl Client {
     pub fn discover(
         server: McpServer,
@@ -256,25 +270,19 @@ impl Client {
 
     fn insert(&mut self, tool: &mut Value) -> io::Result<()> {
         let name = tool["name"].as_str().ok_or_else(invalid)?.to_owned();
-        let wire = format!("mcp__{}__{name}", self.server.id);
-        if name.is_empty()
-            || wire.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            || self.tools.contains_key(&wire)
-            || tool["inputSchema"]["type"] != "object"
-        {
+        let wire = tool_wire_name(&self.server.id, &name).ok_or_else(invalid)?;
+        if self.tools.contains_key(&wire) || tool["inputSchema"]["type"] != "object" {
             return Err(invalid());
         }
-        let description = tool["description"].as_str().unwrap_or("Local MCP tool");
+        let description = tool["description"].as_str().unwrap_or_default();
         if description.len() > 2048 {
             return Err(invalid());
         }
         let hints = &tool["annotations"];
         // Server hints can narrow a human grant, never issue one.
+        let read_only_hint = hints["readOnlyHint"] == true;
         let read_only = self.server.read_only
-            && hints["readOnlyHint"] == true
+            && read_only_hint
             && hints["destructiveHint"] == false
             && hints["openWorldHint"] == false;
         let description = description.to_owned();
@@ -282,6 +290,7 @@ impl Client {
             wire,
             Tool {
                 name,
+                read_only_hint,
                 read_only,
                 description,
                 schema: tool["inputSchema"].take(),
@@ -291,10 +300,30 @@ impl Client {
     }
 
     pub fn define(&self, conversation: &mut ToolConversation) {
+        self.define_enabled(conversation, &BTreeSet::new());
+    }
+
+    pub fn define_enabled(&self, conversation: &mut ToolConversation, disabled: &BTreeSet<String>) {
         for (wire, tool) in &self.tools {
-            conversation.define(wire, &tool.description, tool.schema.clone());
+            if disabled.contains(&tool.name) {
+                conversation.undefine(wire);
+            } else if !conversation.is_defined(wire) {
+                // Definitions are immutable for this client. Only the policy can
+                // change between requests in the same conversation.
+                let description = if tool.description.is_empty() {
+                    "Local MCP tool"
+                } else {
+                    &tool.description
+                };
+                conversation.define(wire, description, tool.schema.clone());
+            }
         }
     }
+
+    pub fn tools(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.values()
+    }
+
     pub fn tool(&self, wire: &str) -> Option<&Tool> {
         self.tools.get(wire)
     }
@@ -552,6 +581,7 @@ mod tests {
     fn read_only_requires_declared_scalar_names_and_types() {
         let mut tool = Tool {
             name: "sum".into(),
+            read_only_hint: true,
             description: String::new(),
             read_only: true,
             schema: json!({"type":"object","required":["n"],"properties":{

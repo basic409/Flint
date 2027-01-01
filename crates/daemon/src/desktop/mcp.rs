@@ -1,8 +1,8 @@
 //! A project can never enroll a service via project files. Only a live desktop
 //! connection can confirm the exact inspected registration. No launch on save.
 use super::*;
-use flint_core::mcp::{Endpoint, Image, valid_id};
-use flint_protocol::McpServer;
+use flint_core::mcp::{Client, Endpoint, Image, tool_wire_name, valid_id};
+use flint_protocol::{McpServer, McpServerHealth, McpServerStatus, McpToolInfo};
 use flint_storage::{
     PermissionRequestRecord, PermissionRequestState, PermissionRevocation, mcp_binding,
 };
@@ -12,6 +12,7 @@ const RISK: &str = "只登记已审查、不会访问或修改项目及敏感资
 const SSE_RISK: &str = "仅登记可信的本机回环服务。摘要只绑定地址，端口可能由其他进程接管。每轮自动连接并发现工具，调用参数会发给该服务，定义和结果可能发给模型。只读授权仅适用于无副作用、封闭且明确标注只读的工具，其余调用逐次审批。";
 const SESSION: &str = "mcp-settings";
 const REVIEW_TTL: Duration = Duration::from_secs(120);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) type Pending = HashMap<String, Ticket>;
 pub(super) struct Ticket {
@@ -51,6 +52,36 @@ pub(super) fn keys(db: &History) -> Result<Vec<ApiKey>> {
         .iter()
         .map(|provider| key_for(db, provider))
         .collect()
+}
+
+/// Apply the same path and sensitive-text checks to discovery and inspection.
+pub(crate) fn mcp_filter<'a>(
+    keys: &'a [ApiKey],
+    roots: impl IntoIterator<Item = &'a Path>,
+) -> impl Fn(&str) -> bool {
+    fn normalize(s: &str) -> String {
+        let mut path = s.replace('\\', "/").to_lowercase();
+        let mut separator = false;
+        path.retain(|ch| {
+            let repeat = separator && ch == '/';
+            separator = ch == '/';
+            !repeat
+        });
+        path
+    }
+    let roots: Vec<_> = roots
+        .into_iter()
+        .map(|p| normalize(&dunce::simplified(p).to_string_lossy()))
+        .collect();
+    move |s| {
+        if !roots.is_empty() {
+            let normalized = normalize(s);
+            if roots.iter().any(|root| normalized.contains(root)) {
+                return false;
+            }
+        }
+        redact(s, keys) == s
+    }
 }
 
 #[derive(Default)]
@@ -301,6 +332,113 @@ impl Desktop {
                 .map_err(unavailable)?;
         }
         result
+    }
+
+    pub(super) fn set_mcp_tool_policy(
+        &self,
+        id: &str,
+        disabled: Vec<String>,
+    ) -> Result<DesktopReply> {
+        let db = &self.owner.history;
+        if !valid_id(id)
+            || disabled.len() > 256
+            || disabled
+                .iter()
+                .any(|name| tool_wire_name(id, name).is_none())
+            || !db
+                .mcp_servers()
+                .map_err(unavailable)?
+                .iter()
+                .any(|(s, _)| s.id == id)
+        {
+            return Err(rejected("请检查 MCP 服务和工具名称"));
+        }
+        db.set_mcp_tool_policy(id, &disabled.into_iter().collect())
+            .map_err(unavailable)?;
+        Ok(DesktopReply::Accepted {})
+    }
+
+    pub(super) fn probe_mcp(
+        &self,
+        id: String,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<DesktopReply> {
+        use McpServerStatus::*;
+        if !valid_id(&id) {
+            return Err(stale());
+        }
+        let failed = |status, error: &str| {
+            Ok(DesktopReply::McpServerHealth {
+                health: McpServerHealth {
+                    id: id.clone(),
+                    status,
+                    latency_ms: None,
+                    tool_count: 0,
+                    tools: vec![],
+                    disabled_tools: vec![],
+                    last_error: Some(error.into()),
+                },
+            })
+        };
+        if self.mcp.values().any(|ticket| ticket.server.id == id) {
+            return failed(PendingApproval, "请先确认服务登记");
+        }
+        let db = &self.owner.history;
+        let Ok(servers) = db.mcp_servers() else {
+            return failed(ConfigError, "无法核验服务登记，请重新登记");
+        };
+        let Some((server, digest)) = servers.into_iter().find(|(s, _)| s.id == id) else {
+            return Err(stale());
+        };
+        if let Some(workspace) = server.workspace_id
+            && self.git_root(workspace).is_err()
+        {
+            return failed(ConfigError, "请检查服务绑定的项目");
+        }
+        let disabled = db.mcp_disabled_tools(&id).map_err(unavailable)?;
+        let keys = keys(db)?;
+        let sse = server.endpoint.is_some();
+        let workspaces = db.workspaces().map_err(unavailable)?;
+        let roots = workspaces.iter().map(|w| Path::new(&w.root_path));
+        let safe = mcp_filter(&keys, roots.chain([self.owner.store.as_path()]));
+        let start = Instant::now();
+        // Client::discover pins the approved target and only initializes and lists tools.
+        let mut client =
+            match Client::discover(server, digest, start + PROBE_TIMEOUT, cancelled, &safe) {
+                Ok(client) => client,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || start.elapsed() >= PROBE_TIMEOUT =>
+                {
+                    return failed(Offline, "连接超时，请稍后重试");
+                }
+                Err(_) if !sse => return failed(ConfigError, "请检查本地程序和启动参数"),
+                Err(_) => return failed(Offline, "无法连接或读取工具列表，请检查服务是否运行"),
+            };
+        let latency_ms = start.elapsed().as_millis() as u64;
+        let tools: Vec<_> = client
+            .tools()
+            .map(|tool| McpToolInfo {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                read_only_hint: tool.read_only_hint,
+                enabled: !disabled.contains(&tool.name),
+            })
+            .collect();
+        if client.close().is_err() {
+            return failed(Offline, "未能正常结束连接，请检查服务");
+        }
+        Ok(DesktopReply::McpServerHealth {
+            health: McpServerHealth {
+                id,
+                status: Online,
+                latency_ms: Some(latency_ms),
+                tool_count: tools.len() as u32,
+                tools,
+                disabled_tools: disabled.into_iter().collect(),
+                last_error: None,
+            },
+        })
     }
 
     pub(super) fn remove_mcp(&mut self, id: &str) -> Result<DesktopReply> {

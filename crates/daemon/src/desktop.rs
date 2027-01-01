@@ -33,7 +33,7 @@ mod preferences;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
-pub(crate) use mcp::Registrations;
+pub(crate) use mcp::{Registrations, mcp_filter};
 mod workspace;
 
 use credentials::key_for;
@@ -1093,6 +1093,11 @@ impl Desktop {
                 approved,
             } => self.resolve_mcp(&request_id, approved, connection, &cancelled),
             DesktopCommand::RemoveMcp { id } => self.remove_mcp(&id),
+            DesktopCommand::InspectMcpServer { id } => self.probe_mcp(id, &cancelled),
+            DesktopCommand::SetMcpToolPolicy {
+                server_id,
+                disabled_tools,
+            } => self.set_mcp_tool_policy(&server_id, disabled_tools),
             DesktopCommand::McpServers {} => Ok(DesktopReply::McpServers {
                 servers: db
                     .mcp_servers()

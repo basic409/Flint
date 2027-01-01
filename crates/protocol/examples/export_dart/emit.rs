@@ -110,6 +110,7 @@ impl Codec {
             "bool" => Ok(Self::Primitive("bool", "_boolean")),
             "f64" => Ok(Self::Primitive("double", "_double")),
             "u32" => Ok(Self::Primitive("int", "_u32")),
+            "u64" => Ok(Self::Primitive("int", "_u64")),
             "i32" => Ok(Self::Primitive("int", "_i32")),
             _ if name.starts_with(char::is_uppercase) => Ok(Self::Model(name)),
             _ => Err(format!("unsupported primitive {name}").into()),
@@ -218,16 +219,34 @@ fn record(
         );
         let codec = Codec::parse(field.ty)?;
         writeln!(out, "final {} {ident};", codec.dart_type())?;
-        if !matches!(codec, Codec::Optional(_)) {
+        let default = if field.attrs.default().is_none() {
+            None
+        } else {
+            match &codec {
+                Codec::Optional(_) => None,
+                Codec::List(_) => Some("const []"),
+                Codec::Primitive("bool", _) => Some("false"),
+                Codec::Primitive("String", _) => Some("''"),
+                Codec::Primitive("int", _) => Some("0"),
+                _ => return Err(format!("unsupported default {name}.{key}").into()),
+            }
+        };
+        if default.is_none() && !matches!(codec, Codec::Optional(_)) {
             params.push_str("required ");
         }
-        write!(params, "this.{ident},")?;
+        write!(params, "this.{ident}")?;
         write!(keys, "'{key}',")?;
-        write!(
-            decode,
-            "{ident}: {},",
-            codec.decode(&format!("json['{key}']"))
-        )?;
+        let value = codec.decode(&format!("json['{key}']"));
+        if let Some(default) = default {
+            write!(params, " = {default}")?;
+            write!(
+                decode,
+                "{ident}: json.containsKey('{key}') ? {value} : {default},"
+            )?;
+        } else {
+            write!(decode, "{ident}: {value},")?;
+        }
+        params.push(',');
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
     if fields.is_empty() {
