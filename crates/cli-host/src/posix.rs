@@ -1,12 +1,12 @@
 //! The relay and its PTY child inherit one group. The child must not start
 //! another session, which would detach it from cancellation by the owner.
-use super::process::{ProcessHost, copy_chunks};
+use super::process::{Job, ProcessHost, copy_chunks};
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, FdFlag, OFlag, fcntl},
     pty::{Winsize, openpty},
 };
-use process_wrap::std::{ChildWrapper, CommandWrap, KillOnDrop, ProcessGroup};
+use process_wrap::std::{CommandWrap, ProcessGroup};
 use std::{
     env,
     fs::File,
@@ -36,7 +36,11 @@ pub fn keyring_io(
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn piped(mut command: Command, input: &[u8], deadline: std::time::Instant) -> io::Result<Vec<u8>> {
+pub(super) fn piped(
+    mut command: Command,
+    input: &[u8],
+    deadline: std::time::Instant,
+) -> io::Result<Vec<u8>> {
     let expired = || std::time::Instant::now() >= deadline;
     if expired() || input.len() > 4096 {
         return Err(io::ErrorKind::InvalidInput.into());
@@ -45,13 +49,12 @@ fn piped(mut command: Command, input: &[u8], deadline: std::time::Instant) -> io
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut job = PosixPty::own(command).spawn()?;
+    let mut job = Job::spawn(command)?;
     let mut reaped = false;
     let result = (|| {
-        let missing = || io::Error::from(io::ErrorKind::BrokenPipe);
         // Drain only after closing stdin. These helpers read one item to EOF.
-        Pipe::new(job.stdin().take().ok_or_else(missing)?, expired)?.write_all(input)?;
-        let stdout = Pipe::new(job.stdout().take().ok_or_else(missing)?, expired)?;
+        Pipe::new(job.take_stdin()?, expired)?.write_all(input)?;
+        let stdout = Pipe::new(job.take_stdout()?, expired)?;
         let mut bytes = Vec::new();
         stdout.take(4098).read_to_end(&mut bytes)?;
         if bytes.len() > 4097 {
@@ -71,16 +74,8 @@ fn piped(mut command: Command, input: &[u8], deadline: std::time::Instant) -> io
         Err(io::ErrorKind::TimedOut.into())
     })();
     if !reaped {
-        job.start_kill()?;
-        let until = std::time::Instant::now() + Duration::from_millis(250);
-        while job.try_wait()?.is_none() {
-            if std::time::Instant::now() >= until {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            thread::sleep(Duration::from_millis(2));
-        }
+        job.stop(Duration::from_millis(250))?;
     }
-    PosixPty::release(job, true);
     result
 }
 
@@ -131,18 +126,9 @@ pub(super) struct PosixPty;
 impl ProcessHost for PosixPty {
     fn own(command: Command) -> CommandWrap {
         let mut wrapped = CommandWrap::from(command);
-        wrapped.wrap(ProcessGroup::leader()).wrap(KillOnDrop);
+        // setpgid(0, 0) before exec. Job owns the TERM/KILL sequence and reap.
+        wrapped.wrap(ProcessGroup::leader());
         wrapped
-    }
-
-    fn release(job: Box<dyn ChildWrapper>, reaped: bool) {
-        // Disarm the outer KillOnDrop only after reaping. Never signal a
-        // numeric process group again once its identity may be recycled.
-        if reaped {
-            drop(job.into_inner());
-        } else {
-            drop(job);
-        }
     }
 
     fn console(verb: &'static str) -> io::Result<u32> {

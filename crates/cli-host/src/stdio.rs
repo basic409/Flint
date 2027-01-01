@@ -1,7 +1,6 @@
 //! One bounded line exchange at a time. Both a blocked write and an incomplete
 //! response are interruptible by terminating the owned job / process group.
-use crate::process;
-use process_wrap::std::ChildWrapper;
+use crate::process::Job;
 #[cfg(unix)]
 use std::sync::{
     Arc,
@@ -20,7 +19,7 @@ const MAX_LINE: u64 = 1024 * 1024;
 pub struct StdioPeer {
     #[cfg(unix)]
     closing: Arc<AtomicBool>,
-    job: Option<Box<dyn ChildWrapper>>,
+    job: Option<Job>,
     send: Option<SyncSender<Vec<u8>>>,
     receive: Receiver<Vec<u8>>,
     worker: Option<JoinHandle<io::Result<()>>>,
@@ -40,15 +39,9 @@ impl StdioPeer {
             "SystemRoot",
             std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?,
         );
-        let mut job = process::owned(command).spawn()?;
-        let input = job
-            .stdin()
-            .take()
-            .ok_or_else(|| io::Error::other("missing stdin"))?;
-        let output = job
-            .stdout()
-            .take()
-            .ok_or_else(|| io::Error::other("missing stdout"))?;
+        let mut job = Job::spawn(command)?;
+        let input = job.take_stdin()?;
+        let output = job.take_stdout()?;
         #[cfg(unix)]
         let closing = Arc::new(AtomicBool::new(false));
         #[cfg(unix)]
@@ -138,17 +131,8 @@ impl StdioPeer {
             return Ok(());
         };
         // Signal descendants even if the leader has already closed its pipe.
-        let stopped = job.start_kill().and_then(|()| {
-            let end = Instant::now() + Duration::from_secs(2);
-            while job.try_wait()?.is_none() {
-                if Instant::now() >= end {
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                thread::sleep(Duration::from_millis(5));
-            }
-            Ok(())
-        });
-        process::release(job, stopped.is_ok());
+        let stopped = job.stop(Duration::from_secs(2));
+        drop(job);
         if let Some(worker) = self.worker.take() {
             match worker
                 .join()
