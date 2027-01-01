@@ -1,4 +1,4 @@
-import 'generated/protocol.dart' show Confidence;
+import 'generated/protocol.dart' show Confidence, SessionUsageTotals;
 import 'usage_summary.dart';
 
 final class FlintBudgetConfig {
@@ -17,6 +17,29 @@ final class FlintBudgetConfig {
 }
 
 enum FlintBudgetSeverity { none, contextHigh, costNearCap, costExceeded }
+
+/// Kept by the shell when an idle session's live controller is evicted.
+final class FlintSessionBudget {
+  double? limitUsd;
+  int? dismissedTurn;
+  int? compactedTurn;
+}
+
+/// The validated ledger may have several confidence groups. Never compare
+/// partial charges or a mixture of currencies against a dollar limit.
+double? completeCostUsd(SessionUsageTotals totals) {
+  for (final side in [totals.display, totals.original]) {
+    if (side.unknownRequests.value != '0' ||
+        side.subtotals.any((row) => row.currency != 'USD')) {
+      continue;
+    }
+    return side.subtotals.fold<double>(
+      0,
+      (sum, row) => sum + double.parse(row.amount),
+    );
+  }
+  return null;
+}
 
 final class FlintBudgetAlert {
   const FlintBudgetAlert._({
@@ -46,6 +69,7 @@ final class FlintBudgetAlert {
 FlintBudgetAlert evaluateBudgetAlert({
   FlintBudgetConfig config = const FlintBudgetConfig(),
   ContextMeter meter = const ContextMeter(),
+  String? contextRole,
   double? sessionCostUsd,
   double? dailyCostUsd,
 }) {
@@ -53,7 +77,7 @@ FlintBudgetAlert evaluateBudgetAlert({
   final contextRatio = meter.ratio ?? 0.0;
   final high = contextRatio >= config.contextWarnPercent.clamp(1, 100) / 100;
   final contextLabel = high
-      ? '${meter.previous ? '上次' : ''}上下文已用'
+      ? '${contextRole == null ? '' : '$contextRole · '}${meter.previous ? '上次' : ''}上下文已用'
             '${meter.confidence == Confidence.estimated ? '约' : ''} ${meter.waterline}'
       : '';
 

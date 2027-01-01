@@ -920,6 +920,7 @@ class _CompactionRowState extends State<_CompactionRow> {
                               onPressed: session.canCompact
                                   ? session.compactContext
                                   : null,
+                              disabledTooltip: runningHint('重试压缩'),
                             ),
                           ),
                         if (!running)
@@ -3620,6 +3621,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                     label: '拒绝',
                     danger: highRisk,
                     tonal: !highRisk,
+                    disabledTooltip: notice ?? '请先处理当前审批请求',
                     onPressed: busy
                         ? null
                         : () => unawaited(widget.session.respond(req, false)),
@@ -3627,6 +3629,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                   FlintButton(
                     label: '仅允许一次',
                     primary: true,
+                    disabledTooltip: notice ?? '请先处理当前审批请求',
                     onPressed: busy
                         ? null
                         : () => unawaited(widget.session.respond(req, true)),
@@ -4746,6 +4749,9 @@ class _TurnChangesCard extends StatelessWidget {
                         if (firstLive != null && !undone)
                           FlintButton(
                             key: ValueKey('turn-undo-${turn.number}'),
+                            disabledTooltip: session.generating.value != null
+                                ? runningHint('撤销更改')
+                                : '请等待更改同步完成',
                             label: '撤销',
                             tonal: true,
                             height: 30,
@@ -4762,6 +4768,9 @@ class _TurnChangesCard extends StatelessWidget {
                         else if (firstLive != null && canRedo)
                           FlintButton(
                             key: ValueKey('turn-redo-${turn.number}'),
+                            disabledTooltip: session.generating.value != null
+                                ? runningHint('恢复更改')
+                                : '请等待更改同步完成',
                             label: '恢复更改',
                             tonal: true,
                             height: 30,

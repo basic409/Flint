@@ -1437,6 +1437,182 @@ void main() {
   });
 
   testWidgets(
+    'model menu exits orchestration even for the same executor and restores both routes',
+    (tester) async {
+      final settings = _sampleSettings();
+      var model = settings.routing.executor!;
+      var planner = false;
+      final commands = <DesktopCommand>[];
+      Future<DesktopReply> command(DesktopCommand cmd) async {
+        commands.add(cmd);
+        switch (cmd) {
+          case DesktopCommandSessions():
+            return DesktopReplySessions(
+              settings: settings,
+              sessions: [
+                ChatSession(
+                  sessionId: 'first',
+                  label: '切换模式',
+                  after: WireU64('0'),
+                  model: model,
+                  planner: planner ? true : null,
+                ),
+                ChatSession(
+                  sessionId: 'second',
+                  label: '其他会话',
+                  after: WireU64('0'),
+                ),
+              ],
+            );
+          case DesktopCommandSelectModel():
+            model = cmd.model!;
+          case DesktopCommandSelectPlanner():
+            planner = cmd.enabled;
+          default:
+            break;
+        }
+        return const DesktopReplyAccepted();
+      }
+
+      final menu = find.byKey(const ValueKey('composer-model'));
+      FlintComposer composer() => tester.widget(find.byType(FlintComposer));
+      FlintUsageButton usage() => tester.widget(find.byType(FlintUsageButton));
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> choose(String label) async {
+        await tap(menu);
+        expect(find.text('双模型编排'), findsOneWidget);
+        expect(find.text('单独模型'), findsOneWidget);
+        expect(
+          tester.widget<FlintPopoverMenu>(menu).index,
+          composer().orchestrating ? 0 : greaterThan(0),
+        );
+        await tap(find.text(label));
+      }
+
+      Future<void> send(ModelRole role) async {
+        await tester.enterText(find.byType(TextField).last, '检查模型');
+        await tester.pump();
+        await tap(find.byKey(const ValueKey('composer-send')));
+        expect(commands.whereType<DesktopCommandSend>().last.role, role);
+      }
+
+      await _pumpShell(tester, command);
+      await choose('双模型编排');
+      expect(composer().orchestrating, isTrue);
+      await choose('DeepSeek · DeepSeek V4');
+      expect(composer().orchestrating, isFalse);
+      expect(commands.whereType<DesktopCommandSelectModel>(), isEmpty);
+      await tap(find.text('切换模式'));
+      await choose('双模型编排');
+      expect(planner, isTrue);
+      expect(usage().role, ModelRole.planner);
+      expect(usage().secondaryModel?.modelId, model.modelId);
+      await tap(find.text('中'));
+      await tap(find.text('高'));
+      expect(model.reasoningEffort, ReasoningEffort.high);
+      expect(planner, isTrue);
+      await send(ModelRole.planner);
+      await tap(menu);
+      expect(find.text('GPT-5.4 Architect → DeepSeek V4'), findsOneWidget);
+      await tap(find.text('DeepSeek · DeepSeek V4'));
+      expect(planner, isFalse);
+      expect(usage().role, ModelRole.executor);
+      expect(usage().configuredLimit, 1000000);
+      expect(usage().secondaryModel, isNull);
+      expect(find.text('高'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('orchestrator-executor-badge')),
+        findsNothing,
+      );
+      await send(ModelRole.executor);
+      await choose('双模型编排');
+      await choose('OpenAI · GPT-5.4 Architect');
+      expect(planner, isFalse);
+      expect(model.providerId, 'oa');
+      expect(usage().configuredLimit, 400000);
+      await tap(find.text('其他会话'));
+      await tap(find.text('切换模式'));
+      expect(composer().orchestrating, isFalse);
+      expect(composer().selectedModel?.providerId, 'oa');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pumpShell(tester, command);
+      await tap(find.text('切换模式'));
+      expect(composer().orchestrating, isFalse);
+      expect(usage().model?.modelId, 'gpt-5.4');
+      await send(ModelRole.executor);
+      await choose('双模型编排');
+      expect(planner, isTrue);
+      await send(ModelRole.planner);
+    },
+  );
+
+  testWidgets(
+    'late catalog cannot restore the old planner or executor after selection',
+    (tester) async {
+      final stale = Completer<DesktopReply>();
+      final settings = _sampleSettings();
+      final catalog = DesktopReplySessions(
+        settings: settings,
+        sessions: [
+          ChatSession(
+            sessionId: 'a',
+            label: '规划中',
+            after: WireU64('0'),
+            model: settings.routing.executor,
+            planner: true,
+          ),
+          ChatSession(sessionId: 'b', label: '普通会话', after: WireU64('0')),
+        ],
+      );
+      var reads = 0;
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions) {
+          if (++reads == 2) return stale.future;
+          return catalog;
+        }
+        return const DesktopReplyAccepted();
+      });
+      await tester.tap(find.text('规划中'));
+      await tester.pumpAndSettle();
+      final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+      sidebar.onPinSession!(sidebar.sessions.first, true);
+      await tester.pump();
+      expect(reads, 2);
+      await tester.tap(find.byKey(const ValueKey('composer-model')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OpenAI · GPT-5.4 Architect'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('普通会话'));
+      await tester.pumpAndSettle();
+      stale.complete(catalog);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('规划中'));
+      await tester.pumpAndSettle();
+      final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      expect(composer.orchestrating, isFalse);
+      expect(composer.selectedModel?.providerId, 'oa');
+    },
+  );
+
+  testWidgets('未配置编排时从模型菜单直接打开路由设置', (tester) async {
+    await _pumpShell(
+      tester,
+      (cmd) async => cmd is DesktopCommandSessions
+          ? _cliSessions()
+          : const DesktopReplyAccepted(),
+    );
+    await tester.tap(find.byKey(const ValueKey('composer-model')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('双模型编排'));
+    await tester.pumpAndSettle();
+    expect(find.text('上下文压缩'), findsOneWidget);
+  });
+
+  testWidgets(
     'planner survives creation, restart, effort, refresh and resync',
     (tester) async {
       final commands = <DesktopCommand>[];
@@ -2540,8 +2716,8 @@ void main() {
       // Standalone Orchestrator entry in model menu toggles orchestration and sends with ModelRole.planner.
       await tester.tap(find.text('DeepSeek V4'));
       await tester.pumpAndSettle();
-      expect(find.text('编排 · GPT-5.4 Architect'), findsOneWidget);
-      await tester.tap(find.text('编排 · GPT-5.4 Architect'));
+      expect(find.text('双模型编排'), findsOneWidget);
+      await tester.tap(find.text('双模型编排'));
       await tester.pumpAndSettle();
 
       await tester.enterText(find.byType(TextField).last, '执行架构检查');
@@ -3631,9 +3807,9 @@ void main() {
       expect(find.byKey(const ValueKey('search-palette-input')), findsNothing);
       expect(find.text('自主执行'), findsOneWidget);
 
-      // 2. Standalone image button is removed; Ctrl+V paste attaches PNG and
+      // 2. The picker and clipboard share attachments. Ctrl+V attaches PNG and
       //    sending verifies UploadImage + SendWithImages.
-      expect(find.byKey(const ValueKey('composer-add-image')), findsNothing);
+      expect(find.byKey(const ValueKey('composer-add-image')), findsOneWidget);
       final input = find.byType(TextField).last;
       expect(tester.widget<TextField>(input).maxLines, 8);
       await tester.tap(input);

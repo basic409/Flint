@@ -9,6 +9,7 @@ import '../session_controller.dart' show CompressionLabel;
 import 'config_template.dart';
 import 'desktop_shortcuts.dart';
 import 'markdown.dart';
+import 'mcp_templates.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 import 'updates.dart';
@@ -29,6 +30,7 @@ class FlintSettings extends StatefulWidget {
     this.reviewCommand,
     this.updates,
     this.showUpdates = false,
+    this.showRouting = false,
     required this.onCommand,
     required this.onSettingsUpdated,
     required this.onClose,
@@ -37,6 +39,7 @@ class FlintSettings extends StatefulWidget {
   final DesktopSettings settings;
   final FlintUpdates? updates;
   final bool showUpdates;
+  final bool showRouting;
   final bool dark;
   final VoidCallback onToggleTheme;
   final bool hideToTray;
@@ -71,7 +74,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: 'MCP 服务',
       icon: FlintGlyph.terminal,
-      keywords: 'mcp stdio sse tool server 工具 服务 插件',
+      keywords: 'mcp 预设 模板 stdio sse tool server 工具 服务 插件',
     ),
     (
       label: '常规与快捷键',
@@ -188,6 +191,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void initState() {
     super.initState();
+    if (widget.showRouting) _section = 2;
     if (widget.showUpdates && widget.updates != null) _section = 5;
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
@@ -2096,7 +2100,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         const _SectionHeader(
           title: '编排与路由',
-          subtitle: '默认由单执行模型完成任务；配置编排模型后，可在输入框模型菜单中一键切换「编排」模式。',
+          subtitle: '配置编排模型后，可在输入框选择「双模型编排」。选择任一单独模型即可切回单模型对话。',
         ),
         if (models.isEmpty)
           const _EmptySettingsCard(
@@ -2156,6 +2160,69 @@ class _FlintSettingsState extends State<FlintSettings> {
     } finally {
       if (mounted) setState(() => _loadingMcp = false);
     }
+  }
+
+  Future<void> _openMcpTemplates() async {
+    final draft = await showDialog<FlintMcpTemplate>(
+      context: context,
+      builder: (context) {
+        final p = FlintPalette.of(context);
+        return Dialog(
+          elevation: 0,
+          backgroundColor: p.popover,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(16),
+          ),
+          constraints: const BoxConstraints(maxWidth: 520),
+          insetPadding: const EdgeInsets.all(20),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(20),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 12,
+              children: [
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'MCP 预设模板',
+                        style: FlintText.style(
+                          size: 16,
+                          weight: FontWeight.w600,
+                          color: p.fg,
+                        ),
+                      ),
+                    ),
+                    FlintButton(
+                      icon: FlintGlyph.close,
+                      tooltip: '关闭模板',
+                      onPressed: () => Navigator.pop(context),
+                    ),
+                  ],
+                ),
+                FlintMcpTemplatePicker(
+                  onSelect: (draft) => Navigator.pop(context, draft),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (!mounted || draft == null || _busy || _pendingMcpApproval != null) {
+      return;
+    }
+    setState(() {
+      _addingMcp = true;
+      _mcpUseSse = draft.useSse;
+      _mcpId.text = draft.id;
+      _mcpProgram.text = draft.program;
+      _mcpEndpoint.text = draft.endpoint;
+      _mcpArgs.text = draft.args.join(' ');
+      _mcpReadOnly = draft.suggestedReadOnly;
+    });
+    (draft.useSse ? _mcpEndpointFocus : _mcpProgramFocus).requestFocus();
   }
 
   Future<void> _proposeRegisterMcp() async {
@@ -2335,9 +2402,9 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         _SectionHeader(
           title: 'MCP 服务',
-          subtitle: '仅添加经人工审阅的可信本地 stdio 或回环 SSE 服务；工具调用默认按当前权限确认。',
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
+          subtitle: '可从预设模板填写本地 stdio 或回环 SSE 服务。请核对配置后再发起审批。',
+          trailing: Wrap(
+            runSpacing: 6,
             spacing: 8,
             children: [
               FlintButton(
@@ -2347,6 +2414,16 @@ class _FlintSettingsState extends State<FlintSettings> {
                 onPressed: _loadingMcp
                     ? null
                     : () => unawaited(_loadMcpServers()),
+              ),
+              FlintButton(
+                label: '预设模板',
+                tonal: true,
+                disabledTooltip: _pendingMcpApproval != null
+                    ? '请先处理待确认的登记'
+                    : '正在更新设置，请稍候',
+                onPressed: _busy || _pendingMcpApproval != null
+                    ? null
+                    : _openMcpTemplates,
               ),
               FlintButton(
                 icon: FlintGlyph.plus,

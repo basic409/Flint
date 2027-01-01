@@ -265,7 +265,7 @@ void main() {
       find.byType(CircularProgressIndicator),
     );
     expect(gauge.value, 0.9);
-    await tester.tap(find.text('压缩对话'));
+    await tester.tap(find.text('立即压缩'));
     await tester.pumpAndSettle();
     expect(compact, 1);
     expect(find.byType(Dialog), findsNothing);
@@ -309,7 +309,7 @@ void main() {
       expect(surface.color, FlintPalette.of(tester.element(banner)).popover);
       _expectFlat(tester, banner);
 
-      await tester.tap(find.text('压缩对话'));
+      await tester.tap(find.text('立即压缩'));
       await tester.pumpAndSettle();
       expect((compact, dismiss), (1, 0));
       await tester.tap(find.byTooltip('本轮不再提醒'));

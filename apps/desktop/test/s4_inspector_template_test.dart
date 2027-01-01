@@ -6,6 +6,7 @@ import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
 import 'package:flint/ui/config_template.dart';
 import 'package:flint/ui/inspector.dart';
+import 'package:flint/ui/mcp_templates.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/tokens.dart';
@@ -186,6 +187,66 @@ Future<void> _expandFailure(
 }
 
 void main() {
+  testWidgets('MCP 预设只填充草稿，切换传输方式清掉旧字段并等待人工审批', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1080, 880));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final calls = <DesktopCommand>[];
+    Future<DesktopReply> command(DesktopCommand cmd) async {
+      calls.add(cmd);
+      if (cmd is DesktopCommandMcpServers) {
+        return const DesktopReplyMcpServers(servers: []);
+      }
+      return const DesktopReplyAccepted();
+    }
+
+    await tester.pumpWidget(
+      _app(
+        FlintSettings(
+          settings: _settings,
+          dark: false,
+          onToggleTheme: () {},
+          onClose: () {},
+          onSettingsUpdated: (_) {},
+          onCommand: command,
+          reviewCommand: command,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('MCP 服务'));
+    await _tap(tester, find.text('预设模板'));
+    _flat(tester, find.byType(Dialog));
+    expect(find.byType(FlintMcpTemplatePicker), findsOneWidget);
+    await _tap(tester, find.byTooltip('关闭模板'));
+    expect(find.text('登记本地 MCP 服务'), findsNothing);
+    for (final template in kFlintMcpTemplates) {
+      await _tap(tester, find.text('预设模板'));
+      await _tap(tester, find.text(template.category));
+      await _tap(tester, find.text('填充到表单'));
+      expect(find.text('登记本地 MCP 服务'), findsOneWidget);
+      expect(find.text(template.id), findsOneWidget);
+      expect(
+        tester.widget<FlintSwitch>(find.byType(FlintSwitch)).value,
+        template.suggestedReadOnly,
+      );
+      if (template.useSse) {
+        expect(find.text(template.endpoint), findsOneWidget);
+        expect(find.text('程序路径'), findsNothing);
+      } else {
+        expect(find.text(template.program), findsOneWidget);
+        expect(find.text(template.args.join(' ')), findsOneWidget);
+        expect(find.text('回环地址'), findsNothing);
+      }
+      expect(calls.whereType<DesktopCommandRegisterMcp>(), isEmpty);
+    }
+    await _tap(tester, find.text('发起审批登记'));
+    final request = calls.whereType<DesktopCommandRegisterMcp>().single;
+    expect(request.server.id, kFlintMcpTemplates.last.id);
+    expect(request.server.readOnly, isFalse);
+    expect(request.server.endpoint, isNull);
+    expect(calls.whereType<DesktopCommandResolveMcp>(), isEmpty);
+  });
+
   testWidgets('终端实时检索只影响显示，清空恢复且复制整个脱敏窗口', (tester) async {
     final clipboard = _Clipboard(tester);
     final field = ['access', '_to', 'ken'].join();

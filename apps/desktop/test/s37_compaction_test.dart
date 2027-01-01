@@ -2,6 +2,7 @@ import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/history_pipe.dart';
 import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
+import 'package:flint/ui/budget_banner.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/settings.dart';
@@ -86,6 +87,163 @@ FlintComposer _composer(SessionController session, VoidCallback send) {
 }
 
 void main() {
+  testWidgets('80% 水位按轮提醒，在对话栏压缩并保留草稿', (tester) async {
+    final calls = <DesktopCommand>[];
+    final session = _session((cmd) async {
+      calls.add(cmd);
+      return DesktopReplyContextCompaction(
+        state: cmd is DesktopCommandCompactContext
+            ? CompactionState.running
+            : CompactionState.completed,
+      );
+    });
+    final composer = _composer(session, () => fail('不应发送'));
+    final banner = find.byType(FlintBudgetBanner);
+    void turn(int number) {
+      session.synchronize(
+        HistoryPage(
+          sessionId: 'chat-1',
+          turns: [
+            HistoryTurn(
+              number: number,
+              userText: '问题',
+              assistantText: '回答',
+              taskId: 't$number',
+              turnId: 'u$number',
+              askState: AskState.answered,
+              artifacts: const [],
+            ),
+          ],
+        ),
+      );
+    }
+
+    void usage(int turn, int count) {
+      session.accept(
+        EventDelta(
+          eventId: 'e$count',
+          sessionId: 'chat-1',
+          taskId: 't$turn',
+          turnId: 'u$turn',
+          sequence: WireU64('$count'),
+          timestamp: WireU64('$count'),
+          payload: PayloadUsageUpdated(
+            usage: Usage(
+              requestId: 'r$turn',
+              provider: 'local',
+              model: 'model',
+              confidence: Confidence.reported,
+              role: ModelRole.executor,
+              contextUsed: count,
+              contextLimit: 100,
+            ),
+          ),
+        ),
+      );
+    }
+
+    turn(1);
+    await tester.pumpWidget(_chat(session, composer));
+    usage(1, 79);
+    await tester.pumpAndSettle();
+    expect(banner, findsNothing);
+    usage(1, 80);
+    await tester.pumpAndSettle();
+    expect(banner, findsOneWidget);
+    expect(find.textContaining('上下文已用 80%'), findsOneWidget);
+    expect(
+      tester.getBottomLeft(banner).dy,
+      lessThan(
+        tester.getTopLeft(find.byKey(const ValueKey('composer-card'))).dy,
+      ),
+    );
+    await tester.tap(find.byTooltip('本轮不再提醒'));
+    await tester.pumpAndSettle();
+    usage(1, 82);
+    await tester.pumpAndSettle();
+    expect(banner, findsNothing);
+    turn(2);
+    usage(2, 90);
+    await tester.pumpAndSettle();
+    expect(banner, findsOneWidget);
+    await tester.enterText(find.byType(TextField), '下一轮草稿');
+    await tester.pump();
+    await tester.tap(find.text('立即压缩'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(
+      find.descendant(
+        of: find.byType(FlintTranscript),
+        matching: find.text('正在压缩上下文…'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      calls.whereType<DesktopCommandCompactContext>().single.sessionId,
+      'chat-1',
+    );
+    expect(composer.controller.text, '下一轮草稿');
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.pumpAndSettle();
+    expect(find.text('已压缩上下文，保留历史原文'), findsOneWidget);
+    expect(banner, findsNothing);
+  });
+
+  testWidgets('费用提醒从完整会话账单读取，未知费用不触发', (tester) async {
+    var complete = true;
+    var reads = 0;
+    final session = _session((cmd) async {
+      expect(cmd, isA<DesktopCommandReadUsageTotals>());
+      reads++;
+      final charges = UsageAmounts(
+        unknownRequests: WireU64(complete ? '0' : '1'),
+        subtotals: [
+          UsageAmount(
+            currency: 'USD',
+            confidence: Confidence.reported,
+            requestCount: WireU64('1'),
+            amount: '8.5',
+          ),
+        ],
+      );
+      return DesktopReplyUsageTotals(
+        sessionId: 'chat-1',
+        totals: SessionUsageTotals(
+          requestCount: WireU64(complete ? '1' : '2'),
+          original: charges,
+          display: charges,
+        ),
+      );
+    });
+    session.synchronize(const HistoryPage(sessionId: 'chat-1', turns: []));
+    session.setCaughtUp(true);
+    await tester.pumpWidget(_chat(session, _composer(session, () {})));
+    await tester.tap(find.byType(FlintUsageButton));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('设置会话费用提醒'));
+    await tester.pumpAndSettle();
+    expect(reads, 0);
+    await tester.enterText(
+      find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(TextField),
+      ),
+      '10',
+    );
+    await tester.pump();
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(reads, 1);
+    expect(find.text('本次会话费用接近上限'), findsOneWidget);
+    expect(find.text('立即压缩'), findsNothing);
+    complete = false;
+    session.setCaughtUp(false);
+    session.setCaughtUp(true);
+    await tester.pumpAndSettle();
+    expect(reads, 2);
+    expect(find.byType(FlintBudgetBanner), findsNothing);
+  });
+
   testWidgets(
     'settings persist presets, manual thresholds and the off switch',
     (tester) async {

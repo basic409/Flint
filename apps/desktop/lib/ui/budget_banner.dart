@@ -9,11 +9,13 @@ class FlintBudgetBanner extends StatelessWidget {
     super.key,
     required this.alert,
     this.onCompact,
+    this.compactDisabledTooltip,
     this.onDismiss,
   });
 
   final FlintBudgetAlert alert;
   final VoidCallback? onCompact;
+  final String? compactDisabledTooltip;
 
   /// The caller owns the current turn and resets dismissal on a new turn.
   final VoidCallback? onDismiss;
@@ -24,10 +26,14 @@ class FlintBudgetBanner extends StatelessWidget {
       return const SizedBox.shrink();
     }
     final p = FlintPalette.of(context);
-    final compact = alert.suggestCompact && onCompact != null
+    final compact =
+        alert.suggestCompact &&
+            (onCompact != null || compactDisabledTooltip != null)
         ? FlintButton(
-            label: '压缩对话',
+            label: '立即压缩',
             onPressed: onCompact,
+            disabledTooltip: compactDisabledTooltip,
+            showLockBadge: true,
             tonal: true,
             height: 30,
             fontSize: 13,
@@ -100,6 +106,97 @@ class FlintBudgetBanner extends StatelessWidget {
               ],
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+class FlintCostReminderDialog extends StatefulWidget {
+  const FlintCostReminderDialog({super.key, this.limit});
+
+  final double? limit;
+
+  @override
+  State<FlintCostReminderDialog> createState() =>
+      _FlintCostReminderDialogState();
+}
+
+class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
+  late final _amount = TextEditingController(
+    text: widget.limit?.toString() ?? '',
+  );
+  final _focus = FocusNode();
+
+  @override
+  void dispose() {
+    _amount.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return Dialog(
+      elevation: 0,
+      backgroundColor: p.popover,
+      surfaceTintColor: Colors.transparent,
+      constraints: const BoxConstraints(maxWidth: 380),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 12,
+          children: [
+            Text(
+              '会话费用提醒',
+              style: FlintText.style(
+                size: 16,
+                weight: FontWeight.w600,
+                color: p.fg,
+              ),
+            ),
+            Text(
+              '费用达到上限的 85% 时提醒，仅在本次启动期间生效。费用不完整时不提醒。',
+              style: FlintText.style(size: 13, height: 1.5, color: p.muted),
+            ),
+            FlintField(
+              controller: _amount,
+              focusNode: _focus,
+              hint: '费用上限（美元）',
+            ),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 8,
+              children: [
+                if (widget.limit != null)
+                  FlintButton(
+                    label: '关闭提醒',
+                    onPressed: () => Navigator.pop(context, 0.0),
+                  ),
+                FlintButton(
+                  label: '取消',
+                  onPressed: () => Navigator.pop(context),
+                ),
+                ValueListenableBuilder(
+                  valueListenable: _amount,
+                  builder: (context, value, _) {
+                    final amount = double.tryParse(value.text.trim());
+                    return FlintButton(
+                      label: '保存',
+                      primary: true,
+                      disabledTooltip: '请输入大于零的金额',
+                      onPressed: amount != null && amount.isFinite && amount > 0
+                          ? () => Navigator.pop(context, amount)
+                          : null,
+                    );
+                  },
+                ),
+              ],
+            ),
+          ],
         ),
       ),
     );

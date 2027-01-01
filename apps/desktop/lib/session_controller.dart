@@ -4,6 +4,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import 'budget_monitor.dart';
 import 'generated/protocol.dart';
 import 'ipc/history_pipe.dart';
 import 'ipc/session_feed.dart';
@@ -484,7 +485,13 @@ extension CompressionLabel on CompressionConfig {
 }
 
 final class SessionController extends ChangeNotifier {
-  SessionController(this._label, this.feed, {this.trace, this.command});
+  SessionController(
+    this._label,
+    this.feed, {
+    this.trace,
+    this.command,
+    FlintSessionBudget? budget,
+  }) : _budget = budget ?? FlintSessionBudget();
 
   final RowTrace? trace;
   final Future<DesktopReply> Function(DesktopCommand)? command;
@@ -501,6 +508,52 @@ final class SessionController extends ChangeNotifier {
   // The newest row may be outside the transcript's virtualized viewport.
   final streamRevision = ValueNotifier<int>(0);
   final meterRevision = ValueNotifier<int>(0);
+  final FlintSessionBudget _budget;
+  double? _sessionCostUsd;
+  int _costRevision = 0;
+  int get _budgetTurn => _turns.firstOrNull?.number ?? 0;
+  double? get costLimitUsd => _budget.limitUsd;
+
+  void setCostLimit(double? amount) {
+    _budget.limitUsd = amount;
+    _budget.dismissedTurn = null;
+    _sessionCostUsd = null;
+    meterRevision.value++;
+    unawaited(_refreshCost());
+  }
+
+  Future<void> _refreshCost() async {
+    final revision = ++_costRevision;
+    if (costLimitUsd == null || !desktopReady) return;
+    double? cost;
+    try {
+      cost = completeCostUsd(await loadUsageTotals());
+    } on Object {
+      // An unavailable or incomplete ledger must not trigger a cost alert.
+    }
+    if (_closed || revision != _costRevision || _sessionCostUsd == cost) return;
+    _sessionCostUsd = cost;
+    meterRevision.value++;
+  }
+
+  FlintBudgetAlert? budgetAlert(ContextMeter meter, {String? contextRole}) {
+    if (_budget.dismissedTurn == _budgetTurn) return null;
+    final alert = evaluateBudgetAlert(
+      config: FlintBudgetConfig(sessionCostCapUsd: costLimitUsd),
+      contextRole: contextRole,
+      meter: _budget.compactedTurn == _budgetTurn
+          ? const ContextMeter()
+          : meter,
+      sessionCostUsd: desktopReady ? _sessionCostUsd : null,
+    );
+    return alert.severity == FlintBudgetSeverity.none ? null : alert;
+  }
+
+  void dismissBudgetAlert() {
+    _budget.dismissedTurn = _budgetTurn;
+    meterRevision.value++;
+  }
+
   final compactionFeedback = ValueNotifier<CompactionFeedback?>(null);
   bool get compacting =>
       compactionFeedback.value?.state == CompactionState.running;
@@ -544,7 +597,11 @@ final class SessionController extends ChangeNotifier {
         reason: '暂时无法获取压缩状态，请检查连接后重试',
       );
     }
-    if (!_closed) compactionFeedback.value = result;
+    if (_closed) return;
+    if (result.state == CompactionState.completed) {
+      _budget.compactedTurn = _budgetTurn;
+    }
+    compactionFeedback.value = result;
   }
 
   // The daemon journals automatic summaries as a tool pair. Never revive
@@ -558,6 +615,9 @@ final class SessionController extends ChangeNotifier {
         :final output,
       )) {
         final status = output?.value;
+        if (success && status?.contains('部分摘要') != true) {
+          _budget.compactedTurn = _budgetTurn;
+        }
         compactionFeedback.value = CompactionFeedback(
           !success
               ? CompactionState.failed
@@ -1238,6 +1298,10 @@ final class SessionController extends ChangeNotifier {
   void setCaughtUp(bool value) {
     if (_closed || value == _caughtUp) return;
     _caughtUp = value;
+    if (costLimitUsd != null) {
+      _sessionCostUsd = null;
+      unawaited(_refreshCost());
+    }
     if (!value) {
       _changesVersion++;
       _connection = Object();
@@ -1446,6 +1510,13 @@ final class SessionController extends ChangeNotifier {
       } else if (payload is PayloadWorktreeUpdated) {
         reviewRevision.value++;
       } else if (payload is PayloadUsageUpdated || payload is PayloadBlobRef) {
+        if (payload is PayloadUsageUpdated) {
+          if (payload.usage.role != ModelRole.summarizer &&
+              _hasReading(payload.usage)) {
+            _budget.compactedTurn = null;
+          }
+          if (costLimitUsd != null) unawaited(_refreshCost());
+        }
         meterRevision.value++;
       }
     } else if (contextChanged) {

@@ -24,6 +24,7 @@ class FlintInspector extends StatefulWidget {
     required this.session,
     this.workspace,
     this.directWorkspace = false,
+    this.workspaceRunning = false,
     this.command,
     this.onBranchChanged,
     this.onRequestFileChange,
@@ -42,6 +43,7 @@ class FlintInspector extends StatefulWidget {
   final SessionController? session;
   final Workspace? workspace;
   final bool directWorkspace;
+  final bool workspaceRunning;
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final VoidCallback? onBranchChanged;
   final ValueChanged<String>? onRequestFileChange;
@@ -188,6 +190,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                 : safeTab == 4
                 ? FlintGitPanel(
                     workspace: widget.workspace,
+                    workspaceRunning: widget.workspaceRunning,
                     directWorkspace: widget.directWorkspace,
                     session: session,
                     command: widget.command,
@@ -591,6 +594,9 @@ class _ChangesTabState extends State<_ChangesTab> {
                 FlintButton(
                   key: ValueKey('undo-turn-${first.turnId}'),
                   label: '撤销本轮',
+                  disabledTooltip: widget.session.generating.value != null
+                      ? runningHint('撤销本轮')
+                      : '请等待更改同步完成',
                   tonal: true,
                   height: 30,
                   fontSize: 12.5,
@@ -607,6 +613,9 @@ class _ChangesTabState extends State<_ChangesTab> {
                 FlintButton(
                   key: ValueKey('redo-turn-${first.turnId}'),
                   label: '恢复本轮',
+                  disabledTooltip: widget.session.generating.value != null
+                      ? runningHint('恢复本轮')
+                      : '请等待更改同步完成',
                   tonal: true,
                   height: 30,
                   fontSize: 12.5,
@@ -664,6 +673,10 @@ class _ChangesTabState extends State<_ChangesTab> {
                         if (tree.verified == true && !first.undone)
                           FlintButton(
                             label: _checking.contains(turnId) ? '核对中…' : '核对',
+                            disabledTooltip:
+                                widget.session.generating.value != null
+                                ? runningHint('核对工作树')
+                                : '请等待更改同步完成',
                             tonal: true,
                             height: 28,
                             fontSize: 12,
