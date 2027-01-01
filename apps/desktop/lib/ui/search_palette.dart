@@ -5,15 +5,27 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import 'primitives.dart';
+import 'quick_palette.dart';
 import 'tokens.dart';
+
+enum PaletteGroup {
+  action('快捷操作'),
+  recent('最近会话'),
+  workspace('切换工作区');
+
+  const PaletteGroup(this.label);
+  final String label;
+}
 
 final class QuickPaletteCommand {
   const QuickPaletteCommand({
     required this.id,
     required this.label,
-    required this.shortcut,
+    this.shortcut = '',
     required this.icon,
-    required this.keywords,
+    this.keywords = '',
+    this.group = PaletteGroup.action,
+    this.workspaceId,
     required this.onRun,
   });
 
@@ -21,7 +33,11 @@ final class QuickPaletteCommand {
   final String label;
   final String shortcut;
   final FlintGlyph icon;
+
+  /// Separate aliases with | so phrases such as "zoom in" stay together.
   final String keywords;
+  final PaletteGroup group;
+  final int? workspaceId;
   final VoidCallback onRun;
 }
 
@@ -48,25 +64,56 @@ class FlintSearchPalette extends StatefulWidget {
   State<FlintSearchPalette> createState() => _FlintSearchPaletteState();
 }
 
+typedef _Result = ({QuickPaletteCommand cmd, PaletteMatch match, int order});
+
 class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   final _ctrl = TextEditingController();
   final _focus = FocusNode();
+  final _scroll = ScrollController();
+  final _selection = GlobalKey();
 
   Timer? _debounce;
   int _seq = 0;
   bool _scopeCurrentWorkspace = false;
+  bool _composing = false;
+  String _query = '';
   bool _loading = false;
   String? _error;
   List<SearchHit> _hits = const [];
+  List<_Result> _results = const [];
   int _selectedIndex = 0;
 
   @override
   void initState() {
     super.initState();
+    _filter();
     _ctrl.addListener(_onQueryChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focus.requestFocus();
     });
+  }
+
+  @override
+  void didUpdateWidget(FlintSearchPalette oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_scopeCurrentWorkspace &&
+        oldWidget.activeWorkspace?.workspaceId !=
+            widget.activeWorkspace?.workspaceId) {
+      _scopeCurrentWorkspace = widget.activeWorkspace != null;
+      _refresh();
+    } else if (oldWidget.commands != widget.commands) {
+      final id = _selectedIndex < _results.length
+          ? _results[_selectedIndex].cmd.id
+          : null;
+      final hitIndex = _selectedIndex - _results.length;
+      _filter();
+      _selectedIndex = id != null
+          ? _results.indexWhere((r) => r.cmd.id == id)
+          : _results.length + hitIndex;
+      if (_selectedIndex < 0 || _selectedIndex >= _totalItems) {
+        _selectedIndex = 0;
+      }
+    }
   }
 
   @override
@@ -75,126 +122,213 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     _ctrl.removeListener(_onQueryChanged);
     _ctrl.dispose();
     _focus.dispose();
+    _scroll.dispose();
     super.dispose();
   }
 
-  List<QuickPaletteCommand> get _filteredCommands {
-    final q = _ctrl.text.trim().toLowerCase();
-    if (q.isEmpty) return widget.commands;
-    return [
-      for (final c in widget.commands)
-        if (c.label.toLowerCase().contains(q) ||
-            c.keywords.toLowerCase().contains(q))
-          c,
+  int get _totalItems => _results.length + _hits.length;
+
+  void _filter() {
+    final groups = <PaletteGroup, List<_Result>>{};
+    for (final (order, cmd) in widget.commands.indexed) {
+      if (cmd.group == PaletteGroup.recent &&
+          _scopeCurrentWorkspace &&
+          cmd.workspaceId != widget.activeWorkspace?.workspaceId) {
+        continue;
+      }
+      final match = matchPalette(
+        cmd.label,
+        _query,
+        aliases: cmd.keywords.isEmpty ? const [] : cmd.keywords.split('|'),
+      );
+      if (match == null) continue;
+      (groups[cmd.group] ??= []).add((cmd: cmd, match: match, order: order));
+    }
+    int compare(_Result a, _Result b) {
+      final byScore = b.match.score.compareTo(a.match.score);
+      return byScore != 0 ? byScore : a.order.compareTo(b.order);
+    }
+
+    // Keep groups together, with the strongest local match one Enter away.
+    final ranked = groups.values.toList();
+    for (final group in ranked) {
+      group.sort(compare);
+    }
+    ranked.sort((a, b) => compare(a.first, b.first));
+    _results = [
+      for (final group in ranked)
+        if (_query.isEmpty && group.first.cmd.group == PaletteGroup.recent)
+          ...group.take(8)
+        else
+          ...group,
     ];
   }
 
-  int get _totalItems => _hits.length + _filteredCommands.length;
-
   void _onQueryChanged() {
-    _debounce?.cancel();
     final q = _ctrl.text.trim();
+    final composing = isComposingText(_ctrl.value);
+    if (q == _query && composing == _composing) return;
     setState(() {
-      _selectedIndex = 0;
-      _error = null;
-      if (q.isEmpty) {
-        _hits = const [];
-        _loading = false;
-      }
-    });
-    if (q.isEmpty) return;
-    _debounce = Timer(const Duration(milliseconds: 140), () {
-      unawaited(_runSearch(q));
+      _query = q;
+      _composing = composing;
+      _refresh();
     });
   }
 
-  Future<void> _runSearch(String query) async {
+  void _refresh() {
+    // Invalidate old requests immediately, including during debounce and IME.
+    _debounce?.cancel();
     final token = ++_seq;
-    if (mounted) setState(() => _loading = true);
+    _selectedIndex = 0;
+    _error = null;
+    _hits = const [];
+    _filter();
+    if (_scroll.hasClients) _scroll.jumpTo(0);
+    _loading = _query.isNotEmpty && !_composing;
+    if (!_loading) return;
+    _debounce = Timer(const Duration(milliseconds: 140), () {
+      unawaited(_runSearch(token));
+    });
+  }
+
+  Future<void> _runSearch(int token) async {
     try {
       final wsId = _scopeCurrentWorkspace
           ? widget.activeWorkspace?.workspaceId
           : null;
-      final hits = await widget.onSearch(query, wsId);
+      final hits = await widget.onSearch(_query, wsId);
       if (!mounted || token != _seq) return;
       setState(() {
         _hits = hits;
         _loading = false;
-        _selectedIndex = 0;
       });
-    } on BackendErrorRejected catch (e) {
+    } on Object catch (error) {
       if (!mounted || token != _seq) return;
       setState(() {
-        _hits = const [];
         _loading = false;
-        _error = e.reason;
-      });
-    } on Object {
-      if (!mounted || token != _seq) return;
-      setState(() {
-        _hits = const [];
-        _loading = false;
-        _error = '搜索失败，请确认 Daemon 已连接';
+        _error = error is BackendErrorRejected
+            ? error.reason
+            : '无法搜索历史记录，请检查本地服务。';
       });
     }
   }
 
   void _toggleScope() {
-    setState(() => _scopeCurrentWorkspace = !_scopeCurrentWorkspace);
-    final q = _ctrl.text.trim();
-    if (q.isNotEmpty) {
-      _debounce?.cancel();
-      unawaited(_runSearch(q));
+    setState(() {
+      _scopeCurrentWorkspace = !_scopeCurrentWorkspace;
+      _refresh();
+    });
+    _focus.requestFocus();
+  }
+
+  void _activate(int index) {
+    if (index < 0 || index >= _totalItems || isComposingText(_ctrl.value)) {
+      return;
+    }
+    widget.onClose();
+    if (index < _results.length) {
+      _results[index].cmd.onRun();
+    } else {
+      widget.onSelectHit(_hits[index - _results.length]);
     }
   }
 
-  void _activateCurrent() {
-    final cmds = _filteredCommands;
-    if (_selectedIndex < _hits.length) {
-      final hit = _hits[_selectedIndex];
-      widget.onClose();
-      widget.onSelectHit(hit);
-      return;
-    }
-    final cmdIdx = _selectedIndex - _hits.length;
-    if (cmdIdx >= 0 && cmdIdx < cmds.length) {
-      final cmd = cmds[cmdIdx];
-      widget.onClose();
-      cmd.onRun();
-    }
+  void _move(int delta) {
+    if (_totalItems == 0) return;
+    setState(() => _selectedIndex = (_selectedIndex + delta) % _totalItems);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_scroll.hasClients) return;
+      if (_selectedIndex == 0) {
+        _scroll.jumpTo(0);
+        return;
+      }
+      final target = _selection.currentContext?.findRenderObject();
+      if (target == null) return;
+      for (final policy in [
+        ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+        ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
+      ]) {
+        _scroll.position.ensureVisible(target, alignmentPolicy: policy);
+      }
+    });
   }
 
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    if (isComposingText(_ctrl.value)) return KeyEventResult.ignored;
+    if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
+    if (isComposingText(_ctrl.value)) {
+      return KeyEventResult.skipRemainingHandlers;
+    }
+    final hw = HardwareKeyboard.instance;
+    if (hw.isControlPressed ||
+        hw.isMetaPressed ||
+        hw.isAltPressed ||
+        hw.isShiftPressed) {
+      return KeyEventResult.ignored;
+    }
     final key = event.logicalKey;
     if (key == LogicalKeyboardKey.escape) {
-      widget.onClose();
-      return KeyEventResult.handled;
+      if (event is KeyDownEvent) widget.onClose();
+    } else if (key == LogicalKeyboardKey.arrowDown) {
+      _move(1);
+    } else if (key == LogicalKeyboardKey.arrowUp) {
+      _move(-1);
+    } else if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      if (event is KeyDownEvent) _activate(_selectedIndex);
+    } else {
+      return KeyEventResult.ignored;
     }
-    final count = _totalItems;
-    if (key == LogicalKeyboardKey.arrowDown && count > 0) {
-      setState(() => _selectedIndex = (_selectedIndex + 1) % count);
-      return KeyEventResult.handled;
+    return KeyEventResult.handled;
+  }
+
+  Widget _row(int i) {
+    final selected = _selectedIndex == i;
+    void hover() {
+      if (i != _selectedIndex) setState(() => _selectedIndex = i);
     }
-    if (key == LogicalKeyboardKey.arrowUp && count > 0) {
-      setState(() => _selectedIndex = (_selectedIndex - 1 + count) % count);
-      return KeyEventResult.handled;
-    }
-    if ((key == LogicalKeyboardKey.enter ||
-            key == LogicalKeyboardKey.numpadEnter) &&
-        count > 0) {
-      _activateCurrent();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+
+    return Semantics(
+      key: selected ? _selection : null,
+      button: true,
+      selected: selected,
+      child: i < _results.length
+          ? _CommandTile(
+              cmd: _results[i].cmd,
+              match: _results[i].match,
+              selected: selected,
+              onHover: hover,
+              onTap: () => _activate(i),
+            )
+          : _SearchHitTile(
+              hit: _hits[i - _results.length],
+              selected: selected,
+              onHover: hover,
+              onTap: () => _activate(i),
+            ),
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final cmds = _filteredCommands;
-    final hasQuery = _ctrl.text.trim().isNotEmpty;
+    Widget heading(String title) => Padding(
+      padding: const EdgeInsets.fromLTRB(10, 6, 10, 6),
+      child: Text(
+        title,
+        style: FlintText.style(
+          size: 11.5,
+          weight: FontWeight.w600,
+          color: p.muted,
+        ),
+      ),
+    );
+    final status = switch (_error) {
+      final message? => message,
+      _ when _loading => '正在搜索历史记录…',
+      _ when _query.isNotEmpty && !_composing && _totalItems == 0 =>
+        '没有找到匹配的内容',
+      _ => null,
+    };
 
     return Focus(
       canRequestFocus: false,
@@ -209,13 +343,18 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
             ),
           ),
           Align(
-            alignment: const Alignment(0, -0.58),
+            alignment: Alignment.topCenter,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 24),
+              padding: EdgeInsets.fromLTRB(
+                16,
+                MediaQuery.sizeOf(context).height * .1,
+                16,
+                16,
+              ),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(
                   maxWidth: 620,
-                  maxHeight: 460,
+                  maxHeight: 640,
                 ),
                 child: Material(
                   color: p.popover,
@@ -245,7 +384,8 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                                 decoration: InputDecoration(
                                   isDense: true,
                                   border: InputBorder.none,
-                                  hintText: '全文搜索历史对话或输入快捷命令…',
+                                  hintText: '搜索命令、会话、工作区或历史内容…',
+                                  hintMaxLines: 1,
                                   hintStyle: FlintText.style(
                                     size: 15,
                                     color: p.muted,
@@ -257,7 +397,12 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                               ),
                             ),
                             if (widget.activeWorkspace case final ws?)
-                              Flexible(
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxWidth:
+                                      (MediaQuery.sizeOf(context).width * .23)
+                                          .clamp(54, 150),
+                                ),
                                 child: FlintButton(
                                   label: _scopeCurrentWorkspace
                                       ? ws.displayName
@@ -289,104 +434,39 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                         child: const SizedBox(height: 1),
                       ),
                       Flexible(
-                        child: ListView(
-                          shrinkWrap: true,
+                        child: SingleChildScrollView(
+                          controller: _scroll,
                           padding: const EdgeInsets.all(8),
-                          children: [
-                            if (_error != null)
-                              Padding(
-                                padding: const EdgeInsets.all(12),
-                                child: Text(
-                                  _error!,
-                                  style: FlintText.style(
-                                    size: 13,
-                                    color: p.dangerFg,
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              for (var i = 0; i < _results.length; i++) ...[
+                                if (i == 0 ||
+                                    _results[i - 1].cmd.group !=
+                                        _results[i].cmd.group)
+                                  heading(_results[i].cmd.group.label),
+                                _row(i),
+                              ],
+                              if (_hits.isNotEmpty) ...[
+                                heading('历史对话匹配（${_hits.length}）'),
+                                for (var i = 0; i < _hits.length; i++)
+                                  _row(_results.length + i),
+                              ],
+                              if (status != null)
+                                Padding(
+                                  padding: const EdgeInsets.all(12),
+                                  child: Text(
+                                    status,
+                                    textAlign: TextAlign.center,
+                                    style: FlintText.style(
+                                      size: 13,
+                                      color: p.muted,
+                                    ),
                                   ),
-                                ),
-                              )
-                            else if (_loading)
-                              Padding(
-                                padding: const EdgeInsets.all(12),
-                                child: Text(
-                                  '正在检索…',
-                                  style: FlintText.style(
-                                    size: 13,
-                                    color: p.muted,
-                                  ),
-                                ),
-                              )
-                            else if (hasQuery && _hits.isEmpty && cmds.isEmpty)
-                              Padding(
-                                padding: const EdgeInsets.all(16),
-                                child: Text(
-                                  '没有匹配的历史记录或命令',
-                                  textAlign: TextAlign.center,
-                                  style: FlintText.style(
-                                    size: 13,
-                                    color: p.muted,
-                                  ),
-                                ),
-                              ),
-                            if (_hits.isNotEmpty) ...[
-                              Padding(
-                                padding: const EdgeInsets.fromLTRB(
-                                  10,
-                                  4,
-                                  10,
-                                  6,
-                                ),
-                                child: Text(
-                                  '历史对话匹配（${_hits.length}）',
-                                  style: FlintText.style(
-                                    size: 11,
-                                    weight: FontWeight.w600,
-                                    color: p.muted,
-                                  ),
-                                ),
-                              ),
-                              for (var i = 0; i < _hits.length; i++)
-                                _SearchHitTile(
-                                  hit: _hits[i],
-                                  selected: _selectedIndex == i,
-                                  onHover: () =>
-                                      setState(() => _selectedIndex = i),
-                                  onTap: () {
-                                    widget.onClose();
-                                    widget.onSelectHit(_hits[i]);
-                                  },
                                 ),
                             ],
-                            if (cmds.isNotEmpty) ...[
-                              Padding(
-                                padding: EdgeInsets.fromLTRB(
-                                  10,
-                                  _hits.isNotEmpty ? 10 : 4,
-                                  10,
-                                  6,
-                                ),
-                                child: Text(
-                                  '快捷命令',
-                                  style: FlintText.style(
-                                    size: 11,
-                                    weight: FontWeight.w600,
-                                    color: p.muted,
-                                  ),
-                                ),
-                              ),
-                              for (var i = 0; i < cmds.length; i++)
-                                _CommandTile(
-                                  cmd: cmds[i],
-                                  selected: _selectedIndex == _hits.length + i,
-                                  onHover: () => setState(
-                                    () => _selectedIndex = _hits.length + i,
-                                  ),
-                                  onTap: () {
-                                    widget.onClose();
-                                    cmds[i].onRun();
-                                  },
-                                ),
-                            ],
-                          ],
+                          ),
                         ),
                       ),
                     ],
@@ -419,7 +499,7 @@ class _SearchHitTile extends StatelessWidget {
     final p = FlintPalette.of(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      onEnter: (_) => onHover(),
+      onHover: (_) => onHover(),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
@@ -512,29 +592,72 @@ List<InlineSpan> _parseSnippetSpans(String snippet, FlintPalette p) {
 class _CommandTile extends StatelessWidget {
   const _CommandTile({
     required this.cmd,
+    required this.match,
     required this.selected,
     required this.onHover,
     required this.onTap,
   });
 
   final QuickPaletteCommand cmd;
+  final PaletteMatch match;
   final bool selected;
   final VoidCallback onHover;
   final VoidCallback onTap;
+
+  Widget _label(FlintPalette p) {
+    final normal = FlintText.style(
+      size: 13.5,
+      weight: FontWeight.w500,
+      color: p.fg,
+    );
+    if (match.ranges.isEmpty) {
+      return Text(
+        cmd.label,
+        style: normal,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+      );
+    }
+    final spans = <TextSpan>[];
+    if (match.text != cmd.label) {
+      spans.add(TextSpan(text: '${cmd.label}  '));
+    }
+    var offset = 0;
+    for (final range in match.ranges) {
+      spans.add(TextSpan(text: match.text.substring(offset, range.start)));
+      spans.add(
+        TextSpan(
+          text: range.textInside(match.text),
+          style: normal.copyWith(
+            backgroundColor: p.active,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      );
+      offset = range.end;
+    }
+    spans.add(TextSpan(text: match.text.substring(offset)));
+    return Text.rich(
+      TextSpan(children: spans),
+      style: normal,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
-      onEnter: (_) => onHover(),
+      onHover: (_) => onHover(),
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: onTap,
         child: AnimatedContainer(
           duration: FlintMotion.fast,
           margin: const EdgeInsets.only(bottom: 4),
-          height: 36,
+          height: 34,
           padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: BoxDecoration(
             color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
@@ -544,23 +667,24 @@ class _CommandTile extends StatelessWidget {
             spacing: 10,
             children: [
               FlintIcon(cmd.icon, size: 14, color: p.muted),
-              Expanded(
-                child: Text(
-                  cmd.label,
-                  style: FlintText.style(
-                    size: 13.5,
-                    weight: FontWeight.w500,
-                    color: p.fg,
-                  ),
-                ),
-              ),
+              Expanded(child: _label(p)),
               if (cmd.shortcut.isNotEmpty)
-                Text(
-                  cmd.shortcut,
-                  style: FlintText.style(
-                    size: 12,
-                    color: p.muted,
-                    monospace: true,
+                ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: (MediaQuery.sizeOf(context).width * .25).clamp(
+                      50,
+                      160,
+                    ),
+                  ),
+                  child: Text(
+                    cmd.shortcut,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FlintText.style(
+                      size: 12,
+                      color: p.muted,
+                      monospace: true,
+                    ),
                   ),
                 ),
             ],

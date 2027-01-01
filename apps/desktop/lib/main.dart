@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'session_controller.dart';
+import 'ui/display_prefs.dart';
 import 'ui/primitives.dart';
 import 'ui/shell.dart';
 import 'ui/tokens.dart';
@@ -115,7 +116,11 @@ class _FlintState extends State<Flint> {
       themeMode: _mode,
       themeAnimationDuration: FlintMotion.instant,
       home: widget.desktop
-          ? FlintShell(dark: dark, onToggleTheme: _toggleTheme)
+          ? FlintShell(
+              dark: dark,
+              onToggleTheme: _toggleTheme,
+              displayFile: DisplayPrefs.localFile,
+            )
           : _HistoryTraceShell(
               sessions: widget.sessions,
               invalidLaunch: widget.invalidLaunch,

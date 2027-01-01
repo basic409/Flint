@@ -14,6 +14,7 @@ import '../session_controller.dart';
 import 'choice_prompt.dart';
 import 'composer.dart';
 import 'desktop_shortcuts.dart';
+import 'display_prefs.dart';
 import 'inspector.dart';
 import 'primitives.dart';
 import 'search_palette.dart';
@@ -38,6 +39,7 @@ class FlintShell extends StatefulWidget {
     this.command,
     this.feedFactory,
     this.pickWorkspace,
+    this.displayFile,
   });
 
   final bool dark;
@@ -45,6 +47,7 @@ class FlintShell extends StatefulWidget {
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final SessionFeed Function(ChatSession)? feedFactory;
   final Future<String?> Function()? pickWorkspace;
+  final File? displayFile;
 
   @override
   State<FlintShell> createState() => _FlintShellState();
@@ -64,6 +67,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
   final _sidebarKey = GlobalKey<FlintSidebarState>();
+  late final _display = DisplayPrefs(
+    file: widget.displayFile,
+    onSaveError: () => _showNotice('阅读偏好已生效，但未能保存到本机。'),
+  );
   final _topTitleCtrl = TextEditingController();
   final _topTitleFocus = FocusNode();
 
@@ -236,6 +243,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   @override
   void dispose() {
     _noticeTimer?.cancel();
+    _display.dispose();
     _updates.dispose();
     _windowChannel.setMethodCallHandler(null);
     for (final c in _controllers.values) {
@@ -320,6 +328,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _confirmQuit({required bool stopDaemon}) async {
+    await _display.saved;
     if (mounted && _confirmingQuit) {
       setState(() => _confirmingQuit = false);
     }
@@ -1620,53 +1629,56 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         ),
                       );
                     },
-                    child: RepaintBoundary(
-                      child: FlintSidebar(
-                        key: _sidebarKey,
-                        workspaces: _workspaces,
-                        sessions: _sessions,
-                        archivedSessions: _archivedSessions,
-                        archivedExpanded: _archivedExpanded,
-                        loadingArchived: _loadingArchived,
-                        hasMoreArchived: _nextArchivedBefore != null,
-                        loadingMoreArchived: _loadingMoreArchived,
-                        selectedSessionId: _selectedSessionId,
-                        pendingSessionIds: pendingIds,
-                        runningSessionIds: runningIds,
-                        searchController: _searchCtrl,
-                        searchFocus: _searchFocus,
-                        hasMoreSessions: _nextSessionsBefore != null,
-                        loadingMore: _loadingMoreSessions,
-                        dark: widget.dark,
-                        onNewSession: _newSession,
-                        newSessionShortcut:
-                            _shortcuts[FlintShortcut.newSession],
-                        settingsShortcut:
-                            _shortcuts[FlintShortcut.openSettings],
-                        onNewSessionForWorkspace: (w) =>
-                            _newSession(workspace: w),
-                        onSelectSession: _selectSession,
-                        onAddWorkspace: () => unawaited(_addWorkspace()),
-                        onLoadMore: () => unawaited(_loadMoreSessions()),
-                        onToggleArchived: () => unawaited(_toggleArchived()),
-                        onLoadMoreArchived: () =>
-                            unawaited(_loadMoreArchived()),
-                        onRenameSession: _renameSession,
-                        onRenameWorkspace: _renameWorkspace,
-                        onPinSession: (s, pinned) =>
-                            unawaited(_pinSession(s, pinned)),
-                        onArchiveSession: (s, archived) =>
-                            unawaited(_archiveSession(s, archived)),
-                        onExportSession: (s, format) =>
-                            unawaited(_exportSession(s, format)),
-                        onRequestDeleteSession: (s) =>
-                            unawaited(_deleteSessionNow(s)),
-                        onRequestRemoveWorkspace: (w) =>
-                            unawaited(_removeWorkspaceNow(w)),
-                        onOpenSettings: _openSettings,
-                        updates: _updates,
-                        onOpenUpdates: () => _openSettings(updates: true),
-                        onToggleTheme: widget.onToggleTheme,
+                    child: FlintDisplay(
+                      notifier: _display,
+                      child: RepaintBoundary(
+                        child: FlintSidebar(
+                          key: _sidebarKey,
+                          workspaces: _workspaces,
+                          sessions: _sessions,
+                          archivedSessions: _archivedSessions,
+                          archivedExpanded: _archivedExpanded,
+                          loadingArchived: _loadingArchived,
+                          hasMoreArchived: _nextArchivedBefore != null,
+                          loadingMoreArchived: _loadingMoreArchived,
+                          selectedSessionId: _selectedSessionId,
+                          pendingSessionIds: pendingIds,
+                          runningSessionIds: runningIds,
+                          searchController: _searchCtrl,
+                          searchFocus: _searchFocus,
+                          hasMoreSessions: _nextSessionsBefore != null,
+                          loadingMore: _loadingMoreSessions,
+                          dark: widget.dark,
+                          onNewSession: _newSession,
+                          newSessionShortcut:
+                              _shortcuts[FlintShortcut.newSession],
+                          settingsShortcut:
+                              _shortcuts[FlintShortcut.openSettings],
+                          onNewSessionForWorkspace: (w) =>
+                              _newSession(workspace: w),
+                          onSelectSession: _selectSession,
+                          onAddWorkspace: () => unawaited(_addWorkspace()),
+                          onLoadMore: () => unawaited(_loadMoreSessions()),
+                          onToggleArchived: () => unawaited(_toggleArchived()),
+                          onLoadMoreArchived: () =>
+                              unawaited(_loadMoreArchived()),
+                          onRenameSession: _renameSession,
+                          onRenameWorkspace: _renameWorkspace,
+                          onPinSession: (s, pinned) =>
+                              unawaited(_pinSession(s, pinned)),
+                          onArchiveSession: (s, archived) =>
+                              unawaited(_archiveSession(s, archived)),
+                          onExportSession: (s, format) =>
+                              unawaited(_exportSession(s, format)),
+                          onRequestDeleteSession: (s) =>
+                              unawaited(_deleteSessionNow(s)),
+                          onRequestRemoveWorkspace: (w) =>
+                              unawaited(_removeWorkspaceNow(w)),
+                          onOpenSettings: _openSettings,
+                          updates: _updates,
+                          onOpenUpdates: () => _openSettings(updates: true),
+                          onToggleTheme: widget.onToggleTheme,
+                        ),
                       ),
                     ),
                   ),
@@ -1860,6 +1872,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       opacity: _settingsOpacity,
                       child: RepaintBoundary(
                         child: FlintSettings(
+                          displayPrefs: _display,
                           key: ValueKey(_showUpdates),
                           updates: _updates,
                           showUpdates: _showUpdates,
@@ -2332,11 +2345,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         },
       );
     }
-    return FlintSlideSwitch(
-      direction: _switchDir,
-      axis: Axis.vertical,
-      distance: 8,
-      child: content,
+    return FlintDisplay(
+      notifier: _display,
+      child: FlintSlideSwitch(
+        direction: _switchDir,
+        axis: Axis.vertical,
+        distance: 8,
+        child: content,
+      ),
     );
   }
 
@@ -2428,17 +2444,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final needsSync = _needsSync.contains(_selectedSessionId);
     final direct =
         activeWs != null && _directWorkspaces[activeWs.workspaceId] == true;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          stops: const [0.0, 0.14, 1.0],
-          colors: [p.bg.withValues(alpha: 0.0), p.bg, p.bg],
-        ),
-      ),
+    return ColoredBox(
+      color: p.bg,
       child: Padding(
-        padding: const EdgeInsets.only(top: 22),
+        padding: const EdgeInsets.only(top: 12),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2560,13 +2569,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     _composerFocus.requestFocus();
   }
 
+  Iterable<ChatSession> _paletteSessions() sync* {
+    // Prefer recently visited sessions, then the rest of the loaded catalog.
+    final remaining = {for (final s in _sessions) s.sessionId: s};
+    for (final id in _recentIds.reversed) {
+      if (remaining.remove(id) case final session?) yield session;
+    }
+    yield* remaining.values;
+  }
+
   List<QuickPaletteCommand> _quickPaletteCommands() => [
     QuickPaletteCommand(
       id: 'new',
       label: '新建会话',
       shortcut: _shortcuts[FlintShortcut.newSession],
       icon: FlintGlyph.plus,
-      keywords: 'new chat session 新建 对话 会话',
+      keywords: 'new chat|new session|新对话|新建对话|创建会话',
       onRun: _newSession,
     ),
     QuickPaletteCommand(
@@ -2574,15 +2592,15 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       label: '打开设置',
       shortcut: _shortcuts[FlintShortcut.openSettings],
       icon: FlintGlyph.settings,
-      keywords: 'settings provider model api 设置 厂商 模型',
+      keywords:
+          'settings|open settings|preferences|provider|model|api|常规|快捷键|厂商|模型',
       onRun: _openSettings,
     ),
     QuickPaletteCommand(
       id: 'theme',
       label: widget.dark ? '切换到亮色主题' : '切换到暗色主题',
-      shortcut: '',
       icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
-      keywords: 'theme dark light 主题 亮色 暗色',
+      keywords: 'toggle theme|dark mode|light mode|外观|亮色|暗色|夜间',
       onRun: widget.onToggleTheme,
     ),
     QuickPaletteCommand(
@@ -2590,7 +2608,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       label: _leftOpen ? '收起左侧栏' : '展开左侧栏',
       shortcut: _shortcuts[FlintShortcut.toggleLeft],
       icon: FlintGlyph.sidebarLeft,
-      keywords: 'sidebar left 左侧栏 侧边栏',
+      keywords: 'toggle sidebar|left sidebar|侧边栏',
       onRun: () => _setLeftOpen(!_leftOpen),
     ),
     QuickPaletteCommand(
@@ -2598,9 +2616,61 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       label: _rightOpen ? '关闭右侧检查器' : '打开右侧检查器',
       shortcut: _shortcuts[FlintShortcut.toggleRight],
       icon: FlintGlyph.sidebarRight,
-      keywords: 'inspector diff terminal 右侧 检查器 终端',
+      keywords: 'inspector|diff|terminal|右侧栏|终端',
       onRun: () => _setRightOpen(!_rightOpen),
     ),
+    QuickPaletteCommand(
+      id: 'density',
+      label: '切换界面密度',
+      icon: FlintGlyph.chevronsUpDown,
+      keywords: 'toggle density|display density|compact|comfortable|紧凑|舒适|间距',
+      shortcut: _display.density == DisplayDensity.compact ? '切换到舒适' : '切换到紧凑',
+      onRun: _display.toggleDensity,
+    ),
+    QuickPaletteCommand(
+      id: 'font-up',
+      label: '增大字号',
+      icon: FlintGlyph.arrowUp,
+      keywords: 'increase font size|zoom in|larger|放大|增大字体|字号+',
+      onRun: () => _display.stepSize(1),
+    ),
+    QuickPaletteCommand(
+      id: 'font-down',
+      label: '减小字号',
+      icon: FlintGlyph.arrowDown,
+      keywords: 'decrease font size|zoom out|smaller|缩小|减小字体|字号-',
+      onRun: () => _display.stepSize(-1),
+    ),
+    QuickPaletteCommand(
+      id: 'font-reset',
+      label: '重置字号',
+      icon: FlintGlyph.refresh,
+      keywords: 'reset font size|reset zoom|default|恢复默认|标准|重置字体|100%',
+      onRun: () => _display.update(size: ReadingSize.standard),
+    ),
+    for (final session in _paletteSessions())
+      QuickPaletteCommand(
+        id: 'session-${session.sessionId}',
+        group: PaletteGroup.recent,
+        workspaceId: session.workspaceId,
+        label: session.label,
+        icon: FlintGlyph.quote,
+        onRun: () => _selectSession(session),
+      ),
+    for (final ws in _workspaces)
+      QuickPaletteCommand(
+        id: 'workspace-${ws.workspaceId}',
+        group: PaletteGroup.workspace,
+        label: ws.displayName,
+        keywords: [
+          if (ws.alias != null) ws.name,
+          '工作区',
+          'workspace',
+          '项目',
+        ].join('|'),
+        icon: FlintGlyph.folder,
+        onRun: () => _newSession(workspace: ws),
+      ),
   ];
 
   Future<List<SearchHit>> _searchHistory(String query, int? workspaceId) async {

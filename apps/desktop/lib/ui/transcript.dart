@@ -329,6 +329,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final compact = FlintDisplay.compactOf(context);
     return ListenableBuilder(
       listenable: widget.session,
       builder: (context, _) {
@@ -495,7 +496,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                 child: KeyedSubtree(
                                   key: turnKey,
                                   child: Padding(
-                                    padding: const EdgeInsets.only(bottom: 24),
+                                    padding: EdgeInsets.only(
+                                      bottom: compact ? 14 : 24,
+                                    ),
                                     child: _TurnSection(
                                       key: ValueKey(
                                         '${turn.number}:${turn.turnId ?? ''}',
@@ -826,7 +829,7 @@ class _TurnSection extends StatelessWidget {
     final live = session.activity(turn);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 14,
+      spacing: FlintDisplay.compactOf(context) ? 8 : 14,
       children: [
         if (turn.userText.isNotEmpty) _UserBubble(text: turn.userText),
         if (live != null)
@@ -908,10 +911,12 @@ class _UserBubbleState extends State<_UserBubble> {
                   borderRadius: BorderRadius.circular(18),
                 ),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 11,
-                  ),
+                  padding: FlintDisplay.compactOf(context)
+                      ? const EdgeInsets.symmetric(horizontal: 12, vertical: 7)
+                      : const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 11,
+                        ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     spacing: 6,
@@ -923,7 +928,10 @@ class _UserBubbleState extends State<_UserBubble> {
                         alignment: Alignment.topLeft,
                         child: Text(
                           _isLong && !_expanded ? _preview : widget.text,
-                          style: FlintText.body.copyWith(color: p.fg),
+                          style: FlintText.body.apply(
+                            color: p.fg,
+                            fontSizeFactor: FlintDisplay.scaleOf(context),
+                          ),
                         ),
                       ),
                       if (_isLong)
@@ -2723,6 +2731,8 @@ Widget buildFlintCodeBody({
   final p = FlintPalette.of(context);
   final dark = Theme.of(context).brightness == Brightness.dark;
   final lang = inferLanguageFromPath(languageHint);
+  final scale = FlintDisplay.scaleOf(context);
+  fontSize *= scale;
   if (text.isEmpty) {
     return Text(
       '（无输出）',
@@ -2759,7 +2769,7 @@ Widget buildFlintCodeBody({
     }
   }
   final maxDigits = nums.fold<int>(2, (m, n) => n.length > m ? n.length : m);
-  final gutterWidth = maxDigits * 7.5 + 18.0;
+  final gutterWidth = maxDigits * 7.5 * scale + 18.0;
   final codeJoined = codes.join('\n');
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -2773,6 +2783,7 @@ Widget buildFlintCodeBody({
           ),
           child: Text(
             nums.join('\n'),
+            softWrap: false,
             textAlign: TextAlign.right,
             style: FlintText.code.copyWith(
               fontSize: fontSize,

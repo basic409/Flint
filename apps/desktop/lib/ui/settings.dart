@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import 'desktop_shortcuts.dart';
+import 'display_prefs.dart';
 import 'markdown.dart';
 import 'primitives.dart';
 import 'tokens.dart';
@@ -21,6 +22,7 @@ class FlintSettings extends StatefulWidget {
     required this.settings,
     required this.dark,
     required this.onToggleTheme,
+    this.displayPrefs,
     this.hideToTray = true,
     this.onToggleHideToTray,
     this.workspaces = const [],
@@ -37,6 +39,7 @@ class FlintSettings extends StatefulWidget {
   final bool showUpdates;
   final bool dark;
   final VoidCallback onToggleTheme;
+  final DisplayPrefs? displayPrefs;
   final bool hideToTray;
   final VoidCallback? onToggleHideToTray;
   final List<Workspace> workspaces;
@@ -75,7 +78,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: '常规与快捷键',
       icon: FlintGlyph.settings,
-      keywords: 'general theme shortcut tray 常规 主题 快捷键 托盘 后台 关闭 退出',
+      keywords: 'general theme shortcut tray density font 常规 外观 主题 快捷键 托盘 后台 关闭 退出 界面密度 舒适 紧凑 正文 代码 字体 字号 缩放',
     ),
     (
       label: '应用更新',
@@ -568,7 +571,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         child: Row(
           children: [
             SizedBox(
-              width: 268,
+              width: MediaQuery.sizeOf(context).width < 680 ? 184 : 268,
               child: ColoredBox(
                 color: p.sidebar,
                 child: Column(
@@ -2384,6 +2387,49 @@ class _FlintSettingsState extends State<FlintSettings> {
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
       children: [
         const _SectionHeader(title: '常规与快捷键', subtitle: '调整外观、窗口行为和快捷键。'),
+        if (widget.displayPrefs case final prefs?)
+          _SettingsCard(
+            child: ListenableBuilder(
+              listenable: prefs,
+              builder: (context, _) => Column(
+                spacing: 12,
+                children: [
+                  shortcutRow(
+                    '界面密度',
+                    SizedBox(
+                      width: 212,
+                      child: FlintPillTabs(
+                        labels: [
+                          for (final d in DisplayDensity.values) d.label,
+                        ],
+                        index: prefs.density.index,
+                        onChanged: (i) =>
+                            prefs.update(density: DisplayDensity.values[i]),
+                      ),
+                    ),
+                  ),
+                  shortcutRow(
+                    '正文与代码字号',
+                    SizedBox(
+                      width: 318,
+                      child: LayoutBuilder(
+                        builder: (context, bounds) => FlintPillTabs(
+                          vertical: bounds.maxWidth < 280,
+                          labels: [
+                            for (final size in ReadingSize.values)
+                              '${size.label} (${size.percent}%)',
+                          ],
+                          index: prefs.size.index,
+                          onChanged: (i) =>
+                              prefs.update(size: ReadingSize.values[i]),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         _SettingsCard(
           child: _ToggleRow(
             title: '暗色外观',

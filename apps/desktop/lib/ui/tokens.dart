@@ -2,6 +2,27 @@ import 'dart:io' show Platform;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'display_prefs.dart';
+
+/// Scope reading metrics to the conversation and session list. Window chrome,
+/// inspector controls and settings retain their regular typography.
+class FlintDisplay extends InheritedNotifier<DisplayPrefs> {
+  const FlintDisplay({
+    super.key,
+    required super.notifier,
+    required super.child,
+  });
+
+  static DisplayPrefs? _of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<FlintDisplay>()?.notifier;
+
+  static double scaleOf(BuildContext context) => _of(context)?.size.scale ?? 1;
+  static bool compactOf(BuildContext context) =>
+      _of(context)?.density == DisplayDensity.compact;
+  static double sessionHeight(BuildContext context) =>
+      compactOf(context) ? 31 : 38;
+}
+
 /// Platform-aware typography with balanced Regular (w400) weight across
 /// Windows, macOS, and Linux.
 abstract final class FlintText {
