@@ -944,7 +944,7 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
   void didChangeDependencies() {
     super.didChangeDependencies();
     if (MediaQuery.disableAnimationsOf(context)) {
-      _anim.value = 1;
+      _anim.value = _closing ? 0 : 1;
     } else if (_anim.isDismissed && !_closing) {
       _anim.forward();
     }
@@ -967,7 +967,8 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
       after?.call();
       return;
     }
-    _anim.reverse().whenComplete(() {
+    _anim.reverse().whenCompleteOrCancel(() {
+      if (!mounted) return;
       widget.onDismiss();
       after?.call();
     });
@@ -1245,13 +1246,21 @@ class _SidebarAction extends StatelessWidget {
       radius: expanded == null ? 9 : 7,
       child: Focus(
         onKeyEvent: _onKey,
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          onSecondaryTapUp: onMenu == null
-              ? null
-              : (d) => onMenu!(d.globalPosition),
-          child: child,
+        child: Builder(
+          builder: (context) => GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () {
+              Focus.of(context).requestFocus();
+              onTap();
+            },
+            onSecondaryTapUp: onMenu == null
+                ? null
+                : (d) {
+                    Focus.of(context).requestFocus();
+                    onMenu!(d.globalPosition);
+                  },
+            child: child,
+          ),
         ),
       ),
     ),

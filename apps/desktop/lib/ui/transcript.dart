@@ -915,14 +915,12 @@ class _UserBubbleState extends State<_UserBubble> {
       widget.text.length > 320 || '\n'.allMatches(widget.text).length >= 6;
 
   String get _preview {
-    final lines = widget.text.split('\n');
+    final excerpt = widget.text.characters.take(260).toString();
+    final lines = excerpt.split('\n');
     if (lines.length > 5) {
       return '${lines.take(5).join('\n')}…';
     }
-    if (widget.text.length > 260) {
-      return '${widget.text.characters.take(260)}…';
-    }
-    return widget.text;
+    return excerpt.length < widget.text.length ? '$excerpt…' : excerpt;
   }
 
   Future<void> _copy() async {
@@ -1672,13 +1670,9 @@ class _ThinkingStageState extends State<_ThinkingStage> {
     final content = widget.stage.text.toString().trim();
     if (content.isEmpty) return const SliverToBoxAdapter();
     final label = widget.active ? '正在思考…' : '思考过程 · ${content.length} 字';
-    bool focused(Set<WidgetState> states) =>
-        isKeyboardFocus && states.contains(WidgetState.focused);
     final foreground = WidgetStateProperty.resolveWith<Color>(
       (states) =>
-          _expanded || focused(states) || states.contains(WidgetState.hovered)
-          ? p.fg
-          : p.muted,
+          _expanded || states.contains(WidgetState.hovered) ? p.fg : p.muted,
     );
 
     // Limit pinning to this thought so the next tool or title can push it off.
@@ -1686,64 +1680,73 @@ class _ThinkingStageState extends State<_ThinkingStage> {
       slivers: [
         PinnedHeaderSliver(
           child: SelectionContainer.disabled(
-            child: TextButton(
-              onPressed: _toggle,
-              style: ButtonStyle(
-                animationDuration: FlintMotion.resolve(
-                  context,
-                  FlintMotion.fast,
-                ),
-                mouseCursor: const WidgetStatePropertyAll(
-                  SystemMouseCursors.click,
-                ),
-                minimumSize: const WidgetStatePropertyAll(Size.zero),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                visualDensity: VisualDensity.standard,
-                padding: const WidgetStatePropertyAll(
-                  EdgeInsets.symmetric(horizontal: 8, vertical: 5),
-                ),
-                shape: WidgetStatePropertyAll(
-                  RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
+            child: FlintFocusRing(
+              child: TextButton(
+                onPressed: _toggle,
+                style: ButtonStyle(
+                  animationDuration: FlintMotion.resolve(
+                    context,
+                    FlintMotion.fast,
                   ),
+                  mouseCursor: const WidgetStatePropertyAll(
+                    SystemMouseCursors.click,
+                  ),
+                  minimumSize: const WidgetStatePropertyAll(Size.zero),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  visualDensity: VisualDensity.standard,
+                  padding: const WidgetStatePropertyAll(
+                    EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                  ),
+                  shape: WidgetStatePropertyAll(
+                    RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                  ),
+                  overlayColor: const WidgetStatePropertyAll(
+                    Colors.transparent,
+                  ),
+                  backgroundColor: WidgetStateProperty.resolveWith((states) {
+                    if (states.contains(WidgetState.pressed)) return p.pressed;
+                    return states.contains(WidgetState.hovered)
+                        ? p.hover
+                        : Colors.transparent;
+                  }),
+                  side: const WidgetStatePropertyAll(BorderSide.none),
+                  foregroundColor: foreground,
+                  iconColor: foreground,
                 ),
-                overlayColor: const WidgetStatePropertyAll(Colors.transparent),
-                backgroundColor: WidgetStateProperty.resolveWith((states) {
-                  if (states.contains(WidgetState.pressed)) return p.pressed;
-                  if (focused(states)) return p.active;
-                  return states.contains(WidgetState.hovered)
-                      ? p.hover
-                      : Colors.transparent;
-                }),
-                side: const WidgetStatePropertyAll(BorderSide.none),
-                foregroundColor: foreground,
-                iconColor: foreground,
-              ),
-              child: Semantics(
-                expanded: _expanded,
-                child: Row(
-                  spacing: 6,
-                  children: [
-                    if (widget.active) _PulseDot(color: p.muted),
-                    Flexible(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(size: 13),
+                child: Semantics(
+                  expanded: _expanded,
+                  child: Row(
+                    spacing: 6,
+                    children: [
+                      if (widget.active) _PulseDot(color: p.muted),
+                      Flexible(
+                        child: Text(
+                          label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FlintText.style(size: 13),
+                        ),
                       ),
-                    ),
-                    if (_expanded)
-                      ExcludeSemantics(
-                        child: Text('收起', style: FlintText.style(size: 13)),
+                      if (_expanded)
+                        ExcludeSemantics(
+                          child: Text('收起', style: FlintText.style(size: 13)),
+                        ),
+                      AnimatedRotation(
+                        turns: _expanded ? 0.25 : 0.0,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
+                        curve: FlintMotion.easeOut,
+                        child: const FlintIcon(
+                          FlintGlyph.chevronRight,
+                          size: 13,
+                        ),
                       ),
-                    AnimatedRotation(
-                      turns: _expanded ? 0.25 : 0.0,
-                      duration: FlintMotion.resolve(context, FlintMotion.fast),
-                      curve: FlintMotion.easeOut,
-                      child: const FlintIcon(FlintGlyph.chevronRight, size: 13),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -3086,11 +3089,15 @@ class _QuietLinkState extends State<_QuietLink> {
             children: [
               if (widget.icon case final g?)
                 FlintIcon(g, size: 12, color: _hovered ? p.fg : p.muted),
-              Text(
-                widget.label,
-                style: FlintText.style(
-                  size: 12,
-                  color: _hovered ? p.fg : p.muted,
+              Flexible(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: FlintText.style(
+                    size: 12,
+                    color: _hovered ? p.fg : p.muted,
+                  ),
                 ),
               ),
             ],

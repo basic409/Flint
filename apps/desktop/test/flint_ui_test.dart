@@ -844,6 +844,21 @@ void main() {
       final label = '思考过程 · ${body.length} 字';
       final title = find.text(label);
       void expectHeader(bool expanded) {
+        final palette = FlintPalette.of(tester.element(title));
+        expect(
+          find.ancestor(
+            of: title,
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is DecoratedBox &&
+                  w.position == DecorationPosition.foreground &&
+                  w.decoration is BoxDecoration &&
+                  (w.decoration as BoxDecoration).border ==
+                      Border.all(color: palette.fg),
+            ),
+          ),
+          findsOneWidget,
+        );
         expect(
           tester.getSemantics(title),
           isSemantics(

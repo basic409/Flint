@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -19,14 +20,28 @@ enum SessionExportFormat {
   final String extension;
 
   /// Generate the entire basename locally. Titles may contain path separators.
-  Future<String> save(Directory directory, String text) async {
+  Future<String> save(Directory directory, String text) =>
+      _saveChunks(directory, [text]);
+
+  Future<String> _saveChunks(
+    Directory directory,
+    Iterable<String> chunks,
+  ) async {
     final stamp = DateTime.now().toIso8601String().replaceAll(':', '-');
     final name = 'Flint-$stamp.$extension';
     final file = File.fromUri(directory.uri.resolve(name));
     await file.create(exclusive: true);
     try {
-      await file.writeAsString(text, flush: true);
-    } on FileSystemException {
+      final output = await file.open(mode: FileMode.write);
+      try {
+        for (final chunk in chunks) {
+          await output.writeString(chunk);
+        }
+        await output.flush();
+      } finally {
+        await output.close();
+      }
+    } on Object {
       await file.delete();
       rethrow;
     }
@@ -64,6 +79,7 @@ final class SessionExporter {
     int? through;
     int? after;
     do {
+      if (cancelled?.call() == true) throw StateError('Export cancelled');
       final page = await command(
         after == null
             ? DesktopCommandExportSession(
@@ -91,16 +107,36 @@ final class SessionExporter {
         if (!chunk.startsWith(',')) throw const FormatException();
         chunk = '{"turns":[${chunk.substring(1)}';
       }
-      final data =
-          jsonDecode(more ? '$chunk]}' : chunk) as Map<String, dynamic>;
+      final Object? data;
+      try {
+        data = jsonDecode(more ? '$chunk]}' : chunk);
+      } on FormatException {
+        // A decoder exception can include the raw page in its source.
+        throw const FormatException();
+      }
+      if (data is! Map<String, dynamic> || data['turns'] is! List) {
+        throw const FormatException();
+      }
       if (after == null) {
-        if (data['session_id'] != sessionId) throw const FormatException();
+        if (data['session_id'] != sessionId || data['title'] is! String) {
+          throw const FormatException();
+        }
         title = _clean(data['title'] as String).replaceAll('\n', ' ').trim();
       }
       final rows = data['turns'] as List;
       if (through == 0 && rows.isEmpty && !more) break;
-      final row = rows.single as Map<String, dynamic>;
-      final number = row['turn_no'] as int;
+      final (number, user, assistant, artifacts) = switch (rows) {
+        [
+          {
+            'turn_no': int n,
+            'user': String u,
+            'assistant': String a,
+            'tools': List tools,
+          },
+        ] =>
+          (n, u, a, tools),
+        _ => throw const FormatException(),
+      };
       if (number <= (after ?? 0) ||
           number > through ||
           (more
@@ -108,8 +144,13 @@ final class SessionExporter {
               : number != through)) {
         throw const FormatException();
       }
-      final artifacts = row['tools'] as List;
-      final diffs = artifacts.where((a) => a['kind'] == 'Diff').length;
+      var diffs = 0;
+      for (final artifact in artifacts) {
+        if (artifact is! Map || artifact['kind'] is! String) {
+          throw const FormatException();
+        }
+        if (artifact['kind'] == 'Diff') diffs++;
+      }
       final index = session?.feed.cursor.sessionId == sessionId
           ? session?.indexOfTurn(number)
           : null;
@@ -127,8 +168,8 @@ final class SessionExporter {
       }
       turns.add((
         number: number,
-        user: _clean(row['user'] as String),
-        assistant: _clean(row['assistant'] as String),
+        user: _body(user),
+        assistant: _body(assistant),
         tools: math.max(artifacts.length - diffs, live?.tools.length ?? 0),
         diffs: diffs,
         thoughts: thoughts,
@@ -142,111 +183,167 @@ final class SessionExporter {
   static final _internal = RegExp(
     r"Instance of '[^'\r\n]*'|"
     r'\b(?:AskState|TaskState|StepState|SessionStatus|WorkflowStageKind|ArtifactKind)(?:\.\w+)?\b|'
-    r'\b(?:Payload[A-Z]\w*|Desktop(?:Reply|Command)\w*|BackendError\w*|History(?:Page|Turn|Artifact|Body\w*)|TurnActivity|WorkflowStage|SessionController|EventDelta|WireU64)\b|'
+    r'\b(?:Payload[A-Z]\w*|Desktop(?:Reply|Command)\w*|BackendError\w*|History(?:Page|Turn|Artifact|Body\w*|Pipe|Query)|TurnActivity|WorkflowStage|Session(?:Controller|Cursor|Feed)|EventDelta|WireU64)\b|'
     r'\b(?:AwaitingPlanApproval|AwaitingApproval|AwaitingReview|FailedCheck|BudgetExceeded|TimedOut)\b|'
     r'\b(?:(?:cli_)?ask_(?:failed|timeout|interrupted)|checkout_mismatch|mcp_discovery_failed|mcp_call_unconfirmed|workspace_verification_failed|verification_repair_limit)\b|'
-    r'''\b(?:ask_state|task_state|step_state|status_code|error_code)["']?\s*[:=]\s*["']?[\w.-]+|'''
+    r'''\b(?:ask_state|task_state|step_state)["']?[ \t]*[:=][ \t]*(["']?)[\w.-]+\1|'''
+    r'''\b(?:error_code|status_code)["']?[ \t]*[:=][ \t]*(["']?)(?:unavailable|rejected|unsupported|cursor_expired)\b\2|'''
     r'\b[0-9a-fA-F]{64}\b',
   );
+  static const _pathStart = r'(?:\b[a-z]:[\\/]|(?<!\w)/(?:users|home)/)';
   static final _privatePath = RegExp(
-    r'(?:\b[a-z]:[\\/]|/(?:users|home)/)[^\s"<>]+',
+    '''(["'`])$_pathStart.*?\\1|$_pathStart[^\\s"'<>()`]+''',
     caseSensitive: false,
   );
-  static final _controls = RegExp(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]');
+  static final _controls = RegExp(
+    r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u202a-\u202e\u2066-\u2069]',
+  );
+  static final _newlines = RegExp(r'\r\n?|[\u0085\u2028\u2029]');
   static String _clean(String text) => text
-      .replaceAll('\r\n', '\n')
-      .replaceAll('\r', '\n')
+      .replaceAll(_newlines, '\n')
       .replaceAll(_controls, '')
       .replaceAll(_internal, '（已隐藏）')
-      .replaceAll(_privatePath, '（已隐藏路径）')
+      .replaceAllMapped(_privatePath, (match) {
+        final quote = match[1] ?? '';
+        return '$quote（已隐藏路径）$quote';
+      })
       .replaceAll('[redacted sensitive output]', '（敏感内容已隐藏）');
 
-  static final _fence = RegExp(r'^ {0,3}(`{3,}|~{3,})(.*)$');
-  static final _heading = RegExp(r'^ {0,3}(?:#{1,6}|>+)\s+');
-  static final _bullet = RegExp(r'^(\s*)[-*+]\s+');
-  static final _link = RegExp(r'!?\[([^\[\]]*)\]\(([^)]*)\)');
-  static final _emphasis = RegExp(r'(\*\*|__|~~|`|\*)(.+?)\1');
-  static final _image = RegExp(r'!\[');
-
-  static String _line(String text, bool markdown) {
-    // Keep message HTML and image references inert in a Markdown viewer.
-    if (markdown) {
-      return text.replaceAll('<', '&lt;').replaceAll(_image, '&#33;[');
-    }
-    return text
-        .replaceFirst(_heading, '')
-        .replaceFirstMapped(_bullet, (m) => '${m[1]}• ')
-        .replaceAllMapped(_link, (m) => '${m[1]}（${m[2]}）')
-        .replaceAllMapped(_emphasis, (m) => m[2]!);
+  static String _body(String text) {
+    final cleaned = _clean(text);
+    return cleaned.trim().isEmpty ? '' : cleaned;
   }
 
-  static String _message(String text, bool markdown) {
-    final lines = <String>[];
+  static final _fence = RegExp(r'^ {0,3}(`{3,}|~{3,})(.*)$');
+  static final _diagnostic = RegExp(
+    r'''\b(?:status_code|error_code)["']?[ \t]*[:=][ \t]*(["']?)[\w.-]+\1''',
+  );
+  static final _heading = RegExp(r'^ {0,3}(?:#{1,6}|>+)\s+');
+  static final _bullet = RegExp(r'^(\s*)[-*+]\s+');
+  static final _link = RegExp(r'!?\[([^\[\]]*)\]\(([^()]*)\)');
+  static final _inlineCode = RegExp(r'(?<!`)`+[^`\n]+`+');
+  static final _emphasis = RegExp(r'(\*\*|__|~~|\*)(?=\S)([^*_~]+)(?<!\s)\1');
+
+  static String _markdown(String text) =>
+      text.replaceAll('<', '&lt;').replaceAll('![', '&#33;[');
+
+  static String _line(String text, bool markdown) {
+    final line = markdown
+        ? _markdown(text)
+        : text
+              .replaceFirst(_heading, '')
+              .replaceFirstMapped(_bullet, (m) => '${m[1]}• ');
+    return line.splitMapJoin(
+      _inlineCode,
+      onMatch: (m) => markdown ? m[0]! : m[0]!.replaceAll('`', ''),
+      onNonMatch: (s) {
+        final clean = s.replaceAll(_diagnostic, '（已隐藏）');
+        return markdown
+            ? clean
+            : clean
+                  .replaceAllMapped(_link, (m) => '${m[1]}（${m[2]}）')
+                  .replaceAllMapped(_emphasis, (m) => m[2]!);
+      },
+    );
+  }
+
+  static Iterable<String> _message(String text, bool markdown) sync* {
     String? fence;
-    for (final line in text.split('\n')) {
+    for (final line in LineSplitter.split(text)) {
       final match = _fence.firstMatch(line);
       if (fence != null) {
         if (match != null &&
             match[1]!.startsWith(fence) &&
             match[2]!.trim().isEmpty) {
+          if (markdown) yield fence;
           fence = null;
-          if (markdown) lines.add(line);
         } else {
-          lines.add(line);
+          yield line;
         }
-      } else if (match != null) {
+      } else if (match != null &&
+          (match[1]!.startsWith('~') || !match[2]!.contains('`'))) {
+        // CommonMark disallows backticks in a backtick fence's info string.
+        // Emit at column zero so a preceding list cannot absorb the opener.
         fence = match[1]!;
-        if (markdown) lines.add(line);
+        if (markdown) yield '$fence${_markdown(match[2]!)}';
       } else {
-        lines.add(_line(line, markdown));
+        yield _line(line, markdown);
       }
     }
-    if (markdown && fence != null) lines.add(fence);
-    return lines.join('\n');
+    if (text.endsWith('\n')) yield '';
+    if (markdown && fence != null) yield fence;
   }
 
   String format({
     SessionExportFormat format = SessionExportFormat.markdown,
     bool includeTools = false,
     bool includeThinking = false,
-  }) {
+  }) => _chunks(format, includeTools, includeThinking).join();
+
+  Future<String> save(
+    Directory directory, {
+    SessionExportFormat format = SessionExportFormat.markdown,
+    bool includeTools = false,
+    bool includeThinking = false,
+  }) => format._saveChunks(
+    directory,
+    _chunks(format, includeTools, includeThinking),
+  );
+
+  // Bound temporary buffers by a batch of complete lines (or one long line).
+  // Only clipboard export needs the complete formatted string in memory.
+  Iterable<String> _chunks(
+    SessionExportFormat format,
+    bool tools,
+    bool thinking,
+  ) sync* {
+    final buffer = StringBuffer();
+    for (final line in _lines(format, tools, thinking)) {
+      buffer.writeln(line);
+      if (buffer.length >= 64 * 1024) {
+        yield buffer.toString();
+        buffer.clear();
+      }
+    }
+    if (buffer.isNotEmpty) yield buffer.toString();
+  }
+
+  Iterable<String> _lines(
+    SessionExportFormat format,
+    bool includeTools,
+    bool includeThinking,
+  ) sync* {
     final md = format == SessionExportFormat.markdown;
-    final out = StringBuffer()
-      ..writeln('${md ? '# ' : ''}${_line(_title, md)}');
-    void section(String role, String body) {
-      if (body.trim().isEmpty) return;
-      out
-        ..writeln()
-        ..writeln(md ? '### $role\n' : '$role：')
-        ..writeln(_message(body, md));
+    final title = _line(_title, md);
+    yield '${md ? '# ' : ''}${title.trim().isEmpty ? '未命名会话' : title}';
+    Iterable<String> section(String role, String body) sync* {
+      if (body.isEmpty) return;
+      yield md ? '\n### $role\n' : '\n$role：';
+      yield* _message(body, md);
     }
 
     for (final turn in _turns) {
-      out
-        ..writeln()
-        ..writeln('${md ? '## ' : ''}第 ${turn.number} 轮');
-      section('用户', turn.user);
-      if (includeThinking && turn.thoughts > 0) {
-        out
-          ..writeln()
-          ..writeln('思考过程摘要：${turn.thoughts} 次思考，共 ${turn.characters} 个字符');
+      final tools = includeTools && turn.tools + turn.diffs > 0;
+      final thinking = includeThinking && turn.thoughts > 0;
+      if (turn.user.isEmpty && turn.assistant.isEmpty && !tools && !thinking) {
+        continue;
       }
-      if (includeTools && turn.tools + turn.diffs > 0) {
+      yield '\n${md ? '## ' : ''}第 ${turn.number} 轮';
+      yield* section('用户', turn.user);
+      if (thinking) {
+        yield '\n思考过程摘要：${turn.thoughts} 次思考，共 ${turn.characters} 个字符';
+      }
+      if (tools) {
         final summary = [
           if (turn.tools > 0) '调用工具 ${turn.tools} 次',
           if (turn.diffs > 0) '记录文件变更 ${turn.diffs} 项',
         ].join('，');
-        out
-          ..writeln()
-          ..writeln(
-            md
-                ? '<details>\n<summary>工具活动摘要</summary>\n\n$summary\n\n</details>'
-                : '工具活动摘要：$summary',
-          );
+        yield md
+            ? '\n<details>\n<summary>工具活动摘要</summary>\n\n$summary\n\n</details>'
+            : '\n工具活动摘要：$summary';
       }
-      section('助手', turn.assistant);
+      yield* section('助手', turn.assistant);
     }
-    return out.toString();
   }
 }
 
@@ -256,21 +353,40 @@ Future<void> showSessionExportDialog({
   required Future<DesktopReply> Function(DesktopCommand) command,
   required Future<String?> Function() pickDirectory,
   SessionController? session,
-}) => showGeneralDialog<void>(
-  context: context,
-  barrierDismissible: true,
-  barrierLabel: '关闭导出窗口',
-  barrierColor: Colors.black.withValues(alpha: 0.32),
-  transitionDuration: MediaQuery.disableAnimationsOf(context)
-      ? Duration.zero
-      : FlintMotion.fast,
-  pageBuilder: (_, _, _) => _ExportDialog(
-    sessionId: sessionId,
-    command: command,
-    session: session,
-    pickDirectory: pickDirectory,
-  ),
-);
+  ValueListenable<ChatSession?>? activeSession,
+}) async {
+  // The sidebar may export an inactive session. Only a change from the
+  // original selection invalidates the dialog, not a metadata refresh.
+  final initialId = activeSession?.value?.sessionId;
+  late final RawDialogRoute<void> route;
+  route = RawDialogRoute<void>(
+    barrierDismissible: true,
+    barrierLabel: '关闭导出窗口',
+    barrierColor: Colors.black.withValues(alpha: 0.32),
+    transitionDuration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : FlintMotion.fast,
+    pageBuilder: (_, _, _) => _ExportDialog(
+      sessionId: sessionId,
+      command: command,
+      session: session,
+      pickDirectory: pickDirectory,
+      isActive: () => context.mounted && route.isActive,
+    ),
+  );
+  void selectionChanged() {
+    if (route.isActive && activeSession?.value?.sessionId != initialId) {
+      route.navigator!.removeRoute(route);
+    }
+  }
+
+  activeSession?.addListener(selectionChanged);
+  try {
+    await Navigator.of(context, rootNavigator: true).push(route);
+  } finally {
+    activeSession?.removeListener(selectionChanged);
+  }
+}
 
 class _ExportDialog extends StatefulWidget {
   const _ExportDialog({
@@ -278,12 +394,14 @@ class _ExportDialog extends StatefulWidget {
     required this.command,
     required this.session,
     required this.pickDirectory,
+    required this.isActive,
   });
 
   final String sessionId;
   final Future<DesktopReply> Function(DesktopCommand) command;
   final SessionController? session;
   final Future<String?> Function() pickDirectory;
+  final bool Function() isActive;
 
   @override
   State<_ExportDialog> createState() => _ExportDialogState();
@@ -296,9 +414,9 @@ class _ExportDialogState extends State<_ExportDialog> {
   bool _thinking = false;
   bool _busy = false;
   String? _feedback;
-  String _text = '';
   String _preview = '';
   int _length = 0;
+  bool get _active => mounted && widget.isActive();
 
   @override
   void initState() {
@@ -307,17 +425,21 @@ class _ExportDialogState extends State<_ExportDialog> {
   }
 
   Future<void> _load() async {
+    if (_busy || !_active) return;
+    _busy = true;
     if (_feedback != null) setState(() => _feedback = null);
     try {
       final exporter = await SessionExporter.load(
         sessionId: widget.sessionId,
         command: widget.command,
         session: widget.session,
-        cancelled: () => !mounted,
+        cancelled: () => !_active,
       );
-      if (mounted) _update(() => _exporter = exporter);
+      if (_active) _update(() => _exporter = exporter);
     } on Object {
-      if (mounted) setState(() => _feedback = '无法读取会话。请确认连接正常，并在会话结束后重试。');
+      if (_active) setState(() => _feedback = '无法读取会话。请确认连接正常，并在会话结束后重试。');
+    } finally {
+      _busy = false;
     }
   }
 
@@ -325,34 +447,62 @@ class _ExportDialogState extends State<_ExportDialog> {
     setState(() {
       change();
       _feedback = null;
-      _text = _exporter!.format(
-        format: _format,
-        includeTools: _tools,
-        includeThinking: _thinking,
-      );
-      final characters = _text.characters;
-      _length = characters.length;
-      _preview = characters.take(480).toString();
-      if (_length > 480) _preview += '…';
+      final preview = StringBuffer();
+      var length = 0;
+      var shown = 0;
+      for (final chunk in _exporter!._chunks(_format, _tools, _thinking)) {
+        // Every chunk ends in LF, so a grapheme never straddles two chunks.
+        final characters = chunk.characters;
+        if (length == shown && shown < 480) {
+          for (final character in characters.take(480 - shown)) {
+            // A single combining sequence can itself be megabytes long.
+            if (preview.length + character.length > 4096) break;
+            preview.write(character);
+            shown++;
+          }
+        }
+        length += characters.length;
+      }
+      _length = length;
+      _preview = shown < length ? '$preview…' : preview.toString();
     });
   }
 
   Future<void> _export({required bool save}) async {
-    if (_busy) return;
+    if (_busy || !_active) return;
     setState(() {
       _busy = true;
       _feedback = null;
     });
-    final text = _text;
     final format = _format;
+    final tools = _tools;
+    final thinking = _thinking;
+    bool unchanged() =>
+        _format == format && _tools == tools && _thinking == thinking;
+    final exporter = _exporter!;
     String? result;
     try {
       if (save) {
         final directory = await widget.pickDirectory();
-        if (!mounted || directory == null || directory.isEmpty) return;
-        final name = await format.save(Directory(directory), text);
+        if (!_active ||
+            !unchanged() ||
+            directory == null ||
+            directory.trim().isEmpty) {
+          return;
+        }
+        final name = await exporter.save(
+          Directory(directory),
+          format: format,
+          includeTools: tools,
+          includeThinking: thinking,
+        );
         result = '已保存为 $name';
       } else {
+        final text = exporter.format(
+          format: format,
+          includeTools: tools,
+          includeThinking: thinking,
+        );
         await Clipboard.setData(ClipboardData(text: text));
         result = format == SessionExportFormat.markdown
             ? '已复制 Markdown'
@@ -361,10 +511,10 @@ class _ExportDialogState extends State<_ExportDialog> {
     } on Object {
       result = save ? '保存失败，请换一个文件夹重试。' : '复制失败，请稍后重试。';
     } finally {
-      if (mounted) {
+      if (_active) {
         setState(() {
           _busy = false;
-          if (_text == text) _feedback = result;
+          if (unchanged()) _feedback = result;
         });
       }
     }
@@ -432,7 +582,9 @@ class _ExportDialogState extends State<_ExportDialog> {
                       FlintButton(
                         icon: FlintGlyph.close,
                         tooltip: '关闭导出窗口',
-                        onPressed: () => Navigator.of(context).pop(),
+                        onPressed: () {
+                          if (_active) Navigator.of(context).pop();
+                        },
                       ),
                     ],
                   ),

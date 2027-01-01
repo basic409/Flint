@@ -152,7 +152,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   // Draft & active session state
   // Refreshing page one can evict the selected session from the sidebar.
-  ChatSession? _activeMeta;
+  final _activeSession = ValueNotifier<ChatSession?>(null);
+  ChatSession? get _activeMeta => _activeSession.value;
   String? get _selectedSessionId => _activeMeta?.sessionId;
   double _switchDir = 1.0;
   Workspace? _draftWorkspace;
@@ -243,6 +244,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       c.dispose();
     }
     _composerCtrl.dispose();
+    _activeSession.dispose();
     _composerHeight.dispose();
     _composerFocus.dispose();
     _searchCtrl.dispose();
@@ -601,7 +603,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       }
       _composerCtrl.value = _drafts.remove(id) ?? TextEditingValue.empty;
     }
-    _activeMeta = session;
+    _activeSession.value = session;
     _sendError = _selectionErrors[id];
   }
 
@@ -824,6 +826,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     sessionId: s.sessionId,
     command: _exec,
     session: _controllers[s.sessionId],
+    activeSession: _activeSession,
     pickDirectory: _pickDirectory,
   );
 
@@ -1019,7 +1022,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final available = _settings.resolveModel(_settings.routing.planner) != null;
     if (!available) _plannerSessions.clear();
     for (final session in sessions) {
-      if (session.sessionId == _selectedSessionId) _activeMeta = session;
+      if (session.sessionId == _selectedSessionId) {
+        _activeSession.value = session;
+      }
       if (available) {
         _setPlanner(
           session.sessionId,
@@ -1296,7 +1301,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           _draftApprovalMode = AgentMode.sandboxAuto;
           _plannerSessions.remove(null);
           if (_selectedSessionId == null) {
-            _activeMeta = meta;
+            _activeSession.value = meta;
           } else if (_drafts.remove(null) case final draft?) {
             _drafts[id] = draft;
           }
@@ -2855,7 +2860,7 @@ class _ResizeHandleState extends State<_ResizeHandle> {
           width: 6,
           child: Center(
             child: AnimatedContainer(
-              duration: FlintMotion.fast,
+              duration: FlintMotion.resolve(context, FlintMotion.fast),
               width: active ? 2 : 1,
               color: active ? p.pressed : p.divider,
             ),
@@ -3178,7 +3183,10 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                           ),
                           AnimatedRotation(
                             turns: _expanded ? 0.25 : 0.0,
-                            duration: FlintMotion.fast,
+                            duration: FlintMotion.resolve(
+                              context,
+                              FlintMotion.fast,
+                            ),
                             curve: FlintMotion.easeOut,
                             child: FlintIcon(
                               FlintGlyph.chevronRight,

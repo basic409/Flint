@@ -652,13 +652,16 @@ class _NavigationMode extends ValueNotifier<bool> {
   KeyEventResult _key(KeyEvent event) {
     if (event is! KeyUpEvent &&
         !event.synthesized &&
-        const [
-          LogicalKeyboardKey.tab,
-          LogicalKeyboardKey.arrowUp,
-          LogicalKeyboardKey.arrowDown,
-          LogicalKeyboardKey.arrowLeft,
-          LogicalKeyboardKey.arrowRight,
-        ].contains(event.logicalKey)) {
+        (const [
+              LogicalKeyboardKey.tab,
+              LogicalKeyboardKey.arrowUp,
+              LogicalKeyboardKey.arrowDown,
+              LogicalKeyboardKey.arrowLeft,
+              LogicalKeyboardKey.arrowRight,
+              LogicalKeyboardKey.contextMenu,
+            ].contains(event.logicalKey) ||
+            (event.logicalKey == LogicalKeyboardKey.f10 &&
+                HardwareKeyboard.instance.isShiftPressed))) {
       value = true;
     }
     return KeyEventResult.ignored;
@@ -709,23 +712,28 @@ class FlintFocusRing extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ring = ListenableBuilder(
-      listenable: focusNode == null
-          ? _navigation
-          : Listenable.merge([_navigation, focusNode]),
+      // Keep this subscription stable even when a lone field rebuilds.
+      // Removing the last listener resets the shared input modality.
+      listenable: _navigation,
       child: child,
       builder: (context, child) {
-        final visible =
-            _navigation.value &&
-            (focusNode?.hasPrimaryFocus ?? Focus.of(context).hasFocus);
         final p = FlintPalette.of(context);
-        return DecoratedBox(
+        Widget decorate(bool focused) => DecoratedBox(
           position: DecorationPosition.foreground,
           decoration: BoxDecoration(
             shape: circular ? BoxShape.circle : BoxShape.rectangle,
             borderRadius: circular ? null : BorderRadius.circular(radius),
-            border: visible ? Border.all(color: inverse ? p.bg : p.fg) : null,
+            border: _navigation.value && focused
+                ? Border.all(color: inverse ? p.bg : p.fg)
+                : null,
           ),
           child: child,
+        );
+        final node = focusNode;
+        if (node == null) return decorate(Focus.of(context).hasFocus);
+        return ListenableBuilder(
+          listenable: node,
+          builder: (_, _) => decorate(node.hasPrimaryFocus),
         );
       },
     );
@@ -1656,7 +1664,11 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                       height: widget.itemHeight,
                       child: FlintFocusRing(
                         radius: widget.vertical ? 9 : 7,
-                        child: _buildTabItem(p, i),
+                        child: ValueListenableBuilder(
+                          valueListenable: FlintFocusRing._navigation,
+                          builder: (_, keyboard, _) =>
+                              _buildTabItem(p, i, keyboard),
+                        ),
                       ),
                     ),
                   ],
@@ -1669,13 +1681,13 @@ class _FlintPillTabsState extends State<FlintPillTabs>
     );
   }
 
-  Widget _buildTabItem(FlintPalette p, int i) {
+  Widget _buildTabItem(FlintPalette p, int i, bool keyboard) {
     final selected = i == widget.index;
     Color foreground(Set<WidgetState> states) {
       if (states.contains(WidgetState.pressed)) return p.fg;
       if (selected) return p.accent;
       return states.contains(WidgetState.hovered) ||
-              states.contains(WidgetState.focused)
+              (keyboard && states.contains(WidgetState.focused))
           ? p.fg
           : p.muted;
     }
@@ -1695,8 +1707,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
             if (states.contains(WidgetState.pressed)) return p.pressed;
             if (!selected &&
                 (states.contains(WidgetState.hovered) ||
-                    (isKeyboardFocus &&
-                        states.contains(WidgetState.focused)))) {
+                    (keyboard && states.contains(WidgetState.focused)))) {
               return p.hover;
             }
             // Keep the shared moving surface visible through the label.

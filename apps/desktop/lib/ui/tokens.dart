@@ -157,10 +157,6 @@ abstract final class FlintMotion {
   );
 }
 
-/// Keyboard-only focus visibility so mouse clicks never leave sticky highlights.
-bool get isKeyboardFocus =>
-    FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
-
 /// Snap coordinates to physical pixels for sharp 96 DPI and fractional scaling.
 double snapToPixel(BuildContext context, double value) {
   final dpr = MediaQuery.devicePixelRatioOf(context);

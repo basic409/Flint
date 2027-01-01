@@ -48,40 +48,45 @@ void _event(SessionController session, int number, Payload payload) {
   );
 }
 
-DesktopReplyExported _page({String? answer, String title = '计划 👩‍💻'}) =>
-    DesktopReplyExported(
-      through: 1,
-      content: jsonEncode({
-        'session_id': 'sample',
-        'title': title,
-        'usage': {'debug': '隐藏元数据'},
-        'turns': [
-          {
-            'turn_no': 1,
-            'user': '如何开始？',
-            'assistant':
-                answer ?? '## 步骤\n**运行** `示例`\n```dart\n  print(1 < 2);\n```',
-            'tools': [
-              {'kind': 'Tool', 'summary': '隐藏工具正文'},
-              {'kind': 'Diff', 'summary': '隐藏补丁'},
-            ],
-          },
+DesktopReplyExported _page({
+  String? answer,
+  String question = '如何开始？',
+  String title = '计划 👩‍💻',
+}) => DesktopReplyExported(
+  through: 1,
+  content: jsonEncode({
+    'session_id': 'sample',
+    'title': title,
+    'usage': {'debug': '隐藏元数据'},
+    'turns': [
+      {
+        'turn_no': 1,
+        'user': question,
+        'assistant':
+            answer ?? '## 步骤\n**运行** `示例`\n```dart\n  print(1 < 2);\n```',
+        'tools': [
+          {'kind': 'Tool', 'summary': '隐藏工具正文'},
+          {'kind': 'Diff', 'summary': '隐藏补丁'},
         ],
-      }),
-    );
-
-Widget _host(Widget child, Brightness brightness) => MaterialApp(
-  theme: buildFlintTheme(brightness),
-  builder: (context, child) => MediaQuery(
-    data: MediaQuery.of(context).copyWith(disableAnimations: true),
-    child: child!,
-  ),
-  home: Scaffold(body: child),
+      },
+    ],
+  }),
 );
+
+Widget _host(Widget child, Brightness brightness, {bool reduced = true}) =>
+    MaterialApp(
+      theme: buildFlintTheme(brightness),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(disableAnimations: reduced),
+        child: child!,
+      ),
+      home: Scaffold(body: child),
+    );
 
 Widget _dialog({
   Future<DesktopReply> Function(DesktopCommand)? command,
   Future<String?> Function()? pickDirectory,
+  ValueNotifier<ChatSession?>? activeSession,
 }) => Builder(
   builder: (context) => FlintButton(
     label: '打开',
@@ -89,6 +94,7 @@ Widget _dialog({
       context: context,
       sessionId: 'sample',
       command: command ?? (_) async => _page(),
+      activeSession: activeSession,
       pickDirectory: pickDirectory ?? () async => null,
     ),
   ),
@@ -216,6 +222,89 @@ void main() {
     expect(exporter.format(), isNot(contains('<img>')));
   });
 
+  test('伪围栏、HTML 和图片不能跨越消息边界或改写工具摘要', () async {
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => _page(
+        title: '<details>![_](title)',
+        question:
+            '```inline```\n</details><img>![图](image)\n'
+            '````html\n```\n  print(1 < 2);\n````\n'
+            '~~~text\r\n未闭合',
+        answer: '正文 <summary>内容</summary>\n```dart\nfoo();\n```',
+      ),
+    );
+    final md = exporter.format(includeTools: true);
+    expect('<details>'.allMatches(md), hasLength(1));
+    expect('</details>'.allMatches(md), hasLength(1));
+    expect('<summary>'.allMatches(md), hasLength(1));
+    expect(md, isNot(contains('<img>')));
+    expect(md, isNot(contains('![')));
+    expect(md, contains('````html\n```\n  print(1 < 2);\n````'));
+    expect(md, contains('未闭合\n~~~\n\n<details>'));
+    expect(md, contains('</details>\n\n### 助手\n\n正文 &lt;summary>'));
+    final plain = exporter.format(
+      format: SessionExportFormat.plainText,
+      includeTools: true,
+    );
+    expect(plain, contains('inline'));
+    expect(plain, contains('```\n  print(1 < 2);'));
+    expect(plain, contains('未闭合\n\n工具活动摘要'));
+  });
+
+  test('保留普通代码、运算符和字符串边界，隐藏调试对象及本机路径', () async {
+    const code =
+        '  status_code = 200\n  def __init__(self):\n    return a * b * c';
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => _page(
+        question: 'SessionFeed SessionCursor HistoryPipe HistoryBodyInline BackendErrorRejected\u202e',
+        answer:
+            '使用 `__init__`\n```py\n$code\n'
+            '  print("/home/user/data")\n  print(\'PayloadError\')\n'
+            r'''  print('D:\project files\local.txt')'''
+            '\n  print("error_code=unavailable")\n```',
+      ),
+    );
+    for (final format in SessionExportFormat.values) {
+      final text = exporter.format(format: format);
+      expect(text, contains(code));
+      expect(text, contains('__init__'));
+      expect(text, contains('print("（已隐藏路径）")'));
+      expect(text, contains("print('（已隐藏路径）')"));
+      expect(text, contains('print("（已隐藏）")'));
+      expect(text, isNot(contains('local.txt')));
+      expect(text, isNot(contains('unavailable')));
+      expect(
+        text,
+        isNot(
+          contains(
+            RegExp(
+              'SessionFeed|SessionCursor|HistoryPipe|HistoryBody|BackendError|PayloadError|\u202e',
+            ),
+          ),
+        ),
+      );
+    }
+    expect(
+      exporter.format(format: SessionExportFormat.plainText),
+      contains('使用 __init__'),
+    );
+  });
+
+  test('空白消息不产生孤立角色或轮次，仍可单独导出工具摘要', () async {
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async =>
+          _page(title: '\r\n', question: '\t\n ', answer: '\u0000'),
+    );
+    expect(exporter.format(), '# 未命名会话\n');
+    final text = exporter.format(includeTools: true);
+    expect(text, contains('## 第 1 轮'));
+    expect(text, contains('<details>'));
+    expect(text, isNot(contains('###')));
+  });
+
   test('空会话与无效分页不会泄露原始回复或输出半份会话', () async {
     final empty = await SessionExporter.load(
       sessionId: 'sample',
@@ -225,6 +314,22 @@ void main() {
       ),
     );
     expect(empty.format(), '# 未命名会话\n');
+    for (final content in [
+      '{"session_id":"sample","title":"原始内容","turns":[',
+      '{"session_id":"other","title":"原始内容","turns":[]}',
+      '{"session_id":"sample","title":"原始内容","turns":[{}]}',
+    ]) {
+      await expectLater(
+        SessionExporter.load(
+          sessionId: 'sample',
+          command: (_) async =>
+              DesktopReplyExported(through: 1, content: content),
+        ),
+        throwsA(
+          isA<FormatException>().having((e) => e.source, 'source', isNull),
+        ),
+      );
+    }
     for (final through in [2, 3]) {
       var calls = 0;
       await expectLater(
@@ -288,6 +393,43 @@ void main() {
     expect(await directory.list().length, 4);
   });
 
+  test('长单行和跨块多行会话分批写入，保留末尾内容和代码围栏', () async {
+    final directory = await Directory('build').createTemp('session-chunks-');
+    addTearDown(() async {
+      await for (final entry in directory.list()) {
+        await entry.delete();
+      }
+      await directory.delete();
+    });
+    final line = 'a[b](' * 16000;
+    final body = '  👩‍💻 * x * y\n' * 12000;
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => _page(question: line, answer: '```text\n$body末行'),
+    );
+    for (final format in SessionExportFormat.values) {
+      final name = await exporter.save(
+        directory,
+        format: format,
+        includeTools: true,
+      );
+      final saved = await File.fromUri(directory.uri.resolve(name))
+          .readAsString();
+      expect(
+        saved == exporter.format(format: format, includeTools: true),
+        isTrue,
+      );
+      expect(saved.contains(line), isTrue);
+      expect(saved.contains('$body末行'), isTrue);
+      expect(
+        saved.endsWith(
+          format == SessionExportFormat.markdown ? '末行\n```\n' : '末行\n',
+        ),
+        isTrue,
+      );
+    }
+  });
+
   testWidgets('关闭弹窗后不再请求后续页', (tester) async {
     final first = Completer<DesktopReply>();
     var calls = 0;
@@ -321,6 +463,90 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('退出动画期间停止分页，连续保存只打开一次目录选择器', (tester) async {
+    final first = Completer<DesktopReply>();
+    final picker = Completer<String?>();
+    var reads = 0;
+    var saves = 0;
+    await tester.pumpWidget(
+      _host(
+        _dialog(
+          command: (_) async => ++reads == 1 ? first.future : _page(),
+          pickDirectory: () {
+            saves++;
+            return picker.future;
+          },
+        ),
+        Brightness.light,
+        reduced: false,
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('关闭导出窗口'));
+    await tester.pump();
+    first.complete(
+      const DesktopReplyExported(
+        through: 2,
+        nextAfter: 1,
+        content:
+            '{"session_id":"sample","title":"标题","turns":['
+            '{"turn_no":1,"user":"问题","assistant":"回复","tools":[]}',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(reads, 1);
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存到文件夹'));
+    await tester.tap(find.text('保存到文件夹'));
+    await tester.pump();
+    expect(saves, 1);
+    expect(
+      tester
+          .widget<FlintButton>(find.widgetWithText(FlintButton, '复制到剪贴板'))
+          .onPressed,
+      isNull,
+    );
+    await tester.tap(find.byTooltip('关闭导出窗口'));
+    await tester.pumpAndSettle();
+    picker.complete(null);
+    await tester.pumpAndSettle();
+    expect(find.text('导出会话'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('从侧栏导出其他会话时允许元数据更新，切换选中会话后丢弃目录结果', (tester) async {
+    ChatSession selection(String id) =>
+        ChatSession(sessionId: id, label: id, after: WireU64('0'));
+    final active = ValueNotifier<ChatSession?>(selection('other'));
+    addTearDown(active.dispose);
+    final picker = Completer<String?>();
+    final root = await tester.runAsync(
+      () => Directory('build').createTemp('export-cancel-'),
+    );
+    addTearDown(() => root!.delete());
+    await tester.pumpWidget(
+      _host(
+        _dialog(activeSession: active, pickDirectory: () => picker.future),
+        Brightness.light,
+        reduced: false,
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    active.value = selection('other');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('保存到文件夹'));
+    await tester.pump();
+    active.value = selection('next');
+    picker.complete(root!.path);
+    await tester.pumpAndSettle();
+    expect(find.text('导出会话'), findsNothing);
+    expect(await tester.runAsync(() => root.list().isEmpty), isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('读取失败可重试，长会话只预览开头片段', (tester) async {
     var attempts = 0;
     await tester.pumpWidget(
@@ -349,6 +575,123 @@ void main() {
     await _key(tester, LogicalKeyboardKey.escape);
     expect(find.text('导出会话'), findsNothing);
   });
+
+  testWidgets('极长组合字符不会撑大预览，窄窗口可滚动至每个导出操作', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(180, 320));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final page = _page(
+      question: 'a${'\u0301' * 12000}',
+      answer: '分行 👩‍💻\n' * 16000,
+    );
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => page,
+    );
+    await tester.pumpWidget(
+      _host(_dialog(command: (_) async => page), Brightness.light),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    final preview = tester
+        .widget<Text>(find.byKey(const ValueKey('session-export-preview')))
+        .data!;
+    expect(preview.length, lessThan(4096));
+    expect(preview, endsWith('…'));
+    expect(
+      find.text('内容预览 · 共 ${exporter.format().characters.length} 个字符'),
+      findsOneWidget,
+    );
+    for (final label in ['保存到文件夹', '复制到剪贴板']) {
+      final button = find.widgetWithText(FlintButton, label);
+      await tester.ensureVisible(button);
+      await tester.pumpAndSettle();
+      expect(button.hitTestable(), findsOneWidget);
+      expect(tester.getRect(button).right, lessThanOrEqualTo(180));
+    }
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('弹窗格式、开关与操作按钮可键盘遍历，鼠标切换后清除焦点环', (tester) async {
+    await tester.pumpWidget(_host(_dialog(), Brightness.light));
+    await tester.tap(find.text('打开'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    final ring = _ring(FlintPalette.light.fg);
+    final inverse = _ring(FlintPalette.light.bg);
+    expect(ring, findsNothing);
+    await _key(tester, LogicalKeyboardKey.tab);
+    expect(
+      find.ancestor(of: find.byTooltip('关闭导出窗口'), matching: ring),
+      findsOneWidget,
+    );
+    await _key(tester, LogicalKeyboardKey.tab);
+    expect(
+      find.ancestor(of: find.text('Markdown'), matching: ring),
+      findsOneWidget,
+    );
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+    expect(find.ancestor(of: find.text('纯文本'), matching: ring), findsOneWidget);
+    final keyboardFill = find.ancestor(
+      of: find.text('纯文本'),
+      matching: find.byWidgetPredicate(
+        (w) => w is Material && w.color == FlintPalette.light.hover,
+      ),
+    );
+    expect(keyboardFill, findsOneWidget);
+    await tester.tap(find.text('导出会话'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(ring, findsNothing);
+    expect(keyboardFill, findsNothing);
+    await _key(tester, LogicalKeyboardKey.arrowLeft);
+    await _key(tester, LogicalKeyboardKey.arrowRight);
+    expect(keyboardFill, findsOneWidget);
+    await _key(tester, LogicalKeyboardKey.enter);
+    expect(tester.widget<FlintPillTabs>(find.byType(FlintPillTabs)).index, 1);
+    await _key(tester, LogicalKeyboardKey.tab);
+    expect(
+      find.descendant(of: find.byType(FlintSwitch).first, matching: inverse),
+      findsOneWidget,
+    );
+    await _key(tester, LogicalKeyboardKey.space);
+    expect(
+      tester.widget<FlintSwitch>(find.byType(FlintSwitch).first).value,
+      isTrue,
+    );
+    await _key(tester, LogicalKeyboardKey.tab);
+    await _key(tester, LogicalKeyboardKey.tab);
+    expect(
+      find.ancestor(of: find.text('保存到文件夹'), matching: ring),
+      findsOneWidget,
+    );
+    await _key(tester, LogicalKeyboardKey.tab);
+    expect(
+      find.ancestor(of: find.text('复制到剪贴板'), matching: inverse),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Markdown'), kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(ring, findsNothing);
+    expect(inverse, findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('唯一控件重建时保留键盘焦点环，鼠标按下立即清除', (tester) async {
+    final focus = FocusNode();
+    addTearDown(focus.dispose);
+    Widget host(String label) => _host(
+      FlintButton(label: label, focusNode: focus, onPressed: () {}),
+      Brightness.light,
+    );
+    await tester.pumpWidget(host('更新前'));
+    await _key(tester, LogicalKeyboardKey.tab);
+    final ring = _ring(FlintPalette.light.fg);
+    expect(ring, findsOneWidget);
+    await tester.pumpWidget(host('更新后'));
+    await tester.pumpAndSettle();
+    expect(focus.hasPrimaryFocus, isTrue);
+    expect(ring, findsOneWidget);
+    await tester.tapAt(const Offset(300, 300), kind: PointerDeviceKind.mouse);
+    await tester.pump();
+    expect(ring, findsNothing);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   for (final brightness in Brightness.values) {
     final p = brightness == Brightness.light
@@ -581,6 +924,14 @@ void main() {
       await tester.pumpAndSettle();
       expect(_ring(p.fg), findsNothing);
       expect(selected, sessions.first);
+      await _key(tester, LogicalKeyboardKey.contextMenu);
+      expect(
+        find.ancestor(of: find.text('置顶会话'), matching: _ring(p.fg)),
+        findsOneWidget,
+      );
+      await _key(tester, LogicalKeyboardKey.arrowDown);
+      await _key(tester, LogicalKeyboardKey.enter);
+      expect(exported, sessions.first);
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('窄屏断连、加载失败与减少动画下的未读跳转 $brightness', (tester) async {
@@ -638,6 +989,9 @@ void main() {
       final error = find.text('历史记录加载失败');
       expect(tester.widget<Text>(error).style!.color, p.fg);
       expect(find.byTooltip('回到底部'), findsOneWidget);
+      final jump = tester.getRect(find.byTooltip('回到底部'));
+      final viewport = tester.getRect(find.byType(FlintTranscript));
+      expect(viewport.intersect(jump), jump);
       _event(session, 30, const PayloadTextDelta(text: '新内容'));
       await tester.pumpAndSettle();
       expect(find.bySemanticsLabel('有新消息'), findsOneWidget);
