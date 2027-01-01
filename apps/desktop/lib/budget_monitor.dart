@@ -1,5 +1,49 @@
-import 'generated/protocol.dart' show Confidence, SessionUsageTotals;
+import 'generated/protocol.dart';
 import 'usage_summary.dart';
+
+extension BudgetPolicy on BudgetConfig {
+  bool appliesTo(String? sessionId) =>
+      dailyBudgetUsdMicros != null ||
+      (sessionId != null && sessionBudgetUsdMicros != null);
+
+  bool sameAs(BudgetConfig other) =>
+      contextWarnPercent == other.contextWarnPercent &&
+      sessionBudgetUsdMicros == other.sessionBudgetUsdMicros &&
+      dailyBudgetUsdMicros == other.dailyBudgetUsdMicros &&
+      confirmBeforeOverBudget == other.confirmBeforeOverBudget;
+}
+
+/// Convert decimal input without passing through floating point or rounding.
+WireU64? parseBudgetUsd(String text) {
+  final value = text.trim();
+  if (value.isEmpty) return null;
+  final match = RegExp(r'^(\d{1,14})(?:\.(\d{1,6}))?$').firstMatch(value);
+  if (match == null) throw const FormatException();
+  final fraction = (match[2] ?? '').padRight(6, '0');
+  final micros = BigInt.parse('${match[1]}$fraction');
+  if (micros == BigInt.zero) throw const FormatException();
+  return WireU64(micros.toString());
+}
+
+String formatBudgetUsd(WireU64 amount) {
+  final digits = amount.value.padLeft(7, '0');
+  final split = digits.length - 6;
+  final fraction = digits.substring(split).replaceFirst(RegExp(r'0+$'), '');
+  return digits.substring(0, split) + (fraction.isEmpty ? '' : '.$fraction');
+}
+
+Future<BudgetSummary> readBudgetSummary(
+  Future<DesktopReply> Function(DesktopCommand) command,
+  String? sessionId,
+) async {
+  final reply = await command(
+    DesktopCommandGetBudgetSummary(sessionId: sessionId),
+  );
+  if (reply is! DesktopReplyBudgetSummary || reply.sessionId != sessionId) {
+    throw const FormatException('Unexpected budget summary');
+  }
+  return reply.summary;
+}
 
 final class FlintBudgetConfig {
   const FlintBudgetConfig({
@@ -64,10 +108,12 @@ final class FlintBudgetAlert {
       severity == FlintBudgetSeverity.costExceeded;
 }
 
-/// Supply complete USD totals from the session and daily ledgers independently.
-/// Pass null for unknown pricing, partial totals or other currencies.
+/// Temporary reminders require complete USD totals. Persistent limits use the
+/// known lower bound, explicitly labelling any unpriced requests in that scope.
 FlintBudgetAlert evaluateBudgetAlert({
   FlintBudgetConfig config = const FlintBudgetConfig(),
+  BudgetConfig? budget,
+  BudgetSummary? summary,
   ContextMeter meter = const ContextMeter(),
   String? contextRole,
   double? sessionCostUsd,
@@ -75,7 +121,8 @@ FlintBudgetAlert evaluateBudgetAlert({
 }) {
   const nearCap = 0.85;
   final contextRatio = meter.ratio ?? 0.0;
-  final high = contextRatio >= config.contextWarnPercent.clamp(1, 100) / 100;
+  final threshold = budget?.contextWarnPercent ?? config.contextWarnPercent;
+  final high = contextRatio >= threshold.clamp(1, 100) / 100;
   final contextLabel = high
       ? '${contextRole == null ? '' : '$contextRole · '}${meter.previous ? '上次' : ''}上下文已用'
             '${meter.confidence == Confidence.estimated ? '约' : ''} ${meter.waterline}'
@@ -85,6 +132,64 @@ FlintBudgetAlert evaluateBudgetAlert({
   // on ties and keep the context action available under a cost warning.
   FlintBudgetAlert? costAlert;
   var highest = 0.0;
+  void consider(
+    String scope,
+    String spent,
+    String cap,
+    double ratio,
+    int comparison, {
+    bool partial = false,
+  }) {
+    if (ratio <= highest) return;
+    highest = ratio;
+    final status = comparison > 0
+        ? '已超过'
+        : comparison == 0
+        ? '已达到'
+        : '接近';
+    costAlert = FlintBudgetAlert._(
+      severity: comparison >= 0
+          ? FlintBudgetSeverity.costExceeded
+          : FlintBudgetSeverity.costNearCap,
+      title: '$scope费用$status上限',
+      subtitle:
+          '${partial ? '已知费用' : '已用'} $spent 美元，上限 $cap 美元。'
+          '${partial ? '含未定价请求。' : ''}'
+          '${high ? '$contextLabel，可先压缩。' : ''}',
+      ratio: ratio.clamp(nearCap, 1.0),
+      suggestCompact: high,
+    );
+  }
+
+  if (budget != null && summary != null) {
+    for (final (scope, spent, cap, partial) in [
+      (
+        '本次会话',
+        summary.sessionUsdMicros,
+        budget.sessionBudgetUsdMicros,
+        summary.sessionHasUnknownCost,
+      ),
+      (
+        '今日',
+        summary.dailyUsdMicros,
+        budget.dailyBudgetUsdMicros,
+        summary.dailyHasUnknownCost,
+      ),
+    ]) {
+      if (cap == null || cap.value == '0') continue;
+      final amount = BigInt.parse(spent.value);
+      final limit = BigInt.parse(cap.value);
+      if (amount * BigInt.from(100) < limit * BigInt.from(85)) continue;
+      consider(
+        scope,
+        formatBudgetUsd(spent),
+        formatBudgetUsd(cap),
+        amount / limit,
+        amount.compareTo(limit),
+        partial: partial,
+      );
+    }
+  }
   for (final (scope, spent, cap) in [
     ('本次会话', sessionCostUsd, config.sessionCostCapUsd),
     ('今日', dailyCostUsd, config.dailyCostCapUsd),
@@ -99,34 +204,19 @@ FlintBudgetAlert evaluateBudgetAlert({
     }
     final ratio = spent / cap;
     // Decimal inputs such as 0.0595 / 0.07 can round one ULP below 85%.
-    if (ratio < nearCap - 1e-16 || ratio <= highest) continue;
-    highest = ratio;
-    final reached = spent >= cap;
-    final status = spent > cap
-        ? '已超过'
-        : reached
-        ? '已达到'
-        : '接近';
-    costAlert = FlintBudgetAlert._(
-      severity: reached
-          ? FlintBudgetSeverity.costExceeded
-          : FlintBudgetSeverity.costNearCap,
-      title: '$scope费用$status上限',
-      subtitle:
-          '已用 ${_usd(spent)} 美元，上限 ${_usd(cap)} 美元。'
-          '${high ? '$contextLabel，可先压缩。' : ''}',
-      ratio: ratio.clamp(nearCap, 1.0),
-      suggestCompact: high,
-    );
+    if (ratio < nearCap - 1e-16) continue;
+    consider(scope, _usd(spent), _usd(cap), ratio, spent.compareTo(cap));
   }
-  if (costAlert != null) return costAlert;
-  return FlintBudgetAlert._(
-    severity: high ? FlintBudgetSeverity.contextHigh : FlintBudgetSeverity.none,
-    title: contextLabel,
-    subtitle: high ? '压缩对话可为后续消息腾出空间。' : '',
-    ratio: contextRatio,
-    suggestCompact: high,
-  );
+  return costAlert ??
+      FlintBudgetAlert._(
+        severity: high
+            ? FlintBudgetSeverity.contextHigh
+            : FlintBudgetSeverity.none,
+        title: contextLabel,
+        subtitle: high ? '压缩对话可为后续消息腾出空间。' : '',
+        ratio: contextRatio,
+        suggestCompact: high,
+      );
 }
 
 String _usd(double amount) =>
