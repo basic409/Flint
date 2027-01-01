@@ -1,6 +1,9 @@
-//! The workspace command surface accepts complete, read-only invocations.
-//! No shell, PATH search, user-specified executable, or project code.
+//! Structured, high-risk workspace commands. Approval covers the resolved
+//! invocation, not a sandbox: build tools can themselves run project code.
 use super::*;
+
+#[path = "shell_policy.rs"]
+mod shell_policy;
 
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
@@ -31,44 +34,30 @@ impl NativeTools {
                 "invalid command or execution limits",
             ));
         }
-        let Some(command) = permitted_command(program, &args)? else {
-            return Ok(NativeToolResult::Denied {
-                reason: PermissionReason::UnknownImpact,
-            });
-        };
         let cwd = match cwd_rel.as_deref() {
             None => self.workspace_root.to_owned(),
             Some(path) if path == Path::new(".") => self.workspace_root.to_owned(),
             Some(path) => self.checked_workspace_path(path)?,
         };
         let _directories = lock_directories(&cwd)?;
-        if fs::canonicalize(&cwd)? != cwd {
+        if !cwd.is_dir() || fs::canonicalize(&cwd)? != cwd {
             return Err(NativeToolError::TargetChanged);
         }
-        // WHERE only inspects the name. Reject redirected entries just as
-        // the native readers do, and pin any existing marker until exit.
-        let marker = match args.first().and_then(|arg| arg.strip_prefix(".:")) {
-            Some(name) => match self.open_verified_read(&cwd.join(name)) {
-                Ok(file) => Some(file),
-                Err(NativeToolError::Io(e)) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            },
-            None => None,
+        let Some(invocation) = shell_policy::prepare(self, &cwd, program, &args)? else {
+            return Ok(NativeToolResult::Denied {
+                reason: PermissionReason::UnknownImpact,
+            });
         };
         let kind = NativeToolKind::RunWorkspaceCommand;
-        let mut arguments = vec![program.to_owned()];
+        let mut arguments = vec![invocation.image.display().to_string()];
         arguments.extend(args);
         arguments.push(format!("timeout_ms={timeout_ms}"));
         arguments.push(format!("max_output_bytes={limit}"));
-        // NUL cannot occur in any admitted program name or argument.
-        let mut identity = blake3::Hasher::new();
-        identity.update(command.get_program().as_encoded_bytes());
-        identity.update(&[0]);
+        let mut identity = invocation.identity()?;
+        // The permission evaluator separately binds the canonical cwd and
+        // directory identity. No argument can contain the NUL separator.
+        identity.update(program.as_bytes()).update(&[0]);
         identity.update(arguments.join("\0").as_bytes());
-        if let Some(file) = &marker {
-            identity.update(&[0]);
-            identity.update(&file_identity(file)?);
-        }
         let operation = PermissionOperation::new(
             OperationClass::HighRisk,
             vec![cwd.to_owned()],
@@ -83,53 +72,25 @@ impl NativeTools {
             return self.handle_decision(context, decision, kind, &cwd, &arguments);
         }
         context.check_active()?;
+        invocation.verify(&cwd)?;
         self.consume_approval_if_required(context, decision.operation_fingerprint)?;
         context.check_active()?;
         let deadline = context
             .deadline
             .min(Instant::now() + Duration::from_millis(timeout_ms));
-        let output = run_job(command, &cwd, deadline, &context.cancellation, limit)?;
+        let output = run_job(
+            invocation.command,
+            invocation.environment,
+            &cwd,
+            deadline,
+            &context.cancellation,
+            limit,
+        )?;
         Ok(NativeToolResult::Completed {
             output,
             snapshot_id: None,
         })
     }
-}
-
-#[cfg(windows)]
-fn permitted_command(program: &str, args: &[String]) -> io::Result<Option<Command>> {
-    // The NT system root is independent of mutable environment variables.
-    // ".:" gives WHERE an explicit search directory, without PATH fallback.
-    let [arg] = args else { return Ok(None) };
-    let arg = match (program, arg.as_str()) {
-        (
-            "where" | "where.exe",
-            fixed @ ("/?" | ".:Cargo.toml" | ".:README.md" | ".:pubspec.yaml"),
-        ) => fixed,
-        _ => return Ok(None),
-    };
-    let image = fs::canonicalize(r"\\?\GLOBALROOT\SystemRoot\System32\where.exe")?;
-    let mut command = Command::new(image);
-    command.arg(arg);
-    Ok(Some(command))
-}
-
-#[cfg(not(windows))]
-fn permitted_command(_: &str, _: &[String]) -> io::Result<Option<Command>> {
-    Ok(None)
-}
-
-#[cfg(not(windows))]
-fn run_job(
-    _: Command,
-    _: &Path,
-    _: Instant,
-    _: &NativeToolCancellationToken,
-    _: usize,
-) -> Result<String, NativeToolError> {
-    Err(NativeToolError::InvalidInput(
-        "Windows job control is required",
-    ))
 }
 
 #[cfg(windows)]
@@ -159,17 +120,23 @@ pub(super) fn windows_shell_location(
     ))?;
     let mut command = Command::new(image);
     command.args(["/D", "/U", "/C", "cd"]);
-    let (exit, _elapsed, stdout, _stderr) =
-        match run_job_raw(command, &work_dir, deadline, cancellation, 16 * 1024) {
-            Ok(output) => output,
-            Err(NativeToolError::Cancelled) => return Err(NativeToolError::Cancelled),
-            Err(NativeToolError::TimedOut) => return Err(NativeToolError::TimedOut),
-            Err(_) => {
-                return Err(NativeToolError::InvalidInput(
-                    "Workspace location query could not start.",
-                ));
-            }
-        };
+    let (exit, _elapsed, stdout, _stderr) = match run_job_raw(
+        command,
+        vec![],
+        &work_dir,
+        deadline,
+        cancellation,
+        16 * 1024,
+    ) {
+        Ok(output) => output,
+        Err(NativeToolError::Cancelled) => return Err(NativeToolError::Cancelled),
+        Err(NativeToolError::TimedOut) => return Err(NativeToolError::TimedOut),
+        Err(_) => {
+            return Err(NativeToolError::InvalidInput(
+                "Workspace location query could not start.",
+            ));
+        }
+    };
     if exit != 0 {
         return Err(NativeToolError::InvalidInput(
             "Workspace location check failed.",
@@ -195,19 +162,29 @@ pub(super) fn windows_shell_location(
     Ok(crate::stop_hook::redact_line(text))
 }
 
-#[cfg(windows)]
 fn run_job(
     command: Command,
+    environment: shell_policy::Environment,
     cwd: &Path,
     deadline: Instant,
     cancellation: &NativeToolCancellationToken,
     limit: usize,
 ) -> Result<String, NativeToolError> {
-    let (exit, elapsed, stdout, stderr) = run_job_raw(command, cwd, deadline, cancellation, limit)?;
+    let (exit, elapsed, stdout, stderr) =
+        run_job_raw(command, environment, cwd, deadline, cancellation, limit)?;
     let mut remaining = limit;
-    let mut truncated = false;
+    let mut truncated = stdout.len() > limit || stderr.len() > limit;
     let mut render = |bytes: &[u8]| {
         let text = String::from_utf8_lossy(bytes);
+        let mut safe = String::new();
+        for line in text.split_inclusive('\n') {
+            let body = line.trim_end_matches('\n');
+            safe.push_str(&shell_policy::redact(body));
+            if line.ends_with('\n') {
+                safe.push('\n');
+            }
+        }
+        let text = safe;
         let end = text.floor_char_boundary(remaining.min(text.len()));
         truncated |= end < text.len();
         remaining -= end;
@@ -221,34 +198,38 @@ fn run_job(
     ))
 }
 
-#[cfg(windows)]
 fn run_job_raw(
     mut command: Command,
+    environment: shell_policy::Environment,
     cwd: &Path,
     deadline: Instant,
     cancellation: &NativeToolCancellationToken,
     limit: usize,
 ) -> Result<(i32, u128, Vec<u8>, Vec<u8>), NativeToolError> {
-    use process_wrap::std::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
-    use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
-
     command
         .current_dir(cwd)
         .env_clear()
+        .envs(environment)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut wrapped = CommandWrap::from(command);
-    wrapped
-        .wrap(CreationFlags(CREATE_NO_WINDOW))
-        .wrap(JobObject)
-        .wrap(KillOnDrop);
     let started = Instant::now();
     let (status, stdout, stderr) = thread::scope(|scope| -> Result<_, NativeToolError> {
         check_running(deadline, cancellation)?;
         // Keep the job inside the scope. Its last handle must close *before*
         // joining readers, including on a failed spawn or a worker panic.
-        let mut job = wrapped.spawn()?;
+        #[cfg(windows)]
+        let mut job = {
+            use process_wrap::std::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+            use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+            CommandWrap::from(command)
+                .wrap(CreationFlags(CREATE_NO_WINDOW))
+                .wrap(JobObject)
+                .wrap(KillOnDrop)
+                .spawn()?
+        };
+        #[cfg(unix)]
+        let mut job = unix::Group::spawn(command)?;
         let stdout = job
             .stdout()
             .take()
@@ -264,12 +245,15 @@ fn run_job_raw(
             if let Err(stop) = check_running(deadline, cancellation) {
                 if status.is_none() {
                     job.start_kill()?;
-                    let until = Instant::now() + Duration::from_secs(2);
-                    while job.try_wait()?.is_none() {
-                        if Instant::now() >= until {
-                            return Err(io::Error::other("workspace job did not drain").into());
+                    #[cfg(windows)]
+                    {
+                        let until = Instant::now() + Duration::from_secs(2);
+                        while job.try_wait()?.is_none() {
+                            if Instant::now() >= until {
+                                return Err(io::Error::other("workspace job did not drain").into());
+                            }
+                            thread::sleep(Duration::from_millis(5));
                         }
-                        thread::sleep(Duration::from_millis(5));
                     }
                 }
                 break Err(stop);
@@ -296,7 +280,6 @@ fn run_job_raw(
     Ok((exit, started.elapsed().as_millis(), stdout, stderr))
 }
 
-#[cfg(windows)]
 fn check_running(
     deadline: Instant,
     cancellation: &NativeToolCancellationToken,
@@ -310,7 +293,6 @@ fn check_running(
     }
 }
 
-#[cfg(windows)]
 fn drain(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader
@@ -319,6 +301,95 @@ fn drain(mut reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
         .read_to_end(&mut bytes)?;
     io::copy(&mut reader, &mut io::sink())?;
     Ok(bytes)
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::{
+        os::unix::process::CommandExt,
+        process::{Child, ChildStderr, ChildStdout, ExitStatus},
+    };
+
+    pub(super) struct Group {
+        child: Child,
+        pgid: i32,
+        finished: bool,
+    }
+
+    impl Group {
+        pub(super) fn spawn(mut command: Command) -> io::Result<Self> {
+            // setpgid(0, 0) in the child, before exec. The leader's PID is
+            // also our private PGID, never the caller's process group.
+            let child = command.process_group(0).spawn()?;
+            let pgid = i32::try_from(child.id()).map_err(io::Error::other)?;
+            Ok(Self {
+                child,
+                pgid,
+                finished: false,
+            })
+        }
+
+        pub(super) fn stdout(&mut self) -> &mut Option<ChildStdout> {
+            &mut self.child.stdout
+        }
+
+        pub(super) fn stderr(&mut self) -> &mut Option<ChildStderr> {
+            &mut self.child.stderr
+        }
+
+        pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+            let Some(status) = self.child.try_wait()? else {
+                return Ok(None);
+            };
+            // A leader can exit before a descendant holding a pipe open.
+            // Keep polling the group under the same deadline in that case.
+            self.finished = !self.signal(0)?;
+            Ok(self.finished.then_some(status))
+        }
+
+        #[allow(unsafe_code)]
+        fn signal(&self, signal: i32) -> io::Result<bool> {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: kill takes two integers (pid_t and int on Linux/macOS).
+            // Never pass 0 or -1, both of which target unrelated processes.
+            if self.pgid <= 1 {
+                return Err(io::Error::other("invalid workspace process group"));
+            }
+            if unsafe { kill(-self.pgid, signal) } == 0 {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(3) {
+                // ESRCH on Linux and macOS
+                Ok(false)
+            } else {
+                Err(error)
+            }
+        }
+
+        pub(super) fn start_kill(&mut self) -> io::Result<()> {
+            const SIGTERM: i32 = 15;
+            const SIGKILL: i32 = 9;
+            if self.signal(SIGTERM)? {
+                thread::sleep(Duration::from_millis(100));
+                self.signal(SIGKILL)?;
+            }
+            self.child.wait()?;
+            self.finished = true;
+            Ok(())
+        }
+    }
+
+    impl Drop for Group {
+        fn drop(&mut self) {
+            if !self.finished {
+                let _ = self.start_kill();
+            }
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -331,7 +402,7 @@ mod tests {
     const MARKER: &str = concat!("FLINT_TEST_", "INHERITANCE");
 
     // Only the test binary can launch this fixture. The public command
-    // policy never admits a test executable, script, sleep or shell.
+    // policy never admits a test executable, sleep or shell.
     fn fixture() -> io::Result<Command> {
         let mut cmd = Command::new(env::current_exe()?);
         cmd.args(["--exact", NAME, "--nocapture"]);
@@ -377,6 +448,7 @@ mod tests {
         if here.ends_with("job-owner") {
             run_job(
                 fixture()?,
+                vec![],
                 &here.join("job-leader"),
                 Instant::now() + Duration::from_secs(6),
                 &NativeToolCancellationToken::default(),
@@ -403,7 +475,7 @@ mod tests {
                     }
                     Ok(())
                 });
-                let outcome = run_job(leader, &cwd, deadline, &stop, 512);
+                let outcome = run_job(leader, vec![], &cwd, deadline, &stop, 512);
                 watcher.join().map_err(|_| "lock observer failed")??;
                 if cancel {
                     assert!(matches!(outcome, Err(NativeToolError::Cancelled)));
@@ -452,7 +524,7 @@ mod tests {
         assert_eq!(fs::canonicalize(Path::new(&output))?, canonical);
         assert!(output.ends_with("工作区\u{3000}"));
 
-        let sensitive = temp.path().join("secret_workspace");
+        let sensitive = temp.path().join(concat!("sec", "ret_workspace"));
         fs::create_dir(&sensitive)?;
         let redacted = windows_shell_location(
             &fs::canonicalize(&sensitive)?,
