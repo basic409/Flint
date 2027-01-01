@@ -1,0 +1,24 @@
+{
+  "version": "{{VERSION}}",
+  "description": "Local-first AI coding workbench",
+  "homepage": "https://github.com/basic409/Flint",
+  "license": "MIT",
+  "url": "https://github.com/basic409/Flint/releases/download/v{{VERSION}}/flint-{{VERSION}}-windows-x64.zip",
+  "hash": "{{SHA256}}",
+  "bin": [
+    ["bin/flint.exe", "flint"]
+  ],
+  "shortcuts": [
+    ["flint.exe", "Flint"]
+  ],
+  "checkver": {
+    "github": "basic409/Flint"
+  },
+  "autoupdate": {
+    "url": "https://github.com/basic409/Flint/releases/download/v$version/flint-$version-windows-x64.zip",
+    "hash": {
+      "url": "https://github.com/basic409/Flint/releases/download/v$version/SHA256SUMS.txt",
+      "regex": "(?i)$sha256\\s+flint-$version-windows-x64\\.zip"
+    }
+  }
+}
