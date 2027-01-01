@@ -109,7 +109,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _hideToTray = true;
   bool _confirmingQuit = false;
   bool _checkingQuit = false;
-  int _quitActiveTasks = 0;
+  int? _quitActiveTasks;
 
   DesktopShortcuts _shortcuts = DesktopShortcuts(null);
   DesktopSettings get _settings => _currentSettings;
@@ -304,16 +304,28 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _promptQuitConfirm(reply.activeTasks);
         return;
       }
-      // Daemon accepted graceful shutdown and is draining/flushing WAL cleanly.
+      if (reply is! DesktopReplyAccepted) {
+        _promptQuitConfirm(null);
+        return;
+      }
+      await _confirmQuit(stopDaemon: false);
+    } on DesktopDaemonMissing {
       await _confirmQuit(stopDaemon: false);
     } on Object {
-      // Daemon unreachable or already closed; let the host perform fallback cleanup.
-      await _confirmQuit(stopDaemon: true);
+      if (!mounted) return;
+      // A lost acknowledgement tells us nothing about active work. Never
+      // signal a running child without an explicit force-quit decision.
+      if (_connected || _connecting) {
+        _promptQuitConfirm(null);
+      } else {
+        await _confirmQuit(stopDaemon: false);
+      }
     }
   }
 
-  void _promptQuitConfirm(int activeTasks) {
+  void _promptQuitConfirm(int? activeTasks) {
     if (_showSettings) _closeSettings();
+    if (_showSearchPalette) _closeSearchPalette();
     setState(() {
       _confirmingQuit = true;
       _quitActiveTasks = activeTasks;
@@ -326,6 +338,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _forceQuitAll() async {
+    if (_checkingQuit || !_confirmingQuit) return;
+    _checkingQuit = true;
+    setState(() => _confirmingQuit = false);
     try {
       await _exec(const DesktopCommandShutdown(force: true))
           .timeout(const Duration(seconds: 2));
@@ -333,10 +348,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       // Pipe may close as the daemon finishes forced drain and exits.
     }
     await _confirmQuit(stopDaemon: true);
+    _checkingQuit = false;
   }
 
   Future<void> _confirmQuit({required bool stopDaemon}) async {
-    if (mounted && _confirmingQuit) {
+    if (!mounted) return;
+    if (_confirmingQuit) {
       setState(() => _confirmingQuit = false);
     }
     try {
@@ -1024,9 +1041,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           ? await widget.pickWorkspace!()
           : await _windowChannel.invokeMethod<String>('pickWorkspace');
       if (path == null || path.trim().isEmpty || !mounted) return;
-      final reply = await _exec(
-        DesktopCommandAddWorkspace(rootPath: path.trim()),
-      );
+      // A trailing space can be part of the selected directory name on Unix.
+      final reply = await _exec(DesktopCommandAddWorkspace(rootPath: path));
       if (!mounted) return;
       if (reply is DesktopReplyWorkspaceAdded) {
         final ws = reply.workspace;
@@ -2231,12 +2247,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                 spacing: 8,
                 children: [
                   Expanded(
-                    child: Text(
-                      _quitActiveTasks > 0
-                          ? '后台仍有 $_quitActiveTasks 个任务在运行或等待审批，完全退出将停止后台服务。'
-                          : '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
-                      style: FlintText.style(size: 13, color: p.dangerFg),
-                    ),
+                    child: Text(switch (_quitActiveTasks) {
+                      null => '无法确认后台任务状态，完全退出可能中断正在进行的任务。',
+                      0 => '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
+                      final count => '后台仍有 $count 个任务在运行或等待审批，完全退出将停止后台服务。',
+                    }, style: FlintText.style(size: 13, color: p.dangerFg)),
                   ),
                   FlintButton(
                     label: '继续后台运行',

@@ -13,7 +13,12 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       setenv("HOME", user.pointee.pw_dir, 0)
     }
 
-    let controller = FlutterViewController()
+    let project = FlutterDartProject()
+    let arguments = CommandLine.arguments.dropFirst()
+    if arguments.first == "--history" || arguments.first == "--trace-history" {
+      project.dartEntrypointArguments = Array(arguments)
+    }
+    let controller = FlutterViewController(project: project)
     contentViewController = controller
     contentMinSize = NSSize(width: 960, height: 640)
     setContentSize(NSSize(width: 1280, height: 840))
@@ -63,8 +68,12 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       if isMiniaturized { deminiaturize(nil) }
       makeKeyAndOrderFront(nil)
     case "confirmQuit":
+      guard let stopDaemon = args?["stopDaemon"] as? Bool else {
+        result(FlutterError(code: "invalid_args", message: "Expected stopDaemon", details: nil))
+        return
+      }
       confirmed = true
-      if args?["stopDaemon"] as? Bool ?? true, let child = daemon, child.isRunning {
+      if stopDaemon, let child = daemon, child.isRunning {
         child.interrupt()
       }
       result(nil)

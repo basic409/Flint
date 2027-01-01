@@ -141,53 +141,68 @@ void main() {
     () {
       const channel = 'flint/window';
       final shell = source('lib/ui/shell.dart');
-      for (final dart in [source('lib/main.dart'), shell]) {
+      final main = source('lib/main.dart');
+      for (final dart in [main, shell]) {
         expect(dart, contains("MethodChannel('$channel')"));
       }
       final windows = source('windows/runner/flutter_window.cpp');
-      final methods = RegExp(r'method [!=]= "(\w+)"')
-          .allMatches(windows)
-          .map((m) => m[1]!);
-      expect(
-        methods,
-        containsAll([
-          'pickWorkspace',
-          'confirmQuit',
-          'restoreWindow',
-          'setTheme',
-        ]),
-      );
       final gtk = source('linux/runner/my_application.cc');
       final cocoa = source('macos/Runner/MainFlutterWindow.swift');
+      // Compare the dispatch branches, not arbitrary string literals.
+      Set<String> names(String text, String pattern) =>
+          RegExp(pattern).allMatches(text).map((m) => m[1]!).toSet();
+      const common = {
+        'confirmQuit',
+        'restoreWindow',
+        'pickWorkspace',
+        'setTheme',
+        'setHideToTray',
+        'readClipboardImage',
+      };
+      // pickImages is available on all hosts but is not invoked by the shell.
+      const native = {...common, 'pickImages'};
+      const unix = {...native, 'startDaemon'};
+      expect(names(windows, r'method\s*[!=]=\s*"(\w+)"'), native);
+      expect(names(gtk, r'g_str_equal\(method,\s*"(\w+)"\)'), unix);
+      final cases = names(cocoa, r'case\s+("[^:\n]+"):');
+      expect(names(cases.join('\n'), r'"(\w+)"'), unix);
+      expect(
+        names(
+          '$main\n$shell',
+          r"_windowChannel\s*\.invokeMethod<[^>]+>\(\s*'(\w+)'",
+        ),
+        {...common, 'startDaemon'},
+      );
       for (final host in [windows, gtk, cocoa]) {
         expect(host, contains('"$channel"'));
         expect(host, contains('"requestQuit"'));
         expect(host, contains('"stopDaemon"'));
-        for (final method in methods) {
-          expect(host, contains('"$method"'));
-        }
-      }
-      for (final method in [
-        'requestQuit',
-        'restoreWindow',
-        'confirmQuit',
-        'pickWorkspace',
-        'startDaemon',
-      ]) {
-        expect(shell, contains("'$method'"));
       }
       for (final host in [gtk, cocoa]) {
-        expect(host, contains('"startDaemon"'));
         expect(host, contains('"flint-daemon"'));
         expect(host, contains('"desktop-serve"'));
       }
       expect(gtk, contains('fl_method_channel_set_method_call_handler'));
-      expect(gtk, contains('"delete-event"'));
+      expect(gtk, contains('"delete-event", G_CALLBACK(request_quit)'));
+      expect(
+        gtk,
+        contains(
+          'fl_method_channel_invoke_method(self->channel, "requestQuit"',
+        ),
+      );
+      expect(gtk, contains('fl_value_get_type(stop) != FL_VALUE_TYPE_BOOL'));
+      expect(gtk, contains('fl_dart_project_set_dart_entrypoint_arguments'));
       expect(gtk, contains('gtk_file_chooser_native_new'));
       expect(gtk, contains('GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER'));
       expect(gtk, contains('gtk_file_chooser_dialog_new'));
       expect(gtk, contains('gtk_widget_set_size_request'));
       expect(cocoa, contains('setMethodCallHandler'));
+      expect(cocoa, contains('project.dartEntrypointArguments'));
+      expect(
+        cocoa,
+        contains('guard let stopDaemon = args?["stopDaemon"] as? Bool'),
+      );
+      expect(cocoa, contains('invokeMethod("requestQuit", arguments: nil)'));
       expect(cocoa, contains('windowShouldClose'));
       expect(cocoa, contains('NSOpenPanel()'));
       expect(cocoa, contains('canChooseDirectories'));

@@ -122,10 +122,18 @@ static void window_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
       return;
     }
   } else if (g_str_equal(method, "restoreWindow")) {
+    gtk_window_deiconify(window);
     gtk_window_present(window);
   } else if (g_str_equal(method, "confirmQuit")) {
-    // Only signal our own child when graceful IPC shutdown failed.
-    if (bool_arg(args, "stopDaemon", true) && self->daemon) {
+    FlValue* stop = args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+                        ? fl_value_lookup_string(args, "stopDaemon")
+                        : nullptr;
+    if (!stop || fl_value_get_type(stop) != FL_VALUE_TYPE_BOOL) {
+      fl_method_call_respond_error(call, "invalid_args", "Expected stopDaemon",
+                                   nullptr, nullptr);
+      return;
+    }
+    if (fl_value_get_bool(stop) && self->daemon) {
       g_subprocess_send_signal(self->daemon, SIGINT);
     }
     fl_method_call_respond_success(call, nullptr, nullptr);
@@ -186,10 +194,7 @@ static void my_application_activate(GApplication* application) {
       FL_METHOD_CODEC(codec));
   fl_method_channel_set_method_call_handler(self->channel, window_call, self,
                                             nullptr);
-  // The history-only entry point does not install FlintShell's quit handler.
-  if (!self->dart_entrypoint_arguments[0]) {
-    g_signal_connect(window, "delete-event", G_CALLBACK(request_quit), self);
-  }
+  g_signal_connect(window, "delete-event", G_CALLBACK(request_quit), self);
 
   g_signal_connect_swapped(view, "first-frame", G_CALLBACK(gtk_widget_show),
                            window);

@@ -31,7 +31,7 @@ open build/macos/Build/Products/Release/flint.app
 
 ## Verification
 
-Run these checks from `apps/desktop`. Windows can run the project and channel checks, endpoint validation, error mapping and frame tests. Tests that bind real Unix sockets run on Linux and macOS.
+Run these checks from `apps/desktop`. Windows can check the project files and channel names, exercise the Flutter UI and test framing, timeouts and disconnections with an in-memory socket. Tests that bind real Unix sockets require Linux or macOS.
 
 ```sh
 flutter pub get --offline
@@ -46,7 +46,9 @@ After building either Unix runner, run the daemon test from the same directory. 
 flutter test --no-pub --dart-define=FLINT_TEST_DAEMON=true test/unix_ipc_test.dart
 ```
 
-For a manual check, open and cancel the workspace picker, then select a local folder. Resize the window to the 960 × 640 minimum. Close it during a running task or pending approval. On macOS also try Command-Q. Cancel once and verify that the task remains available, then confirm exit. These runners use the existing Flutter confirmation banner. The tray setting and Windows image clipboard integration are unavailable.
+For a manual check, cancel the workspace picker, then open it again and select a local folder. Resize the window to the 960 × 640 minimum. Close it during a running task or pending approval. On macOS also try Command-Q. Closing again should leave the confirmation visible. Cancel once and verify that the task remains available, then confirm exit. If the service times out during the check, the window asks for confirmation before interrupting the child process. Closing a history-only window leaves the service running.
+
+The tray setting and Windows image clipboard integration are unavailable on these runners.
 
 ## Local IPC
 

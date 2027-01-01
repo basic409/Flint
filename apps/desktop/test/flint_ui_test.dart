@@ -2745,6 +2745,77 @@ void main() {
     },
   );
 
+  testWidgets('workspace picker preserves the selected path and cancellation', (
+    tester,
+  ) async {
+    const channel = MethodChannel('flint/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    const directory = '/fixture/工作区 ';
+    var picks = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method != 'pickWorkspace') return null;
+      expect(call.arguments, isNull);
+      return ++picks == 1 ? null : directory;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final added = <String>[];
+    await _pumpShell(tester, (cmd) async {
+      if (cmd is DesktopCommandSessions) return _cliSessions();
+      if (cmd is DesktopCommandAddWorkspace) added.add(cmd.rootPath);
+      return const DesktopReplyAccepted();
+    });
+    final picker = find.byTooltip('添加项目工作区');
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(added, isEmpty);
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    expect(picks, 2);
+    expect(added, [directory]);
+  });
+
+  testWidgets('a timed out quit check requires explicit confirmation', (
+    tester,
+  ) async {
+    const channel = MethodChannel('flint/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final shutdown = <bool>[];
+    final delayed = Completer<DesktopReply>();
+    await _pumpShell(tester, (cmd) async {
+      if (cmd is DesktopCommandSessions) return _cliSessions();
+      if (cmd is DesktopCommandShutdown) {
+        shutdown.add(cmd.force);
+        return delayed.future;
+      }
+      return const DesktopReplyAccepted();
+    });
+    Future<void> close() => messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(const MethodCall('requestQuit')),
+      (_) {},
+    );
+    final first = close();
+    await tester.pump();
+    await close();
+    expect(shutdown, [false]);
+    await tester.pump(const Duration(seconds: 3));
+    await first;
+    await tester.pumpAndSettle();
+    expect(calls.any((call) => call.method == 'confirmQuit'), isFalse);
+    expect(find.textContaining('无法确认后台任务状态'), findsOneWidget);
+    await tester.tap(find.text('继续后台运行'));
+    delayed.complete(const DesktopReplyAccepted());
+    await tester.pumpAndSettle();
+    expect(calls.any((call) => call.method == 'confirmQuit'), isFalse);
+    expect(shutdown, [false]);
+  });
+
   testWidgets(
     'Tray settings toggle syncs native window channel, idle quit confirms immediately, busy quit warns first, and daemon mismatch shows actionable hint',
     (tester) async {
@@ -2779,6 +2850,7 @@ void main() {
       expect(find.textContaining('旧版 Flint 后台仍在运行'), findsOneWidget);
 
       // 2. Normal workbench: toggle hide-to-tray OFF and back ON -> syncs setHideToTray.
+      await tester.pumpWidget(const SizedBox.shrink());
       nativeCalls.clear();
       final shutdownCmds = <DesktopCommandShutdown>[];
       var daemonBusyTasks = 0;

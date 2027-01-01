@@ -13,6 +13,10 @@ import 'package:flutter_test/flutter_test.dart';
 class _MemorySocket extends Fake implements Socket {
   final input = StreamController<Uint8List>();
   final requests = <Object?>[];
+  Object? writeError;
+
+  @override
+  Future<void> get done => input.done;
 
   @override
   StreamSubscription<Uint8List> listen(
@@ -38,7 +42,9 @@ class _MemorySocket extends Fake implements Socket {
   }
 
   @override
-  Future<void> flush() async {}
+  Future<void> flush() async {
+    if (writeError case final Object error) throw error;
+  }
 
   @override
   void destroy() {
@@ -102,6 +108,90 @@ void main() {
       await expectLater(pipe.exchange(query), throwsFormatException);
     }
   });
+
+  test('an idle socket cannot supply a reply to a later request', () async {
+    final socket = _MemorySocket();
+    final pipe = UnixSocketPipe(socket);
+    addTearDown(pipe.dispose);
+    const request = DesktopCommandSessions();
+    socket.respond(1, {'type': 'Rejected', 'reason': 'busy'});
+    expect(await pipe.exchange(request), isA<BackendErrorRejected>());
+    socket.respond(0, {'type': 'Accepted'});
+    await Future<void>.delayed(Duration.zero);
+    await expectLater(
+      pipe.exchange(const DesktopCommandShutdown(force: false)),
+      throwsFormatException,
+    );
+    expect(socket.requests, [request.toJson()]);
+  });
+
+  test('EOF, read errors and closed sinks disconnect without retry', () async {
+    for (final failure in [
+      (_MemorySocket s) => s.input.close(),
+      (_MemorySocket s) => s.input.addError(const SocketException('reset')),
+      (_MemorySocket s) => s.writeError = const SocketException('closed'),
+      (_MemorySocket s) => s.writeError = StateError('closed'),
+    ]) {
+      final socket = _MemorySocket();
+      final pipe = UnixSocketPipe(socket);
+      addTearDown(pipe.dispose);
+      failure(socket);
+      const request = DesktopCommandShutdown(force: false);
+      for (var i = 0; i < 2; i++) {
+        await expectLater(
+          pipe.exchange(request),
+          throwsA(isA<PipeDisconnected>()),
+        );
+      }
+      expect(socket.requests, [request.toJson()]);
+    }
+  });
+
+  test(
+    'only one request is written while awaiting a fragmented reply',
+    () async {
+      final socket = _MemorySocket();
+      final pipe = UnixSocketPipe(socket);
+      addTearDown(pipe.dispose);
+      const request = Subscribe(cursor: SessionCursor(sessionId: 's'));
+      final first = pipe.exchange(request);
+      await expectLater(pipe.exchange(request), throwsStateError);
+      socket.respond(0, {'head': '0', 'events': []});
+      expect((await first as EventPage).events, isEmpty);
+      expect(socket.requests, [request.toJson()]);
+    },
+  );
+
+  testWidgets('a silent peer times out and cannot receive a replay', (
+    tester,
+  ) async {
+    final socket = _MemorySocket();
+    final pipe = UnixSocketPipe(socket);
+    addTearDown(pipe.dispose);
+    const request = DesktopCommandShutdown(force: false);
+    final disconnected = throwsA(isA<PipeDisconnected>());
+    final result = expectLater(pipe.exchange(request), disconnected);
+    await tester.pump(const Duration(seconds: 6));
+    await result;
+    await expectLater(pipe.exchange(request), disconnected);
+    expect(socket.requests, [request.toJson()]);
+  });
+
+  test(
+    'request limits apply to encoded JSON before any socket write',
+    () async {
+      for (final request in [
+        HistoryQuery(sessionId: '会' * 400, limit: 1),
+        DesktopCommandAddWorkspace(rootPath: '会' * 140000),
+      ]) {
+        final socket = _MemorySocket();
+        final pipe = UnixSocketPipe(socket);
+        addTearDown(pipe.dispose);
+        await expectLater(pipe.exchange(request), throwsFormatException);
+        expect(socket.requests, isEmpty);
+      }
+    },
+  );
 
   test('encodes and decodes one big-endian length frame', () {
     final frame = encodeLengthFrame([1, 2, 3]);
@@ -171,6 +261,20 @@ void main() {
     expect(maxIpcRequestBytes, 1024);
     expect(maxDesktopIpcRequestBytes, 409600);
     expect(maxIpcFrameBytes, 16777216);
+    final decoder = LengthFrameDecoder();
+    expect(decoder.add([1, 0, 0, 0]), isEmpty);
+    expect(
+      decoder.add(Uint8List(maxIpcFrameBytes)).single,
+      hasLength(maxIpcFrameBytes),
+    );
+    decoder.finish();
+    for (final invalid in [0, -1, maxIpcFrameBytes + 1]) {
+      expect(() => LengthFrameDecoder(maxBytes: invalid), throwsArgumentError);
+      expect(
+        () => encodeLengthFrame([0], maxBytes: invalid),
+        throwsArgumentError,
+      );
+    }
     for (final limit in [maxIpcRequestBytes, maxDesktopIpcRequestBytes]) {
       final frame = encodeLengthFrame(Uint8List(limit), maxBytes: limit);
       expect(frame.take(4), limit == 1024 ? [0, 0, 4, 0] : [0, 6, 64, 0]);
@@ -219,11 +323,20 @@ void main() {
   });
 
   test('validates Windows and Unix local endpoints', () {
-    HistoryPipe.validateEndpoint(r'\\.\pipe\flint-history-' + 'a' * 32);
-    expect(
-      () => HistoryPipe.validateEndpoint(r'\\.\pipe\flint-history-' + 'g' * 32),
-      throwsFormatException,
-    );
+    const prefix = r'\\.\pipe\flint-history-';
+    HistoryPipe.validateEndpoint(prefix + '0123456789abcdef' * 2);
+    for (final suffix in [
+      'g' * 32,
+      'A' * 32,
+      'a' * 31,
+      'a' * 33,
+      'a' * 31 + '\n',
+    ]) {
+      expect(
+        () => HistoryPipe.validateEndpoint(prefix + suffix),
+        throwsFormatException,
+      );
+    }
     expect(
       () => HistoryPipe.validateEndpoint(
         r'\\server\pipe\flint-history-' + 'a' * 32,
@@ -276,6 +389,20 @@ void main() {
     expect(() => validateUnixEndpoint(atLimit), returnsNormally);
     expect(() => validateUnixEndpoint('${atLimit}x'), throwsFormatException);
     expect(() => unixEndpointForHome(atLimit), throwsFormatException);
+    for (final invalid in [
+      '//fixture/history.sock',
+      '/a//b',
+      '/a/',
+      '/a/./b',
+      '/a/\u007f',
+      '/a/\u0080',
+      '/a/\ud800',
+    ]) {
+      expect(() => validateUnixEndpoint(invalid), throwsFormatException);
+    }
+    final home = '/${'x' * (98 - '/.flint/history.sock'.length)}';
+    expect(utf8.encode(unixEndpointForHome(home)), hasLength(99));
+    expect(() => unixEndpointForHome('${home}x'), throwsFormatException);
     if (!Platform.isWindows) {
       expect(
         defaultUnixEndpoint(),
@@ -310,9 +437,17 @@ void main() {
     for (final code in [1, 13]) {
       expect(unixConnectError(code), isA<DesktopDaemonPermissionDenied>());
     }
-    for (final code in [2, 61, 111]) {
-      expect(unixConnectError(code), isA<DesktopDaemonMissing>());
-    }
+    expect(unixConnectError(2), isA<DesktopDaemonMissing>());
+    expect(unixConnectError(61, isMacOS: true), isA<DesktopDaemonMissing>());
+    expect(unixConnectError(111, isMacOS: false), isA<DesktopDaemonMissing>());
+    expect(
+      unixConnectError(61, isMacOS: false),
+      isNot(isA<DesktopDaemonMissing>()),
+    );
+    expect(
+      unixConnectError(111, isMacOS: true),
+      isNot(isA<DesktopDaemonMissing>()),
+    );
     for (final code in [null, 5, 110]) {
       expect(unixConnectError(code), isNot(isA<DesktopDaemonMissing>()));
     }
@@ -383,6 +518,11 @@ void main() {
     final path = '${root.path}/missing.sock';
     try {
       await expectLater(
+        HistoryPipe.connect(unixEndpointForHome(root.path)),
+        throwsA(isA<DesktopDaemonMissing>()),
+      );
+      expect(Directory('${root.path}/.flint').existsSync(), isFalse);
+      await expectLater(
         HistoryPipe.connect(path),
         throwsA(isA<DesktopDaemonMissing>()),
       );
@@ -402,6 +542,11 @@ void main() {
     await Link(path).create('${root.path}/missing');
     await expectLater(HistoryPipe.connect(path), denied);
     expect(await FileSystemEntity.isLink(path), isTrue);
+    await Link('${root.path}/.flint').create('${root.path}/missing');
+    await expectLater(
+      HistoryPipe.connect(unixEndpointForHome(root.path)),
+      denied,
+    );
   }, skip: unixOnly);
 
   // Run explicitly after building the host daemon. The normal test suite

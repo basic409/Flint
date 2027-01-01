@@ -31,7 +31,7 @@ open build/macos/Build/Products/Release/flint.app
 
 ## 验证
 
-在 `apps/desktop` 目录执行以下命令。Windows 可验证工程结构、通道契约、端点校验、错误映射和帧编解码。需要绑定真实 Unix 套接字的测试在 Linux 和 macOS 上执行。
+在 `apps/desktop` 目录执行以下命令。Windows 可检查工程文件和通道名称，验证 Flutter 界面行为，并用内存模拟的套接字测试帧编解码、超时和断连。绑定真实 Unix 套接字的测试需在 Linux 或 macOS 上执行。
 
 ```sh
 flutter pub get --offline
@@ -46,7 +46,9 @@ flutter test --no-pub -r compact
 flutter test --no-pub --dart-define=FLINT_TEST_DAEMON=true test/unix_ipc_test.dart
 ```
 
-手动验证时，先打开并取消工作区选择，再选取本地目录。尝试将窗口缩至 960 × 640。任务运行中或等待审批时关闭窗口，macOS 还需测试 ⌘Q。看到 Flutter 的退出确认提示后先取消，确认任务仍在，再确认退出。这两个平台暂不提供托盘设置和 Windows 图片剪贴板功能。
+手动验证时，先取消工作区选择，再打开选择器并选取本地目录。尝试将窗口缩至 960 × 640。任务运行中或等待审批时关闭窗口，macOS 还需测试 ⌘Q。再次关闭窗口时，退出确认提示应继续显示。先取消退出，确认任务仍在，再确认退出。如果检查后台任务时服务响应超时，窗口会在中断子进程前请求确认。关闭仅查看历史记录的窗口时，后台服务应继续运行。
+
+这两个平台暂不提供托盘设置和 Windows 图片剪贴板功能。
 
 ## 本地 IPC
 
