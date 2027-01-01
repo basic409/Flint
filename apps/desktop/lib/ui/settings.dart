@@ -64,7 +64,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: '编排与路由',
       icon: FlintGlyph.plan,
-      keywords: 'routing planner executor 编排 路由 摘要',
+      keywords: 'routing planner executor compact 编排 路由 摘要 上下文 压缩 阈值',
     ),
     (
       label: 'MCP 服务',
@@ -93,6 +93,8 @@ class _FlintSettingsState extends State<FlintSettings> {
   String _lastBanner = '';
   bool _bannerError = false;
   bool _busy = false;
+  final _threshold = TextEditingController();
+  final _thresholdFocus = FocusNode();
 
   // Provider form
   bool _editingProvider = false;
@@ -228,6 +230,8 @@ class _FlintSettingsState extends State<FlintSettings> {
     _scope.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
+    _threshold.dispose();
+    _thresholdFocus.dispose();
     for (final c in [
       _provName,
       _provUrl,
@@ -1742,6 +1746,116 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
+  Future<void> _saveCompression(CompressionConfig config) async {
+    final reply = await _run(
+      DesktopCommandSetCompression(compression: config),
+      okMessage: '已保存上下文压缩设置',
+    );
+    if (mounted && reply is DesktopReplySettings) _threshold.clear();
+  }
+
+  void _chooseThreshold(String input) {
+    final match = RegExp(r'^(\d+)\s*([kK%]?)$').firstMatch(input.trim());
+    final value = int.tryParse(match?.group(1) ?? '') ?? 0;
+    final unit = match?.group(2)?.toUpperCase();
+    final percent = unit == '%';
+    final scale = unit == 'K' ? 1000 : 1;
+    if (value < 1 || value > (percent ? 100 : 0xffffffff ~/ scale)) {
+      _flash('请输入正整数 Token 数或 1% 到 100% 的比例，例如 96000、96K 或 80%', error: true);
+      return;
+    }
+    unawaited(
+      _saveCompression(
+        CompressionConfig(
+          autoEnabled: widget.settings.compression.autoEnabled,
+          thresholdTokens: percent ? null : value * scale,
+          thresholdPercent: percent ? value : null,
+        ),
+      ),
+    );
+  }
+
+  Widget _compressionCard(FlintPalette p) {
+    final config = widget.settings.compression;
+    final tokens = config.thresholdTokens;
+    final current = tokens == null
+        ? '${config.thresholdPercent ?? 75}%'
+        : tokens % 1000 == 0
+        ? '${tokens ~/ 1000}K'
+        : '$tokens';
+    return _SettingsCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        spacing: 12,
+        children: [
+          Text(
+            '上下文压缩',
+            style: FlintText.style(
+              size: 15,
+              weight: FontWeight.w600,
+              color: p.fg,
+            ),
+          ),
+          _ToggleRow(
+            title: '自动压缩',
+            subtitle: '应用于所有模型会话。压缩后保留历史原文，也可随时输入 /compact 手动压缩。',
+            value: config.autoEnabled,
+            onChanged: () => unawaited(
+              _saveCompression(
+                CompressionConfig(
+                  autoEnabled: !config.autoEnabled,
+                  thresholdTokens: config.thresholdTokens,
+                  thresholdPercent: config.thresholdPercent,
+                ),
+              ),
+            ),
+          ),
+          Text(
+            tokens == null ? '达到上下文窗口的 $current 时压缩' : '达到 $current Token 时压缩',
+            style: FlintText.style(size: 13, color: p.muted),
+          ),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final preset in ['64K', '100K', '200K', '75%'])
+                FlintButton(
+                  label: preset,
+                  selected: current == preset,
+                  tonal: true,
+                  fontSize: 13,
+                  onPressed: _busy ? null : () => _chooseThreshold(preset),
+                ),
+            ],
+          ),
+          Row(
+            spacing: 8,
+            children: [
+              Expanded(
+                child: FlintField(
+                  key: const ValueKey('compression-threshold'),
+                  controller: _threshold,
+                  focusNode: _thresholdFocus,
+                  enabled: !_busy,
+                  hint: '自定义阈值，如 96000、96K 或 80%',
+                  onRail: true,
+                ),
+              ),
+              FlintButton(
+                label: '保存阈值',
+                tonal: true,
+                fontSize: 13,
+                onPressed: _busy
+                    ? null
+                    : () => _chooseThreshold(_threshold.text),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _buildRoutingSection(FlintPalette p) {
     final models = widget.settings.availableModels.toList();
     final routing = widget.settings.routing;
@@ -1844,7 +1958,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
           roleRow(
             title: '后台摘要模型（可选）',
-            subtitle: '长对话上下文接近预算时自动进行增量摘要。',
+            subtitle: '未单独指定时使用当前模型。摘要请求会计入模型用量。',
             current: routing.summarizer,
             optional: true,
             onChanged: (ref) => unawaited(
@@ -1852,6 +1966,7 @@ class _FlintSettingsState extends State<FlintSettings> {
             ),
           ),
         ],
+        _compressionCard(p),
       ],
     );
   }
