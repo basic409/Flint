@@ -11,6 +11,17 @@ import 'tokens.dart';
 bool isComposingText(TextEditingValue value) =>
     value.isComposingRangeValid && !value.composing.isCollapsed;
 
+EditableTextState? get focusedEditor => FocusManager
+    .instance
+    .primaryFocus
+    ?.context
+    ?.findAncestorStateOfType<EditableTextState>();
+
+bool get editorIsComposing {
+  final editor = focusedEditor;
+  return editor != null && isComposingText(editor.widget.controller.value);
+}
+
 extension WorkspaceLabel on Workspace {
   String get displayName => alias ?? name;
 

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
+import 'desktop_shortcuts.dart';
 import 'markdown.dart';
 import 'primitives.dart';
 import 'tokens.dart';
@@ -167,13 +168,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   DesktopReplyMcpApproval? _pendingMcpApproval;
 
   // Editable persisted shortcuts
-  static const _shortcutActions = [
-    (action: 'new_session', label: '新建会话', fallback: 'Ctrl+N'),
-    (action: 'search', label: '全局搜索与命令', fallback: 'Ctrl+K'),
-    (action: 'toggle_left', label: '折叠 / 展开左侧栏', fallback: 'Ctrl+B'),
-    (action: 'toggle_right', label: '折叠 / 展开右侧检查器', fallback: 'Ctrl+Alt+B'),
-    (action: 'open_settings', label: '打开设置', fallback: 'Ctrl+,'),
-  ];
+  static const _shortcutActions = FlintShortcut.values;
   late final Map<String, TextEditingController> _shortcutCtrls = {
     for (final s in _shortcutActions) s.action: TextEditingController(),
   };
@@ -202,11 +197,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   void _syncShortcutControllers(List<ShortcutBinding>? saved) {
-    final map = {
-      for (final b in saved ?? const <ShortcutBinding>[]) b.action: b.chord,
-    };
+    final bindings = DesktopShortcuts(saved);
     for (final s in _shortcutActions) {
-      _shortcutCtrls[s.action]!.text = map[s.action] ?? s.fallback;
+      _shortcutCtrls[s.action]!.text = bindings[s];
     }
   }
 
@@ -555,7 +548,9 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   KeyEventResult _onKey(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent) return KeyEventResult.ignored;
-    if (event.logicalKey == LogicalKeyboardKey.escape) {
+    if (editorIsComposing) return KeyEventResult.skipRemainingHandlers;
+    if (const SingleActivator(LogicalKeyboardKey.escape)
+        .accepts(event, HardwareKeyboard.instance)) {
       widget.onClose();
       return KeyEventResult.handled;
     }

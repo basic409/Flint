@@ -27,8 +27,96 @@ env:
   MSBUILDDISABLENODEREUSE: "1"
 
 jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      flutter: ${{ steps.filter.outputs.flutter }}
+      package: ${{ steps.filter.outputs.package }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Classify changed files
+        id: filter
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "flutter=true" >> "$GITHUB_OUTPUT"
+            echo "package=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! files=$(git diff --name-only HEAD^1 HEAD 2>/dev/null) || [[ -z "$files" ]]; then
+            echo "rust=true" >> "$GITHUB_OUTPUT"
+            echo "flutter=true" >> "$GITHUB_OUTPUT"
+            echo "package=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          rust=false
+          flutter=false
+          package=false
+
+          if echo "$files" | grep -Eq '^(crates/|vendor/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+            rust=true
+          fi
+          if echo "$files" | grep -Eq '^(apps/desktop/|crates/protocol/|\.github/workflows/ci\.yml$)'; then
+            flutter=true
+          fi
+          if echo "$files" | grep -Eq '^(packaging/|scripts/|apps/desktop/windows/|\.github/workflows/ci\.yml$)'; then
+            package=true
+          fi
+
+          # Fall back to running Rust + Flutter if an unrecognized root file changed.
+          if [[ "$rust" == "false" && "$flutter" == "false" && "$package" == "false" ]]; then
+            rust=true
+            flutter=true
+          fi
+
+          echo "rust=$rust" >> "$GITHUB_OUTPUT"
+          echo "flutter=$flutter" >> "$GITHUB_OUTPUT"
+          echo "package=$package" >> "$GITHUB_OUTPUT"
+          echo "Changed scopes: rust=$rust flutter=$flutter package=$package"
+
+  windows-flutter-test:
+    name: Windows x64 (Flutter Format, Analyze, Tests)
+    needs: changes
+    if: ${{ needs.changes.outputs.flutter == 'true' }}
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Resolve locked Flutter dependencies
+        working-directory: apps/desktop
+        run: flutter pub get --enforce-lockfile
+
+      - name: Flutter format, analysis and tests
+        working-directory: apps/desktop
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          dart format --output=none --set-exit-if-changed lib test
+          flutter analyze --no-pub
+          flutter test --no-pub -r compact
+
   windows-test:
-    name: Windows x64 (Rust, Protocol, Flutter Tests)
+    name: Windows x64 (Rust & Protocol Tests)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     runs-on: windows-latest
     defaults:
       run:
@@ -60,7 +148,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Resolve locked Flutter dependencies
+      - name: Resolve locked Dart dependencies for protocol fixtures
         working-directory: apps/desktop
         run: flutter pub get --enforce-lockfile
 
@@ -68,9 +156,10 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           cargo test --workspace --locked --exclude flint-daemon
-          # Serialize daemon integration tests on 4-vCPU Windows runners to avoid
-          # concurrent SQLite synchronous=FULL fsync stalls.
-          cargo test --locked -p flint-daemon -- --test-threads=1
+          # Run daemon unit tests in parallel, and cap integration tests to 2 threads
+          # on 4-vCPU Windows runners to balance speed and SQLite fsync contention.
+          cargo test --locked -p flint-daemon --lib
+          cargo test --locked -p flint-daemon --tests -- --test-threads=2
 
       - name: Check generated Dart bindings
         run: |
@@ -78,16 +167,10 @@ jobs:
           cargo run --locked -p flint-protocol --example export_dart
           git diff --exit-code -- apps/desktop/lib/generated/protocol.dart
 
-      - name: Flutter format, analysis and tests
-        working-directory: apps/desktop
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          dart format --output=none --set-exit-if-changed lib test
-          flutter analyze --no-pub
-          flutter test --no-pub -r compact
-
   windows-package:
     name: Windows x64 (Release Build, ZIP, NSIS)
+    needs: changes
+    if: ${{ needs.changes.outputs.package == 'true' }}
     runs-on: windows-latest
     defaults:
       run:
@@ -239,6 +322,8 @@ jobs:
 
   unix-cross-check:
     name: ${{ matrix.name }} (Rust workspace and Dart protocol)
+    needs: changes
+    if: ${{ needs.changes.outputs.rust == 'true' }}
     strategy:
       fail-fast: false
       matrix:

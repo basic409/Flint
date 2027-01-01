@@ -13,6 +13,7 @@ import '../ipc/session_feed.dart';
 import '../session_controller.dart';
 import 'choice_prompt.dart';
 import 'composer.dart';
+import 'desktop_shortcuts.dart';
 import 'inspector.dart';
 import 'primitives.dart';
 import 'search_palette.dart';
@@ -109,7 +110,16 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _confirmingQuit = false;
   int _quitActiveTasks = 0;
 
-  DesktopSettings _settings = const DesktopSettings(
+  DesktopShortcuts _shortcuts = DesktopShortcuts(null);
+  DesktopSettings get _settings => _currentSettings;
+  set _settings(DesktopSettings next) {
+    if (next.shortcuts != _currentSettings.shortcuts) {
+      _shortcuts = DesktopShortcuts(next.shortcuts);
+    }
+    _currentSettings = next;
+  }
+
+  DesktopSettings _currentSettings = const DesktopSettings(
     providers: [],
     models: [],
     routing: RoleRouting(),
@@ -1463,14 +1473,60 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
-  KeyEventResult _handleGlobalShortcut(FocusNode _, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    if (isComposingText(_composerCtrl.value) ||
-        isComposingText(_searchCtrl.value)) {
-      return KeyEventResult.ignored;
+  // Focus travels from the active field outwards: fixed navigation, Flutter's
+  // editing actions (including the composer's image paste), then saved chords.
+  Widget _keyboardScope({required Widget child}) => FocusScope(
+    autofocus: true,
+    onKeyEvent: _handleGlobalShortcut,
+    child: DefaultTextEditingShortcuts(
+      child: Focus(
+        canRequestFocus: false,
+        onKeyEvent: _handleFixedShortcut,
+        child: child,
+      ),
+    ),
+  );
+
+  KeyEventResult _handleGlobalShortcut(FocusNode node, KeyEvent event) {
+    // With no focused descendant the inner Focus isn't on the event route.
+    if (node.hasPrimaryFocus) {
+      final result = _handleFixedShortcut(node, event);
+      if (result != KeyEventResult.ignored) return result;
     }
+    switch (_shortcuts.match(event)) {
+      case FlintShortcut.newSession:
+        if (_showSettings) _closeSettings();
+        if (_showSearchPalette) _closeSearchPalette();
+        _newSession();
+      case FlintShortcut.search:
+        if (_showSettings) _closeSettings();
+        if (_showSearchPalette) {
+          _closeSearchPalette();
+        } else {
+          _openSearchPalette();
+        }
+      case FlintShortcut.toggleRight:
+        _setRightOpen(!_rightOpen);
+      case FlintShortcut.toggleLeft:
+        _setLeftOpen(!_leftOpen);
+      case FlintShortcut.openSettings:
+        if (_showSearchPalette) _closeSearchPalette();
+        if (_showSettings) {
+          _closeSettings();
+        } else {
+          _openSettings();
+        }
+      case null:
+        return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  KeyEventResult _handleFixedShortcut(FocusNode _, KeyEvent event) {
+    if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
+    if (editorIsComposing) return KeyEventResult.skipRemainingHandlers;
     final hw = HardwareKeyboard.instance;
-    if (event.logicalKey == LogicalKeyboardKey.escape) {
+    if (const SingleActivator(LogicalKeyboardKey.escape).accepts(event, hw)) {
       if (_showSearchPalette) {
         _closeSearchPalette();
         return KeyEventResult.handled;
@@ -1488,52 +1544,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         setState(() => _dismissedChoices.add(activeChoice.key));
         return KeyEventResult.handled;
       }
-    }
-    if (const SingleActivator(
-      LogicalKeyboardKey.keyN,
-      control: true,
-    ).accepts(event, hw)) {
-      if (_showSettings) _closeSettings();
-      _newSession();
-      return KeyEventResult.handled;
-    }
-    if (const SingleActivator(
-      LogicalKeyboardKey.keyK,
-      control: true,
-    ).accepts(event, hw)) {
-      if (_showSettings) _closeSettings();
-      if (_showSearchPalette) {
-        _closeSearchPalette();
-      } else {
-        _openSearchPalette();
-      }
-      return KeyEventResult.handled;
-    }
-    if (const SingleActivator(
-      LogicalKeyboardKey.keyB,
-      control: true,
-      alt: true,
-    ).accepts(event, hw)) {
-      _setRightOpen(!_rightOpen);
-      return KeyEventResult.handled;
-    }
-    if (const SingleActivator(
-      LogicalKeyboardKey.keyB,
-      control: true,
-    ).accepts(event, hw)) {
-      _setLeftOpen(!_leftOpen);
-      return KeyEventResult.handled;
-    }
-    if (const SingleActivator(
-      LogicalKeyboardKey.comma,
-      control: true,
-    ).accepts(event, hw)) {
-      if (_showSettings) {
-        _closeSettings();
-      } else {
-        _openSettings();
-      }
-      return KeyEventResult.handled;
     }
     if (_leftOpen &&
         !_showSettings &&
@@ -1581,9 +1591,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         if (entry.value.generating.value != null) entry.key,
     };
 
-    return FocusScope(
-      autofocus: true,
-      onKeyEvent: _handleGlobalShortcut,
+    return _keyboardScope(
       child: Scaffold(
         backgroundColor: p.bg,
         body: DefaultTextStyle(
@@ -1631,6 +1639,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         loadingMore: _loadingMoreSessions,
                         dark: widget.dark,
                         onNewSession: _newSession,
+                        newSessionShortcut:
+                            _shortcuts[FlintShortcut.newSession],
+                        settingsShortcut:
+                            _shortcuts[FlintShortcut.openSettings],
                         onNewSessionForWorkspace: (w) =>
                             _newSession(workspace: w),
                         onSelectSession: _selectSession,
@@ -1787,6 +1799,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     child: RepaintBoundary(
                       child: FlintInspector(
                         session: activeCtrl,
+                        toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
                         workspace: activeWs,
                         directWorkspace:
                             activeWs != null &&
@@ -1913,7 +1926,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           children: [
             FlintButton(
               icon: FlintGlyph.sidebarLeft,
-              tooltip: _leftOpen ? '收起左侧栏 (Ctrl+B)' : '展开左侧栏 (Ctrl+B)',
+              tooltip:
+                  '${_leftOpen ? '收起' : '展开'}左侧栏 (${_shortcuts[FlintShortcut.toggleLeft]})',
               height: 32,
               iconSize: 16,
               onPressed: () => _setLeftOpen(!_leftOpen),
@@ -2041,7 +2055,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             FlintButton(
               key: const ValueKey('global-search-toggle'),
               icon: FlintGlyph.search,
-              tooltip: '全局搜索与快捷命令 (Ctrl+K)',
+              tooltip: '全局搜索与快捷命令 (${_shortcuts[FlintShortcut.search]})',
               selected: _showSearchPalette,
               height: 32,
               iconSize: 15,
@@ -2051,7 +2065,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             FlintButton(
               key: const ValueKey('inspector-toggle'),
               icon: FlintGlyph.sidebarRight,
-              tooltip: _rightOpen ? '关闭检查器 (Ctrl+Alt+B)' : '打开检查器 (Ctrl+Alt+B)',
+              tooltip:
+                  '${_rightOpen ? '关闭' : '打开'}检查器 (${_shortcuts[FlintShortcut.toggleRight]})',
               selected: _rightOpen,
               height: 32,
               iconSize: 16,
@@ -2549,7 +2564,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'new',
       label: '新建会话',
-      shortcut: 'Ctrl+N',
+      shortcut: _shortcuts[FlintShortcut.newSession],
       icon: FlintGlyph.plus,
       keywords: 'new chat session 新建 对话 会话',
       onRun: _newSession,
@@ -2557,7 +2572,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'settings',
       label: '打开设置',
-      shortcut: 'Ctrl+,',
+      shortcut: _shortcuts[FlintShortcut.openSettings],
       icon: FlintGlyph.settings,
       keywords: 'settings provider model api 设置 厂商 模型',
       onRun: _openSettings,
@@ -2573,7 +2588,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'sidebar',
       label: _leftOpen ? '收起左侧栏' : '展开左侧栏',
-      shortcut: 'Ctrl+B',
+      shortcut: _shortcuts[FlintShortcut.toggleLeft],
       icon: FlintGlyph.sidebarLeft,
       keywords: 'sidebar left 左侧栏 侧边栏',
       onRun: () => _setLeftOpen(!_leftOpen),
@@ -2581,7 +2596,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'inspector',
       label: _rightOpen ? '关闭右侧检查器' : '打开右侧检查器',
-      shortcut: 'Ctrl+Alt+B',
+      shortcut: _shortcuts[FlintShortcut.toggleRight],
       icon: FlintGlyph.sidebarRight,
       keywords: 'inspector diff terminal 右侧 检查器 终端',
       onRun: () => _setRightOpen(!_rightOpen),
