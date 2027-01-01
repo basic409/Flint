@@ -6,9 +6,14 @@
 
 Run the [Release workflow](../.github/workflows/release.yml) manually with a version
 such as `1.2.3` or `1.2.3-rc.1`. Use SemVer without the leading `v`, up to 64
-characters. A manual run builds and verifies the packages and saves the Actions
-artifacts. Only a tag push such as `v1.2.3` can publish a GitHub Release.
-A tag such as `v1.2.3-rc.1` produces a prerelease.
+characters. The major, minor and patch numbers must each fit in an unsigned
+64-bit integer for the desktop updater. A manual run builds and verifies the
+packages and saves the Actions artifacts. Only a tag push such as `v1.2.3` can
+publish a GitHub Release. A tag such as `v1.2.3-rc.1` produces a prerelease.
+
+Windows, Linux and macOS build independently after the version check. Publishing
+requires all three builds and the manifest checks to pass. Only the publish job
+has write access to repository contents.
 
 ## Check the assets
 
@@ -28,9 +33,11 @@ the workflow checks the Debian and AppDir layouts with `--dry-run`. If a Linux
 desktop bundle is present, the packages go into a separate `linux-desktop-review`
 artifact. The release excludes Linux desktop packages and macOS DMGs.
 
-For a rehearsal, unpack all four `release-*` Actions artifacts into the same
-directory. Use the unified `SHA256SUMS.txt` from `release-manifests`. From that
-directory, run one of these commands and check that all five files pass.
+For a rehearsal, unpack `release-windows-x64`, `release-linux-x86_64`,
+`release-macos-arm64` and `release-manifests` into separate directories. Copy the
+five files in the table and the unified `SHA256SUMS.txt` from `release-manifests`
+into a clean directory. Run one of these commands there and check that all five
+filenames match the table and pass verification.
 
 ```bash
 sha256sum -c SHA256SUMS.txt      # Linux
@@ -54,11 +61,18 @@ python packaging/render-manifests.py --version 1.2.3-rc.1 \
 ruby -c dist/manifests/homebrew/flint.rb
 ```
 
-The dry run writes nothing. The renderer checks syntax, versions, download URLs
-and hashes, rejects unresolved placeholders and reads back the files with
-`--verify-output`. The workflow also runs Ruby's syntax checker. The three files
-under `winget/`, `scoop/` and `homebrew/` are for review. Publication to package
-registries is separate.
+The dry run writes nothing. For the example above, use the combined checksums
+for `1.2.3-rc.1`. Each line contains 64 hexadecimal digits, two spaces and a
+top-level filename. The renderer also accepts the binary marker (a space and
+`*`) and an optional `./` prefix. It reads the digests from the list, so verify
+the downloads first.
+
+The renderer checks syntax, versions, download URLs, hashes and unresolved
+placeholders. With `--verify-output`, it rejects extra files in the three
+manifest subdirectories and reads back each generated file. The workflow also
+runs Ruby's syntax checker. The Winget file contains three YAML documents for
+review. Split them into separate files before submitting to Winget. The workflow
+does not publish to package registries.
 
 `--checksums` remains an alias for `--checksums-file`. To override an entry,
 supply its independently verified digest with `--windows-installer-sha256`,
