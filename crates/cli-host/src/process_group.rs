@@ -56,11 +56,20 @@ mod unix {
         sys::signal::{Signal, killpg},
         unistd::Pid,
     };
-    use std::{io, thread, time::Duration};
+    use process_wrap::std::ChildWrapper;
+    use std::{io, process::ExitStatus, thread, time::Duration};
 
     /// Only the owner may wait on this child. Keep the leader waitable until
     /// the last signal, even if it exits while descendants still hold pipes.
-    pub(crate) struct Group(Option<Pid>);
+    pub(crate) struct Group(State);
+
+    enum State {
+        Owned(Pid),
+        // No more signals. A bounded wait can time out before the leader exits.
+        AwaitingReap,
+        Reaped,
+        Lost,
+    }
 
     impl Group {
         pub(crate) fn new(id: u32) -> io::Result<Self> {
@@ -68,18 +77,20 @@ mod unix {
             if pid <= 1 {
                 return Err(io::ErrorKind::InvalidInput.into());
             }
-            Ok(Self(Some(Pid::from_raw(pid))))
+            Ok(Self(State::Owned(Pid::from_raw(pid))))
         }
 
-        pub(crate) fn exited(&mut self) -> io::Result<bool> {
-            let Some(pid) = self.0 else {
-                return Ok(true);
+        fn can_poll_leader(&mut self) -> io::Result<bool> {
+            let pid = match self.0 {
+                State::Owned(pid) => pid,
+                State::AwaitingReap | State::Reaped => return Ok(true),
+                State::Lost => return Err(Errno::ECHILD.into()),
             };
             loop {
                 match waitable(pid) {
                     Err(Errno::EINTR) => continue,
                     Err(Errno::ECHILD) => {
-                        self.0 = None;
+                        self.0 = State::Lost;
                         return Err(Errno::ECHILD.into());
                     }
                     result => return result.map_err(Into::into),
@@ -87,12 +98,35 @@ mod unix {
             }
         }
 
+        pub(crate) fn try_wait(
+            &mut self,
+            leader: &mut dyn ChildWrapper,
+        ) -> io::Result<Option<ExitStatus>> {
+            if !self.can_poll_leader()? {
+                return Ok(None);
+            }
+            self.signal_group()?;
+            // Only reap this leader, after the last group signal. Child caches
+            // its exit status so subsequent polls preserve the same result.
+            let result = leader.try_wait();
+            match &result {
+                Ok(Some(_)) => self.0 = State::Reaped,
+                Err(e) if e.raw_os_error() == Some(libc::ECHILD) => self.0 = State::Lost,
+                _ => {}
+            }
+            result
+        }
+
         pub(crate) fn terminate(&mut self) -> io::Result<()> {
-            let Some(pid) = self.0 else {
+            // Also check ownership on cancellation, before the first poll.
+            self.can_poll_leader()?;
+            self.signal_group()
+        }
+
+        fn signal_group(&mut self) -> io::Result<()> {
+            let State::Owned(pid) = self.0 else {
                 return Ok(());
             };
-            // Also check ownership on cancellation, before the first poll.
-            self.exited()?;
             match killpg(pid, Signal::SIGTERM) {
                 Ok(()) => thread::sleep(Duration::from_millis(50)),
                 Err(Errno::ESRCH) => (),
@@ -100,15 +134,15 @@ mod unix {
             }
             match killpg(pid, Signal::SIGKILL) {
                 Ok(()) | Err(Errno::ESRCH) => {
-                    self.0 = None;
+                    self.0 = State::AwaitingReap;
                     Ok(())
                 }
                 Err(error) => Err(error.into()),
             }
         }
 
-        pub(crate) fn armed(&self) -> bool {
-            self.0.is_some()
+        pub(crate) fn needs_cleanup(&self) -> bool {
+            matches!(self.0, State::Owned(_) | State::AwaitingReap)
         }
     }
 
@@ -135,8 +169,10 @@ mod unix {
 mod tests {
     use super::Group;
     use crate::{posix::Pipe, process::Job};
+    use nix::libc;
     use std::{
         io::{self, Read},
+        os::unix::process::ExitStatusExt,
         process::{Command, Stdio},
         thread,
         time::{Duration, Instant},
@@ -147,6 +183,19 @@ mod tests {
         for id in [0, 1, u32::MAX] {
             assert!(Group::new(id).is_err());
         }
+    }
+
+    #[test]
+    fn losing_the_leader_permanently_stops_cleanup() -> io::Result<()> {
+        let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
+        let mut group = Group::new(child.id())?;
+        child.wait()?;
+        for _ in 0..2 {
+            let err = group.try_wait(&mut child).expect_err("already reaped");
+            assert_eq!(err.raw_os_error(), Some(libc::ECHILD));
+            assert!(!group.needs_cleanup());
+        }
+        Ok(())
     }
 
     // Each script writes one byte once the descendant has inherited stdout.
@@ -171,6 +220,7 @@ mod tests {
         loop {
             if let Some(status) = job.try_wait()? {
                 assert_eq!(status.code(), Some(23));
+                assert_eq!(job.try_wait()?, Some(status));
                 break;
             }
             assert!(Instant::now() < end);
@@ -186,6 +236,8 @@ mod tests {
         let start = Instant::now();
         job.stop(Duration::from_secs(2))?;
         assert!(start.elapsed() >= Duration::from_millis(50));
+        let status = job.try_wait()?.expect("reaped leader");
+        assert_eq!(status.signal(), Some(libc::SIGKILL));
         assert_eq!(output.read(&mut [0])?, 0);
         Ok(())
     }

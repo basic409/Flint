@@ -62,11 +62,11 @@ impl Job {
     pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
         #[cfg(unix)]
         {
-            if !self.group.exited()? {
-                return Ok(None);
-            }
-            self.group.terminate()?;
+            // The only Unix wrapper is ProcessGroup. Wait on its leader
+            // directly, leaving all group operations to our owner.
+            self.group.try_wait(self.child.inner_mut())
         }
+        #[cfg(windows)]
         self.child.try_wait()
     }
 
@@ -76,7 +76,7 @@ impl Job {
         #[cfg(windows)]
         self.child.start_kill()?;
         let until = Instant::now() + timeout;
-        while self.child.try_wait()?.is_none() {
+        while self.try_wait()?.is_none() {
             if Instant::now() >= until {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -90,10 +90,28 @@ impl Job {
 impl Drop for Job {
     fn drop(&mut self) {
         // Covers errors while setting up pipes or starting the reader thread.
-        if self.group.armed() {
+        if self.group.needs_cleanup() {
             let _ = self.stop(Duration::from_millis(250));
         }
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stop_finishes_reaping_after_the_group_has_been_signalled() -> io::Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut command = Command::new("/bin/sleep");
+    command.arg("10");
+    let mut job = Job::spawn(command)?;
+    assert!(job.try_wait()?.is_none());
+    job.group.terminate()?;
+    assert!(job.group.needs_cleanup());
+    job.stop(Duration::from_secs(2))?;
+    assert!(!job.group.needs_cleanup());
+    let status = job.try_wait()?.expect("reaped leader");
+    assert_eq!(status.signal(), Some(nix::libc::SIGTERM));
+    Ok(())
 }
 
 const POLL: Duration = Duration::from_millis(5);

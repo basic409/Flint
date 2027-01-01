@@ -165,8 +165,10 @@ impl SandboxPlan {
         if !workspace.is_absolute() || !Path::new(&self.program).is_absolute() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        // Refuse aliases, including symlinks to /, at the host boundary.
-        if self.mode == SandboxMode::Bubblewrap
+        // A Linux fallback changes the launcher, not the approved directory.
+        // Check the local filesystem only here, after portable planning.
+        #[cfg(target_os = "linux")]
+        if (self.mode == SandboxMode::Bubblewrap || self.fell_back)
             && (workspace.canonicalize()? != workspace || !workspace.is_dir())
         {
             return Err(io::ErrorKind::InvalidInput.into());

@@ -211,13 +211,19 @@ fn unicode_spaces_and_punctuation_do_not_split_the_workspace() -> io::Result<()>
 
 #[test]
 fn target_options_follow_the_separator_verbatim() -> io::Result<()> {
-    let args = ["--bind".into(), "a b".into(), "$x".into(), String::new()];
-    let sandbox = isolated().plan(&linux(), WORKSPACE, PROGRAM, &args)?;
-    assert!(
-        sandbox
-            .args()
-            .ends_with(&["--", PROGRAM, "--bind", "a b", "$x", ""].map(String::from))
-    );
+    let args = ["--", "--bind", "--unshare-net", "a b", "$x", ""].map(String::from);
+    for allow_network in [false, true] {
+        let config = SandboxConfig {
+            allow_network,
+            ..isolated()
+        };
+        let baseline = plan(config);
+        let sandbox = config.plan(&linux(), WORKSPACE, PROGRAM, &args)?;
+        let (prefix, target) = sandbox.args().split_at(baseline.args().len());
+        assert_eq!(prefix, baseline.args());
+        assert!(prefix.ends_with(&["--".to_owned(), PROGRAM.to_owned()]));
+        assert_eq!(target, args);
+    }
     Ok(())
 }
 
@@ -232,6 +238,31 @@ fn rejects_root_and_repeated_slash_aliases() {
 fn rejects_empty_and_relative_workspaces() {
     for path in ["", ".", "..", "workspace", "./workspace", "../work"] {
         rejected(path);
+    }
+}
+
+#[test]
+fn option_names_are_not_workspace_or_program_paths() {
+    for (config, host) in [
+        (SandboxConfig::default(), linux()),
+        (isolated(), linux()),
+        (
+            SandboxConfig {
+                allow_fallback_to_direct: true,
+                ..isolated()
+            },
+            missing("linux"),
+        ),
+    ] {
+        for option in ["-", "--", "--help", "--bind"] {
+            for (workspace, program) in [(option, PROGRAM), (WORKSPACE, option)] {
+                let err = config
+                    .plan(&host, workspace, program, &[])
+                    .expect_err("absolute path required");
+                assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            }
+        }
+        assert!(config.plan(&host, "/work/-repo", "/bin/-tool", &[]).is_ok());
     }
 }
 
@@ -285,8 +316,11 @@ fn writable_mount_cannot_cover_system_mounts() {
 
 #[test]
 fn rejects_relative_or_malformed_executable() {
-    for path in ["tool", "--help", "/", "/tool\n", "/bin/\0tool"] {
-        assert!(isolated().plan(&linux(), WORKSPACE, path, &[]).is_err());
+    for path in ["tool", "/", "/bin/../tool", "/tool\n", "/bin/\0tool"] {
+        let err = isolated()
+            .plan(&linux(), WORKSPACE, path, &[])
+            .expect_err("invalid program");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
     }
 }
 
@@ -462,7 +496,7 @@ fn simulated_linux_capability_cannot_enable_a_local_bwrap_command() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn local_command_rejects_workspace_aliases_even_if_fallback_was_allowed() -> io::Result<()> {
+fn linux_command_checks_the_same_workspace_with_or_without_bwrap() -> io::Result<()> {
     let scratch = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     std::fs::create_dir_all(scratch)?;
     let workspace = scratch.canonicalize()?;
@@ -471,10 +505,33 @@ fn local_command_rejects_workspace_aliases_even_if_fallback_was_allowed() -> io:
         allow_fallback_to_direct: true,
         ..isolated()
     };
-    let sandbox = config.plan(&linux(), alias.to_str().expect("UTF-8 path"), PROGRAM, &[])?;
-    std::os::unix::fs::symlink("/", &alias)?;
-    let result = sandbox.command();
-    std::fs::remove_file(alias)?;
-    assert_eq!(result.expect_err("symlink").kind(), ErrorKind::InvalidInput);
+    let args = ["--bind".to_owned(), "two words".to_owned()];
+    for host in [linux(), missing("linux")] {
+        let plan_for = |path: &std::path::Path| {
+            config.plan(&host, path.to_str().expect("UTF-8 path"), PROGRAM, &args)
+        };
+        let valid = plan_for(&workspace)?;
+        let command = valid.command()?;
+        assert_eq!(valid.fell_back(), !host.bwrap_available);
+        assert_eq!(command.get_program(), valid.program());
+        assert_eq!(command.get_current_dir(), Some(workspace.as_path()));
+        assert!(
+            command
+                .get_args()
+                .eq(valid.args().iter().map(std::ffi::OsStr::new))
+        );
+
+        let pending = plan_for(&alias)?;
+        std::os::unix::fs::symlink("/", &alias)?;
+        let result = pending.command();
+        std::fs::remove_file(&alias)?;
+        assert_eq!(result.expect_err("symlink").kind(), ErrorKind::InvalidInput);
+
+        let file = plan_for(&std::env::current_exe()?)?;
+        assert_eq!(
+            file.command().expect_err("file").kind(),
+            ErrorKind::InvalidInput
+        );
+    }
     Ok(())
 }
