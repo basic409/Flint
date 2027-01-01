@@ -1983,6 +1983,9 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
     final artifact = _matchingArtifact();
     final duration = live.toolDurationMs(widget.callId);
     final failed = completion != null && !completion.success;
+    final patchFailure =
+        failed && (name == 'apply_patch' || name == 'replace_in_file');
+    final failureColor = patchFailure ? p.fg : p.dangerFg;
 
     final cat = _classifyTool(name, path: raw);
     final verb = name == 'delegate_task'
@@ -1990,7 +1993,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
         : _verbFor(cat, running);
     final delta =
         widget.change?.delta ??
-        (inline != null ? countDiffLines(inline) : null);
+        (!patchFailure && inline != null ? countDiffLines(inline) : null);
     final hasDetails =
         (inline != null && inline.trim().isNotEmpty) ||
         blob != null ||
@@ -2034,7 +2037,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       verb,
                       style: FlintText.style(
                         size: 12.5,
-                        color: failed ? p.dangerFg : p.muted,
+                        color: failed ? failureColor : p.muted,
                       ),
                     ),
                     if (badge != null)
@@ -2061,7 +2064,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       FlintIcon(
                         rowIcon,
                         size: 13.5,
-                        color: failed ? p.dangerFg : p.muted,
+                        color: failed ? failureColor : p.muted,
                       ),
                     Expanded(
                       child: Tooltip(
@@ -2074,7 +2077,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                           style: FlintText.style(
                             size: 12.5,
                             weight: FontWeight.w500,
-                            color: failed ? p.dangerFg : p.fg,
+                            color: failed ? failureColor : p.fg,
                             monospace: true,
                           ),
                         ),
@@ -2091,7 +2094,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                         style: FlintText.style(
                           size: 11.5,
                           weight: FontWeight.w500,
-                          color: p.dangerFg,
+                          color: failureColor,
                         ),
                       ),
                     if (blob != null)
@@ -2132,6 +2135,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                   if (artifact != null &&
                       artifact.body is HistoryBodyExternal) {
                     return _ExternalArtifactBody(
+                      patchFailure: patchFailure,
                       session: widget.session,
                       turn: widget.turn,
                       item: artifact,
@@ -2159,8 +2163,9 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                                   languageHint: detail,
                                   text: _cleanDisplayPath(text),
                                   isDiff:
-                                      artifact.kind == ArtifactKind.diff ||
-                                      countDiffLines(text) != null,
+                                      !patchFailure &&
+                                      (artifact.kind == ArtifactKind.diff ||
+                                          countDiffLines(text) != null),
                                   turn: widget.turn,
                                   artifact: artifact,
                                 ),
@@ -2168,7 +2173,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                             },
                     );
                   }
-                  if (artifact?.kind == ArtifactKind.diff) {
+                  if (!patchFailure && artifact?.kind == ArtifactKind.diff) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       spacing: 6,
@@ -2213,12 +2218,13 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       cat == _ToolCategory.edit ||
                       cat == _ToolCategory.create ||
                       cat == _ToolCategory.delete;
-                  if (countDiffLines(body) != null) {
+                  if (!patchFailure && countDiffLines(body) != null) {
                     return FlintDiffView(text: body, maxHeight: 260);
                   }
                   final cleaned = _cleanDisplayPath(body);
                   return _OutputBox(
                     text: cleaned,
+                    patchFailure: patchFailure,
                     languageHint: detail,
                     onOpenInInspector: widget.onOpenFilePreview == null
                         ? null
@@ -2228,7 +2234,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                               path: path ?? detail,
                               languageHint: path ?? detail,
                               text: cleaned,
-                              isDiff: isEditTool,
+                              isDiff: isEditTool && !patchFailure,
                               turn: widget.turn,
                               artifact: artifact,
                             ),
@@ -2635,6 +2641,7 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
 
 class _ExternalArtifactBody extends StatelessWidget {
   const _ExternalArtifactBody({
+    this.patchFailure = false,
     required this.session,
     required this.turn,
     required this.item,
@@ -2646,6 +2653,7 @@ class _ExternalArtifactBody extends StatelessWidget {
   });
 
   final SessionController session;
+  final bool patchFailure;
   final HistoryTurn turn;
   final HistoryArtifact item;
   final String? languageHint;
@@ -2667,11 +2675,13 @@ class _ExternalArtifactBody extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 6,
       children: [
-        if (item.kind == ArtifactKind.diff || countDiffLines(display) != null)
+        if (!patchFailure &&
+            (item.kind == ArtifactKind.diff || countDiffLines(display) != null))
           FlintDiffView(text: display, maxHeight: 240)
         else
           _OutputBox(
             text: display,
+            patchFailure: patchFailure,
             languageHint: languageHint,
             onOpenInInspector: onOpenInInspector,
           ),
@@ -2814,13 +2824,111 @@ Widget buildFlintCodeBody({
   );
 }
 
+/// Summarize only what the tool returned. In particular, a patch mismatch
+/// may supply the expected text and a range, but no actual file contents.
+class _PatchDiagnostic extends StatelessWidget {
+  const _PatchDiagnostic({required this.text});
+
+  final String text;
+  static final _hunk = RegExp(
+    r'\bhunk\b"?\s*[:=]?\s*#?(\d+)',
+    caseSensitive: false,
+  );
+  static final _location = RegExp(
+    r'\b(target[ _-]+)?line(s)?(?:[ _-]+number)?\b"?\s*[:=#]?\s*'
+    r'(\d+(?:-\d+| \(x\d+\))?(?:, *\d+(?:-\d+| \(x\d+\))?)*)',
+    caseSensitive: false,
+  );
+  static final _values = RegExp(
+    r'\b(expected first line|expected here|expected|actual|got|(?<!not )found)\b"?'
+    r'\s*[:=]?\s*("(?:[^"\\]|\\.)*"|[^,;\r\n}]+?(?=[,;\r\n}]|$| +(?:actual|got|found)\b))',
+    caseSensitive: false,
+  );
+  static final _counts = RegExp(
+    r'expected (\d+) replacements, found (\d+) matches|(\d+) matches, expected (\d+)',
+    caseSensitive: false,
+  );
+
+  @override
+  Widget build(BuildContext context) {
+    final sample = text.substring(0, math.min(text.length, 4096));
+    // Quoted source snippets can themselves contain "line 123" or counts.
+    final metadata = sample.replaceAllMapped(
+      _values,
+      (m) => m[2]!.startsWith('"') ? '' : m[0]!,
+    );
+    final hunk = _hunk.firstMatch(metadata)?[1];
+    final rows = <String, String>{};
+    if (hunk != null) rows['补丁块'] = 'Hunk #$hunk';
+    for (final match in _location.allMatches(metadata)) {
+      final range = match[1] != null && match[2] != null;
+      rows[range ? '上下文' : '定位'] ??= '第 ${match[3]} 行';
+    }
+    final counts = _counts.firstMatch(metadata);
+    if (counts != null) {
+      rows['预期'] = '${counts[1] ?? counts[4]} 次替换';
+      rows['实际'] = '${counts[2] ?? counts[3]} 处匹配';
+    } else {
+      for (final match in _values.allMatches(sample)) {
+        final label = switch (match[1]!.toLowerCase()) {
+          'expected first line' => '预期首行',
+          'expected here' || 'expected' => '预期',
+          _ => '实际',
+        };
+        final value = match[2]!.trim();
+        if (value.isNotEmpty) rows[label] = value;
+      }
+    }
+    if (rows.isEmpty || (rows.length == 1 && rows.containsKey('实际'))) {
+      return const SizedBox.shrink();
+    }
+    final p = FlintPalette.of(context);
+    final code = FlintText.code.copyWith(fontSize: 12, color: p.fg);
+    return Container(
+      key: const ValueKey('patch-diagnostic'),
+      padding: const EdgeInsets.all(10),
+      decoration: BoxDecoration(
+        color: p.bg,
+        border: Border(bottom: BorderSide(color: p.divider)),
+      ),
+      child: Column(
+        spacing: 5,
+        children: [
+          for (final row in rows.entries)
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 72,
+                  child: Text(row.key, style: code.copyWith(color: p.muted)),
+                ),
+                Expanded(
+                  child: Text(
+                    row.value,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: row.key == '定位'
+                        ? code.copyWith(fontWeight: FontWeight.w600)
+                        : code,
+                  ),
+                ),
+              ],
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 class _OutputBox extends StatefulWidget {
   const _OutputBox({
     required this.text,
+    this.patchFailure = false,
     this.languageHint,
     this.onOpenInInspector,
   });
   final String text;
+  final bool patchFailure;
   final String? languageHint;
   final VoidCallback? onOpenInInspector;
 
@@ -2928,17 +3036,29 @@ class _OutputBoxState extends State<_OutputBox> {
                   ),
                 ),
               ),
+            if (widget.patchFailure) _PatchDiagnostic(text: widget.text),
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 260),
               child: SingleChildScrollView(
-                padding: const EdgeInsets.symmetric(vertical: 10),
+                padding: EdgeInsets.symmetric(
+                  vertical: 10,
+                  horizontal: widget.patchFailure ? 10 : 0,
+                ),
                 child: Align(
                   alignment: Alignment.topLeft,
-                  child: buildFlintCodeBody(
-                    context: context,
-                    text: widget.text,
-                    languageHint: widget.languageHint,
-                  ),
+                  child: widget.patchFailure
+                      ? Text(
+                          widget.text,
+                          style: FlintText.code.copyWith(
+                            fontSize: 12,
+                            color: p.muted,
+                          ),
+                        )
+                      : buildFlintCodeBody(
+                          context: context,
+                          text: widget.text,
+                          languageHint: widget.languageHint,
+                        ),
                 ),
               ),
             ),
