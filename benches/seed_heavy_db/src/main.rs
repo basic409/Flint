@@ -1,8 +1,11 @@
 //! Deterministic HeavyDB-v1 builder. Never opens an existing destination for writing.
+#[path = "../../gate.rs"]
+mod gate;
+mod latency;
 mod verify;
 
 use flint_storage::{Artifact, ArtifactKind, History};
-use std::{env, error::Error, fmt::Write as _, fs, path::Path};
+use std::{env, error::Error, fmt::Write as _, fs, path::Path, process::ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const VERSION: &str = "HeavyDB-v1";
@@ -10,11 +13,16 @@ const SESSION: &str = "heavy-v1";
 const DB: &str = "history.sqlite3";
 const MANIFEST: &str = "manifest.json";
 const TURNS: u32 = 2_000;
+const TOOL_BYTES: u64 = 50_000_000;
 const DEFAULT_SEED: u64 = 42;
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let report = match args.as_slice() {
+        [cmd, options @ ..] if cmd == "check" => {
+            // One 120 Hz frame, rounded down to whole microseconds.
+            return latency::check(gate::Options::parse(options, "--p99-us", 1_000_000 / 120)?);
+        }
         [cmd, root] if cmd == "generate" => generate(root.as_ref(), DEFAULT_SEED)?,
         [cmd, root, seed] if cmd == "generate" => generate(
             root.as_ref(),
@@ -23,12 +31,12 @@ fn main() -> Result<()> {
         [cmd, root] if cmd == "verify" => verify::check(root.as_ref())?,
         _ => {
             return Err(
-                "usage: seed_heavy_db generate <new-directory> [seed] | verify <directory>".into(),
+                "usage: seed_heavy_db generate <new-directory> [seed] | verify <directory> | check [--markdown] [--p99-us N]".into(),
             );
         }
     };
     println!("{}", serde_json::to_string_pretty(&report)?);
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
 fn generate(root: &Path, seed: u64) -> Result<verify::Manifest> {

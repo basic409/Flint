@@ -129,7 +129,7 @@ filesystem requirements and platform differences.
 
 `private-fs` is intended for private application state such as credentials, keys, tokens, configuration, and local databases.
 
-It does not protect against root/Administrator, process compromise, malicious code running as the same user, or encryption-at-rest threats.
+It does not protect against root or other elevated accounts, process compromise, malicious code running as the same user, or encryption-at-rest threats.
 
 ## License
 

@@ -3,6 +3,7 @@ import 'package:flint/ipc/history_pipe.dart';
 import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
 import 'package:flint/ui/inspector.dart';
+import 'package:flint/ui/markdown.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
@@ -91,7 +92,7 @@ Future<void> _show(
     ),
   );
   if (liveActivity) {
-    // The active turn keeps animating while the user reviews a command.
+    // Allow the approval card to open without waiting on unrelated animations.
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 500));
   } else {
@@ -287,6 +288,8 @@ void main() {
       findsNothing,
     );
     expect(find.text('正在运行'), findsNothing);
+    expect(find.textContaining('正在执行…'), findsNothing);
+    expect(find.text('正在思考…'), findsNothing);
     expect(find.text('program=example'), findsOneWidget);
     expect(find.text('最长运行'), findsNothing);
     expect(find.text('输出上限'), findsNothing);
@@ -350,7 +353,8 @@ void main() {
         callId: 'short',
         success: false,
         output: InlineText(
-          'exit_code=7 elapsed_ms=53\nstdout:\n检查完成\n[redacted sensitive output]\nstderr:\n未通过\n[redacted sensitive output]',
+          'exit_code=7 elapsed_ms=53\nstdout:\n检查完成\n[redacted sensitive output]\n'
+          'stderr:\n未通过\n-before\n+after\n[redacted sensitive output]',
         ),
       ),
     );
@@ -393,9 +397,12 @@ void main() {
     expect(find.textContaining('检查完成 · 〔已隐藏敏感内容〕 · 未通过'), findsOneWidget);
     expect(find.textContaining('3000ms'), findsNothing);
     expect(find.text('失败'), findsOneWidget);
+    expect(find.byType(DiffDeltaBadges), findsNothing);
     _noShadows(tester, find.byKey(const ValueKey('call-short')));
     await tester.tap(find.text('python'));
     await tester.pumpAndSettle();
+    expect(find.byType(FlintDiffView), findsNothing);
+    expect(find.textContaining('+after', findRichText: true), findsWidgets);
     expect(find.textContaining('标准输出', findRichText: true), findsWidgets);
     expect(find.textContaining('错误输出', findRichText: true), findsWidgets);
     expect(

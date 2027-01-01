@@ -567,6 +567,7 @@ impl Turn<'_> {
         review: &mut Option<orchestration::Review>,
     ) -> Result<String> {
         let mut audit = History::open(self.store)?;
+        let compression = audit.desktop_settings()?.compression;
         let deadline = self.allowance.deadline;
         let mut verification = verification::Verification::freeze(self, native, &audit, deadline)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -797,6 +798,7 @@ impl Turn<'_> {
                     Err(error) => return Err(error),
                 }
             };
+            let request_bytes = prepared.bytes();
             drop(prepared);
             let transcript = match work {
                 Some(child) => &mut child.step.transcript,
@@ -842,10 +844,32 @@ impl Turn<'_> {
                 }
                 return Err(ByokError::BudgetExceeded.into());
             }
-            transcript.prepare_replay(
-                usage.and_then(|u| u.cache_read_tokens),
-                usage.and_then(|u| u.input_tokens),
-            )?;
+            // Only reclaim results the model has already seen. A new batch is
+            // appended below and must survive its first trip to the provider.
+            if compression.auto_enabled && compression.is_valid() {
+                let window = meter
+                    .initial
+                    .context_limit
+                    .map_or(128 * 1024, |n| n as usize);
+                if let Some(threshold) = compression.threshold(window) {
+                    let used = usage
+                        .and_then(|u| {
+                            u.context_used
+                                .or(u.input_tokens)
+                                .map(|n| n.saturating_add(u.output_tokens.unwrap_or(0)) as usize)
+                        })
+                        .unwrap_or_else(|| request_bytes.div_ceil(3));
+                    if used >= threshold {
+                        self.trim.request()?;
+                        transcript.compact_requested()?;
+                    }
+                } else {
+                    transcript.prepare_replay(
+                        usage.and_then(|u| u.cache_read_tokens),
+                        usage.and_then(|u| u.input_tokens),
+                    )?;
+                }
+            }
             let mut expansion_left = transcript.expansion_limit();
             // Registering display metadata alone needs no checkout.
             if round.as_ref().is_some_and(|round| {

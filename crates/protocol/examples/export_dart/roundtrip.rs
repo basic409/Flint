@@ -281,6 +281,33 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"SaveProvider","provider":provider}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SaveModel","model":model}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SetRouting","routing":routing}))?;
+    for compression in [
+        json!({}),
+        json!({"auto_enabled":false,"threshold_tokens":200_000}),
+        json!({"threshold_percent":75}),
+    ] {
+        cases
+            .valid::<DesktopCommand>(json!({"type":"SetCompression","compression":compression}))?;
+        let mut updated = settings.clone();
+        updated["compression"] = compression;
+        cases.valid::<DesktopReply>(json!({"type":"Settings","settings":updated}))?;
+    }
+    for invalid in [
+        json!({"auto_enabled":null}),
+        json!({"threshold_percent":256}),
+        json!({"threshold_tokens":-1}),
+    ] {
+        cases.invalid::<DesktopCommand>(json!({"type":"SetCompression","compression":invalid}));
+    }
+    for command in ["CompactContext", "CompactionStatus"] {
+        cases.valid::<DesktopCommand>(json!({"type":command,"session_id":"chat-1"}))?;
+        cases.invalid::<DesktopCommand>(
+            json!({"type":command,"session_id":"chat-1","prompt":"extra"}),
+        );
+    }
+    for state in ["Running", "Completed", "Partial", "Empty", "Failed"] {
+        cases.valid::<DesktopReply>(json!({"type":"ContextCompaction","state":state}))?;
+    }
     cases.valid::<DesktopCommand>(
         json!({"type":"SelectModel","session_id":"chat-1","model":reference}),
     )?;
