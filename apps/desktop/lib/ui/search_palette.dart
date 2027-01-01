@@ -76,7 +76,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   int _seq = 0;
   bool _scopeCurrentWorkspace = false;
   bool _composing = false;
-  String _query = '';
+  PaletteQuery _query = PaletteQuery('');
   bool _loading = false;
   String? _error;
   List<SearchHit> _hits = const [];
@@ -129,17 +129,24 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   int get _totalItems => _results.length + _hits.length;
 
   void _filter() {
+    if (_query.error != null) {
+      _results = const [];
+      return;
+    }
     final groups = <PaletteGroup, List<_Result>>{};
     for (final (order, cmd) in widget.commands.indexed) {
-      if (cmd.group == PaletteGroup.recent &&
-          _scopeCurrentWorkspace &&
-          cmd.workspaceId != widget.activeWorkspace?.workspaceId) {
-        continue;
+      if (cmd.group == PaletteGroup.recent) {
+        if (_scopeCurrentWorkspace &&
+            cmd.workspaceId != widget.activeWorkspace?.workspaceId) {
+          continue;
+        }
+        if (_query.text.isEmpty && groups[cmd.group]?.length == 8) continue;
       }
-      final match = matchPalette(
+      final match = _query.match(
         cmd.label,
-        _query,
-        aliases: cmd.keywords.isEmpty ? const [] : cmd.keywords.split('|'),
+        aliases: _query.text.isEmpty || cmd.keywords.isEmpty
+            ? const []
+            : cmd.keywords.split('|'),
       );
       if (match == null) continue;
       (groups[cmd.group] ??= []).add((cmd: cmd, match: match, order: order));
@@ -155,21 +162,15 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       group.sort(compare);
     }
     ranked.sort((a, b) => compare(a.first, b.first));
-    _results = [
-      for (final group in ranked)
-        if (_query.isEmpty && group.first.cmd.group == PaletteGroup.recent)
-          ...group.take(8)
-        else
-          ...group,
-    ];
+    _results = [for (final group in ranked) ...group];
   }
 
   void _onQueryChanged() {
     final q = _ctrl.text.trim();
     final composing = isComposingText(_ctrl.value);
-    if (q == _query && composing == _composing) return;
+    if (q == _query.text && composing == _composing) return;
     setState(() {
-      _query = q;
+      if (q != _query.text) _query = PaletteQuery(q);
       _composing = composing;
       _refresh();
     });
@@ -180,11 +181,11 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     _debounce?.cancel();
     final token = ++_seq;
     _selectedIndex = 0;
-    _error = null;
+    _error = _query.error;
     _hits = const [];
     _filter();
     if (_scroll.hasClients) _scroll.jumpTo(0);
-    _loading = _query.isNotEmpty && !_composing;
+    _loading = !_composing && _query.canSearchHistory;
     if (!_loading) return;
     _debounce = Timer(const Duration(milliseconds: 140), () {
       unawaited(_runSearch(token));
@@ -196,19 +197,17 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       final wsId = _scopeCurrentWorkspace
           ? widget.activeWorkspace?.workspaceId
           : null;
-      final hits = await widget.onSearch(_query, wsId);
+      final hits = await widget.onSearch(_query.text, wsId);
       if (!mounted || token != _seq) return;
       setState(() {
         _hits = hits;
         _loading = false;
       });
-    } on Object catch (error) {
+    } on Object {
       if (!mounted || token != _seq) return;
       setState(() {
         _loading = false;
-        _error = error is BackendErrorRejected
-            ? error.reason
-            : '无法搜索历史记录，请检查本地服务。';
+        _error = '暂时无法搜索历史记录，请稍后重试。';
       });
     }
   }
@@ -325,7 +324,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     final status = switch (_error) {
       final message? => message,
       _ when _loading => '正在搜索历史记录…',
-      _ when _query.isNotEmpty && !_composing && _totalItems == 0 =>
+      _ when _query.text.isNotEmpty && !_composing && _totalItems == 0 =>
         '没有找到匹配的内容',
       _ => null,
     };

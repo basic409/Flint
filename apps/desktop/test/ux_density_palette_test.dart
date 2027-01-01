@@ -8,11 +8,14 @@ import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/display_prefs.dart';
+import 'package:flint/ui/inspector.dart';
+import 'package:flint/ui/markdown.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/quick_palette.dart';
 import 'package:flint/ui/search_palette.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
 import 'package:flutter/services.dart';
@@ -43,7 +46,12 @@ Future<void> _mount(
   await tester.pumpAndSettle();
 }
 
-Future<DisplayPrefs> _shell(WidgetTester tester, {File? file}) async {
+Future<DisplayPrefs> _shell(
+  WidgetTester tester, {
+  File? file,
+  int leftWidth = 248,
+  int rightWidth = 340,
+}) async {
   await _mount(
     tester,
     FlintShell(
@@ -52,12 +60,12 @@ Future<DisplayPrefs> _shell(WidgetTester tester, {File? file}) async {
       onToggleTheme: () {},
       command: (command) async => switch (command) {
         DesktopCommandSessions() => DesktopReplySessions(
-          settings: const DesktopSettings(
-            providers: [],
-            models: [],
-            routing: RoleRouting(),
-            leftWidth: 248,
-            rightWidth: 340,
+          settings: DesktopSettings(
+            providers: const [],
+            models: const [],
+            routing: const RoleRouting(),
+            leftWidth: leftWidth,
+            rightWidth: rightWidth,
           ),
           workspaces: const [
             _workspace,
@@ -147,6 +155,15 @@ void _expectFlat(WidgetTester tester) {
   )) {
     expect(region.cursor, isNot(SystemMouseCursors.forbidden));
   }
+}
+
+void _expectFullWidth(WidgetTester tester, Finder text) {
+  final box = tester.renderObject<RenderBox>(text);
+  expect(
+    box.size.width,
+    greaterThanOrEqualTo(box.getMaxIntrinsicWidth(double.infinity)),
+    reason: '$text should fit without truncation',
+  );
 }
 
 Future<DisplayPrefs> _transcript(
@@ -287,6 +304,25 @@ void main() {
       },
     );
 
+    test(
+      'an unwritable profile keeps changes in memory and defaults on restart',
+      () async {
+        file.writeAsStringSync('existing file');
+        final path = File('${file.path}/prefs.json');
+        var failures = 0;
+        final prefs = DisplayPrefs(file: path, onSaveError: () => failures++)
+          ..update(size: ReadingSize.large, density: DisplayDensity.compact);
+        await prefs.saved;
+        expect(failures, 1);
+        expect(file.readAsStringSync(), 'existing file');
+        expect(prefs.size, ReadingSize.large);
+        expect(prefs.density, DisplayDensity.compact);
+        final restored = DisplayPrefs(file: path);
+        expect(restored.size, ReadingSize.standard);
+        expect(restored.density, DisplayDensity.comfortable);
+      },
+    );
+
     test('size steps clamp at both ends and notify only on changes', () {
       var count = 0;
       final prefs = DisplayPrefs()..addListener(() => count++);
@@ -301,6 +337,20 @@ void main() {
   });
 
   group('Local matching', () {
+    test('blank queries do not highlight and metacharacters are literal', () {
+      final blank = matchPalette('打开设置', ' \t\n ')!;
+      expect(blank.ranges, isEmpty);
+      expect(blank.text, '打开设置');
+      for (final query in [r'[.*+?(', r'\', r'^$|{}', '👩‍💻']) {
+        expect(_segments(matchPalette('前缀$query 后缀', query)!), [query]);
+        expect(matchPalette('打开设置', query), isNull);
+      }
+      final paste = 'a' * 100000;
+      expect(matchPalette(paste, paste), isNull);
+      expect(matchPalette('测' * 86, '测' * 86), isNull);
+      expect(matchPalette('字号+', '+')?.text, '字号+');
+    });
+
     test('English initials recognize camel case and separate words', () {
       expect(_segments(matchPalette('FlintSearch Panel', 'FsP')!), [
         'F',
@@ -396,6 +446,20 @@ void main() {
     await tester.tap(small);
     await tester.pumpAndSettle();
     expect(prefs.size, ReadingSize.small);
+    for (final width in [400.0, 580.0, 720.0]) {
+      await tester.binding.setSurfaceSize(Size(width, 540));
+      await tester.pumpAndSettle();
+      for (final label in ['小 (92%)', '标准 (100%)', '大 (110%)']) {
+        _expectFullWidth(tester, find.text(label));
+      }
+      final large = find.text('大 (110%)');
+      await tester.ensureVisible(large);
+      await tester.pumpAndSettle();
+      expect(large.hitTestable(), findsOneWidget);
+      await tester.tap(large);
+      await tester.pumpAndSettle();
+      expect(prefs.size, ReadingSize.large);
+    }
     expect(tester.takeException(), isNull);
   });
 
@@ -408,6 +472,58 @@ void main() {
     prefs.toggleDensity();
     await tester.pumpAndSettle();
     expect(gap(), lessThan(before));
+  });
+
+  testWidgets('large text keeps list markers and code line numbers intact', (
+    tester,
+  ) async {
+    final prefs = DisplayPrefs()..update(size: ReadingSize.large);
+    addTearDown(prefs.dispose);
+    await _mount(
+      tester,
+      Scaffold(
+        body: FlintDisplay(
+          notifier: prefs,
+          child: const FlintMarkdown(
+            text:
+                '123. 这是一个很长的列表项，字号放大后仍能阅读。\n\n'
+                '```dart\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n```',
+          ),
+        ),
+      ),
+      size: const Size(220, 520),
+    );
+    final marker = find.text('123.');
+    expect(tester.getSize(marker).height, lessThan(32));
+    final numbers = find.text('1\n2\n3\n4\n5\n6\n7\n8\n9\n10').first;
+    _expectFullWidth(tester, numbers);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('wide Markdown tables keep readable cells at 110%', (
+    tester,
+  ) async {
+    final prefs = DisplayPrefs()..update(size: ReadingSize.large);
+    addTearDown(prefs.dispose);
+    await _mount(
+      tester,
+      Scaffold(
+        body: FlintDisplay(
+          notifier: prefs,
+          child: const FlintMarkdown(
+            text:
+                '|一|二|三|四|五|六|七|八|\n'
+                '|-|-|-|-|-|-|-|-|\n'
+                '|甲|乙|丙|丁|戊|己|庚|辛|',
+          ),
+        ),
+      ),
+      size: const Size(210, 480),
+    );
+    _expectFullWidth(tester, find.text('甲'));
+    await tester.ensureVisible(find.text('辛'));
+    expect(find.text('辛').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets(
@@ -613,6 +729,103 @@ void main() {
   });
 
   testWidgets(
+    'preedit keys cannot move a multi-result selection or activate it',
+    (tester) async {
+      final ran = <String>[];
+      await _mount(tester, _fixture(run: ran.add));
+      tester.testTextInput.updateEditingValue(
+        const TextEditingValue(
+          text: '会话',
+          selection: TextSelection.collapsed(offset: 2),
+          composing: TextRange(start: 0, end: 2),
+        ),
+      );
+      await tester.pump();
+      final selected = find.byWidgetPredicate(
+        (w) => w is Semantics && w.properties.selected == true,
+      );
+      for (final key in [
+        LogicalKeyboardKey.arrowDown,
+        LogicalKeyboardKey.enter,
+        LogicalKeyboardKey.arrowUp,
+        LogicalKeyboardKey.numpadEnter,
+      ]) {
+        await tester.sendKeyEvent(key);
+        await tester.pump();
+        expect(
+          find.descendant(of: selected, matching: find.text('新建会话')),
+          findsOneWidget,
+        );
+        expect(ran, isEmpty);
+      }
+    },
+  );
+
+  testWidgets(
+    'only valid UTF-8 byte lengths and searchable text reach history',
+    (tester) async {
+      final queries = <String>[];
+      final ran = <String>[];
+      await _mount(
+        tester,
+        _fixture(
+          run: ran.add,
+          search: (query, _) async {
+            queries.add(query);
+            return const [];
+          },
+        ),
+      );
+      Future<void> type(String query) async {
+        await tester.enterText(_input, query);
+        await tester.pump(const Duration(milliseconds: 200));
+        await tester.pumpAndSettle();
+      }
+
+      await type(' \t ');
+      expect(find.text('新建会话'), findsOneWidget);
+      await type(r'[.*+?(');
+      await type('中\u0000文');
+      expect(queries, isEmpty);
+      final limit = '${'中' * 85}a';
+      await type(limit);
+      expect(queries, [limit]);
+      for (final long in ['${limit}b', 'a' * 10000]) {
+        await type(long);
+        expect(find.textContaining('搜索内容过长'), findsOneWidget);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        expect(ran, isEmpty);
+      }
+      expect(queries, [limit]);
+      await type('设置');
+      expect(queries, [limit, '设置']);
+      expect(find.textContaining('搜索内容过长'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('history errors stay readable and preserve local actions', (
+    tester,
+  ) async {
+    String? ran;
+    await _mount(
+      tester,
+      _fixture(
+        run: (v) => ran = v,
+        search: (_, _) async =>
+            throw const BackendErrorRejected(reason: 'invalid desktop search'),
+      ),
+    );
+    await tester.enterText(_input, '设置');
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('invalid desktop search'), findsNothing);
+    expect(find.textContaining('无法搜索历史记录'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    expect(ran, '打开设置');
+  });
+
+  testWidgets(
     'IME preedit stays local and committing the same text searches once',
     (tester) async {
       final queries = <String>[];
@@ -723,6 +936,36 @@ void main() {
       await tester.enterText(_input, '密度');
       await tester.pumpAndSettle();
       expect(tester.getTopLeft(_input).dy, initialY);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'maximal saved panel widths leave room for narrow window commands',
+    (tester) async {
+      final prefs = await _shell(tester, leftWidth: 360, rightWidth: 520);
+      final toggle = find.byKey(const ValueKey('global-search-toggle'));
+      final original = tester.element(toggle);
+      prefs.update(density: DisplayDensity.compact, size: ReadingSize.large);
+      await tester.binding.setSurfaceSize(const Size(480, 550));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      await _run(tester, '打开右侧检查器');
+      expect(find.text('检查器').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      for (final width in [400.0, 1280.0, 800.0, 480.0]) {
+        await tester.binding.setSurfaceSize(Size(width, 550));
+        await tester.pumpAndSettle();
+        expect(tester.element(toggle), same(original));
+        if (width == 1280) {
+          expect(tester.getSize(find.byType(FlintSidebar)).width, 360);
+          expect(tester.getSize(find.byType(FlintInspector)).width, 520);
+        }
+        expect(find.text('检查器').hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+      await _run(tester, '关闭右侧检查器');
+      expect(toggle.hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );

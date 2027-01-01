@@ -1607,249 +1607,171 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           style: FlintText.body.copyWith(color: p.fg),
           child: Stack(
             children: [
-              Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  AnimatedBuilder(
-                    animation: _leftDrawer,
-                    builder: (context, child) {
-                      final t = _leftDrawer.value.clamp(0.0, 1.0);
-                      if (t <= 0.001 && !_leftOpen) {
-                        return const SizedBox.shrink();
-                      }
-                      return ClipRect(
-                        child: SizedBox(
-                          width: snapToPixel(context, _leftWidth * t),
-                          child: OverflowBox(
-                            alignment: Alignment.centerRight,
-                            minWidth: _leftWidth,
-                            maxWidth: _leftWidth,
-                            child: child,
-                          ),
-                        ),
-                      );
-                    },
-                    child: FlintDisplay(
-                      notifier: _display,
-                      child: RepaintBoundary(
-                        child: FlintSidebar(
-                          key: _sidebarKey,
-                          workspaces: _workspaces,
-                          sessions: _sessions,
-                          archivedSessions: _archivedSessions,
-                          archivedExpanded: _archivedExpanded,
-                          loadingArchived: _loadingArchived,
-                          hasMoreArchived: _nextArchivedBefore != null,
-                          loadingMoreArchived: _loadingMoreArchived,
-                          selectedSessionId: _selectedSessionId,
-                          pendingSessionIds: pendingIds,
-                          runningSessionIds: runningIds,
-                          searchController: _searchCtrl,
-                          searchFocus: _searchFocus,
-                          hasMoreSessions: _nextSessionsBefore != null,
-                          loadingMore: _loadingMoreSessions,
-                          dark: widget.dark,
-                          onNewSession: _newSession,
-                          newSessionShortcut:
-                              _shortcuts[FlintShortcut.newSession],
-                          settingsShortcut:
-                              _shortcuts[FlintShortcut.openSettings],
-                          onNewSessionForWorkspace: (w) =>
-                              _newSession(workspace: w),
-                          onSelectSession: _selectSession,
-                          onAddWorkspace: () => unawaited(_addWorkspace()),
-                          onLoadMore: () => unawaited(_loadMoreSessions()),
-                          onToggleArchived: () => unawaited(_toggleArchived()),
-                          onLoadMoreArchived: () =>
-                              unawaited(_loadMoreArchived()),
-                          onRenameSession: _renameSession,
-                          onRenameWorkspace: _renameWorkspace,
-                          onPinSession: (s, pinned) =>
-                              unawaited(_pinSession(s, pinned)),
-                          onArchiveSession: (s, archived) =>
-                              unawaited(_archiveSession(s, archived)),
-                          onExportSession: (s, format) =>
-                              unawaited(_exportSession(s, format)),
-                          onRequestDeleteSession: (s) =>
-                              unawaited(_deleteSessionNow(s)),
-                          onRequestRemoveWorkspace: (w) =>
-                              unawaited(_removeWorkspaceNow(w)),
-                          onOpenSettings: _openSettings,
-                          updates: _updates,
-                          onOpenUpdates: () => _openSettings(updates: true),
-                          onToggleTheme: widget.onToggleTheme,
-                        ),
-                      ),
+              _buildPanels(
+                sidebar: FlintDisplay(
+                  notifier: _display,
+                  child: RepaintBoundary(
+                    child: FlintSidebar(
+                      key: _sidebarKey,
+                      workspaces: _workspaces,
+                      sessions: _sessions,
+                      archivedSessions: _archivedSessions,
+                      archivedExpanded: _archivedExpanded,
+                      loadingArchived: _loadingArchived,
+                      hasMoreArchived: _nextArchivedBefore != null,
+                      loadingMoreArchived: _loadingMoreArchived,
+                      selectedSessionId: _selectedSessionId,
+                      pendingSessionIds: pendingIds,
+                      runningSessionIds: runningIds,
+                      searchController: _searchCtrl,
+                      searchFocus: _searchFocus,
+                      hasMoreSessions: _nextSessionsBefore != null,
+                      loadingMore: _loadingMoreSessions,
+                      dark: widget.dark,
+                      onNewSession: _newSession,
+                      newSessionShortcut: _shortcuts[FlintShortcut.newSession],
+                      settingsShortcut: _shortcuts[FlintShortcut.openSettings],
+                      onNewSessionForWorkspace: (w) =>
+                          _newSession(workspace: w),
+                      onSelectSession: _selectSession,
+                      onAddWorkspace: () => unawaited(_addWorkspace()),
+                      onLoadMore: () => unawaited(_loadMoreSessions()),
+                      onToggleArchived: () => unawaited(_toggleArchived()),
+                      onLoadMoreArchived: () => unawaited(_loadMoreArchived()),
+                      onRenameSession: _renameSession,
+                      onRenameWorkspace: _renameWorkspace,
+                      onPinSession: (s, pinned) =>
+                          unawaited(_pinSession(s, pinned)),
+                      onArchiveSession: (s, archived) =>
+                          unawaited(_archiveSession(s, archived)),
+                      onExportSession: (s, format) =>
+                          unawaited(_exportSession(s, format)),
+                      onRequestDeleteSession: (s) =>
+                          unawaited(_deleteSessionNow(s)),
+                      onRequestRemoveWorkspace: (w) =>
+                          unawaited(_removeWorkspaceNow(w)),
+                      onOpenSettings: _openSettings,
+                      updates: _updates,
+                      onOpenUpdates: () => _openSettings(updates: true),
+                      onToggleTheme: widget.onToggleTheme,
                     ),
                   ),
-                  if (_leftOpen)
-                    _ResizeHandle(
-                      onDelta: (dx) => setState(
-                        () => _leftWidth = (_leftWidth + dx).clamp(
-                          _minLeft,
-                          _maxLeft,
+                ),
+                stage: RepaintBoundary(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildTopBar(p, activeCtrl, activeWs),
+                      FlintAccordion(
+                        expanded:
+                            !_connected &&
+                            !_connecting &&
+                            _statusMessage != null,
+                        child: _buildOfflineBanner(
+                          p,
+                          _statusMessage ?? _lastStatusMessage ?? '',
                         ),
                       ),
-                      onEnd: _persistWidths,
-                    ),
-                  Expanded(
-                    child: RepaintBoundary(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          _buildTopBar(p, activeCtrl, activeWs),
-                          FlintAccordion(
-                            expanded:
-                                !_connected &&
-                                !_connecting &&
-                                _statusMessage != null,
-                            child: _buildOfflineBanner(
-                              p,
-                              _statusMessage ?? _lastStatusMessage ?? '',
+                      FlintAccordion(
+                        expanded: _sendError != null,
+                        child: _buildSendErrorBanner(
+                          p,
+                          _sendError ?? _lastSendError ?? '',
+                        ),
+                      ),
+                      FlintAccordion(
+                        expanded: _confirmingQuit,
+                        child: _buildQuitConfirmBanner(p),
+                      ),
+                      FlintAccordion(
+                        expanded: _notice != null,
+                        child: _buildNoticeBanner(p, _notice ?? _lastNotice),
+                      ),
+                      Expanded(
+                        child: Stack(
+                          children: [
+                            Positioned.fill(
+                              child: _buildMainStage(p, activeCtrl, activeWs),
                             ),
-                          ),
-                          FlintAccordion(
-                            expanded: _sendError != null,
-                            child: _buildSendErrorBanner(
-                              p,
-                              _sendError ?? _lastSendError ?? '',
-                            ),
-                          ),
-                          FlintAccordion(
-                            expanded: _confirmingQuit,
-                            child: _buildQuitConfirmBanner(p),
-                          ),
-                          FlintAccordion(
-                            expanded: _notice != null,
-                            child: _buildNoticeBanner(
-                              p,
-                              _notice ?? _lastNotice,
-                            ),
-                          ),
-                          Expanded(
-                            child: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: _buildMainStage(
-                                    p,
-                                    activeCtrl,
-                                    activeWs,
-                                  ),
+                            if (activeCtrl != null &&
+                                !(_rightOpen && _inspectorTab == 0))
+                              Positioned(
+                                top: 10,
+                                right: 20,
+                                child: _FloatingTaskCard(
+                                  session: activeCtrl,
+                                  onOpenPlan: () {
+                                    setState(() => _focusChangePath = null);
+                                    _setRightOpen(true, tab: 0);
+                                  },
                                 ),
-                                if (activeCtrl != null &&
-                                    !(_rightOpen && _inspectorTab == 0))
-                                  Positioned(
-                                    top: 10,
-                                    right: 20,
-                                    child: _FloatingTaskCard(
-                                      session: activeCtrl,
-                                      onOpenPlan: () {
-                                        setState(() => _focusChangePath = null);
-                                        _setRightOpen(true, tab: 0);
-                                      },
+                              ),
+                            Positioned(
+                              left: 0,
+                              right: 0,
+                              bottom: 0,
+                              child:
+                                  NotificationListener<
+                                    SizeChangedLayoutNotification
+                                  >(
+                                    onNotification: (_) {
+                                      _measureComposer();
+                                      return false;
+                                    },
+                                    child: SizeChangedLayoutNotifier(
+                                      key: _composerKey,
+                                      child: _buildFloatingComposer(
+                                        p,
+                                        activeCtrl,
+                                        activeWs,
+                                        activeBranch,
+                                      ),
                                     ),
                                   ),
-                                Positioned(
-                                  left: 0,
-                                  right: 0,
-                                  bottom: 0,
-                                  child:
-                                      NotificationListener<
-                                        SizeChangedLayoutNotification
-                                      >(
-                                        onNotification: (_) {
-                                          _measureComposer();
-                                          return false;
-                                        },
-                                        child: SizeChangedLayoutNotifier(
-                                          key: _composerKey,
-                                          child: _buildFloatingComposer(
-                                            p,
-                                            activeCtrl,
-                                            activeWs,
-                                            activeBranch,
-                                          ),
-                                        ),
-                                      ),
-                                ),
-                              ],
                             ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  if (_rightOpen)
-                    _ResizeHandle(
-                      onDelta: (dx) => setState(
-                        () => _rightWidth = (_rightWidth - dx).clamp(
-                          _minRight,
-                          _maxRight,
+                          ],
                         ),
                       ),
-                      onEnd: _persistWidths,
-                    ),
-                  AnimatedBuilder(
-                    animation: _rightDrawer,
-                    builder: (context, child) {
-                      final t = _rightDrawer.value.clamp(0.0, 1.0);
-                      if (t <= 0.001 && !_rightOpen) {
-                        return const SizedBox.shrink();
+                    ],
+                  ),
+                ),
+                inspector: RepaintBoundary(
+                  child: FlintInspector(
+                    session: activeCtrl,
+                    toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
+                    workspace: activeWs,
+                    directWorkspace:
+                        activeWs != null &&
+                        _directWorkspaces[activeWs.workspaceId] == true,
+                    command: widget.command,
+                    onBranchChanged: activeWs == null
+                        ? null
+                        : () => unawaited(_refreshBranch(activeWs.workspaceId)),
+                    onRequestFileChange: _attachFileQuote,
+                    openedFiles: _openedFiles,
+                    activeFileIndex: _activeFileIndex,
+                    onSelectFile: (i) => setState(() => _activeFileIndex = i),
+                    onCloseFile: (i) => setState(() {
+                      if (i >= 0 && i < _openedFiles.length) {
+                        _openedFiles.removeAt(i);
+                        if (_activeFileIndex >= _openedFiles.length) {
+                          _activeFileIndex = math.max(
+                            0,
+                            _openedFiles.length - 1,
+                          );
+                        }
                       }
-                      return ClipRect(
-                        child: SizedBox(
-                          width: snapToPixel(context, _rightWidth * t),
-                          child: OverflowBox(
-                            alignment: Alignment.centerLeft,
-                            minWidth: _rightWidth,
-                            maxWidth: _rightWidth,
-                            child: child,
-                          ),
-                        ),
-                      );
-                    },
-                    child: RepaintBoundary(
-                      child: FlintInspector(
-                        session: activeCtrl,
-                        toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
-                        workspace: activeWs,
-                        directWorkspace:
-                            activeWs != null &&
-                            _directWorkspaces[activeWs.workspaceId] == true,
-                        command: widget.command,
-                        onBranchChanged: activeWs == null
-                            ? null
-                            : () => unawaited(
-                                _refreshBranch(activeWs.workspaceId),
-                              ),
-                        onRequestFileChange: _attachFileQuote,
-                        openedFiles: _openedFiles,
-                        activeFileIndex: _activeFileIndex,
-                        onSelectFile: (i) =>
-                            setState(() => _activeFileIndex = i),
-                        onCloseFile: (i) => setState(() {
-                          if (i >= 0 && i < _openedFiles.length) {
-                            _openedFiles.removeAt(i);
-                            if (_activeFileIndex >= _openedFiles.length) {
-                              _activeFileIndex = math.max(
-                                0,
-                                _openedFiles.length - 1,
-                              );
-                            }
-                          }
-                        }),
-                        focusChangePath: _focusChangePath,
-                        tab: _inspectorTab,
-                        visible: _rightOpen && !_showSettings,
-                        onTabChanged: (t) => setState(() {
-                          if (t != 1) _focusChangePath = null;
-                          _inspectorTab = t;
-                        }),
-                        onClose: () => _setRightOpen(false),
-                      ),
-                    ),
+                    }),
+                    focusChangePath: _focusChangePath,
+                    tab: _inspectorTab,
+                    visible: _rightOpen && !_showSettings,
+                    onTabChanged: (t) => setState(() {
+                      if (t != 1) _focusChangePath = null;
+                      _inspectorTab = t;
+                    }),
+                    onClose: () => _setRightOpen(false),
                   ),
-                ],
+                ),
               ),
               if (_showSettings || _settingsAnim.value > 0.002)
                 Positioned.fill(
@@ -1918,6 +1840,113 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       ),
     );
   }
+
+  // Keep the user's saved panel widths intact across temporary window resizes.
+  // Reserve space for the title bar and conversation. When even the minimum
+  // panel width won't fit, the panel slides over the stage instead.
+  Widget _buildPanels({
+    required Widget sidebar,
+    required Widget stage,
+    required Widget inspector,
+  }) => LayoutBuilder(
+    builder: (context, bounds) => AnimatedBuilder(
+      animation: Listenable.merge([_leftDrawer, _rightDrawer]),
+      builder: (context, _) {
+        const minStage = 260.0;
+        const handle = _ResizeHandle.width;
+        final width = bounds.maxWidth;
+        final leftT = _leftDrawer.value.clamp(0.0, 1.0);
+        final rightT = _rightDrawer.value.clamp(0.0, 1.0);
+        final showLeft = _leftOpen || leftT > 0.001;
+        final showRight = _rightOpen || rightT > 0.001;
+        final leftRoom = width - minStage - handle;
+        final floatLeft = leftRoom < _minLeft;
+        final left = math.min(
+          _leftWidth,
+          floatLeft ? math.max(_minLeft, width - 48) : leftRoom,
+        );
+        final rightRoom =
+            width -
+            minStage -
+            handle -
+            (showLeft && !floatLeft ? left + handle : 0);
+        final floatRight = rightRoom < _minRight;
+        final right = math.min(
+          _rightWidth,
+          floatRight ? math.max(_minRight, width - 48) : rightRoom,
+        );
+
+        Widget drawer(
+          Widget child,
+          double extent,
+          double t,
+          Alignment alignment,
+        ) => ClipRect(
+          child: SizedBox(
+            width: snapToPixel(context, extent * t),
+            child: OverflowBox(
+              alignment: alignment,
+              minWidth: extent,
+              maxWidth: extent,
+              child: child,
+            ),
+          ),
+        );
+        final leftPanel = drawer(sidebar, left, leftT, Alignment.centerRight);
+        final rightPanel = drawer(
+          inspector,
+          right,
+          rightT,
+          Alignment.centerLeft,
+        );
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (showLeft && !floatLeft) leftPanel,
+                if (_leftOpen && !floatLeft)
+                  _ResizeHandle(
+                    onDelta: (dx) => setState(
+                      () => _leftWidth = (left + dx).clamp(_minLeft, _maxLeft),
+                    ),
+                    onEnd: _persistWidths,
+                  ),
+                // Both siblings can move out of the row on the same resize.
+                Expanded(key: const ValueKey('main-stage'), child: stage),
+                if (_rightOpen && !floatRight)
+                  _ResizeHandle(
+                    onDelta: (dx) => setState(
+                      () => _rightWidth = (right - dx).clamp(
+                        _minRight,
+                        _maxRight,
+                      ),
+                    ),
+                    onEnd: _persistWidths,
+                  ),
+                if (showRight && !floatRight) rightPanel,
+              ],
+            ),
+            if (showLeft && floatLeft) ...[
+              ModalBarrier(
+                onDismiss: () => _setLeftOpen(false),
+                semanticsLabel: '收起左侧栏',
+              ),
+              Positioned(left: 0, top: 0, bottom: 0, child: leftPanel),
+            ],
+            if (showRight && floatRight) ...[
+              ModalBarrier(
+                onDismiss: () => _setRightOpen(false),
+                semanticsLabel: '关闭检查器',
+              ),
+              Positioned(right: 0, top: 0, bottom: 0, child: rightPanel),
+            ],
+          ],
+        );
+      },
+    ),
+  );
 
   Widget _buildTopBar(
     FlintPalette p,
@@ -2902,6 +2931,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 /// Gesture-locked 0ms horizontal resize handle with persistent `resizeColumn`
 /// cursor and subtle active highlight.
 class _ResizeHandle extends StatefulWidget {
+  static const width = 6.0;
+
   const _ResizeHandle({required this.onDelta, required this.onEnd});
 
   final ValueChanged<double> onDelta;
@@ -2936,7 +2967,7 @@ class _ResizeHandleState extends State<_ResizeHandle> {
           widget.onEnd();
         },
         child: SizedBox(
-          width: 6,
+          width: _ResizeHandle.width,
           child: Center(
             child: AnimatedContainer(
               duration: FlintMotion.fast,

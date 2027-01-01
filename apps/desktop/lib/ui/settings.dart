@@ -561,7 +561,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildSettings);
+
+  Widget _buildSettings(BuildContext context, BoxConstraints bounds) {
     final p = FlintPalette.of(context);
     return FocusScope(
       node: _scope,
@@ -571,7 +573,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         child: Row(
           children: [
             SizedBox(
-              width: MediaQuery.sizeOf(context).width < 680 ? 184 : 268,
+              width: bounds.maxWidth < 680 ? 184 : 268,
               child: ColoredBox(
                 color: p.sidebar,
                 child: Column(
@@ -749,7 +751,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
                               5 => _buildUpdatesSection(p, widget.updates!),
-                              _ => _buildGeneralSection(p),
+                              _ => _buildGeneralSection(p, bounds.maxWidth),
                             },
                           ),
                         ),
@@ -2356,7 +2358,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
-  Widget _buildGeneralSection(FlintPalette p) {
+  Widget _buildGeneralSection(FlintPalette p, double width) {
     const fixedShortcuts = [
       ('快速切换会话', 'Ctrl + 1 .. 9'),
       ('发送消息 / 换行', 'Enter / Shift + Enter'),
@@ -2383,8 +2385,21 @@ class _FlintSettingsState extends State<FlintSettings> {
       ),
     );
 
+    final inset = width < 450 ? 12.0 : 28.0;
+    final labels = [
+      for (final size in ReadingSize.values) '${size.label} (${size.percent}%)',
+    ];
+    final labelWidth = TextPainter.computeWidth(
+      text: TextSpan(
+        text: labels[ReadingSize.standard.index],
+        style: FlintText.style(size: 13, weight: FontWeight.w600),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      padding: EdgeInsets.fromLTRB(inset, 24, inset, 36),
       children: [
         const _SectionHeader(title: '常规与快捷键', subtitle: '调整外观、窗口行为和快捷键。'),
         if (widget.displayPrefs case final prefs?)
@@ -2414,11 +2429,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                       width: 318,
                       child: LayoutBuilder(
                         builder: (context, bounds) => FlintPillTabs(
-                          vertical: bounds.maxWidth < 280,
-                          labels: [
-                            for (final size in ReadingSize.values)
-                              '${size.label} (${size.percent}%)',
-                          ],
+                          vertical:
+                              bounds.maxWidth < 280 ||
+                              bounds.maxWidth <
+                                  (labelWidth + 6) * labels.length,
+                          labels: labels,
                           index: prefs.size.index,
                           onChanged: (i) =>
                               prefs.update(size: ReadingSize.values[i]),

@@ -2717,7 +2717,7 @@ class _ExternalArtifactBody extends StatelessWidget {
   }
 }
 
-final _numberedCodeLine = RegExp(r'^\s*(\d+):\s?(.*)$');
+final _numberedCodeLine = RegExp(r'^\s*(\d{1,10}):\s?(.*)$');
 
 /// Renders syntax-highlighted code with a crisp non-wrapping two-column line
 /// gutter whenever lines carry `N: code` prefixes (e.g. `read_lines`), plus
@@ -2769,7 +2769,8 @@ Widget buildFlintCodeBody({
     }
   }
   final maxDigits = nums.fold<int>(2, (m, n) => n.length > m ? n.length : m);
-  final gutterWidth = maxDigits * 7.5 * scale + 18.0;
+  final gutterWidth =
+      FlintText.lineNumberWidth(context, maxDigits, fontSize) + 18;
   final codeJoined = codes.join('\n');
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,

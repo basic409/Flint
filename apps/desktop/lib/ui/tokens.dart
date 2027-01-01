@@ -82,6 +82,19 @@ abstract final class FlintText {
     fontFeatures: const [FontFeature.tabularFigures()],
   );
 
+  // Use the active monospace font and system text scale, including fallback
+  // fonts whose tabular digits are wider than Cascadia Mono.
+  static double lineNumberWidth(BuildContext context, int digits, double size) {
+    return TextPainter.computeWidth(
+      text: TextSpan(
+        text: '0' * digits.clamp(2, 20),
+        style: code.copyWith(fontSize: size),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    ).ceilToDouble();
+  }
+
   static TextStyle style({
     double size = 14,
     FontWeight weight = FontWeight.w400,

@@ -1,4 +1,37 @@
+import 'dart:convert';
+
 import 'package:flutter/widgets.dart';
+
+/// Validate and normalize once per edit, even for large session catalogs.
+class PaletteQuery {
+  PaletteQuery(String input) : text = input.trim();
+
+  // Keep in sync with storage's search_history. A partial paste must never
+  // turn into a different command, so reject overlong input as a whole.
+  static const _maxBytes = 256;
+  static final _searchable = RegExp(r'[\p{Alphabetic}\p{N}]', unicode: true);
+  final String text;
+  late final String? error = _validate();
+  late final bool canSearchHistory =
+      error == null && _searchable.hasMatch(text);
+  late final _literal = text.toLowerCase();
+  late final _compact = _literal.replaceAll(_whitespace, '');
+  late final _isLatin = _latin.hasMatch(_compact);
+
+  String? _validate() {
+    if (text.length > _maxBytes || utf8.encode(text).length > _maxBytes) {
+      return '搜索内容过长，请缩短后重试。';
+    }
+    if (text.contains('\u0000')) return '搜索内容含有无效字符，请修改后重试。';
+    return null;
+  }
+
+  PaletteMatch? match(String label, {List<String> aliases = const []}) {
+    if (error != null) return null;
+    if (text.isEmpty) return PaletteMatch(label, 0, const []);
+    return _match(label, aliases, _literal, _compact, _isLatin);
+  }
+}
 
 /// UTF-16 ranges in [text], which is either the label or the matched alias.
 class PaletteMatch {
@@ -102,17 +135,21 @@ final _latin = RegExp(r'^[a-z]+$');
 final _boundary = RegExp(r'[^a-zA-Z0-9]');
 final _upper = RegExp(r'[A-Z]');
 
-/// Prefer contiguous matches, then initials, then ordered subsequences.
-/// Each alias competes independently so unrelated keywords cannot form a hit.
 PaletteMatch? matchPalette(
   String label,
   String query, {
   List<String> aliases = const [],
-}) {
-  final literal = query.trim().toLowerCase();
-  if (literal.isEmpty) return PaletteMatch(label, 0, const []);
-  final q = literal.replaceAll(_whitespace, '');
-  final latin = _latin.hasMatch(q);
+}) => PaletteQuery(query).match(label, aliases: aliases);
+
+/// Prefer contiguous matches, then initials, then ordered subsequences.
+/// Each alias competes independently so unrelated keywords cannot form a hit.
+PaletteMatch? _match(
+  String label,
+  List<String> aliases,
+  String literal,
+  String q,
+  bool latin,
+) {
   PaletteMatch? best;
   for (final candidate in [label, ...aliases]) {
     if (candidate.isEmpty) continue;
