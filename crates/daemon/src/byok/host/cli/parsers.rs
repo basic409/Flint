@@ -1,12 +1,4 @@
 //! Incremental decoding of untrusted CLI stdout. Usage is informational only.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "The CLI host does not consume streaming events yet"
-    )
-)]
-
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -73,6 +65,7 @@ impl CliStreamParser {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn session_id(&self) -> Option<&str> {
         self.session_id.as_deref()
     }

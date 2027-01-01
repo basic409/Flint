@@ -130,6 +130,10 @@ type Slot = Arc<Mutex<Option<Active>>>;
 
 pub(crate) enum Engine {
     Byok(Box<TurnRoutes>),
+    Profile {
+        profile: flint_protocol::CliEngineProfile,
+        digest: [u8; 32],
+    },
     Cli {
         directory: PathBuf,
         digest: [u8; 32],
@@ -233,8 +237,11 @@ impl SessionBackend {
         desktop: Option<(Arc<crate::ExecutionLock>, flint_cli_host::Capture)>,
         workspace: Option<PathBuf>,
     ) -> Result<Self> {
-        let cli = matches!(engine, Engine::Cli { .. });
-        if !valid_id(session) || cli && (desktop.is_none() || workspace.is_none()) {
+        let cli = !matches!(engine, Engine::Byok(_));
+        if !valid_id(session)
+            || cli && desktop.is_none()
+            || matches!(engine, Engine::Cli { .. }) && workspace.is_none()
+        {
             return Err(ExecutionError::State);
         }
         if let Engine::Byok(routes) = &engine {
@@ -274,15 +281,18 @@ impl SessionBackend {
                     Engine::Byok(routes) => {
                         Runner::Byok(ByokAskRunner::new(ByokClient::new()?), routes)
                     }
+                    Engine::Profile { profile, digest } => {
+                        Runner::Cli(cli::Driver::Profile { profile, digest })
+                    }
                     Engine::Cli {
                         directory,
                         digest,
                         kind,
-                    } => Runner::Cli(cli::Adapter {
+                    } => Runner::Cli(cli::Driver::Registered(cli::Adapter {
                         directory,
                         digest,
                         kind,
-                    }),
+                    })),
                 };
                 if ready.send(owner.store.clone()).is_err() {
                     return Ok(());
@@ -430,7 +440,7 @@ struct DesktopTurn<'a> {
 
 enum Runner {
     Byok(ByokAskRunner, Box<TurnRoutes>),
-    Cli(cli::Adapter),
+    Cli(cli::Driver),
 }
 
 fn run_job(
@@ -697,7 +707,7 @@ impl AgentBackend for SessionBackend {
 
     fn control(&self, command: BackendControl) -> BackendFuture<'_, ()> {
         Box::pin(async move {
-            if matches!(command, BackendControl::Reply { .. }) && !self.workspace {
+            if matches!(command, BackendControl::Reply { .. }) && !self.workspace && !self.cli {
                 return Err(BackendError::Unsupported {
                     capability: "approval control requires a workspace harness".into(),
                 });

@@ -1,6 +1,6 @@
 mod display;
 mod sandbox;
-pub use sandbox::{PinnedCli, PinnedVerifier, SandboxCheck, SandboxHook};
+pub use sandbox::{CliObserver, PinnedCli, PinnedVerifier, SandboxCheck, SandboxHook};
 
 use flint_storage::{
     History, StopHookCheckRecord, StopHookCheckState, StopHookRunRecord, StopHookRunState,

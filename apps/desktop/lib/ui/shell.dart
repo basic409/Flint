@@ -157,6 +157,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   Workspace? _draftWorkspace;
   ModelRef? _draftModel;
   bool _draftCli = false;
+  String? _draftEngineId;
   final _plannerSessions = <String?>{};
   final _drafts = <String?, TextEditingValue>{};
   final _draftImages = <String?, List<PendingImage>>{};
@@ -518,6 +519,24 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   bool get _activeCli =>
       _selectedSessionId == null ? _draftCli : _activeMeta?.cli == true;
+
+  String? get _activeEngineId =>
+      _selectedSessionId == null ? _draftEngineId : _activeMeta?.cliEngineId;
+
+  bool _hasEngine(String id) =>
+      _settings.cliEngines.any((p) => p.enabled && p.id == id);
+
+  void _clearUnavailableEngines() {
+    if (_draftEngineId case final id? when !_hasEngine(id)) {
+      _draftEngineId = null;
+      _draftCli = false;
+    }
+    for (final meta in [..._sessions, ..._archivedSessions, ?_activeMeta]) {
+      if (meta.cliEngineId case final id? when !_hasEngine(id)) {
+        _updateSelection(meta, meta.model, false);
+      }
+    }
+  }
 
   bool get _canUseCli {
     final cli = _activeWorkspace?.cli;
@@ -995,7 +1014,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   void _chooseWorkspace(Workspace? ws) {
     if (_draftWorkspace?.workspaceId != ws?.workspaceId) {
-      _draftCli = false;
+      if (_draftEngineId == null) _draftCli = false;
       _draftApprovalMode = AgentMode.sandboxAuto;
     }
     _draftWorkspace = ws;
@@ -1038,7 +1057,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       return;
     }
     setState(() {
-      if (on) _draftCli = false;
+      if (on) {
+        _draftCli = false;
+        _draftEngineId = null;
+      }
       _setPlanner(null, on);
     });
   }
@@ -1126,10 +1148,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
-  /// A null model selects the registered CLI. The menu always reflects the
-  /// last confirmed selection, including while a control reply is in flight.
-  Future<void> _select(ModelRef? model) async {
-    if (_changing || _sendingHere || (model == null && !_canUseCli)) return;
+  /// Keep the confirmed choice visible while the daemon validates a switch.
+  Future<void> _select(ModelRef? model, {String? engineId}) async {
+    if (_changing ||
+        _sendingHere ||
+        (model == null &&
+            (engineId == null ? !_canUseCli : !_hasEngine(engineId)))) {
+      return;
+    }
     // EffortPicker and the model menu share this callback.
     final current = _activeModel;
     final keepPlanner =
@@ -1141,6 +1167,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (meta == null) {
       setState(() {
         _draftCli = model == null;
+        _draftEngineId = engineId;
         if (model != null) _draftModel = model;
         _setPlanner(null, keepPlanner);
       });
@@ -1150,6 +1177,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       meta,
       model: model,
       cli: model == null,
+      engineId: engineId,
       planner: _orchestrating && !keepPlanner && model != null ? false : null,
     );
   }
@@ -1158,6 +1186,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     ChatSession meta, {
     ModelRef? model,
     bool cli = false,
+    String? engineId,
     bool? planner,
     AgentMode? mode,
   }) async {
@@ -1172,7 +1201,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
     try {
       if (cli) {
-        await accept(DesktopCommandSelectCli(sessionId: id));
+        await accept(
+          engineId == null
+              ? DesktopCommandSelectCli(sessionId: id)
+              : DesktopCommandSelectSessionCliEngine(
+                  sessionId: id,
+                  profileId: engineId,
+                ),
+        );
       } else {
         if (model != null) {
           await accept(DesktopCommandSelectModel(sessionId: id, model: model));
@@ -1189,9 +1225,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (cli || planner != null) {
         _updateSelection(
           meta,
-          cli ? null : model ?? meta.model,
+          cli && engineId == null ? null : model ?? meta.model,
           planner == true,
           cli: cli,
+          engineId: engineId,
         );
       }
       if (mode != null) {
@@ -1204,6 +1241,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           current.model,
           _plannerSessions.contains(id),
           cli: current.cli == true,
+          engineId: current.cliEngineId,
         );
       }
       return !_needsSync.contains(id);
@@ -1232,6 +1270,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     ModelRef? model,
     bool planner, {
     bool cli = false,
+    String? engineId,
   }) {
     final id = meta.sessionId;
     final current = _metaFor(id) ?? meta;
@@ -1243,6 +1282,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         workspaceId: current.workspaceId,
         model: model,
         cli: cli,
+        cliEngineId: engineId,
         planner: planner,
         mode: _approvalModes[id]?.mode,
         pinned: current.pinned,
@@ -1286,8 +1326,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       return;
     }
     final cli = _activeCli;
-    if (cli && !_canUseCli) {
-      setState(() => _sendError = '此项目没有已登记的只读 CLI，请重新选择引擎');
+    final engineId = _activeEngineId;
+    if (cli && (engineId == null ? !_canUseCli : !_hasEngine(engineId))) {
+      setState(
+        () => _sendError = engineId == null
+            ? '此项目没有已登记的只读 CLI，请重新选择引擎'
+            : '本地 CLI 已停用或删除，请重新选择引擎',
+      );
       return;
     }
     final planner = !cli && _orchestrating;
@@ -1321,6 +1366,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           _sending.remove(null);
           _sending.add(id);
           _draftCli = false;
+          _draftEngineId = null;
           _draftApprovalMode = AgentMode.sandboxAuto;
           _plannerSessions.remove(null);
           if (_selectedSessionId == null) {
@@ -1340,6 +1386,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           final confirmed = await _confirmSelection(
             meta,
             cli: cli,
+            engineId: engineId,
             model: cli ? null : model,
             planner: planner ? true : null,
             mode: sendMode,
@@ -1874,6 +1921,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           onSettingsUpdated: (next) {
                             setState(() {
                               _settings = next;
+                              _clearUnavailableEngines();
                               if (next.resolveModel(next.routing.planner) ==
                                   null) {
                                 _plannerSessions.clear();
@@ -2258,7 +2306,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       content = _FlintWelcome(
         key: ValueKey(stageKey),
         workspace: activeWs,
-        hasModels: _settings.availableModels.isNotEmpty,
+        hasModels: _activeCli || _settings.availableModels.isNotEmpty,
         onPrompt: (text) {
           _composerCtrl.text = text;
           _composerCtrl.selection = TextSelection.collapsed(
@@ -2279,7 +2327,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             }
             return _FlintWelcome(
               workspace: activeWs,
-              hasModels: _settings.availableModels.isNotEmpty,
+              hasModels: _activeCli || _settings.availableModels.isNotEmpty,
               onPrompt: (text) {
                 _composerCtrl.text = text;
                 _composerCtrl.selection = TextSelection.collapsed(
@@ -2467,6 +2515,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               onStop: busy ? _stopActive : null,
               onSelectModel: (ref) => unawaited(_select(ref)),
               onSelectCli: () => unawaited(_select(null)),
+              cliEngineId: _activeEngineId,
+              onSelectEngine: (id) => unawaited(_select(null, engineId: id)),
               onToggleOrchestration: _togglePlanner,
               onOpenSettings: _openSettings,
               onSelectWorkspace: _activeMeta == null

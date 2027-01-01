@@ -82,7 +82,21 @@ class _FlintSettingsState extends State<FlintSettings> {
       icon: FlintGlyph.download,
       keywords: 'update version release 检查更新 版本 升级 下载 重启',
     ),
+    (
+      label: '本地 CLI 引擎',
+      icon: FlintGlyph.terminal,
+      keywords: 'codex claude code antigravity gemini cli 订阅 探测 自定义',
+    ),
   ];
+
+  List<DetectedCliEngine>? _detected;
+  bool _addingCli = false;
+  final _cliName = TextEditingController();
+  final _cliProgram = TextEditingController();
+  final _cliArgs = TextEditingController();
+  final _cliNameFocus = FocusNode();
+  final _cliProgramFocus = FocusNode();
+  final _cliArgsFocus = FocusNode();
 
   final _scope = FocusScopeNode();
   final _searchCtrl = TextEditingController();
@@ -238,6 +252,9 @@ class _FlintSettingsState extends State<FlintSettings> {
       _tierOut,
       _tierRead,
       _tierWrite,
+      _cliName,
+      _cliProgram,
+      _cliArgs,
       _mcpId,
       _mcpProgram,
       _mcpArgs,
@@ -263,6 +280,9 @@ class _FlintSettingsState extends State<FlintSettings> {
       _tierOutFocus,
       _tierReadFocus,
       _tierWriteFocus,
+      _cliNameFocus,
+      _cliProgramFocus,
+      _cliArgsFocus,
       _mcpIdFocus,
       _mcpProgramFocus,
       _mcpArgsFocus,
@@ -635,7 +655,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              itemHeight: 38,
+                              itemHeight: 32,
                               fontSize: 14,
                               onChanged: (pos) {
                                 final next = visible[pos];
@@ -745,6 +765,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               1 => _buildModelsSection(p),
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
+                              6 => _buildCliSection(p),
                               5 => _buildUpdatesSection(p, widget.updates!),
                               _ => _buildGeneralSection(p),
                             },
@@ -2028,6 +2049,256 @@ class _FlintSettingsState extends State<FlintSettings> {
     if (reply != null && mounted) {
       _syncShortcutControllers(null);
     }
+  }
+
+  Future<void> _probeCli() async {
+    final reply = await _run(const DesktopCommandProbeCliEngines());
+    if (mounted && reply is DesktopReplyDetectedCliEngines) {
+      setState(() => _detected = reply.engines);
+    }
+  }
+
+  Future<void> _saveCli(
+    CliEngineProfile profile, {
+    bool fromForm = false,
+  }) async {
+    final reply = await _run(
+      DesktopCommandSaveCliEngineProfile(profile: profile),
+      okMessage: '已更新本地 CLI 引擎',
+    );
+    if (mounted && reply is DesktopReplySettings && fromForm) {
+      setState(() {
+        _addingCli = false;
+        _cliName.clear();
+        _cliProgram.clear();
+        _cliArgs.clear();
+      });
+    }
+  }
+
+  void _addCustomCli() {
+    if (_cliName.text.trim().isEmpty || _cliProgram.text.trim().isEmpty) {
+      _flash('请填写引擎名称和程序绝对路径', error: true);
+      return;
+    }
+    final args = _cliArgs.text.trim();
+    unawaited(
+      _saveCli(
+        CliEngineProfile(
+          id: 'custom-${DateTime.now().microsecondsSinceEpoch}',
+          name: _cliName.text.trim(),
+          program: _cliProgram.text.trim(),
+          kind: CliEngineKind.custom,
+          args: args.isEmpty ? const [] : args.split(RegExp(r'\s+')),
+          enabled: true,
+        ),
+        fromForm: true,
+      ),
+    );
+  }
+
+  Widget _buildCliSection(FlintPalette p) {
+    final profiles = widget.settings.cliEngines;
+    Widget row(String name, String description, List<Widget> actions) =>
+        _SettingsCard(
+          child: Row(
+            spacing: 10,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 5,
+                  children: [
+                    Text(
+                      name,
+                      style: FlintText.style(
+                        size: 14,
+                        weight: FontWeight.w600,
+                        color: p.fg,
+                      ),
+                    ),
+                    Text(
+                      description,
+                      style: FlintText.style(
+                        size: 12,
+                        color: p.muted,
+                        height: 1.45,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              ...actions,
+            ],
+          ),
+        );
+    String status(CliEngineProfile profile) => [
+      profile.enabled ? '已启用' : '已停用',
+      ?profile.detectedVersion,
+      if (profile.verifiedDigestShort case final digest?) '已核验 $digest',
+    ].join(' · ');
+
+    Widget detected(DetectedCliEngine item) {
+      final path = item.programPath;
+      final id = 'local-${item.name.toLowerCase().replaceAll(' ', '-')}';
+      final added = profiles.any((e) => e.id == id);
+      if (!item.available || path == null) return row(item.name, '未检测到', []);
+      return row(item.name, '已发现 · ${item.versionHint ?? '版本未知'}\n$path', [
+        FlintButton(
+          label: added ? '已添加' : '添加',
+          tooltip: '添加 ${item.name}',
+          tonal: true,
+          onPressed: _busy || added
+              ? null
+              : () => unawaited(
+                  _saveCli(
+                    CliEngineProfile(
+                      id: id,
+                      name: item.name,
+                      program: path,
+                      kind: item.kind,
+                      detectedVersion: item.versionHint,
+                      enabled: true,
+                    ),
+                  ),
+                ),
+        ),
+      ]);
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      children: [
+        _SectionHeader(
+          title: '本地 CLI 引擎',
+          subtitle: '直接复用本机 CLI 官方登录态，Flint 不读取或存储账号凭证。',
+          trailing: FlintButton(
+            label: '探测本机 CLI',
+            icon: FlintGlyph.refresh,
+            primary: true,
+            onPressed: _busy ? null : () => unawaited(_probeCli()),
+          ),
+        ),
+        Text(
+          '仅添加可信程序。每次运行前都需确认，程序可使用当前用户的文件和网络权限。',
+          style: FlintText.style(size: 13, color: p.muted, height: 1.5),
+        ),
+        const SizedBox(height: 14),
+        if (_detected case final results?)
+          for (final item in results) detected(item)
+        else
+          const _EmptySettingsCard(
+            title: 'Codex、Claude Code、Antigravity 与 Gemini CLI',
+            subtitle: '探测会检查本机 PATH 中的程序和版本。请先在官方 CLI 中登录。',
+          ),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '我的引擎',
+                style: FlintText.style(
+                  size: 16,
+                  weight: FontWeight.w600,
+                  color: p.fg,
+                ),
+              ),
+            ),
+            FlintButton(
+              icon: FlintGlyph.plus,
+              label: '添加自定义 CLI',
+              onPressed: () => setState(() => _addingCli = !_addingCli),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_addingCli)
+          _SettingsCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 10,
+              children: [
+                Text(
+                  '使用只读或受控程序，从标准输入读取问题，向标准输出逐行写入纯文本。请勿填写登录信息。',
+                  style: FlintText.style(size: 13, color: p.muted),
+                ),
+                _FormRow(
+                  label: '引擎名称',
+                  child: FlintField(
+                    key: const ValueKey('cli-name'),
+                    controller: _cliName,
+                    focusNode: _cliNameFocus,
+                    hint: '名称',
+                    onRail: true,
+                  ),
+                ),
+                _FormRow(
+                  label: '程序路径',
+                  child: FlintField(
+                    key: const ValueKey('cli-program'),
+                    controller: _cliProgram,
+                    focusNode: _cliProgramFocus,
+                    hint: '工作区外的本机可执行文件绝对路径',
+                    onRail: true,
+                  ),
+                ),
+                _FormRow(
+                  label: '固定参数',
+                  child: FlintField(
+                    key: const ValueKey('cli-args'),
+                    controller: _cliArgs,
+                    focusNode: _cliArgsFocus,
+                    hint: '可选，使用空格分隔非敏感选项',
+                    onRail: true,
+                  ),
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FlintButton(
+                    label: '保存引擎',
+                    primary: true,
+                    onPressed: _busy ? null : _addCustomCli,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        for (final profile in profiles)
+          row(profile.name, '${status(profile)}\n${profile.program}', [
+            FlintButton(
+              label: profile.enabled ? '停用' : '启用',
+              tonal: true,
+              onPressed: _busy
+                  ? null
+                  : () => unawaited(
+                      _saveCli(
+                        CliEngineProfile(
+                          id: profile.id,
+                          name: profile.name,
+                          kind: profile.kind,
+                          program: profile.program,
+                          args: profile.args,
+                          detectedVersion: profile.detectedVersion,
+                          verifiedDigestShort: profile.verifiedDigestShort,
+                          enabled: !profile.enabled,
+                        ),
+                      ),
+                    ),
+            ),
+            FlintButton(
+              icon: FlintGlyph.trash,
+              tooltip: '删除 ${profile.name}',
+              onPressed: _busy
+                  ? null
+                  : () => unawaited(
+                      _run(
+                        DesktopCommandRemoveCliEngineProfile(id: profile.id),
+                        okMessage: '已删除本地 CLI 引擎',
+                      ),
+                    ),
+            ),
+          ]),
+      ],
+    );
   }
 
   Widget _buildMcpSection(FlintPalette p) {

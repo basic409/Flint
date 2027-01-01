@@ -15,6 +15,9 @@ mod verification;
 #[path = "mcp.rs"]
 mod mcp;
 
+#[path = "engines.rs"]
+mod engines;
+
 #[path = "summary.rs"]
 mod summary;
 

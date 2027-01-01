@@ -1309,7 +1309,108 @@ final class McpServer {
   };
 }
 
+enum CliEngineKind {
+  codex('Codex'),
+  claudeCode('ClaudeCode'),
+  antigravity('Antigravity'),
+  custom('Custom');
+
+  const CliEngineKind(this._wire);
+  final String _wire;
+  factory CliEngineKind.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('CliEngineKind'),
+  );
+  String toJson() => _wire;
+}
+
+final class CliEngineProfile {
+  final String id;
+  final String name;
+  final CliEngineKind kind;
+  final String program;
+  final List<String> args;
+  final String? detectedVersion;
+  final bool enabled;
+  final String? verifiedDigestShort;
+  const CliEngineProfile({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.program,
+    this.args = const [],
+    this.detectedVersion,
+    required this.enabled,
+    this.verifiedDigestShort,
+  });
+  factory CliEngineProfile.fromJson(Object? value) {
+    final json = _object(value, const {
+      'id',
+      'name',
+      'kind',
+      'program',
+      'args',
+      'detected_version',
+      'enabled',
+      'verified_digest_short',
+    });
+    return CliEngineProfile(
+      id: _string(json['id']),
+      name: _string(json['name']),
+      kind: CliEngineKind.fromJson(json['kind']),
+      program: _string(json['program']),
+      args: _list(json.containsKey('args') ? json['args'] : const [], _string),
+      detectedVersion: _optional(json['detected_version'], _string),
+      enabled: _boolean(json['enabled']),
+      verifiedDigestShort: _optional(json['verified_digest_short'], _string),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'id': _string(id),
+    'name': _string(name),
+    'kind': kind.toJson(),
+    'program': _string(program),
+    'args': args.map((v) => _string(v)).toList(growable: false),
+    'detected_version': _optional(detectedVersion, _string),
+    'enabled': _boolean(enabled),
+    'verified_digest_short': _optional(verifiedDigestShort, _string),
+  };
+}
+
+final class DetectedCliEngine {
+  final CliEngineKind kind;
+  final String name;
+  final String? programPath;
+  final bool available;
+  final String? versionHint;
+  const DetectedCliEngine({
+    required this.kind,
+    required this.name,
+    this.programPath,
+    required this.available,
+    this.versionHint,
+  });
+  factory DetectedCliEngine.fromJson(Object? value) {
+    final json = _object(value);
+    return DetectedCliEngine(
+      kind: CliEngineKind.fromJson(json['kind']),
+      name: _string(json['name']),
+      programPath: _optional(json['program_path'], _string),
+      available: _boolean(json['available']),
+      versionHint: _optional(json['version_hint'], _string),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'kind': kind.toJson(),
+    'name': _string(name),
+    'program_path': _optional(programPath, _string),
+    'available': _boolean(available),
+    'version_hint': _optional(versionHint, _string),
+  };
+}
+
 final class DesktopSettings {
+  final List<CliEngineProfile> cliEngines;
   final List<ShortcutBinding>? shortcuts;
   final List<ProviderConfig> providers;
   final List<ModelConfig> models;
@@ -1317,6 +1418,7 @@ final class DesktopSettings {
   final int leftWidth;
   final int rightWidth;
   const DesktopSettings({
+    this.cliEngines = const [],
     this.shortcuts,
     required this.providers,
     required this.models,
@@ -1326,6 +1428,7 @@ final class DesktopSettings {
   });
   factory DesktopSettings.fromJson(Object? value) {
     final json = _object(value, const {
+      'cli_engines',
       'shortcuts',
       'providers',
       'models',
@@ -1334,6 +1437,10 @@ final class DesktopSettings {
       'right_width',
     });
     return DesktopSettings(
+      cliEngines: _list(
+        json.containsKey('cli_engines') ? json['cli_engines'] : const [],
+        CliEngineProfile.fromJson,
+      ),
       shortcuts: _optional(
         json['shortcuts'],
         (v) => _list(v, ShortcutBinding.fromJson),
@@ -1346,6 +1453,7 @@ final class DesktopSettings {
     );
   }
   Map<String, Object?> toJson() => {
+    'cli_engines': cliEngines.map((v) => v.toJson()).toList(growable: false),
     'shortcuts': shortcuts?.map((v) => v.toJson()).toList(growable: false),
     'providers': providers.map((v) => v.toJson()).toList(growable: false),
     'models': models.map((v) => v.toJson()).toList(growable: false),
@@ -1389,72 +1497,81 @@ enum UpdatePhase {
 sealed class DesktopCommand {
   const DesktopCommand();
   Map<String, Object?> toJson();
-  factory DesktopCommand.fromJson(Object? value) =>
-      switch (_object(value)['type']) {
-        'McpServers' => DesktopCommandMcpServers._decode(value),
-        'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
-        'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
-        'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
-        'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
-        'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
-        'ServerInfo' => DesktopCommandServerInfo._decode(value),
-        'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
-        'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
-        'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
-        'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
-        'Shutdown' => DesktopCommandShutdown._decode(value),
-        'Sessions' => DesktopCommandSessions._decode(value),
-        'SearchHistory' => DesktopCommandSearchHistory._decode(value),
-        'RenameSession' => DesktopCommandRenameSession._decode(value),
-        'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
-        'PinSession' => DesktopCommandPinSession._decode(value),
-        'DeleteSession' => DesktopCommandDeleteSession._decode(value),
-        'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
-        'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
-        'ExportSession' => DesktopCommandExportSession._decode(value),
-        'ContinueExport' => DesktopCommandContinueExport._decode(value),
-        'Create' => DesktopCommandCreate._decode(value),
-        'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
-        'GitBranches' => DesktopCommandGitBranches._decode(value),
-        'GitRemotes' => DesktopCommandGitRemotes._decode(value),
-        'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
-        'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
-        'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
-        'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
-        'GitPush' => DesktopCommandGitPush._decode(value),
-        'ResolveGit' => DesktopCommandResolveGit._decode(value),
-        'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
-        'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
-        'SaveProvider' => DesktopCommandSaveProvider._decode(value),
-        'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
-        'TestProvider' => DesktopCommandTestProvider._decode(value),
-        'FetchModels' => DesktopCommandFetchModels._decode(value),
-        'SaveModel' => DesktopCommandSaveModel._decode(value),
-        'RemoveModel' => DesktopCommandRemoveModel._decode(value),
-        'SetRouting' => DesktopCommandSetRouting._decode(value),
-        'SelectModel' => DesktopCommandSelectModel._decode(value),
-        'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
-        'SelectCli' => DesktopCommandSelectCli._decode(value),
-        'SetWidths' => DesktopCommandSetWidths._decode(value),
-        'SelectMode' => DesktopCommandSelectMode._decode(value),
-        'Control' => DesktopCommandControl._decode(value),
-        'ReadArtifact' => DesktopCommandReadArtifact._decode(value),
-        'ReadTerminal' => DesktopCommandReadTerminal._decode(value),
-        'ReadUsage' => DesktopCommandReadUsage._decode(value),
-        'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
-        'Changes' => DesktopCommandChanges._decode(value),
-        'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
-        'Undo' => DesktopCommandUndo._decode(value),
-        'Redo' => DesktopCommandRedo._decode(value),
-        'TrimTools' => DesktopCommandTrimTools._decode(value),
-        'SendCli' => DesktopCommandSendCli._decode(value),
-        'UploadImage' => DesktopCommandUploadImage._decode(value),
-        'DropImage' => DesktopCommandDropImage._decode(value),
-        'SendWithImages' => DesktopCommandSendWithImages._decode(value),
-        'Send' => DesktopCommandSend._decode(value),
-        'Cancel' => DesktopCommandCancel._decode(value),
-        _ => _invalid('DesktopCommand tag'),
-      };
+  factory DesktopCommand.fromJson(Object? value) => switch (_object(
+    value,
+  )['type']) {
+    'McpServers' => DesktopCommandMcpServers._decode(value),
+    'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
+    'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
+    'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
+    'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
+    'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
+    'ServerInfo' => DesktopCommandServerInfo._decode(value),
+    'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
+    'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
+    'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
+    'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
+    'Shutdown' => DesktopCommandShutdown._decode(value),
+    'Sessions' => DesktopCommandSessions._decode(value),
+    'SearchHistory' => DesktopCommandSearchHistory._decode(value),
+    'RenameSession' => DesktopCommandRenameSession._decode(value),
+    'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
+    'PinSession' => DesktopCommandPinSession._decode(value),
+    'DeleteSession' => DesktopCommandDeleteSession._decode(value),
+    'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
+    'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
+    'ExportSession' => DesktopCommandExportSession._decode(value),
+    'ContinueExport' => DesktopCommandContinueExport._decode(value),
+    'Create' => DesktopCommandCreate._decode(value),
+    'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
+    'GitBranches' => DesktopCommandGitBranches._decode(value),
+    'GitRemotes' => DesktopCommandGitRemotes._decode(value),
+    'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
+    'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
+    'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
+    'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
+    'GitPush' => DesktopCommandGitPush._decode(value),
+    'ResolveGit' => DesktopCommandResolveGit._decode(value),
+    'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
+    'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
+    'SaveProvider' => DesktopCommandSaveProvider._decode(value),
+    'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
+    'TestProvider' => DesktopCommandTestProvider._decode(value),
+    'FetchModels' => DesktopCommandFetchModels._decode(value),
+    'SaveModel' => DesktopCommandSaveModel._decode(value),
+    'RemoveModel' => DesktopCommandRemoveModel._decode(value),
+    'SetRouting' => DesktopCommandSetRouting._decode(value),
+    'SelectModel' => DesktopCommandSelectModel._decode(value),
+    'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
+    'ProbeCliEngines' => DesktopCommandProbeCliEngines._decode(value),
+    'SaveCliEngineProfile' => DesktopCommandSaveCliEngineProfile._decode(value),
+    'RemoveCliEngineProfile' => DesktopCommandRemoveCliEngineProfile._decode(
+      value,
+    ),
+    'SelectSessionCliEngine' => DesktopCommandSelectSessionCliEngine._decode(
+      value,
+    ),
+    'SelectCli' => DesktopCommandSelectCli._decode(value),
+    'SetWidths' => DesktopCommandSetWidths._decode(value),
+    'SelectMode' => DesktopCommandSelectMode._decode(value),
+    'Control' => DesktopCommandControl._decode(value),
+    'ReadArtifact' => DesktopCommandReadArtifact._decode(value),
+    'ReadTerminal' => DesktopCommandReadTerminal._decode(value),
+    'ReadUsage' => DesktopCommandReadUsage._decode(value),
+    'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
+    'Changes' => DesktopCommandChanges._decode(value),
+    'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
+    'Undo' => DesktopCommandUndo._decode(value),
+    'Redo' => DesktopCommandRedo._decode(value),
+    'TrimTools' => DesktopCommandTrimTools._decode(value),
+    'SendCli' => DesktopCommandSendCli._decode(value),
+    'UploadImage' => DesktopCommandUploadImage._decode(value),
+    'DropImage' => DesktopCommandDropImage._decode(value),
+    'SendWithImages' => DesktopCommandSendWithImages._decode(value),
+    'Send' => DesktopCommandSend._decode(value),
+    'Cancel' => DesktopCommandCancel._decode(value),
+    _ => _invalid('DesktopCommand tag'),
+  };
 }
 
 final class DesktopCommandMcpServers extends DesktopCommand {
@@ -2280,6 +2397,68 @@ final class DesktopCommandSelectPlanner extends DesktopCommand {
   };
 }
 
+final class DesktopCommandProbeCliEngines extends DesktopCommand {
+  const DesktopCommandProbeCliEngines();
+  factory DesktopCommandProbeCliEngines._decode(Object? value) {
+    _object(value, const {'type'});
+    return DesktopCommandProbeCliEngines();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'ProbeCliEngines'};
+}
+
+final class DesktopCommandSaveCliEngineProfile extends DesktopCommand {
+  final CliEngineProfile profile;
+  const DesktopCommandSaveCliEngineProfile({required this.profile});
+  factory DesktopCommandSaveCliEngineProfile._decode(Object? value) {
+    final json = _object(value, const {'type', 'profile'});
+    return DesktopCommandSaveCliEngineProfile(
+      profile: CliEngineProfile.fromJson(json['profile']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SaveCliEngineProfile',
+    'profile': profile.toJson(),
+  };
+}
+
+final class DesktopCommandRemoveCliEngineProfile extends DesktopCommand {
+  final String id;
+  const DesktopCommandRemoveCliEngineProfile({required this.id});
+  factory DesktopCommandRemoveCliEngineProfile._decode(Object? value) {
+    final json = _object(value, const {'type', 'id'});
+    return DesktopCommandRemoveCliEngineProfile(id: _string(json['id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'RemoveCliEngineProfile',
+    'id': _string(id),
+  };
+}
+
+final class DesktopCommandSelectSessionCliEngine extends DesktopCommand {
+  final String sessionId;
+  final String? profileId;
+  const DesktopCommandSelectSessionCliEngine({
+    required this.sessionId,
+    this.profileId,
+  });
+  factory DesktopCommandSelectSessionCliEngine._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'profile_id'});
+    return DesktopCommandSelectSessionCliEngine(
+      sessionId: _string(json['session_id']),
+      profileId: _optional(json['profile_id'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SelectSessionCliEngine',
+    'session_id': _string(sessionId),
+    'profile_id': _optional(profileId, _string),
+  };
+}
+
 final class DesktopCommandSelectCli extends DesktopCommand {
   final String sessionId;
   const DesktopCommandSelectCli({required this.sessionId});
@@ -2816,6 +2995,7 @@ final class ChatSession {
   final bool? pinned;
   final bool? archived;
   final bool? cli;
+  final String? cliEngineId;
   final bool? planner;
   final AgentMode? mode;
   final int? workspaceId;
@@ -2827,6 +3007,7 @@ final class ChatSession {
     this.pinned,
     this.archived,
     this.cli,
+    this.cliEngineId,
     this.planner,
     this.mode,
     this.workspaceId,
@@ -2841,6 +3022,7 @@ final class ChatSession {
       pinned: _optional(json['pinned'], _boolean),
       archived: _optional(json['archived'], _boolean),
       cli: _optional(json['cli'], _boolean),
+      cliEngineId: _optional(json['cli_engine_id'], _string),
       planner: _optional(json['planner'], _boolean),
       mode: _optional(json['mode'], AgentMode.fromJson),
       workspaceId: _optional(json['workspace_id'], _u32),
@@ -2854,6 +3036,7 @@ final class ChatSession {
     'pinned': _optional(pinned, _boolean),
     'archived': _optional(archived, _boolean),
     'cli': _optional(cli, _boolean),
+    'cli_engine_id': _optional(cliEngineId, _string),
     'planner': _optional(planner, _boolean),
     'mode': mode?.toJson(),
     'workspace_id': _optional(workspaceId, _u32),
@@ -3200,6 +3383,7 @@ sealed class DesktopReply {
   Map<String, Object?> toJson();
   factory DesktopReply.fromJson(Object? value) =>
       switch (_object(value)['type']) {
+        'DetectedCliEngines' => DesktopReplyDetectedCliEngines._decode(value),
         'UpdateState' => DesktopReplyUpdateState._decode(value),
         'McpServers' => DesktopReplyMcpServers._decode(value),
         'McpApproval' => DesktopReplyMcpApproval._decode(value),
@@ -3232,6 +3416,22 @@ sealed class DesktopReply {
         'Accepted' => DesktopReplyAccepted._decode(value),
         _ => _invalid('DesktopReply tag'),
       };
+}
+
+final class DesktopReplyDetectedCliEngines extends DesktopReply {
+  final List<DetectedCliEngine> engines;
+  const DesktopReplyDetectedCliEngines({required this.engines});
+  factory DesktopReplyDetectedCliEngines._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyDetectedCliEngines(
+      engines: _list(json['engines'], DetectedCliEngine.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'DetectedCliEngines',
+    'engines': engines.map((v) => v.toJson()).toList(growable: false),
+  };
 }
 
 final class DesktopReplyUpdateState extends DesktopReply {

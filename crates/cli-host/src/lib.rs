@@ -24,7 +24,7 @@ pub use windows::{ReviewConsoleReport, review_console, review_console_report};
 #[cfg(any(unix, windows))]
 mod process;
 #[cfg(any(unix, windows))]
-pub use process::{Exit, relay};
+pub use process::{Exit, relay, stream};
 mod stdio;
 pub use stdio::StdioPeer;
 

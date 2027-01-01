@@ -168,6 +168,111 @@ pub(super) fn copy_chunks(
     }
 }
 
+/// Run one already verified headless command. Only the owner invokes the
+/// decoder, so SQLite writes and event ordering never depend on reader threads.
+pub fn stream(
+    mut command: Command,
+    input: &[u8],
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    mut output: impl FnMut(bool, &[u8]) -> io::Result<()>,
+) -> io::Result<ExitStatus> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cancelled() || Instant::now() >= deadline {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut job = owned(command).spawn()?;
+    let missing = || io::Error::other("missing CLI pipe");
+    let stdin = job.stdin().take().ok_or_else(missing)?;
+    let stdout = job.stdout().take().ok_or_else(missing)?;
+    let stderr = job.stderr().take().ok_or_else(missing)?;
+    #[cfg(unix)]
+    let closing = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(unix)]
+    let (stdin, stdout, stderr) = {
+        let stopped =
+            || closing.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline;
+        (
+            crate::posix::Pipe::new(stdin, stopped)?,
+            crate::posix::Pipe::new(stdout, stopped)?,
+            crate::posix::Pipe::new(stderr, stopped)?,
+        )
+    };
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel::<(bool, Vec<u8>)>(8);
+        let mut reaped = false;
+        let result = (|| {
+            let mut stdin = stdin;
+            let writer =
+                thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(input))?;
+            let mut readers = Vec::new();
+            for (error, mut pipe) in [
+                (false, Box::new(stdout) as Box<dyn Read + Send + '_>),
+                (true, Box::new(stderr)),
+            ] {
+                let sender = send.clone();
+                readers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    copy_chunks(&mut pipe, |bytes| {
+                        sender
+                            .send((error, bytes.to_vec()))
+                            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+                    })
+                })?);
+            }
+            drop(send);
+            let mut drained = false;
+            let mut status = None;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if cancelled() || remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if !reaped {
+                    status = job.try_wait()?;
+                    reaped = status.is_some();
+                }
+                if drained {
+                    if let Some(code) = status {
+                        let failed = |_| io::Error::other("CLI pipe failed");
+                        writer.join().map_err(failed)??;
+                        for reader in readers {
+                            reader.join().map_err(failed)??;
+                        }
+                        return Ok(code);
+                    }
+                    thread::sleep(POLL.min(remaining));
+                } else {
+                    match receive.recv_timeout(POLL.min(remaining)) {
+                        Ok((error, bytes)) => output(error, &bytes)?,
+                        Err(RecvTimeoutError::Timeout) => (),
+                        Err(RecvTimeoutError::Disconnected) => drained = true,
+                    }
+                }
+            }
+        })();
+        // Unblock both a full channel and a blocked OS pipe before joining.
+        drop(receive);
+        #[cfg(unix)]
+        closing.store(true, std::sync::atomic::Ordering::Relaxed);
+        if !reaped && job.start_kill().is_ok() {
+            let until = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < until {
+                if let Ok(Some(_)) = job.try_wait() {
+                    reaped = true;
+                    break;
+                }
+                thread::sleep(POLL);
+            }
+        }
+        release(job, reaped);
+        result
+    })
+}
+
 /// Run in the owned relay. Only a compiled-in verb of this binary is allowed.
 pub fn relay(verb: &'static str) -> io::Result<()> {
     let code = Platform::console(verb)?;
