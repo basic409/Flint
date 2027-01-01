@@ -72,18 +72,49 @@ class DesktopShortcuts {
       for (final item in saved ?? const <ShortcutBinding>[])
         item.action.toLowerCase(): item.chord,
     };
+    final owners =
+        <(LogicalKeyboardKey, bool, bool, bool, bool), FlintShortcut>{};
+    void bind(FlintShortcut action, String chord, SingleActivator key) {
+      final signature = (
+        key.trigger,
+        key.control,
+        key.alt,
+        key.meta,
+        key.shift,
+      );
+      final owner = owners[signature];
+      if (owner != null) {
+        _conflicts[action] = owner;
+        return;
+      }
+      owners[signature] = action;
+      _labels[action] = chord;
+      _bindings[action] = key;
+    }
+
+    // Reserve explicit chords before assigning any unclaimed defaults.
     for (final action in FlintShortcut.values) {
       final chord = overrides[action.action];
-      final activator = chord == null ? null : parseDesktopChord(chord);
-      _labels[action] = activator == null ? action.fallback : chord!;
-      _bindings[action] = activator ?? parseDesktopChord(action.fallback)!;
+      if (chord == null) continue;
+      final activator = parseDesktopChord(chord);
+      if (activator != null) bind(action, chord, activator);
+    }
+    for (final action in FlintShortcut.values) {
+      if (_bindings.containsKey(action) || _conflicts.containsKey(action)) {
+        continue;
+      }
+      bind(action, action.fallback, parseDesktopChord(action.fallback)!);
     }
   }
+
+  final _conflicts = <FlintShortcut, FlintShortcut>{};
+  FlintShortcut? conflictFor(FlintShortcut action) => _conflicts[action];
 
   final _labels = <FlintShortcut, String>{};
   final _bindings = <FlintShortcut, SingleActivator>{};
 
-  String operator [](FlintShortcut action) => _labels[action]!;
+  String operator [](FlintShortcut action) => _labels[action] ?? '';
+  String hintFor(FlintShortcut action) => _labels[action] ?? '未绑定';
 
   FlintShortcut? match(KeyEvent event) {
     if (event is! KeyDownEvent || event.synthesized) return null;

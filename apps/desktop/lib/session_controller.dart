@@ -453,6 +453,36 @@ final class TurnActivity extends ChangeNotifier {
 
 typedef _ContextSamples = ({UsageEntry latest, UsageEntry? reading});
 
+final class CompactionFeedback {
+  CompactionFeedback(this.state, {this.reason, this.automatic = false})
+    : timestamp = DateTime.now();
+
+  final CompactionState state;
+  final String? reason;
+  final bool automatic;
+  final DateTime timestamp;
+
+  String get message => switch (state) {
+    CompactionState.running => '正在压缩上下文…',
+    CompactionState.completed => '已压缩上下文，保留历史原文',
+    CompactionState.partial => '已保存部分摘要，可再次压缩继续',
+    CompactionState.empty => '当前暂无需要压缩的已完成对话',
+    CompactionState.failed => reason ?? '压缩未完成，已保留原文，请稍后重试',
+  };
+}
+
+extension CompressionLabel on CompressionConfig {
+  String get thresholdLabel {
+    final tokens = thresholdTokens;
+    if (tokens == null) return '${thresholdPercent ?? 75}%';
+    return tokens % 1000 == 0 ? '${tokens ~/ 1000}K' : '$tokens';
+  }
+
+  String get ruleLabel => thresholdTokens == null
+      ? '达到上下文窗口的 $thresholdLabel'
+      : '达到 $thresholdLabel Token';
+}
+
 final class SessionController extends ChangeNotifier {
   SessionController(this._label, this.feed, {this.trace, this.command});
 
@@ -471,6 +501,90 @@ final class SessionController extends ChangeNotifier {
   // The newest row may be outside the transcript's virtualized viewport.
   final streamRevision = ValueNotifier<int>(0);
   final meterRevision = ValueNotifier<int>(0);
+  final compactionFeedback = ValueNotifier<CompactionFeedback?>(null);
+  bool get compacting =>
+      compactionFeedback.value?.state == CompactionState.running;
+  bool get canCompact =>
+      !_closed && command != null && !compacting && generating.value == null;
+  Timer? _pollTimer;
+  Completer<void>? _pollDelay;
+
+  void dismissCompaction() {
+    if (!_closed && !compacting) compactionFeedback.value = null;
+  }
+
+  Future<void> compactContext() async {
+    if (!canCompact) return;
+    final id = feed.cursor.sessionId;
+    compactionFeedback.value = CompactionFeedback(CompactionState.running);
+    CompactionFeedback result;
+    try {
+      var reply = await command!(DesktopCommandCompactContext(sessionId: id));
+      while (!_closed &&
+          reply is DesktopReplyContextCompaction &&
+          reply.state == CompactionState.running) {
+        final delay = _pollDelay = Completer<void>();
+        _pollTimer = Timer(const Duration(milliseconds: 400), delay.complete);
+        await delay.future;
+        if (_closed) return;
+        _pollDelay = null;
+        _pollTimer = null;
+        reply = await command!(DesktopCommandCompactionStatus(sessionId: id));
+      }
+      result = CompactionFeedback(
+        reply is DesktopReplyContextCompaction
+            ? reply.state
+            : CompactionState.failed,
+      );
+    } on BackendErrorRejected catch (error) {
+      result = CompactionFeedback(CompactionState.failed, reason: error.reason);
+    } on Object {
+      result = CompactionFeedback(
+        CompactionState.failed,
+        reason: '暂时无法获取压缩状态，请检查连接后重试',
+      );
+    }
+    if (!_closed) compactionFeedback.value = result;
+  }
+
+  // The daemon journals automatic summaries as a tool pair. Never revive
+  // progress while replaying already finished turns.
+  void _trackSummary(Payload payload, TurnActivity live) {
+    final feedback = compactionFeedback.value;
+    if (feedback?.automatic == true && compacting) {
+      if (payload case PayloadToolCompleted(
+        callId: 'context-summary',
+        :final success,
+        :final output,
+      )) {
+        final status = output?.value;
+        compactionFeedback.value = CompactionFeedback(
+          !success
+              ? CompactionState.failed
+              : status?.contains('部分摘要') == true
+              ? CompactionState.partial
+              : CompactionState.completed,
+          reason: success ? null : status,
+          automatic: true,
+        );
+      } else if (live.terminal) {
+        compactionFeedback.value = CompactionFeedback(
+          CompactionState.failed,
+          automatic: true,
+        );
+      }
+    } else if (!compacting &&
+        !live.terminal &&
+        payload is PayloadToolStarted &&
+        payload.callId == 'context-summary' &&
+        payload.tool == 'summarize_context') {
+      compactionFeedback.value = CompactionFeedback(
+        CompactionState.running,
+        automatic: true,
+      );
+    }
+  }
+
   // Keep the reservation and measurement separate. A delayed history page
   // can supply a missing count without replacing the current turn's window.
   final _contextByRoute = <(String, String, ModelRole), _ContextSamples>{};
@@ -1292,6 +1406,7 @@ final class SessionController extends ChangeNotifier {
     );
     final payload = event.payload;
     if (identical(current, head)) {
+      _trackSummary(payload, current);
       if (payload is PayloadTextDelta && payload.text.isNotEmpty ||
           payload is PayloadThinkingDelta && payload.text.isNotEmpty ||
           payload is PayloadToolStarted ||
@@ -1404,6 +1519,9 @@ final class SessionController extends ChangeNotifier {
     _changesVersion++;
     if (page.turns.firstOrNull?.number != _turns.firstOrNull?.number) {
       _undoNotice = null;
+      if (compactionFeedback.value?.automatic == true || !compacting) {
+        compactionFeedback.value = null;
+      }
     }
     cancelParsing();
     // Keep the already paged tail only when the old head overlaps. A long
@@ -1514,6 +1632,9 @@ final class SessionController extends ChangeNotifier {
   @override
   void dispose() {
     _closed = true;
+    _pollTimer?.cancel();
+    if (_pollDelay case final delay? when !delay.isCompleted) delay.complete();
+    compactionFeedback.dispose();
     reviewRevision.dispose();
     streamRevision.dispose();
     meterRevision.dispose();

@@ -7,6 +7,7 @@ import 'package:flint/session_controller.dart';
 import 'package:flint/ui/config_template.dart';
 import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/primitives.dart';
+import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
 import 'package:flutter/services.dart';
@@ -538,24 +539,26 @@ void main() {
         ),
       );
       await _tap(tester, find.text('打开'));
+      expect(find.text('1 个厂商 · 0 个模型 · 0 条路由'), findsOneWidget);
       await _tap(tester, find.text('复制模板'));
       expect(clipboard.text, FlintConfigTemplate.exportJson(_configured));
       clipboard.text = export();
-      await _tap(tester, find.text('从剪贴板预览'));
+      await _tap(tester, find.text('导入模板'));
+      await _tap(tester, find.text('从剪贴板读取'));
       expect(find.textContaining('新增模型 · 示例厂商'), findsOneWidget);
       expect(find.textContaining('更新执行路由'), findsOneWidget);
-      expect(find.textContaining('系统密钥库单独补填密钥'), findsOneWidget);
+      expect(find.text('去补填密钥'), findsNothing);
       expect(result, isNull);
       _flat(tester, find.byType(FlintConfigTemplateDialog));
 
       clipboard.text = '{';
-      await _tap(tester, find.text('从剪贴板预览'));
+      await _tap(tester, find.text('从剪贴板读取'));
       expect(find.textContaining('JSON 格式错误'), findsOneWidget);
       expect(find.textContaining('新增模型'), findsNothing);
       await _tap(tester, find.text('确认导入'));
       expect(result, isNull);
       clipboard.text = export();
-      await _tap(tester, find.text('从剪贴板预览'));
+      await _tap(tester, find.text('从剪贴板读取'));
       await _tap(tester, find.text('确认导入'));
       expect(find.byType(FlintConfigTemplateDialog), findsNothing);
       expect(result!.commands, hasLength(2));
@@ -571,71 +574,97 @@ void main() {
       );
     });
 
-    testWidgets('卡片跨机器暂存，补齐厂商后按新 ID 保存模型和路由', (tester) async {
-      final clipboard = _Clipboard(tester)..text = export();
-      final calls = <DesktopCommand>[];
-      final scroll = ScrollController();
-      addTearDown(scroll.dispose);
-      Widget card(DesktopSettings settings) => _app(
-        ListView(
-          controller: scroll,
-          children: [
-            FlintConfigTemplateCard(
-              settings: settings,
-              onCommand: (command) async {
-                calls.add(command);
-                return DesktopReplySettings(settings: settings);
-              },
-            ),
-            const SizedBox(height: 2000),
-          ],
-        ),
-      );
-      await tester.pumpWidget(card(_empty));
-      _flat(tester, find.byType(FlintConfigTemplateCard));
-      await _tap(tester, find.text('导入或导出'));
-      await _tap(tester, find.text('从剪贴板预览'));
-      expect(find.textContaining('新增厂商 · 示例厂商'), findsOneWidget);
-      await _tap(tester, find.text('暂存模板'));
-      expect(calls, isEmpty);
-      expect(find.textContaining('已暂存模板'), findsOneWidget);
-      scroll.jumpTo(1500);
-      await tester.pumpAndSettle();
-      scroll.jumpTo(0);
-      await tester.pumpAndSettle();
-      expect(find.textContaining('已暂存模板'), findsOneWidget);
-      clipboard.text = '';
-      await tester.pumpWidget(
-        card(
-          DesktopSettings(
-            providers: [
-              ProviderConfig(
-                id: 'different',
-                name: _provider.name,
-                format: _provider.format,
-                baseUrl: _provider.baseUrl,
-                enabled: true,
+    for (final update in [false, true]) {
+      testWidgets('页眉导入模板，预填${update ? '地址变更的' : '新增'}厂商并继续导入模型与路由', (
+        tester,
+      ) async {
+        await tester.binding.setSurfaceSize(const Size(1100, 850));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        final calls = <DesktopCommand>[];
+        var current = update ? _configured : _empty;
+        await tester.pumpWidget(
+          _app(
+            StatefulBuilder(
+              builder: (context, rebuild) => FlintSettings(
+                settings: current,
+                dark: false,
+                onToggleTheme: () {},
+                onClose: () {},
+                onSettingsUpdated: (value) => rebuild(() => current = value),
+                onCommand: (command) async {
+                  calls.add(command);
+                  return DesktopReplySettings(
+                    settings: DesktopSettings(
+                      providers: command is DesktopCommandSaveProvider
+                          ? [command.provider]
+                          : current.providers,
+                      models: command is DesktopCommandSaveModel
+                          ? [command.model]
+                          : current.models,
+                      routing: command is DesktopCommandSetRouting
+                          ? command.routing
+                          : current.routing,
+                      leftWidth: current.leftWidth,
+                      rightWidth: current.rightWidth,
+                    ),
+                  );
+                },
               ),
-            ],
-            models: [],
-            routing: const RoleRouting(),
-            leftWidth: 220,
-            rightWidth: 300,
+            ),
           ),
-        ),
-      );
-      await _tap(tester, find.text('重新预览'));
-      await _tap(tester, find.text('确认导入'));
-      expect(calls, hasLength(2));
-      expect(
-        (calls.first as DesktopCommandSaveModel).model.providerId,
-        'different',
-      );
-      expect(
-        (calls.last as DesktopCommandSetRouting).routing.executor!.providerId,
-        'different',
-      );
-      expect(find.text('已导入配置模板'), findsOneWidget);
-    });
+        );
+        await tester.pumpAndSettle();
+        final entry = find.text('导入 / 导出模板');
+        expect(
+          tester.getCenter(entry).dy,
+          closeTo(tester.getCenter(find.text('添加厂商')).dy, 1),
+        );
+        await _tap(tester, entry);
+        await _tap(tester, find.text('导入模板'));
+        final field = find.descendant(
+          of: find.byKey(const ValueKey('template-json')),
+          matching: find.byType(TextField),
+        );
+        final root = data();
+        const address = 'http://127.0.0.1:8080/v1';
+        root['providers'].single['base_url'] = address;
+        root['providers'].single['format'] = ByokFormat.anthropic.toJson();
+        await tester.enterText(field, jsonEncode(root));
+        await tester.pumpAndSettle();
+        expect(
+          find.textContaining(update ? '更新厂商 · 示例厂商' : '新增厂商 · 示例厂商'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('新增模型 · 示例厂商'), findsOneWidget);
+        await _tap(tester, find.text('去补填密钥'));
+        expect(find.byType(FlintConfigTemplateDialog), findsNothing);
+        expect(calls, isEmpty);
+        final fields = tester.widgetList<TextField>(find.byType(TextField));
+        expect(fields.any((f) => f.controller?.text == _provider.name), isTrue);
+        expect(fields.any((f) => f.controller?.text == address), isTrue);
+        expect(find.text('Anthropic Messages'), findsOneWidget);
+        final key = fields.singleWhere((f) => f.obscureText);
+        expect(key.controller!.text, isEmpty);
+        expect(key.focusNode!.hasFocus, isTrue);
+        // Simulate the settings snapshot returned after a successful local save.
+        await _tap(tester, find.text('保存厂商'));
+        final provider = (calls.single as DesktopCommandSaveProvider).provider;
+        expect(provider.id, update ? _provider.id : isNot(_provider.id));
+        expect(provider.baseUrl, address);
+        expect(provider.format, ByokFormat.anthropic);
+        await _tap(tester, find.text('模板已就绪，点击继续导入模型与路由'));
+        expect(calls, hasLength(3));
+        expect(
+          (calls[1] as DesktopCommandSaveModel).model.providerId,
+          provider.id,
+        );
+        expect(
+          (calls[2] as DesktopCommandSetRouting).routing.executor!.providerId,
+          provider.id,
+        );
+        expect(find.text('已导入配置模板'), findsOneWidget);
+        expect(find.textContaining('模板已就绪'), findsNothing);
+      });
+    }
   });
 }

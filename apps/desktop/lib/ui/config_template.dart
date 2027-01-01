@@ -336,13 +336,15 @@ final class FlintTemplatePreview {
   FlintTemplatePreview._(
     this.template,
     this.changes,
-    this.providersToConfigure,
+    this.setupByIndex,
     this.commands,
   );
 
   final FlintConfigTemplate template;
   final List<String> changes;
-  final List<FlintTemplateProvider> providersToConfigure;
+  final Map<int, FlintTemplateProvider> setupByIndex;
+  Iterable<FlintTemplateProvider> get providersToConfigure =>
+      setupByIndex.values;
   final List<DesktopCommand> commands;
 
   factory FlintTemplatePreview._build(
@@ -350,7 +352,7 @@ final class FlintTemplatePreview {
     DesktopSettings current,
   ) {
     final changes = <String>[];
-    final setup = <FlintTemplateProvider>[];
+    final setup = <int, FlintTemplateProvider>{};
     final commands = <DesktopCommand>[];
     final local = <String, ProviderConfig>{};
     final models = {
@@ -370,7 +372,7 @@ final class FlintTemplatePreview {
       if (existing == null ||
           existing.format != p.format ||
           existing.baseUrl != p.baseUrl) {
-        setup.add(p);
+        setup[changes.length] = p;
         changes.add(
           '${existing == null ? '新增' : '更新'}厂商 · ${p.name} · ${p.format.toJson()}\n${p.baseUrl}',
         );
@@ -441,147 +443,26 @@ final class FlintTemplatePreview {
     return FlintTemplatePreview._(
       template,
       List.unmodifiable(changes),
-      List.unmodifiable(setup),
+      Map.unmodifiable(setup),
       setup.isEmpty ? List.unmodifiable(commands) : const [],
     );
   }
 }
 
-/// Drop into the providers section with settings and its existing command
-/// runner. Staged data lives only in this card until rechecked or dismissed.
-class FlintConfigTemplateCard extends StatefulWidget {
-  const FlintConfigTemplateCard({
-    super.key,
-    required this.settings,
-    required this.onCommand,
-  });
+typedef FlintTemplateSetup = ({
+  FlintConfigTemplate template,
+  FlintTemplateProvider provider,
+});
 
-  final DesktopSettings settings;
-  final Future<DesktopReply?> Function(DesktopCommand) onCommand;
-
-  @override
-  State<FlintConfigTemplateCard> createState() =>
-      _FlintConfigTemplateCardState();
-}
-
-class _FlintConfigTemplateCardState extends State<FlintConfigTemplateCard>
-    with AutomaticKeepAliveClientMixin {
-  FlintConfigTemplate? _pending;
-  String? _notice;
-
-  // Scrolling to a provider form must not discard the staged template.
-  @override
-  bool get wantKeepAlive => true;
-
-  Future<void> _open() async {
-    final current = widget.settings;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => FlintConfigTemplateDialog(
-        settings: current,
-        initial: _pending,
-        onImport: (preview) async {
-          if (!mounted || widget.settings != current) throw StateError('设置已更改');
-          setState(() {
-            _pending = preview.template;
-            _notice = null;
-          });
-          if (preview.providersToConfigure.isNotEmpty) return;
-          for (final command in preview.commands) {
-            if (!mounted ||
-                await widget.onCommand(command) is! DesktopReplySettings) {
-              throw StateError('未保存');
-            }
-          }
-          if (mounted) {
-            setState(() {
-              _pending = null;
-              _notice = '已导入配置模板';
-            });
-          }
-        },
-      ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    super.build(context);
-    final p = FlintPalette.of(context);
-    return Container(
-      padding: const EdgeInsets.all(14),
-      margin: const EdgeInsets.only(bottom: 16),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: p.divider),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: 8,
-        children: [
-          Text(
-            '无密钥配置模板',
-            style: FlintText.style(
-              size: 14,
-              weight: FontWeight.w600,
-              color: p.fg,
-            ),
-          ),
-          Text(
-            _notice ??
-                (_pending == null
-                    ? '通过剪贴板共享厂商、模型定价与角色路由。'
-                    : '已暂存模板。请在此页配置厂商并单独补填密钥，完成后再次预览。离开此页会清除暂存。'),
-            style: FlintText.style(size: 12, color: p.muted),
-          ),
-          if (_pending != null)
-            for (final provider in _pending!.providers)
-              if (!widget.settings.providers.any(
-                (p) =>
-                    p.name == provider.name &&
-                    p.format == provider.format &&
-                    p.baseUrl == provider.baseUrl,
-              ))
-                SelectableText(
-                  '${provider.name} · ${provider.format.toJson()} · ${provider.baseUrl}',
-                  style: FlintText.code.copyWith(fontSize: 12, color: p.fg),
-                ),
-          Wrap(
-            spacing: 8,
-            children: [
-              FlintButton(
-                label: _pending == null ? '导入或导出' : '重新预览',
-                tonal: true,
-                onPressed: _open,
-              ),
-              if (_pending != null)
-                FlintButton(
-                  label: '清除暂存',
-                  onPressed: () => setState(() => _pending = null),
-                ),
-            ],
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// Reads only on explicit request. Unvalidated clipboard contents and parser
-/// exceptions are never echoed to the user or passed to the import callback.
 class FlintConfigTemplateDialog extends StatefulWidget {
   const FlintConfigTemplateDialog({
     super.key,
     required this.settings,
     required this.onImport,
-    this.initial,
   });
 
   final DesktopSettings settings;
   final FutureOr<void> Function(FlintTemplatePreview preview) onImport;
-  final FlintConfigTemplate? initial;
 
   @override
   State<FlintConfigTemplateDialog> createState() =>
@@ -589,45 +470,74 @@ class FlintConfigTemplateDialog extends StatefulWidget {
 }
 
 class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
+  final _input = TextEditingController();
+  final _focus = FocusNode();
+  String? _export;
+  String? _exportMessage;
+  String? _importMessage;
   FlintTemplatePreview? _preview;
-  String? _message;
+  bool _importing = false;
   bool _busy = false;
+  String _lastInput = '';
 
   @override
   void initState() {
     super.initState();
-    if (widget.initial case final template?) _review(template);
-  }
-
-  void _review(FlintConfigTemplate template) {
     try {
-      _preview = template.preview(widget.settings);
-      _message = _preview!.changes.isEmpty ? '模板与当前配置一致' : null;
+      _export = FlintConfigTemplate.exportJson(widget.settings);
     } on FormatException catch (error) {
-      _message = error.message;
+      _exportMessage = error.message;
     }
+    _input.addListener(_review);
   }
 
-  Future<void> _clipboard({required bool export}) async {
+  @override
+  void dispose() {
+    _input.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  void _review() {
+    final text = _input.text;
+    if (_lastInput == text) return;
+    _lastInput = text;
     setState(() {
-      _busy = true;
-      _message = null;
       _preview = null;
+      _importMessage = null;
+      if (text.trim().isEmpty) return;
+      try {
+        _preview = FlintConfigTemplate.parse(text).preview(widget.settings);
+        if (_preview!.changes.isEmpty) _importMessage = '模板与当前配置一致';
+      } on FormatException catch (error) {
+        _importMessage = error.message;
+      }
     });
+  }
+
+  Future<void> _clipboard() async {
+    setState(() => _busy = true);
     try {
-      if (export) {
-        final text = FlintConfigTemplate.exportJson(widget.settings);
-        await Clipboard.setData(ClipboardData(text: text));
-        _message = '已复制无密钥 JSON 模板';
-      } else {
+      if (_importing) {
         final data = await Clipboard.getData(Clipboard.kTextPlain);
         if (!mounted) return;
-        _review(FlintConfigTemplate.parse(data?.text ?? ''));
+        // Never put unvalidated clipboard contents into the editor.
+        final text = data?.text ?? '';
+        FlintConfigTemplate.parse(text);
+        _input.text = text;
+      } else {
+        await Clipboard.setData(ClipboardData(text: _export!));
+        _exportMessage = '已复制无密钥 JSON 模板';
       }
-    } on FormatException catch (error) {
-      _message = error.message;
-    } on Object {
-      _message = '无法访问剪贴板，请重试';
+    } on Object catch (error) {
+      if (!mounted) return;
+      final message = error is FormatException ? error.message : '无法访问剪贴板，请重试';
+      if (_importing) {
+        _input.clear();
+        _importMessage = message;
+      } else {
+        _exportMessage = message;
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -635,7 +545,7 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
 
   Future<void> _import() async {
     final preview = _preview;
-    if (_busy || preview == null || preview.changes.isEmpty) return;
+    if (_busy || preview == null || preview.commands.isEmpty) return;
     setState(() => _busy = true);
     try {
       await widget.onImport(preview);
@@ -645,7 +555,7 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
         setState(() {
           _busy = false;
           _preview = null;
-          _message = '导入未完成，请关闭后核对已保存的设置并重新预览';
+          _importMessage = '导入未完成，请关闭后核对已保存的设置并重新预览';
         });
       }
     }
@@ -654,21 +564,24 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final settings = widget.settings;
     final preview = _preview;
     final changes = preview?.changes ?? const <String>[];
-    final setup = preview?.providersToConfigure.isNotEmpty ?? false;
     final note = FlintText.style(size: 12.5, height: 1.5, color: p.muted);
+    final body = FlintText.style(size: 13, height: 1.5, color: p.fg);
+    final routes = {
+      '规划': settings.routing.planner,
+      '执行': settings.routing.executor,
+      '摘要': settings.routing.summarizer,
+    };
     return PopScope(
       canPop: !_busy,
       child: Dialog(
         elevation: 0,
         backgroundColor: p.popover,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: p.divider),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 520, maxHeight: 540),
+          constraints: const BoxConstraints(maxWidth: 540, maxHeight: 560),
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(
@@ -684,55 +597,105 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
                     color: p.fg,
                   ),
                 ),
-                Text('模板只包含厂商、模型与角色路由。导入后需在系统密钥库单独补填密钥。', style: note),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 6,
-                  children: [
-                    FlintButton(
-                      label: '复制模板',
-                      icon: FlintGlyph.copy,
-                      tonal: true,
-                      onPressed: _busy ? null : () => _clipboard(export: true),
+                FlintPillTabs(
+                  labels: const ['导出模板', '导入模板'],
+                  index: _importing ? 1 : 0,
+                  onChanged: (i) {
+                    if (!_busy) setState(() => _importing = i == 1);
+                  },
+                ),
+                if (!_importing) ...[
+                  Text('只导出厂商、模型定价和角色路由，不包含密钥。', style: note),
+                  if (_export != null) ...[
+                    Text(
+                      '${settings.providers.length} 个厂商 · ${settings.models.length} 个模型 · ${routes.values.nonNulls.length} 条路由',
+                      style: body,
                     ),
-                    FlintButton(
-                      label: '从剪贴板预览',
-                      tonal: true,
-                      onPressed: _busy ? null : () => _clipboard(export: false),
+                    Flexible(
+                      child: ListView(
+                        shrinkWrap: true,
+                        children: [
+                          for (final provider in settings.providers)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 8),
+                              child: Text(
+                                '${provider.name} · ${provider.baseUrl}',
+                                style: body,
+                              ),
+                            ),
+                          for (final entry in routes.entries)
+                            if (entry.value case final model?)
+                              Text(
+                                '${entry.key}模型 · ${model.modelId}',
+                                style: note,
+                              ),
+                        ],
+                      ),
                     ),
                   ],
-                ),
-                if (_message != null) Text(_message!, style: note),
-                if (changes.isNotEmpty) ...[
-                  Text(
-                    '导入预览 · ${changes.length} 项变更',
-                    style: FlintText.style(
-                      size: 13,
-                      color: p.fg,
-                      weight: FontWeight.w600,
-                    ),
+                  if (_exportMessage case final message?)
+                    Text(message, style: note),
+                ] else ...[
+                  Row(
+                    spacing: 8,
+                    children: [
+                      Expanded(child: Text('粘贴无密钥 JSON，预览后再导入。', style: note)),
+                      FlintButton(
+                        label: '从剪贴板读取',
+                        tonal: true,
+                        onPressed: _busy ? null : _clipboard,
+                      ),
+                    ],
                   ),
-                  Flexible(
-                    child: ListView.builder(
-                      shrinkWrap: true,
-                      itemCount: changes.length,
-                      itemBuilder: (context, index) => Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 4),
-                        child: Text(
-                          changes[index],
-                          style: FlintText.code.copyWith(
-                            fontSize: 12,
-                            color: p.fg,
+                  FlintField(
+                    key: const ValueKey('template-json'),
+                    controller: _input,
+                    focusNode: _focus,
+                    hint: '在这里粘贴 JSON 模板',
+                    minLines: 2,
+                    maxLines: 3,
+                    enabled: !_busy,
+                  ),
+                  if (_importMessage case final message?)
+                    Text(message, style: note),
+                  if (changes.isNotEmpty) ...[
+                    Text('导入预览 · ${changes.length} 项变更', style: body),
+                    Flexible(
+                      child: ListView.builder(
+                        shrinkWrap: true,
+                        itemCount: changes.length,
+                        itemBuilder: (context, index) => Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          child: Row(
+                            spacing: 8,
+                            children: [
+                              Expanded(
+                                child: Text(changes[index], style: body),
+                              ),
+                              if (preview!.setupByIndex[index]
+                                  case final provider?)
+                                FlintButton(
+                                  label: '去补填密钥',
+                                  tonal: true,
+                                  onPressed: _busy
+                                      ? null
+                                      : () => Navigator.of(context)
+                                            .pop<FlintTemplateSetup>((
+                                              template: preview.template,
+                                              provider: provider,
+                                            )),
+                                ),
+                            ],
                           ),
                         ),
                       ),
                     ),
-                  ),
-                  if (setup)
-                    Text('新增厂商或更改接口需先补填密钥。本次只暂存模板，补齐后再导入模型和路由。', style: note),
+                    if (preview!.providersToConfigure.isNotEmpty)
+                      Text('请确认接口地址，补填密钥后可继续导入模型与路由。', style: note),
+                  ],
                 ],
-                Wrap(
-                  alignment: WrapAlignment.end,
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
                   spacing: 8,
                   children: [
                     FlintButton(
@@ -741,11 +704,22 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
                           ? null
                           : () => Navigator.of(context).pop(),
                     ),
-                    FlintButton(
-                      label: setup ? '暂存模板' : '确认导入',
-                      primary: true,
-                      onPressed: _busy || changes.isEmpty ? null : _import,
-                    ),
+                    if (!_importing)
+                      FlintButton(
+                        label: '复制模板',
+                        icon: FlintGlyph.copy,
+                        primary: true,
+                        onPressed: _busy || _export == null ? null : _clipboard,
+                      )
+                    else
+                      FlintButton(
+                        label: '确认导入',
+                        primary: true,
+                        onPressed:
+                            _busy || preview == null || preview.commands.isEmpty
+                            ? null
+                            : _import,
+                      ),
                   ],
                 ),
               ],

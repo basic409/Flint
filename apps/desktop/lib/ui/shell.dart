@@ -257,7 +257,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool get _hasActiveTasks =>
       _sending.isNotEmpty ||
       _controllers.values.any(
-        (c) => c.generating.value != null || c.pendingCount > 0,
+        (c) => c.generating.value != null || c.compacting || c.pendingCount > 0,
       );
 
   void _syncHideToTray(bool value) {
@@ -430,7 +430,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (id == keepId || id == _selectedSessionId) continue;
       final ctrl = _controllers[id];
       if (ctrl == null) continue;
-      if (ctrl.generating.value != null || ctrl.pendingCount > 0) continue;
+      if (ctrl.generating.value != null ||
+          ctrl.compacting ||
+          ctrl.pendingCount > 0) {
+        continue;
+      }
       idle.add(id);
     }
     while (idle.length > _maxIdleControllers) {
@@ -1282,6 +1286,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _changing ||
         _needsSync.contains(_selectedSessionId) ||
         _activeController?.generating.value != null ||
+        _activeController?.compacting == true ||
         isComposingText(_composerCtrl.value)) {
       return;
     }
@@ -1639,10 +1644,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         loadingMore: _loadingMoreSessions,
                         dark: widget.dark,
                         onNewSession: _newSession,
-                        newSessionShortcut:
-                            _shortcuts[FlintShortcut.newSession],
-                        settingsShortcut:
-                            _shortcuts[FlintShortcut.openSettings],
+                        newSessionShortcut: _shortcuts.hintFor(
+                          FlintShortcut.newSession,
+                        ),
+                        settingsShortcut: _shortcuts.hintFor(
+                          FlintShortcut.openSettings,
+                        ),
                         onNewSessionForWorkspace: (w) =>
                             _newSession(workspace: w),
                         onSelectSession: _selectSession,
@@ -1799,7 +1806,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     child: RepaintBoundary(
                       child: FlintInspector(
                         session: activeCtrl,
-                        toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
+                        toggleShortcut: _shortcuts.hintFor(
+                          FlintShortcut.toggleRight,
+                        ),
                         workspace: activeWs,
                         directWorkspace:
                             activeWs != null &&
@@ -1927,7 +1936,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             FlintButton(
               icon: FlintGlyph.sidebarLeft,
               tooltip:
-                  '${_leftOpen ? '收起' : '展开'}左侧栏 (${_shortcuts[FlintShortcut.toggleLeft]})',
+                  '${_leftOpen ? '收起' : '展开'}左侧栏 (${_shortcuts.hintFor(FlintShortcut.toggleLeft)})',
               height: 32,
               iconSize: 16,
               onPressed: () => _setLeftOpen(!_leftOpen),
@@ -2055,7 +2064,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             FlintButton(
               key: const ValueKey('global-search-toggle'),
               icon: FlintGlyph.search,
-              tooltip: '全局搜索与快捷命令 (${_shortcuts[FlintShortcut.search]})',
+              tooltip:
+                  '全局搜索与快捷命令 (${_shortcuts.hintFor(FlintShortcut.search)})',
               selected: _showSearchPalette,
               height: 32,
               iconSize: 15,
@@ -2066,7 +2076,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               key: const ValueKey('inspector-toggle'),
               icon: FlintGlyph.sidebarRight,
               tooltip:
-                  '${_rightOpen ? '关闭' : '打开'}检查器 (${_shortcuts[FlintShortcut.toggleRight]})',
+                  '${_rightOpen ? '关闭' : '打开'}检查器 (${_shortcuts.hintFor(FlintShortcut.toggleRight)})',
               selected: _rightOpen,
               height: 32,
               iconSize: 16,
@@ -2271,9 +2281,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     } else {
       content = ListenableBuilder(
         key: ValueKey(stageKey),
-        listenable: Listenable.merge([activeCtrl, _composerHeight]),
+        listenable: Listenable.merge([
+          activeCtrl,
+          _composerHeight,
+          activeCtrl.compactionFeedback,
+        ]),
         builder: (context, _) {
-          if (activeCtrl.length == 0) {
+          if (activeCtrl.length == 0 &&
+              activeCtrl.compactionFeedback.value == null) {
             if (activeCtrl.status == SessionStatus.connecting) {
               return const SizedBox.expand();
             }
@@ -2292,6 +2307,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           }
           return FlintTranscript(
             session: activeCtrl,
+            orchestrating: _orchestrating,
             bottomPadding: _composerHeight.value + 16,
             onOpenInspector: () => _setRightOpen(true, tab: 2),
             onOpenChanges: () {
@@ -2428,15 +2444,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final needsSync = _needsSync.contains(_selectedSessionId);
     final direct =
         activeWs != null && _directWorkspaces[activeWs.workspaceId] == true;
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          stops: const [0.0, 0.14, 1.0],
-          colors: [p.bg.withValues(alpha: 0.0), p.bg, p.bg],
-        ),
-      ),
+    return ColoredBox(
+      color: p.bg,
       child: Padding(
         padding: const EdgeInsets.only(top: 22),
         child: Column(
@@ -2564,7 +2573,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'new',
       label: '新建会话',
-      shortcut: _shortcuts[FlintShortcut.newSession],
+      shortcut: _shortcuts.hintFor(FlintShortcut.newSession),
       icon: FlintGlyph.plus,
       keywords: 'new chat session 新建 对话 会话',
       onRun: _newSession,
@@ -2572,7 +2581,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'settings',
       label: '打开设置',
-      shortcut: _shortcuts[FlintShortcut.openSettings],
+      shortcut: _shortcuts.hintFor(FlintShortcut.openSettings),
       icon: FlintGlyph.settings,
       keywords: 'settings provider model api 设置 厂商 模型',
       onRun: _openSettings,
@@ -2588,7 +2597,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'sidebar',
       label: _leftOpen ? '收起左侧栏' : '展开左侧栏',
-      shortcut: _shortcuts[FlintShortcut.toggleLeft],
+      shortcut: _shortcuts.hintFor(FlintShortcut.toggleLeft),
       icon: FlintGlyph.sidebarLeft,
       keywords: 'sidebar left 左侧栏 侧边栏',
       onRun: () => _setLeftOpen(!_leftOpen),
@@ -2596,7 +2605,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'inspector',
       label: _rightOpen ? '关闭右侧检查器' : '打开右侧检查器',
-      shortcut: _shortcuts[FlintShortcut.toggleRight],
+      shortcut: _shortcuts.hintFor(FlintShortcut.toggleRight),
       icon: FlintGlyph.sidebarRight,
       keywords: 'inspector diff terminal 右侧 检查器 终端',
       onRun: () => _setRightOpen(!_rightOpen),

@@ -95,6 +95,38 @@ void main() {
     }
   });
 
+  test('an explicit partial binding displaces a conflicting default', () {
+    final bindings = DesktopShortcuts(const [
+      ShortcutBinding(action: 'search', chord: 'cTrL+n'),
+    ]);
+    expect(bindings[FlintShortcut.search], 'cTrL+n');
+    expect(bindings[FlintShortcut.newSession], isEmpty);
+    expect(
+      bindings.conflictFor(FlintShortcut.newSession),
+      FlintShortcut.search,
+    );
+    expect(bindings.conflictFor(FlintShortcut.search), isNull);
+    expect(bindings[FlintShortcut.toggleLeft], 'Ctrl+B');
+    final reordered = DesktopShortcuts(const [
+      ShortcutBinding(action: 'open_settings', chord: 'Alt+CTRL+B'),
+    ]);
+    expect(
+      reordered.conflictFor(FlintShortcut.toggleRight),
+      FlintShortcut.openSettings,
+    );
+  });
+
+  testWidgets('Ctrl+N opens search when a partial CLI override claims it', (
+    tester,
+  ) async {
+    await _mount(
+      tester,
+      saved: const [ShortcutBinding(action: 'search', chord: 'Ctrl+N')],
+    );
+    await _ctrl(tester, LogicalKeyboardKey.keyN);
+    expect(_palette, findsOneWidget);
+  }, variant: windows);
+
   testWidgets(
     'saved mixed-case modifier chords replace defaults and update hints',
     (tester) async {
