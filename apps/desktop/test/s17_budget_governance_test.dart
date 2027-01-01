@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flint/budget_monitor.dart';
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ui/budget_banner.dart';
@@ -6,6 +8,7 @@ import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
+import 'package:flint/ui/transcript.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,6 +18,7 @@ class _Ledger {
   String daily = '1250001';
   String session = '0';
   bool unknown = true;
+  Completer<void>? saving;
   final commands = <DesktopCommand>[];
 
   DesktopSettings get settings => DesktopSettings(
@@ -56,7 +60,8 @@ class _Ledger {
           ],
         );
       case DesktopCommandSetBudgetConfig():
-        budget = cmd.budget;
+        await saving?.future;
+        budget = BudgetConfig.fromJson(cmd.budget.toJson());
         return DesktopReplySettings(settings: settings);
       case DesktopCommandGetBudgetSummary():
         return DesktopReplyBudgetSummary(
@@ -68,8 +73,17 @@ class _Ledger {
             sessionHasUnknownCost: false,
           ),
         );
-      default:
+      case DesktopCommandPromptTemplates():
+        return const DesktopReplyPromptTemplates(templates: []);
+      case DesktopCommandReadUsage():
+        return DesktopReplyUsagePage(
+          sessionId: cmd.sessionId,
+          records: const [],
+        );
+      case DesktopCommandSend():
         return const DesktopReplyAccepted();
+      default:
+        throw UnsupportedError(cmd.runtimeType.toString());
     }
   }
 }
@@ -98,6 +112,21 @@ Future<void> _tap(WidgetTester tester, String text) async {
 Finder _field(String key) => find.descendant(
   of: find.byKey(ValueKey(key)),
   matching: find.byType(TextField),
+);
+
+const _history = HistoryPage(
+  sessionId: 'a',
+  turns: [
+    HistoryTurn(
+      number: 1,
+      taskId: 't',
+      turnId: 'u',
+      userText: '问题',
+      assistantText: '回答',
+      askState: AskState.answered,
+      artifacts: [],
+    ),
+  ],
 );
 
 final _composer = find.descendant(
@@ -131,12 +160,59 @@ void main() {
     for (final text in [
       '0',
       '-1',
+      'abc',
+      'NaN',
+      '1,000',
       '0.0000001',
       '1e3',
       '18446744073709.551616',
     ]) {
       expect(() => parseBudgetUsd(text), throwsFormatException);
     }
+  });
+
+  test('大额预算相差一微美元时仍能选出达到上限的范围', () {
+    final cap = WireU64('18446744073709551615');
+    final alert = evaluateBudgetAlert(
+      budget: BudgetConfig(
+        sessionBudgetUsdMicros: cap,
+        dailyBudgetUsdMicros: cap,
+      ),
+      summary: BudgetSummary(
+        sessionUsdMicros: WireU64('18446744073709551614'),
+        dailyUsdMicros: cap,
+        sessionHasUnknownCost: false,
+        dailyHasUnknownCost: false,
+      ),
+    );
+    expect(alert.severity, FlintBudgetSeverity.costExceeded);
+    expect(alert.title, '今日费用已达到上限');
+  });
+
+  testWidgets('未定价与免费分开显示，未知费用不触发发送确认', (tester) async {
+    final ledger = _Ledger()
+      ..daily = '0'
+      ..budget = BudgetConfig(dailyBudgetUsdMicros: WireU64('1'));
+    await _pump(tester, ledger);
+    await _tap(tester, '设置');
+    await _tap(tester, '预算与上下文');
+    expect(find.text('费用未知'), findsOneWidget);
+    expect(find.text('0 美元'), findsNothing);
+    ledger.unknown = false;
+    await tester.tap(find.byTooltip('刷新今日费用'));
+    await tester.pumpAndSettle();
+    expect(find.text('0 美元'), findsOneWidget);
+    expect(find.textContaining('未定价'), findsNothing);
+    tester.widget<FlintSettings>(find.byType(FlintSettings)).onClose();
+    await tester.pumpAndSettle();
+    ledger.unknown = true;
+    await _tap(tester, '测试会话');
+    await tester.enterText(_composer, '继续');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.byType(FlintBudgetBanner), findsNothing);
+    expect(find.byType(FlintNextTurnBudgetDialog), findsNothing);
+    expect(ledger.commands.whereType<DesktopCommandSend>().single.prompt, '继续');
   });
 
   testWidgets('预算卡片精确显示今日已知费用，保存回显与清空上限', (tester) async {
@@ -148,7 +224,7 @@ void main() {
     }
 
     await open();
-    expect(find.text('预算与上下文治理'), findsOneWidget);
+    expect(find.text('费用上限与上下文提醒'), findsOneWidget);
     final today = tester.widget<Text>(find.text('1.250001 美元'));
     expect(
       today.style!.fontFeatures,
@@ -157,10 +233,19 @@ void main() {
     expect(find.textContaining('含未定价请求'), findsOneWidget);
     _flat(tester, find.byKey(const ValueKey('budget-card')));
     await _tap(tester, '70%');
-    await tester.enterText(_field('budget-session'), '0');
+    for (final invalid in ['0', '-1', 'abc', '18446744073709.551616']) {
+      await tester.enterText(_field('budget-session'), invalid);
+      await _tap(tester, '保存预算');
+      expect(find.textContaining('预算请填有效的正数'), findsOneWidget);
+      expect(
+        ledger.commands.whereType<DesktopCommandSetBudgetConfig>(),
+        isEmpty,
+      );
+    }
+    await tester.enterText(_field('budget-session'), '2.500000');
+    await tester.enterText(_field('budget-daily'), '1.0000001');
     await _tap(tester, '保存预算');
     expect(ledger.commands.whereType<DesktopCommandSetBudgetConfig>(), isEmpty);
-    await tester.enterText(_field('budget-session'), '2.500000');
     await tester.enterText(_field('budget-daily'), '4.000001');
     await tester.tap(find.byType(FlintSwitch));
     await tester.pumpAndSettle();
@@ -169,8 +254,8 @@ void main() {
     expect(ledger.budget.sessionBudgetUsdMicros!.value, '2500000');
     expect(ledger.budget.dailyBudgetUsdMicros!.value, '4000001');
     expect(ledger.budget.confirmBeforeOverBudget, isFalse);
-    tester.widget<FlintSettings>(find.byType(FlintSettings)).onClose();
-    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _pump(tester, ledger);
     await open();
     expect(
       tester.widget<TextField>(_field('budget-session')).controller!.text,
@@ -186,6 +271,31 @@ void main() {
     await _tap(tester, '保存预算');
     expect(ledger.budget.sessionBudgetUsdMicros, isNull);
     expect(ledger.budget.dailyBudgetUsdMicros, isNull);
+    expect(
+      ledger.commands.whereType<DesktopCommandSetBudgetConfig>(),
+      hasLength(2),
+    );
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _pump(tester, ledger);
+    await open();
+    for (final key in ['budget-session', 'budget-daily']) {
+      expect(tester.widget<TextField>(_field(key)).controller!.text, isEmpty);
+    }
+  });
+
+  testWidgets('保存期间关闭设置，回复到达后仍应用预算', (tester) async {
+    final ledger = _Ledger()..saving = Completer<void>();
+    await _pump(tester, ledger);
+    await _tap(tester, '设置');
+    await _tap(tester, '预算与上下文');
+    await tester.enterText(_field('budget-daily'), '1');
+    await _tap(tester, '保存预算');
+    tester.widget<FlintSettings>(find.byType(FlintSettings)).onClose();
+    await tester.pumpAndSettle();
+    expect(find.byType(FlintSettings), findsNothing);
+    ledger.saving!.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('今日费用已超过上限'), findsOneWidget);
   });
 
   testWidgets('水位和费用随用量更新，关闭确认时仍显示提醒', (tester) async {
@@ -200,22 +310,7 @@ void main() {
     final session = tester
         .widget<FlintComposer>(find.byType(FlintComposer))
         .session!;
-    session.synchronize(
-      const HistoryPage(
-        sessionId: 'a',
-        turns: [
-          HistoryTurn(
-            number: 1,
-            taskId: 't',
-            turnId: 'u',
-            userText: '问题',
-            assistantText: '回答',
-            askState: AskState.answered,
-            artifacts: [],
-          ),
-        ],
-      ),
-    );
+    session.synchronize(_history);
     session.setCaughtUp(true);
     Future<void> usage(int count) async {
       session.accept(
@@ -264,21 +359,46 @@ void main() {
       ..budget = BudgetConfig(sessionBudgetUsdMicros: WireU64('1000000'));
     await _pump(tester, ledger);
     await _tap(tester, '测试会话');
+    tester
+        .widget<FlintComposer>(find.byType(FlintComposer))
+        .session!
+        .synchronize(_history);
+    await tester.pumpAndSettle();
     expect(find.text('本次会话费用接近上限'), findsOneWidget);
     await tester.tap(find.byTooltip('本轮不再提醒'));
     await tester.pumpAndSettle();
     expect(find.byType(FlintBudgetBanner), findsNothing);
     ledger.session = '1000001';
-    await tester.enterText(_composer, '提交消息');
+    tester
+        .widget<FlintTranscript>(find.byType(FlintTranscript))
+        .onQuoteSelection!('引用原文');
+    await tester.pumpAndSettle();
+    await tester.enterText(_composer, '  提交消息\n中文🚀  ');
+    final controller = tester.widget<TextField>(_composer).controller!;
+    controller.selection = const TextSelection(baseOffset: 2, extentOffset: 6);
+    final draft = controller.value;
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('composer-send')));
     await tester.pumpAndSettle();
     expect(find.text('本次会话费用已超过上限'), findsOneWidget);
+    await _tap(tester, '取消');
+    expect(controller.value, draft);
+    expect(
+      tester
+          .widget<FlintComposer>(find.byType(FlintComposer))
+          .attachedQuotes
+          .single
+          .text,
+      '引用原文',
+    );
+    expect(ledger.commands.whereType<DesktopCommandSend>(), isEmpty);
+    await tester.tap(find.byKey(const ValueKey('composer-send')));
+    await tester.pumpAndSettle();
     expect(ledger.commands.whereType<DesktopCommandSend>(), isEmpty);
     await _tap(tester, '继续发送');
     expect(
       ledger.commands.whereType<DesktopCommandSend>().single.prompt,
-      '提交消息',
+      '[引用]\n引用原文\n\n提交消息\n中文🚀',
     );
   });
 
@@ -296,6 +416,8 @@ void main() {
     expect(find.textContaining('含未定价请求'), findsWidgets);
     await _tap(tester, '取消');
     expect(ledger.commands.whereType<DesktopCommandCreate>(), isEmpty);
+    expect(ledger.commands.whereType<DesktopCommandSend>(), isEmpty);
+    expect(ledger.commands.whereType<DesktopCommandUploadImage>(), isEmpty);
     expect(tester.widget<TextField>(_composer).controller!.text, '保留草稿');
     expect(find.text('今日费用已超过上限'), findsOneWidget);
   });

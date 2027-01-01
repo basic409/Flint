@@ -2033,6 +2033,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           reviewCommand: widget.command,
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
+                            if (!mounted) return;
                             setState(() {
                               _settings = next;
                               if (next.resolveModel(next.routing.planner) ==

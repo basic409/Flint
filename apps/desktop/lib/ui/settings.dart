@@ -92,7 +92,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: '预算与上下文',
       icon: FlintGlyph.shield,
-      keywords: 'budget cost context 美元 上限 费用 每日 水位 提醒 预算与上下文治理',
+      keywords: 'budget cost context 美元 上限 费用 每日 提醒',
     ),
   ];
 
@@ -335,16 +335,19 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   Future<DesktopReply?> _run(DesktopCommand cmd, {String? okMessage}) async {
     if (_busy) return null;
+    final updateSettings = widget.onSettingsUpdated;
     setState(() {
       _busy = true;
       _banner = null;
     });
     try {
       final reply = await widget.onCommand(cmd);
-      if (!mounted) return null;
-      if (reply is DesktopReplySettings) {
-        widget.onSettingsUpdated(reply.settings);
+      // A saved limit also applies when the panel closed during the write.
+      if (reply is DesktopReplySettings &&
+          (mounted || cmd is DesktopCommandSetBudgetConfig)) {
+        updateSettings(reply.settings);
       }
+      if (!mounted) return null;
       if (okMessage != null) _flash(okMessage);
       return reply;
     } on BackendErrorRejected catch (e) {
@@ -1971,6 +1974,15 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   Widget _buildBudgetSection(FlintPalette p) {
     final today = _today;
+    final dailyCost = switch (today) {
+      null => '暂时无法获取',
+      BudgetSummary(
+        dailyHasUnknownCost: true,
+        dailyUsdMicros: WireU64(value: '0'),
+      ) =>
+        '费用未知',
+      _ => '${formatBudgetUsd(today.dailyUsdMicros)} 美元',
+    };
     final choices = {70, 80, 90, _warnPercent}.toList()..sort();
     final label = FlintText.style(
       size: 14,
@@ -1981,7 +1993,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
       children: [
         const _SectionHeader(
-          title: '预算与上下文治理',
+          title: '费用上限与上下文提醒',
           subtitle: '按 UTC 自然日统计所有会话。提醒不会中断正在执行的任务。',
         ),
         _SettingsCard(
@@ -2002,9 +2014,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           style: FlintText.style(size: 12, color: p.muted),
                         ),
                         Text(
-                          today == null
-                              ? '暂时无法获取'
-                              : '${formatBudgetUsd(today.dailyUsdMicros)} 美元',
+                          dailyCost,
                           style: FlintText.style(
                             size: 21,
                             weight: FontWeight.w600,
@@ -2059,8 +2069,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                   ],
                 ),
               _ToggleRow(
-                title: '超额发送前确认',
-                subtitle: '已用费用达到任一上限的 85% 后，发送下一条消息前询问。',
+                title: '发送前确认费用',
+                subtitle: '已知费用达到任一上限的 85% 后，发送下一条消息前询问。',
                 value: _confirmBudget,
                 onChanged: () {
                   if (!_busy) setState(() => _confirmBudget = !_confirmBudget);

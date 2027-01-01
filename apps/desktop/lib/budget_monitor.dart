@@ -140,7 +140,6 @@ FlintBudgetAlert evaluateBudgetAlert({
     int comparison, {
     bool partial = false,
   }) {
-    if (ratio <= highest) return;
     highest = ratio;
     final status = comparison > 0
         ? '已超过'
@@ -162,6 +161,10 @@ FlintBudgetAlert evaluateBudgetAlert({
   }
 
   if (budget != null && summary != null) {
+    // Rank the two limits exactly. Adjacent u64 amounts can produce the
+    // same double even when one has reached the limit and the other hasn't.
+    var bestAmount = BigInt.zero;
+    var bestLimit = BigInt.one;
     for (final (scope, spent, cap, partial) in [
       (
         '本次会话',
@@ -180,6 +183,9 @@ FlintBudgetAlert evaluateBudgetAlert({
       final amount = BigInt.parse(spent.value);
       final limit = BigInt.parse(cap.value);
       if (amount * BigInt.from(100) < limit * BigInt.from(85)) continue;
+      if (amount * bestLimit <= bestAmount * limit) continue;
+      bestAmount = amount;
+      bestLimit = limit;
       consider(
         scope,
         formatBudgetUsd(spent),
@@ -204,7 +210,7 @@ FlintBudgetAlert evaluateBudgetAlert({
     }
     final ratio = spent / cap;
     // Decimal inputs such as 0.0595 / 0.07 can round one ULP below 85%.
-    if (ratio < nearCap - 1e-16) continue;
+    if (ratio < nearCap - 1e-16 || ratio <= highest) continue;
     consider(scope, _usd(spent), _usd(cap), ratio, spent.compareTo(cap));
   }
   return costAlert ??

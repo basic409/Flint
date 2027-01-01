@@ -305,14 +305,14 @@ impl NativeTools {
         self.consume_approval_if_required(context, verified.operation_fingerprint)?;
         file.seek(SeekFrom::Start(offset))?;
         let available = file.metadata()?.len().saturating_sub(offset);
-        let mut bytes = vec![0; available.min(max_bytes) as usize];
-        let count = file.read(&mut bytes)?;
+        let mut bytes = Vec::with_capacity(available.min(max_bytes) as usize);
+        // A short read is not EOF and may itself split a UTF-8 scalar.
+        file.take(max_bytes).read_to_end(&mut bytes)?;
         context.check_active()?;
-        bytes.truncate(count);
         // A byte cap may cut a valid multibyte scalar. Only discard an
         // incomplete suffix at the cap when the file actually continues.
         if available > max_bytes
-            && count == max_bytes as usize
+            && bytes.len() == max_bytes as usize
             && let Err(error) = std::str::from_utf8(&bytes)
             && error.error_len().is_none()
             && error.valid_up_to() > 0
