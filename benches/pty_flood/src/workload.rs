@@ -1,24 +1,32 @@
-use flint_cli_host::{Exit, FRAME_INTERVAL, RETAINED_BYTES, relay, terminal};
-use pty_flood::{LINES, emit};
+use crate::{flood, gate};
+use flint_cli_host::{Exit, relay, terminal};
+use pty_flood::emit;
 use std::{
     env,
     io::{self, IsTerminal, Write},
-    process::{self, Command},
+    process::{self, Command, ExitCode},
     thread,
     time::{Duration, Instant},
 };
 
 const PROBE: &str = "Flint-PTY-中文";
-const END: &str = "end-099999";
 
-pub fn main() -> io::Result<()> {
+pub fn main() -> io::Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if let [cmd, options @ ..] = args.as_slice()
+        && cmd == "check"
+    {
+        return flood::check(gate::Options::parse(
+            options,
+            "--min-lines-per-sec",
+            10_000,
+        )?);
+    }
     let [arg] = args.as_slice() else {
         return Err(io::Error::other("expected one workload"));
     };
     match arg.to_str() {
         Some("emit") => emit(|| Ok(())),
-        Some("check") => run("relay-flood", Exit::Exited(0)),
         Some("probe") => run("relay-probe", Exit::Exited(7)),
         Some("cancel") => run("relay-hold", Exit::Cancelled),
         Some("timeout") => run("relay-hold", Exit::TimedOut),
@@ -54,7 +62,8 @@ pub fn main() -> io::Result<()> {
         _ => Err(io::Error::other(
             "expected emit, check, probe, cancel or timeout",
         )),
-    }
+    }?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn check_console() -> io::Result<()> {
@@ -69,31 +78,19 @@ fn run(verb: &'static str, expected: Exit) -> io::Result<()> {
     let start = Instant::now();
     let timeout = match expected {
         Exit::TimedOut => Duration::from_secs(2),
-        Exit::Exited(0) => Duration::from_secs(60),
         _ => Duration::from_secs(10),
     };
     let mut reader = Some(view.subscribe(0)?);
     let mut seen = Vec::new();
     let mut ready = false;
-    let mut frames = 0;
-    let mut last = None;
-    let mut skipped = 0;
-    let mut offset = 0;
+    let mut live = flood::Live::default();
     let mut failure = None;
     let outcome = capture.run(verb, start + timeout, || {
         let Some(observer) = reader.as_mut() else {
             return false;
         };
-        match observer.poll() {
+        match live.poll(observer) {
             Ok(Some(frame)) => {
-                let now = Instant::now();
-                if last.is_some_and(|t| now.duration_since(t) < FRAME_INTERVAL) {
-                    failure = Some(io::Error::other("output was not throttled"));
-                }
-                last = Some(now);
-                frames += 1;
-                skipped += frame.dropped;
-                offset = frame.next;
                 if frame.marker().is_some() {
                     seen.clear();
                 }
@@ -120,8 +117,13 @@ fn run(verb: &'static str, expected: Exit) -> io::Result<()> {
     if let Some(error) = failure {
         return Err(error);
     }
-    let drained_at = Instant::now();
     let end = view.end()?;
+    let flood::Live {
+        frames,
+        skipped,
+        offset,
+        ..
+    } = live;
     println!(
         "exit={outcome:?} ms={} bytes={end} frames={frames} skipped={skipped}",
         start.elapsed().as_millis()
@@ -129,50 +131,8 @@ fn run(verb: &'static str, expected: Exit) -> io::Result<()> {
     if expected != outcome {
         return Err(io::Error::other("wrong terminal outcome"));
     }
-    // A detached observer is not needed during teardown. Reopen at the
-    // last acknowledged position for the probe, at the suffix for the flood.
+    // Resume the probe at its last acknowledged position.
     match expected {
-        Exit::Exited(0) => {
-            let mut backlog = view.subscribe(0)?;
-            let gap = backlog
-                .poll()?
-                .ok_or_else(|| io::Error::other("no output"))?;
-            if gap.marker().is_none() || gap.dropped + RETAINED_BYTES as u64 != end {
-                return Err(io::Error::other("incorrect retained window"));
-            }
-            let mut next = gap.next;
-            let mut pages = 1;
-            while let Some(frame) = backlog.drain_published()? {
-                if frame.dropped != 0
-                    || frame.bytes.is_empty()
-                    || next + frame.bytes.len() as u64 != frame.next
-                {
-                    return Err(io::Error::other("discontinuous backlog"));
-                }
-                pages += 1;
-                next = frame.next;
-            }
-            if next != end {
-                return Err(io::Error::other("incomplete backlog"));
-            }
-            println!(
-                "drain_pages={pages} drain_bytes={} after_capture_us={}",
-                next - gap.dropped,
-                drained_at.elapsed().as_micros()
-            );
-            let tail = view
-                .subscribe(end.saturating_sub(4096))?
-                .poll()?
-                .ok_or_else(|| io::Error::other("no tail"))?;
-            if tail.next != end || !String::from_utf8_lossy(&tail.bytes).contains(END) {
-                return Err(io::Error::other("missing final row"));
-            }
-            println!(
-                "lines={LINES} retained={RETAINED_BYTES} dropped={} {}",
-                gap.dropped,
-                gap.marker().unwrap_or_default()
-            );
-        }
         Exit::Exited(_) => {
             if reader.is_some() || offset >= end {
                 return Err(io::Error::other("no output after disconnect"));
