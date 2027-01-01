@@ -948,6 +948,38 @@ fn explicit_planner_cannot_delegate_without_a_workspace_or_in_legacy_ask() -> Te
     Ok(())
 }
 
+fn approve_next(
+    client: &mut LocalHistoryClient,
+    cursor: &mut SessionCursor,
+    task: &str,
+    expected: &str,
+) -> Test {
+    let mut ticket = None;
+    workflow(client, cursor, |event| {
+        assert!(!matches!(event, Payload::CheckpointSaved { .. }));
+        if let Payload::ApprovalRequested {
+            operation,
+            request_id,
+            ..
+        } = event
+        {
+            assert_eq!(operation, expected);
+            ticket = Some(request_id);
+            return true;
+        }
+        false
+    })?;
+    client.command(&Command::Control {
+        session_id: cursor.session_id.clone(),
+        command: BackendControl::Reply {
+            task_id: task.into(),
+            request_id: ticket.ok_or("missing approval")?,
+            approved: true,
+        },
+    })?;
+    Ok(())
+}
+
 #[test]
 fn legacy_plan_limits_delegation_to_approved_paths_and_keeps_planner_read_only() -> Test {
     for scenario in ["early", "outside", "direct", "approved"] {
@@ -1043,28 +1075,7 @@ fn legacy_plan_limits_delegation_to_approved_paths_and_keeps_planner_read_only()
         };
         client.command(&orchestrate(&session, scenario, "create"))?;
         if scenario != "early" {
-            let mut ticket = None;
-            workflow(&mut client, &mut cursor, |event| {
-                if let Payload::ApprovalRequested {
-                    operation,
-                    request_id,
-                    ..
-                } = event
-                {
-                    assert_eq!(operation, "approve_plan");
-                    ticket = Some(request_id);
-                    return true;
-                }
-                false
-            })?;
-            client.command(&Command::Control {
-                session_id: session,
-                command: BackendControl::Reply {
-                    task_id: scenario.into(),
-                    request_id: ticket.expect("plan approval"),
-                    approved: true,
-                },
-            })?;
+            approve_next(&mut client, &mut cursor, scenario, "approve_plan")?;
         }
         workflow(&mut client, &mut cursor, |event| {
             if scenario == "approved" {
@@ -1327,30 +1338,7 @@ fn read_only_delegation_checks_the_workspace_without_claiming_write_paths() -> T
         after: None,
     };
     #[cfg(windows)]
-    {
-        let mut ticket = None;
-        workflow(&mut client, &mut cursor, |event| {
-            if let Payload::ApprovalRequested {
-                operation,
-                request_id,
-                ..
-            } = event
-            {
-                assert_eq!(operation, "run_workspace_command");
-                ticket = Some(request_id);
-                return true;
-            }
-            false
-        })?;
-        client.command(&Command::Control {
-            session_id: cursor.session_id.clone(),
-            command: BackendControl::Reply {
-                task_id: "check".into(),
-                request_id: ticket.ok_or("missing command approval")?,
-                approved: true,
-            },
-        })?;
-    }
+    approve_next(&mut client, &mut cursor, "check", "run_workspace_command")?;
     workflow(&mut client, &mut cursor, |event| {
         assert!(!matches!(
             event,

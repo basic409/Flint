@@ -356,6 +356,135 @@ fn direct_planner_answers_require_the_registered_checks_and_honor_repair_limits(
 }
 
 #[test]
+fn read_only_check_failure_returns_to_planner_for_a_new_approved_repair() -> Test {
+    use flint_storage::StopHookRunState;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("工作区");
+    let store = tmp.path().join("private");
+    fs::create_dir(&root)?;
+    fs::write(root.join("src.rs"), source("1"))?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&model("p", "planner", true))?;
+    client.command(&route(Some(reference("p", "planner"))))?;
+    drop(client);
+    server.shutdown()?;
+    install(&store, &root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let worker = thread::spawn(move || {
+        let delegate = |args| calls(&[("delegate_task", args)]);
+        respond(
+            &listener,
+            &calls(&[(
+                "propose_plan",
+                json!({
+                    "steps":[{"description":"verify and repair","paths":["src.rs"]}]
+                }),
+            )]),
+        );
+        respond(
+            &listener,
+            &delegate(json!({"description":"verify","read_only":true,"paths":[]})),
+        );
+        let inspect = respond(&listener, &full_body());
+        assert_eq!(inspect["model"], "local");
+        assert!(!has_tool(&inspect, "apply_patch"));
+        let repair = json!({"description":"repair","paths":["src.rs"]});
+        let mut retry = repair.clone();
+        retry["retry_of"] = json!("step-1");
+        let review = respond(&listener, &delegate(retry));
+        assert_eq!(review["model"], "planner");
+        assert_eq!(review["max_tokens"], 1024);
+        let messages = review["messages"].as_array().expect("messages");
+        let error = messages.last().expect("failed check")["content"]
+            .as_str()
+            .expect("report");
+        let report: Value =
+            serde_json::from_str(error.strip_prefix("Error: ").expect("failed step"))
+                .expect("report JSON");
+        assert_eq!(report["workspace_verified"], false);
+        assert_eq!(report["checks"], json!({"build":"passed","test":"failed"}));
+        assert!(
+            error.contains("FailedCheck")
+                && !error.contains("expected_value")
+                && !error.contains("hidden-diagnostic")
+        );
+        let wrong_retry = respond(
+            &listener,
+            &delegate(json!({"description":"repair","paths":["other.rs"]})),
+        );
+        assert_eq!(wrong_retry["model"], "planner");
+        assert!(
+            wrong_retry["messages"]
+                .to_string()
+                .contains("Delegate a new repair")
+        );
+        let outside = respond(&listener, &delegate(repair));
+        assert_eq!(outside["model"], "planner");
+        assert!(
+            outside["messages"]
+                .to_string()
+                .contains("plan approval for every exact path")
+        );
+        let writer = respond(&listener, &patch("1", "2"));
+        assert_eq!(writer["model"], "local");
+        assert!(has_tool(&writer, "apply_patch"));
+        respond(&listener, &full_body());
+        let final_request = respond(&listener, &full_body());
+        assert_eq!(final_request["model"], "planner");
+        assert_eq!(final_request["max_tokens"], 4096);
+        let report: Value = serde_json::from_str(
+            final_request["messages"]
+                .as_array()
+                .expect("messages")
+                .last()
+                .expect("report")["content"]
+                .as_str()
+                .expect("summary"),
+        )
+        .expect("report JSON");
+        assert_eq!(report["step_id"], "step-2");
+        assert_eq!(report["workspace_verified"], true);
+        assert_eq!(report["checks"], json!({"build":"passed","test":"passed"}));
+    });
+    client.command(&Command::Send {
+        session_id: session.clone(),
+        turn_id: "verify".into(),
+        mode: Some(AgentMode::Plan),
+        role: ModelRole::Planner,
+        prompt: "verify and repair".into(),
+    })?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    approve_next(&mut client, &mut cursor, "verify", "approve_plan")?;
+    for op in ["build", "test", "build", "test"] {
+        approve_check(&mut client, &mut cursor, "verify", op, true)?;
+    }
+    workflow(&mut client, &mut cursor, completed)?;
+    worker.join().expect("provider");
+    assert_eq!(fs::read_to_string(root.join("src.rs"))?.trim(), source("2"));
+    assert!(!root.join("other.rs").exists());
+    drop(client);
+    server.shutdown()?;
+    let history = flint_storage::History::read_only(&store)?;
+    for (suffix, state) in [
+        ("", StopHookRunState::Failed),
+        (":1", StopHookRunState::Passed),
+    ] {
+        let run = history
+            .stop_hook_run(&format!("{session}:verify{suffix}"))?
+            .ok_or("missing evidence")?;
+        assert_eq!(run.state, state);
+    }
+    Ok(())
+}
+
+#[test]
 fn compiler_and_test_failures_repair_under_fresh_approvals_before_final_review() -> Test {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("工作区");

@@ -23,6 +23,7 @@ mod orchestration;
 mod verification;
 mod web;
 
+use orchestration::Outcome;
 use verification::VerificationStage;
 
 const MAX_STEPS: u32 = 128;
@@ -561,7 +562,7 @@ impl Turn<'_> {
             }
             // A successful report can be answered directly in this request.
             // Only a failed review requires a correction before a final answer.
-            self.chat.max_tokens = if review.as_ref().is_some_and(|r| !r.passed) {
+            self.chat.max_tokens = if review.as_ref().is_some_and(|r| !r.passed()) {
                 self.config.brief_tokens()
             } else {
                 original_max_tokens
@@ -823,26 +824,32 @@ impl Turn<'_> {
                             self.cancellation.native(),
                             deadline,
                         )?;
-                    if passed && verification.configured() {
-                        match verification.verify(
-                            self,
-                            native,
-                            &mut audit,
-                            deadline,
-                            true,
-                            VerificationStage::Execution,
-                        ) {
+                    let outcome = if !passed {
+                        Outcome::Unverified
+                    } else if !verification.configured() {
+                        Outcome::Verified
+                    } else {
+                        let stage = if child.step.read_only() {
+                            VerificationStage::Planner
+                        } else {
+                            VerificationStage::Execution
+                        };
+                        match verification.verify(self, native, &mut audit, deadline, true, stage) {
+                            Ok(Some(correction)) if child.step.read_only() => {
+                                Outcome::NeedsRepair(correction)
+                            }
                             Ok(Some(correction)) => {
                                 child
                                     .step
                                     .transcript
-                                    .append_revision(brief(&step_text), correction)?;
+                                    .append_revision(brief(&step_text), correction.message)?;
                                 continue;
                             }
                             Ok(None) => {
                                 self.publish(Payload::TaskStateChanged {
                                     state: TaskState::Running,
                                 })?;
+                                Outcome::Verified
                             }
                             Err(error) => {
                                 work.take()
@@ -851,7 +858,7 @@ impl Turn<'_> {
                                 return Err(error);
                             }
                         }
-                    }
+                    };
                     let stats = orchestration::diff_stat(
                         &audit,
                         &self.task.session_id,
@@ -861,7 +868,7 @@ impl Turn<'_> {
                     review = Some(child.report(
                         self,
                         &mut conversation,
-                        passed,
+                        outcome,
                         &step_text,
                         stats,
                         verification.configured(),
@@ -869,7 +876,7 @@ impl Turn<'_> {
                     continue;
                 }
                 let stage = if let Some(previous) = review.take() {
-                    let passed = previous.passed;
+                    let passed = previous.passed();
                     previous.finish(self)?;
                     if !passed {
                         return Err(ByokError::Incomplete.into());
@@ -877,7 +884,7 @@ impl Turn<'_> {
                     // Only a successful child has already run the frozen checklist.
                     VerificationStage::AfterVerifiedChild
                 } else if executor.is_some() {
-                    VerificationStage::DirectPlannerAnswer
+                    VerificationStage::Planner
                 } else {
                     VerificationStage::Execution
                 };
@@ -908,7 +915,7 @@ impl Turn<'_> {
                         stage,
                     )?
                 {
-                    conversation.append_revision(brief(&step_text), correction)?;
+                    conversation.append_revision(brief(&step_text), correction.message)?;
                     continue;
                 }
                 self.publish_worktree()?;

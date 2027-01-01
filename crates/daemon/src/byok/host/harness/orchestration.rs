@@ -84,13 +84,17 @@ impl Assignment {
                 return Err("Delegation requires plan approval for every exact path.");
             }
         }
-        if let Some(id) = &assignment.retry_of {
+        if previous.is_some_and(|review| matches!(review.outcome, Outcome::NeedsRepair(_))) {
+            if assignment.retry_of.is_some() || assignment.read_only {
+                return Err("Delegate a new repair with exact writable paths and no retry_of.");
+            }
+        } else if let Some(id) = &assignment.retry_of {
             if !previous.is_some_and(|review| {
                 review.step.step_id == *id && review.step.scope == assignment.paths
             }) {
                 return Err("Use the previous step_id and the same exact paths for a correction.");
             }
-        } else if previous.is_some_and(|review| !review.passed) {
+        } else if previous.is_some_and(|review| !review.passed()) {
             return Err("Correct the failed step with retry_of and its original paths first.");
         }
         Ok(assignment)
@@ -137,18 +141,30 @@ pub(super) struct Work {
     call_id: String,
 }
 
+pub(super) enum Outcome {
+    Verified,
+    Unverified,
+    // Only a real, repairable host check can request a new write assignment.
+    NeedsRepair(verification::Correction),
+}
+
 pub(super) struct Review {
     step: Step,
     summary: String,
-    pub passed: bool,
+    outcome: Outcome,
 }
 
 impl Review {
+    pub fn passed(&self) -> bool {
+        matches!(self.outcome, Outcome::Verified)
+    }
+
     pub fn finish(self, turn: &mut Turn<'_>) -> Result<()> {
+        let passed = self.passed();
         turn.publish(Payload::PlanUpdated {
             step_id: self.step.step_id,
             description: self.step.description,
-            state: if self.passed {
+            state: if passed {
                 StepState::Completed
             } else {
                 StepState::Failed
@@ -173,11 +189,12 @@ impl Work {
             if prev.step.attempts >= MAX_REVISIONS {
                 return Err(ByokError::BudgetExceeded.into());
             }
+            let passed = prev.passed();
             let mut step = prev.step;
             step.attempts += 1;
             step.transcript.append_revision(
                 prev.summary,
-                json!({"correction":assignment.description,"workspace_verified":prev.passed})
+                json!({"correction":assignment.description,"workspace_verified":passed})
                     .to_string(),
             )?;
             step.description = assignment.description;
@@ -255,26 +272,35 @@ impl Work {
         self,
         turn: &mut Turn<'_>,
         conversation: &mut ToolConversation,
-        passed: bool,
+        outcome: Outcome,
         text: &str,
         stats: Value,
         configured: bool,
     ) -> Result<Review> {
         let summary = brief(text);
+        let passed = matches!(outcome, Outcome::Verified);
         let status = match (configured, passed) {
             (false, _) => "not_configured",
             (true, false) => "not_run",
             (true, true) => "passed",
         };
-        let report = json!({
+        let mut report = json!({
             "step_id": self.step.step_id,
             "changed_files": self.step.changed,
             "turn_diff_stat": stats,
             "checks":{"build":status,"test":status},
             "workspace_verified": passed,
             "summary": summary,
-        })
-        .to_string();
+        });
+        if let Outcome::NeedsRepair(correction) = &outcome {
+            report["checks"] = match correction.check_id.as_str() {
+                "build" => json!({"build":"failed","test":"not_run"}),
+                "test" => json!({"build":"passed","test":"failed"}),
+                _ => return Err(ExecutionError::State),
+            };
+            report["repair"] = json!(correction.message);
+        }
+        let report = report.to_string();
         turn.writer
             .record_tool_result(&self.call_id, passed, &report)?;
         turn.notify.send_replace(None);
@@ -282,7 +308,7 @@ impl Work {
         Ok(Review {
             step: self.step,
             summary,
-            passed,
+            outcome,
         })
     }
 }
