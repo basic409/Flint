@@ -730,22 +730,57 @@ fn planner_selection_survives_restart_and_tracks_admitted_roles_and_routing() ->
     assert!(selected(&mut client));
     client.command(&select(false))?;
     assert!(!selected(&mut client));
-    let peer = thread::spawn(move || {
-        assert_eq!(respond(&listener, &full_body())["model"], "planner");
-        assert_eq!(respond(&listener, &full_body())["model"], "local");
-    });
     let mut cursor = SessionCursor {
         session_id: id.clone(),
         after: None,
     };
     client.command(&orchestrate(&id, "plan", "inspect"))?;
+    let (mut socket, _) = listener.accept()?;
+    let request: Value = serde_json::from_slice(&read_request(&mut socket))?;
+    assert_eq!(request["model"], "planner");
+    let executor = Command::SelectModel {
+        session_id: id.clone(),
+        model: Some(reference("p", "local")),
+    };
+    for command in [
+        &executor,
+        &select(false),
+        &Command::CompactContext {
+            session_id: id.clone(),
+        },
+    ] {
+        assert!(matches!(
+            client.command(command),
+            Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+        ));
+    }
+    assert!(selected(&mut client));
+    reply_sse(&mut socket, &full_body());
+    drop(socket);
     workflow(&mut client, &mut cursor, completed)?;
     assert!(selected(&mut client));
     assert!(client.command(&send(&id, "plan", "duplicate")).is_err());
     assert!(selected(&mut client));
+    let peer = thread::spawn(move || {
+        assert_eq!(respond(&listener, &full_body())["model"], "local");
+        assert_eq!(respond(&listener, &full_body())["model"], "local");
+    });
     client.command(&send(&id, "run", "execute"))?;
     workflow(&mut client, &mut cursor, completed)?;
     assert!(!selected(&mut client));
+    // The menu reselects the executor and then explicitly disables planning.
+    // Restart before sending so turn admission cannot mask a lost selection.
+    client.command(&select(true))?;
+    client.command(&executor)?;
+    assert!(selected(&mut client));
+    client.command(&select(false))?;
+    drop(client);
+    server.shutdown()?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    assert!(!selected(&mut client));
+    client.command(&send(&id, "single", "execute again"))?;
+    workflow(&mut client, &mut cursor, completed)?;
     peer.join().expect("provider");
     client.command(&select(true))?;
     client.command(&route(None))?;
