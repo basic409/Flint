@@ -1,0 +1,3 @@
+PRODUCT_NAME = flint
+PRODUCT_BUNDLE_IDENTIFIER = dev.flint.desktop
+PRODUCT_COPYRIGHT = Copyright © 2027 dev.flint. All rights reserved.
