@@ -19,6 +19,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'desktop_cursors.dart';
+
 class _TestStore extends PromptSnippetStore {
   @override
   Future<PromptSnippets> load() async => PromptSnippets.defaults;
@@ -183,8 +185,8 @@ void _checkSurfaces(WidgetTester tester) {
     final box = element.renderObject! as RenderBox;
     final style = (element.widget as TextButton).style;
     expect(
-      style?.mouseCursor?.resolve({WidgetState.disabled}),
-      isNot(SystemMouseCursors.forbidden),
+      style?.mouseCursor?.resolve({WidgetState.disabled}) ?? MouseCursor.defer,
+      isIn(allowedDesktopCursors),
     );
     expect(
       box.size.height,
@@ -197,7 +199,7 @@ void _checkSurfaces(WidgetTester tester) {
     final name = button.label ?? button.tooltip ?? button.icon.toString();
     expect(size.height, anyOf(28.0, 32.0, 36.0, 38.0), reason: name);
     if (button.label == null) {
-      expect(size.width, size.height, reason: name);
+      expect(size.width, size.height, reason: '$name ${button.key}');
       if (button.key != const ValueKey('composer-send')) {
         expect(size.height, anyOf(28.0, 32.0), reason: name);
       }
@@ -234,7 +236,7 @@ void _checkSurfaces(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isIn(allowedDesktopCursors));
   }
 }
 
