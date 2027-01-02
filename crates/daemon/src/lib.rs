@@ -9,7 +9,7 @@ pub use desktop::updater::{
 };
 mod history;
 mod reports;
-pub use reports::LocalReport;
+pub use reports::{LocalReport, ReportChange, ReportPage, ReportTurn};
 mod ipc;
 pub use history::SessionHistory;
 pub use ipc::{LocalHistoryClient, LocalHistoryEndpoint, LocalHistoryServer, LocalIpcError};

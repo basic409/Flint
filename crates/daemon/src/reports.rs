@@ -1,8 +1,33 @@
 //! Narrow read-only access for local CLI reports, even without a running daemon.
 use crate::{History, HistoryError, LocalHistoryClient, LocalHistoryEndpoint, LocalIpcError};
 use flint_core::ChargeGroups;
-use flint_protocol::UsageAmounts;
+use flint_protocol::{AskState, ChatSession, HistoryQuery, UsageAmounts};
 use flint_storage::UsageStatistics;
+use serde::{Deserialize, Serialize};
+
+// Keep the preview independent of the full transcript, tool bodies, diffs,
+// workspace paths and provider settings returned by desktop commands.
+#[derive(Serialize, Deserialize)]
+pub struct ReportPage<T> {
+    pub items: Vec<T>,
+    pub next_before: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReportTurn {
+    pub number: u32,
+    pub state: Option<AskState>,
+    pub user: String,
+    pub assistant: String,
+    pub artifacts: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct ReportChange {
+    pub number: u32,
+    pub path: String,
+    pub undone: bool,
+}
 
 // CLI-only reads use the same bounded, current-user IPC channel. Keep them
 // separate from the generated desktop command and export format contracts.
@@ -10,6 +35,18 @@ use flint_storage::UsageStatistics;
 #[serde(tag = "type", deny_unknown_fields)]
 pub(crate) enum ReportQuery {
     Doctor {},
+    SessionCatalog {
+        before: Option<u32>,
+        archived: bool,
+        workspace: Option<u32>,
+    },
+    SessionTurns {
+        query: HistoryQuery,
+    },
+    SessionChanges {
+        session_id: String,
+        before: Option<u32>,
+    },
     ExportWithThinking {
         session_id: String,
         cursor: Option<(u32, u32)>,
@@ -27,6 +64,52 @@ impl LocalHistoryClient {
 
     pub fn report_version(&mut self) -> Result<String, LocalIpcError> {
         self.report(ReportQuery::Doctor {})
+    }
+
+    pub fn report_sessions(
+        &mut self,
+        before: Option<u32>,
+        archived: bool,
+        workspace: Option<u32>,
+    ) -> Result<ReportPage<ChatSession>, LocalIpcError> {
+        self.report(ReportQuery::SessionCatalog {
+            before,
+            archived,
+            workspace,
+        })
+    }
+
+    pub fn report_turns(
+        &mut self,
+        query: &HistoryQuery,
+    ) -> Result<ReportPage<ReportTurn>, LocalIpcError> {
+        let (id, page): (String, ReportPage<ReportTurn>) =
+            self.report(ReportQuery::SessionTurns {
+                query: HistoryQuery {
+                    session_id: query.session_id.clone(),
+                    before: query.before,
+                    limit: query.limit,
+                },
+            })?;
+        if id != query.session_id || page.items.len() > query.limit as usize {
+            return Err(LocalIpcError::InvalidFrame);
+        }
+        Ok(page)
+    }
+
+    pub fn report_changes(
+        &mut self,
+        session_id: &str,
+        before: Option<u32>,
+    ) -> Result<ReportPage<ReportChange>, LocalIpcError> {
+        let (id, page): (String, _) = self.report(ReportQuery::SessionChanges {
+            session_id: session_id.into(),
+            before,
+        })?;
+        if id != session_id {
+            return Err(LocalIpcError::InvalidFrame);
+        }
+        Ok(page)
     }
 
     pub fn export_with_thinking(
