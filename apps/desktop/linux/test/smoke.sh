@@ -3,6 +3,14 @@
 set -euo pipefail
 export GDK_BACKEND=x11 LIBGL_ALWAYS_SOFTWARE=1
 
+# Check the diagnostic and exit status before testing a real display.
+status=0
+message=$(env -u DISPLAY "$1" --trace-history 2>&1) || status=$?
+if [[ $status != 1 || "$message" != *"Flint requires a graphical display."* ]]; then
+  printf 'Unexpected headless startup (status %s)\n' "$status" >&2
+  exit 1
+fi
+
 openbox --sm-disable &
 wm=$!
 trap 'kill "$wm" 2>/dev/null || true' EXIT

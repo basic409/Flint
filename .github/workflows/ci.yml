@@ -357,6 +357,8 @@ jobs:
           flutter pub get --enforce-lockfile
           flutter test --no-pub -r compact test/cross_platform_runner_test.dart test/clipboard_paste_test.dart
           flutter build linux --release --no-pub
+          # Flutter regenerates the Linux registrant and plugin lists from pubspec.
+          git diff --exit-code -- linux/flutter/generated_*
           bundle=build/linux/x64/release/bundle
           test -x "$bundle/flint-daemon"
           test -s "$bundle/share/applications/flint.desktop"

@@ -37,9 +37,18 @@ int main() {
   auto input = png;
   input[0] = 0;
   Expect("wrong signature", input, "clipboard_invalid");
+  for (const auto index : {26, 27, 28}) {
+    input = png;
+    input[index] = 2;
+    Expect("unsupported IHDR method", input, "clipboard_invalid");
+  }
   input = png;
   input[19] = 0;
   Expect("zero width", input, "clipboard_invalid");
+  input = png;
+  input[23] = 0;
+  Expect("zero height", input, "clipboard_invalid");
+  input = png;
   input[18] = 64;
   input[19] = 1;
   Expect("edge over 16384", input, "clipboard_pixels");
@@ -52,6 +61,9 @@ int main() {
   input = png;
   input[37] = 'X';
   Expect("missing image data", input, "clipboard_invalid");
+  input = png;
+  input.back() ^= 1;
+  Expect("invalid IEND checksum", input, "clipboard_invalid");
   input = png;
   input.push_back(0);
   Expect("trailing data", input, "clipboard_invalid");

@@ -25,6 +25,12 @@ void main() {
     });
     addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
     await tester.pumpWidget(const Flint());
+    final theme = calls.singleWhere((call) => call.method == 'setTheme');
+    final args = theme.arguments as Map<Object?, Object?>;
+    expect(args['dark'], isFalse);
+    for (final key in ['captionColor', 'textColor', 'borderColor']) {
+      expect(args[key] as int, inInclusiveRange(0, 0xffffffff), reason: key);
+    }
     await messenger.handlePlatformMessage(
       channel.name,
       channel.codec.encodeMethodCall(const MethodCall('requestQuit')),
@@ -65,6 +71,7 @@ void main() {
     expect(source('linux/flutter/CMakeLists.txt'), contains('tool_backend.sh'));
     expect(runner, contains('main.cc'));
     expect(runner, contains('my_application.cc'));
+    expect(runner, contains('clipboard_png.cc'));
     expect(runner, contains('generated_plugin_registrant.cc'));
     expect(runner, contains('PkgConfig::GTK'));
     expect(source('linux/runner/main.cc'), contains('g_application_run'));
@@ -155,23 +162,22 @@ void main() {
         'confirmQuit',
         'restoreWindow',
         'pickWorkspace',
+        'pickImages',
         'setTheme',
         'setHideToTray',
         'readClipboardImage',
       };
-      // pickImages is available on all hosts but is not invoked by the shell.
-      const native = {...common, 'pickImages'};
-      const unix = {...native, 'startDaemon'};
-      expect(names(windows, r'method\s*[!=]=\s*"(\w+)"'), native);
+      const unix = {...common, 'startDaemon'};
+      expect(names(windows, r'method\s*[!=]=\s*"(\w+)"'), common);
       expect(names(gtk, r'g_str_equal\(method,\s*"(\w+)"\)'), unix);
       final cases = names(cocoa, r'case\s+("[^:\n]+"):');
       expect(names(cases.join('\n'), r'"(\w+)"'), unix);
       expect(
         names(
           '$main\n$shell',
-          r"_windowChannel\s*\.invokeMethod<[^>]+>\(\s*'(\w+)'",
+          r"_windowChannel\s*\.invoke(?:List)?Method<[^>]+>\(\s*'(\w+)'",
         ),
-        {...common, 'startDaemon'},
+        unix,
       );
       for (final host in [windows, gtk, cocoa]) {
         expect(host, contains('"$channel"'));

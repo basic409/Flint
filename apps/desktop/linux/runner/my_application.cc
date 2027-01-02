@@ -32,7 +32,8 @@ static bool start_daemon(MyApplication* self) {
   g_autofree gchar* daemon =
       g_build_filename(directory, "flint-daemon", nullptr);
   if (g_file_test(daemon, G_FILE_TEST_IS_SYMLINK) ||
-      !g_file_test(daemon, G_FILE_TEST_IS_REGULAR)) {
+      !g_file_test(daemon, G_FILE_TEST_IS_REGULAR) ||
+      !g_file_test(daemon, G_FILE_TEST_IS_EXECUTABLE)) {
     return false;
   }
   self->daemon = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, nullptr, daemon,
@@ -42,6 +43,7 @@ static bool start_daemon(MyApplication* self) {
 
 static void configure_picker(GtkFileChooser* chooser, bool images) {
   gtk_file_chooser_set_local_only(chooser, TRUE);
+  gtk_file_chooser_set_create_folders(chooser, FALSE);
   if (!images) return;
   gtk_file_chooser_set_select_multiple(chooser, TRUE);
   GtkFileFilter* filter = gtk_file_filter_new();
@@ -49,7 +51,12 @@ static void configure_picker(GtkFileChooser* chooser, bool images) {
   gtk_file_filter_add_mime_type(filter, "image/png");
   gtk_file_filter_add_mime_type(filter, "image/jpeg");
   gtk_file_filter_add_mime_type(filter, "image/webp");
+  // The chooser takes the filter's floating reference.
   gtk_file_chooser_add_filter(chooser, filter);
+}
+
+static bool valid_picker_path(const gchar* path) {
+  return path && g_path_is_absolute(path) && g_utf8_validate(path, -1, nullptr);
 }
 
 static void picker_result(FlMethodCall* call, GtkFileChooser* chooser,
@@ -61,14 +68,14 @@ static void picker_result(FlMethodCall* call, GtkFileChooser* chooser,
       for (GSList* item = files; item && fl_value_get_length(result) < 4;
            item = item->next) {
         auto* path = static_cast<const gchar*>(item->data);
-        if (g_utf8_validate(path, -1, nullptr)) {
+        if (valid_picker_path(path)) {
           fl_value_append_take(result, fl_value_new_string(path));
         }
       }
       g_slist_free_full(files, g_free);
     } else {
       g_autofree gchar* path = gtk_file_chooser_get_filename(chooser);
-      if (!path || !g_utf8_validate(path, -1, nullptr)) {
+      if (!valid_picker_path(path)) {
         fl_method_call_respond_error(call, "picker", "Cannot select folder",
                                      nullptr, nullptr);
         return;
@@ -93,15 +100,28 @@ static void pick_files(GtkWindow* parent, FlMethodCall* call, bool images) {
     const gint response = gtk_native_dialog_run(GTK_NATIVE_DIALOG(native));
     if (response != GTK_RESPONSE_NONE) {
       picker_result(call, GTK_FILE_CHOOSER(native), images, response);
-      return;
     }
+    gtk_native_dialog_destroy(GTK_NATIVE_DIALOG(native));
+    if (response != GTK_RESPONSE_NONE) return;
   }
 #endif
   GtkWidget* dialog = gtk_file_chooser_dialog_new(
       title, parent, action, "_Cancel", GTK_RESPONSE_CANCEL, "_Open",
       GTK_RESPONSE_ACCEPT, nullptr);
+  if (!dialog) {
+    fl_method_call_respond_error(call, "picker", "File chooser unavailable",
+                                 nullptr, nullptr);
+    return;
+  }
+  // gtk_dialog_run enters a nested loop. A destroyed dialog cannot be queried.
+  g_signal_connect(dialog, "destroy", G_CALLBACK(gtk_widget_destroyed),
+                   &dialog);
   configure_picker(GTK_FILE_CHOOSER(dialog), images);
   const gint response = gtk_dialog_run(GTK_DIALOG(dialog));
+  if (!dialog) {
+    picker_result(call, nullptr, images, GTK_RESPONSE_CANCEL);
+    return;
+  }
   picker_result(call, GTK_FILE_CHOOSER(dialog), images, response);
   gtk_widget_destroy(dialog);
 }
@@ -109,7 +129,7 @@ static void pick_files(GtkWindow* parent, FlMethodCall* call, bool images) {
 static void clipboard_received(GtkClipboard*, GtkSelectionData* selection,
                                gpointer data) {
   g_autoptr(FlMethodCall) call = static_cast<FlMethodCall*>(data);
-  const gint length = gtk_selection_data_get_length(selection);
+  const gint length = selection ? gtk_selection_data_get_length(selection) : -1;
   if (length <= 0) {
     // No PNG target. Let Flutter continue with its normal text paste.
     fl_method_call_respond_success(call, nullptr, nullptr);
@@ -128,21 +148,22 @@ static void clipboard_received(GtkClipboard*, GtkSelectionData* selection,
   fl_method_call_respond_success(call, result, nullptr);
 }
 
-static guint theme_rgb(FlValue* args, const char* key, guint fallback) {
-  FlValue* value = args ? fl_value_lookup_string(args, key) : nullptr;
+static bool theme_rgb(FlValue* args, const char* key, guint* rgb) {
+  FlValue* value = fl_value_lookup_string(args, key);
+  if (!value || fl_value_get_type(value) != FL_VALUE_TYPE_INT) return false;
+  const gint64 argb = fl_value_get_int(value);
+  if (argb < 0 || argb > G_MAXUINT32) return false;
   // Dart supplies opaque ARGB. Only the low 24 bits belong in a CSS color.
-  return value && fl_value_get_type(value) == FL_VALUE_TYPE_INT
-             ? static_cast<guint>(fl_value_get_int(value)) & 0xffffff
-             : fallback;
+  *rgb = static_cast<guint>(argb) & 0xffffff;
+  return true;
 }
 
-static void apply_theme(MyApplication* self, bool dark, FlValue* args) {
-  g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme",
-               dark, nullptr);
-  const guint bg = theme_rgb(args, "captionColor", dark ? 0x101012 : 0xffffff);
-  const guint fg = theme_rgb(args, "textColor", dark ? 0xf2f2f5 : 0x141416);
-  const guint border =
-      theme_rgb(args, "borderColor", dark ? 0x262627 : 0xebebeb);
+static void apply_theme(MyApplication* self, bool dark, guint bg, guint fg,
+                        guint border) {
+  GtkSettings* settings = gtk_settings_get_default();
+  if (settings) {
+    g_object_set(settings, "gtk-application-prefer-dark-theme", dark, nullptr);
+  }
   g_autofree gchar* css = g_strdup_printf(
       "decoration, headerbar { box-shadow: none; border-radius: 0; }"
       "headerbar { background-image: none; background-color: #%06x;"
@@ -161,7 +182,8 @@ static void configure_chrome(GtkWindow* window, GtkCssProvider* chrome) {
     g_autofree gchar* icon = g_build_filename(
         directory, "share", "icons", "hicolor", "scalable", "apps",
         "flint.svg", nullptr);
-    if (g_file_test(icon, G_FILE_TEST_IS_REGULAR)) {
+    if (!g_file_test(icon, G_FILE_TEST_IS_SYMLINK) &&
+        g_file_test(icon, G_FILE_TEST_IS_REGULAR)) {
       gtk_window_set_icon_from_file(window, icon, nullptr);
     }
   }
@@ -195,7 +217,15 @@ static void window_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   if (g_str_equal(method, "readClipboardImage")) {
     // Request the encoded PNG asynchronously. Avoid decoding an unbounded
     // pixbuf on the GTK thread. The callback owns the extra call reference.
-    GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    GdkDisplay* display = gdk_display_get_default();
+    GtkClipboard* clipboard =
+        display && !gdk_display_is_closed(display)
+            ? gtk_clipboard_get_for_display(display, GDK_SELECTION_CLIPBOARD)
+            : nullptr;
+    if (!clipboard) {
+      fl_method_call_respond_success(call, nullptr, nullptr);
+      return;
+    }
     const GdkAtom png = gdk_atom_intern_static_string("image/png");
     gtk_clipboard_request_contents(clipboard, png, clipboard_received,
                                    g_object_ref(call));
@@ -230,12 +260,16 @@ static void window_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
     FlValue* dark = args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
                         ? fl_value_lookup_string(args, "dark")
                         : nullptr;
-    if (!dark || fl_value_get_type(dark) != FL_VALUE_TYPE_BOOL) {
-      fl_method_call_respond_error(call, "invalid_args", "Expected dark bool",
+    guint bg, fg, border;
+    if (!dark || fl_value_get_type(dark) != FL_VALUE_TYPE_BOOL ||
+        !theme_rgb(args, "captionColor", &bg) ||
+        !theme_rgb(args, "textColor", &fg) ||
+        !theme_rgb(args, "borderColor", &border)) {
+      fl_method_call_respond_error(call, "invalid_args", "Invalid theme map",
                                    nullptr, nullptr);
       return;
     }
-    apply_theme(self, fl_value_get_bool(dark), args);
+    apply_theme(self, fl_value_get_bool(dark), bg, fg, border);
   } else if (g_str_equal(method, "setHideToTray")) {
     // No system tray on this runner. Closing always requests a guarded quit.
     if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
@@ -279,7 +313,7 @@ static void my_application_activate(GApplication* application) {
   FlView* view = fl_view_new(project);
   self->view = view;
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
-  apply_theme(self, false, nullptr);
+  apply_theme(self, false, 0xffffff, 0x141416, 0xebebeb);
   gtk_widget_show(GTK_WIDGET(view));
 
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
