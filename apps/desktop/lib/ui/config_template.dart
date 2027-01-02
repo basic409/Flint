@@ -641,6 +641,7 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
                     children: [
                       Expanded(child: Text('粘贴无密钥 JSON，预览后再导入。', style: note)),
                       FlintButton(
+                        size: FlintButtonSize.toolbar,
                         label: '从剪贴板读取',
                         tonal: true,
                         onPressed: _busy ? null : _clipboard,
@@ -675,6 +676,7 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
                               if (preview!.setupByIndex[index]
                                   case final provider?)
                                 FlintButton(
+                                  size: FlintButtonSize.toolbar,
                                   label: '去补填密钥',
                                   tonal: true,
                                   onPressed: _busy
@@ -694,8 +696,9 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
                       Text('请确认接口地址，补填密钥后可继续导入模型与路由。', style: note),
                   ],
                 ],
-                Row(
-                  mainAxisAlignment: MainAxisAlignment.end,
+                Wrap(
+                  alignment: WrapAlignment.end,
+                  runSpacing: FlintButtonSize.actionGap,
                   spacing: 8,
                   children: [
                     FlintButton(
