@@ -5,7 +5,9 @@ import 'dart:ui' show FramePhase;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'ipc/remote_profiles.dart';
 import 'session_controller.dart';
+import 'ui/display_prefs.dart';
 import 'ui/primitives.dart';
 import 'ui/shell.dart';
 import 'ui/tokens.dart';
@@ -39,7 +41,13 @@ void main(List<String> arguments) {
       }
     });
   }
-  runApp(Flint(sessions: sessions, desktop: arguments.isEmpty));
+  runApp(
+    Flint(
+      sessions: sessions,
+      desktop: arguments.isEmpty,
+      createProfiles: arguments.isEmpty ? DaemonProfileStore.new : null,
+    ),
+  );
   for (final (index, session) in sessions.indexed) {
     unawaited(
       session.follow(
@@ -63,11 +71,13 @@ class Flint extends StatefulWidget {
     this.sessions = const [],
     this.invalidLaunch = false,
     this.desktop = false,
+    this.createProfiles,
   });
 
   final List<SessionController> sessions;
   final bool invalidLaunch;
   final bool desktop;
+  final DaemonProfileStore Function()? createProfiles;
 
   @override
   State<Flint> createState() => _FlintState();
@@ -76,10 +86,12 @@ class Flint extends StatefulWidget {
 class _FlintState extends State<Flint> {
   static const _windowChannel = MethodChannel('flint/window');
   ThemeMode _mode = ThemeMode.light;
+  late final DaemonProfileStore? _profiles;
 
   @override
   void initState() {
     super.initState();
+    _profiles = widget.createProfiles?.call();
     // A history-only window owns no daemon or tasks. AppKit still routes
     // application-wide Quit through the same channel as a desktop window.
     if (!widget.desktop) {
@@ -96,6 +108,7 @@ class _FlintState extends State<Flint> {
 
   @override
   void dispose() {
+    _profiles?.dispose();
     if (!widget.desktop) _windowChannel.setMethodCallHandler(null);
     super.dispose();
   }
@@ -136,7 +149,12 @@ class _FlintState extends State<Flint> {
       themeMode: _mode,
       themeAnimationDuration: FlintMotion.instant,
       home: widget.desktop
-          ? FlintShell(dark: dark, onToggleTheme: _toggleTheme)
+          ? FlintShell(
+              dark: dark,
+              onToggleTheme: _toggleTheme,
+              profiles: _profiles,
+              displayFile: DisplayPrefs.localFile,
+            )
           : _HistoryTraceShell(
               sessions: widget.sessions,
               invalidLaunch: widget.invalidLaunch,

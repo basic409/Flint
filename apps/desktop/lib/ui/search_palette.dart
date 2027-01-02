@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -60,6 +61,8 @@ class FlintSearchPalette extends StatefulWidget {
 }
 
 class _FlintSearchPaletteState extends State<FlintSearchPalette> {
+  static final _searchable = RegExp(r'[\p{Alphabetic}\p{N}]', unicode: true);
+
   final _ctrl = TextEditingController();
   final _focus = FocusNode();
   final _scope = FocusScopeNode(
@@ -142,19 +145,29 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     // window, IME composition, and when the field becomes empty.
     final token = ++_seq;
     _debounce?.cancel();
+    final q = _query;
     setState(() {
       _selectedIndex = 0;
       _error = null;
       _hits = const [];
       _indexing = false;
-      _loading = _query.isNotEmpty && !_composing;
+      _loading = false;
+      if (_composing) return;
+      // Both history search endpoints enforce a 256-byte UTF-8 limit.
+      if (q.length > 256 || utf8.encode(q).length > 256) {
+        _error = '搜索内容过长，请缩短后重试。';
+      } else if (q.contains('\u0000')) {
+        _error = '搜索内容含有无效字符，请修改后重试。';
+      } else {
+        _loading = _searchable.hasMatch(q);
+      }
     });
     if (!_loading) return;
     if (immediate) {
-      unawaited(_runSearch(_query, token));
+      unawaited(_runSearch(q, token));
     } else {
       _debounce = Timer(const Duration(milliseconds: 160), () {
-        unawaited(_runSearch(_query, token));
+        unawaited(_runSearch(q, token));
       });
     }
   }
@@ -174,23 +187,24 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
         return;
       }
       setState(() {
+        // Keep the selected command when results arrive above it.
+        if (_selectedIndex > 0) _selectedIndex += hits.length;
         _hits = hits;
         _loading = false;
-        _selectedIndex = 0;
       });
-    } on BackendErrorRejected catch (e) {
+    } on BackendErrorRejected {
       if (!mounted || token != _seq) return;
       setState(() {
         _hits = const [];
         _loading = false;
-        _error = e.reason;
+        _error = '无法搜索历史记录，请检查搜索内容后重试。';
       });
     } on Object {
       if (!mounted || token != _seq) return;
       setState(() {
         _hits = const [];
         _loading = false;
-        _error = '搜索失败，请检查本地服务连接';
+        _error = '搜索失败，请检查服务连接';
       });
     }
   }

@@ -11,6 +11,7 @@ mod search;
 mod sessions;
 mod snapshots;
 pub use desktop::CliAdapter;
+pub use git::{CheckoutOwner, CheckoutRow};
 pub use images::TurnImage;
 pub use snapshots::SnapshotRow;
 mod summary;

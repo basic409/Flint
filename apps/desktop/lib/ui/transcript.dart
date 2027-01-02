@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart' hide StepState;
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
+import 'display_prefs.dart';
 import 'markdown.dart';
 import 'primitives.dart';
 import 'syntax.dart';
@@ -1107,7 +1108,10 @@ class _UserPromptState extends State<_UserPrompt> {
     final collapsible = _isLong;
     final text = Text(
       collapsible && !_expanded ? _preview : widget.text,
-      style: FlintText.body.copyWith(color: p.fg),
+      style: FlintText.body.apply(
+        color: p.fg,
+        fontSizeFactor: FlintDisplay.scaleOf(context),
+      ),
     );
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -3142,7 +3146,7 @@ class _ExternalArtifactBody extends StatelessWidget {
   }
 }
 
-final _numberedCodeLine = RegExp(r'^\s*(\d+):\s?(.*)$');
+final _numberedCodeLine = RegExp(r'^\s*(\d{1,10}):\s?(.*)$');
 
 /// Renders syntax-highlighted code with a crisp non-wrapping two-column line
 /// gutter whenever lines carry `N: code` prefixes (e.g. `read_lines`), plus
@@ -3154,6 +3158,8 @@ Widget buildFlintCodeBody({
   double fontSize = 12,
 }) {
   final p = FlintPalette.of(context);
+  final scale = FlintDisplay.scaleOf(context);
+  fontSize *= scale;
   final dark = Theme.of(context).brightness == Brightness.dark;
   final lang = inferLanguageFromPath(languageHint);
   if (text.isEmpty) {
@@ -3192,7 +3198,8 @@ Widget buildFlintCodeBody({
     }
   }
   final maxDigits = nums.fold<int>(2, (m, n) => n.length > m ? n.length : m);
-  final gutterWidth = maxDigits * 7.5 + 18.0;
+  final gutterWidth =
+      FlintDisplay.lineNumberWidth(context, maxDigits, fontSize) + 18.0;
   final codeJoined = codes.join('\n');
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -3204,6 +3211,7 @@ Widget buildFlintCodeBody({
           child: Text(
             nums.join('\n'),
             textAlign: TextAlign.right,
+            softWrap: false,
             style: FlintText.code.copyWith(
               fontSize: fontSize,
               height: 1.55,

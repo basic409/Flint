@@ -340,14 +340,7 @@ impl Plan {
         cancelled: &dyn Fn() -> bool,
         store: &Path,
     ) -> Result<(String, Option<String>)> {
-        let run = |root: &Path, args: &[&str]| {
-            if cancelled() {
-                return Err(stale());
-            }
-            self.git
-                .read(root, args)
-                .map_err(|_| rejected("Git 操作未确认完成，请核对工作区与索引，勿自动重试"))
-        };
+        let run = |root: &Path, args: &[&str]| self.write(root, args, cancelled);
         let head = match command {
             Cmd::GitSwitchBranch { branch, create, .. } => {
                 self.clean_main()?;

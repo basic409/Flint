@@ -66,6 +66,7 @@ Future<void> _chooseTag(WidgetTester tester, String tag) async {
 void main() {
   final input = find.byKey(const ValueKey('search-palette-input'));
   const debounce = Duration(milliseconds: 180);
+  final rejected = find.textContaining('无法搜索历史记录');
 
   for (final brightness in Brightness.values) {
     testWidgets('search and tag overlays use the $brightness palette', (
@@ -90,9 +91,9 @@ void main() {
         isTrue,
       );
       expect(find.byType(FlintSessionTagFilter), findsOneWidget);
-      await tester.enterText(input, '*');
+      await tester.enterText(input, '拒绝');
       await tester.pump(debounce);
-      expect(tester.widget<Text>(find.text('无效搜索词')).style?.color, p.fg);
+      expect(tester.widget<Text>(rejected).style?.color, p.fg);
 
       await tester.pumpWidget(
         MaterialApp(
@@ -249,16 +250,17 @@ void main() {
       await _mount(
         tester,
         onSearch: (q, _, _, _) async {
-          if (q == '*') throw const BackendErrorRejected(reason: '无效搜索词');
+          if (q == '拒绝') throw const BackendErrorRejected(reason: '无效搜索词');
           return pending.future;
         },
       );
-      await tester.enterText(input, '*');
+      await tester.enterText(input, '拒绝');
       await tester.pump(debounce);
-      expect(find.text('无效搜索词'), findsOneWidget);
+      expect(rejected, findsOneWidget);
+      expect(find.text('无效搜索词'), findsNothing);
       await tester.enterText(input, '有效');
       await tester.pump(debounce);
-      expect(find.text('无效搜索词'), findsNothing);
+      expect(rejected, findsNothing);
       await tester.pumpWidget(const SizedBox());
       pending.complete([_hit('late')]);
       await tester.pump();
