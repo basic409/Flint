@@ -76,6 +76,15 @@ impl Plan {
             .map_err(|_| rejected("Git 检查失败，请检查本地仓库、分支和操作状态"))
     }
 
+    fn write(&self, root: &Path, args: &[&str], cancelled: &dyn Fn() -> bool) -> Result<()> {
+        if cancelled() {
+            return Err(stale());
+        }
+        self.git
+            .write(root, args, cancelled)
+            .map_err(|_| rejected("Git 操作未确认完成，请核对工作区与索引，勿自动重试"))
+    }
+
     fn tree(&self) -> Result<&Worktree> {
         self.tree
             .as_ref()

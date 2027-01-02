@@ -421,7 +421,7 @@ impl Plan {
         // Windows needs the checkout share guards released for removal.
         // Never pass --force, never delete the branch, never prune other registrations.
         drop(checkout);
-        self.read(&self.repo, &["worktree", "remove", "--", target])?;
+        self.write(&self.repo, &["worktree", "remove", "--", target], cancelled)?;
         Ok((self.before.clone(), None))
     }
 }

@@ -12,23 +12,21 @@ pub fn plain_checkout(root: &Path, cancelled: impl Fn() -> bool) -> bool {
     walker.all(|item| {
         let Ok(entry) = item else { return false };
         let kind = entry.file_type();
-        if cancelled()
-            || !(kind.is_dir() || kind.is_file())
-            || (entry.file_name().eq_ignore_ascii_case(".git")
-                && (entry.depth() != 1 || !kind.is_file()))
-        {
+        if cancelled() || !(kind.is_dir() || kind.is_file()) {
             return false;
         }
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
             use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-            entry
+            if !entry
                 .metadata()
                 .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+            {
+                return false;
+            }
         }
-        #[cfg(not(windows))]
-        true
+        !entry.file_name().eq_ignore_ascii_case(".git") || (entry.depth() == 1 && kind.is_file())
     })
 }
 
@@ -149,6 +147,25 @@ pub fn merge_result(code: i32, output: &str) -> Option<(MergeCheck, Vec<String>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_top_level_git_file_is_allowed() -> std::io::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let nested = root.join("src");
+        std::fs::create_dir(&nested)?;
+        std::fs::write(root.join(".git"), "gitdir: admin")?;
+        assert!(plain_checkout(root, || false));
+        assert!(!plain_checkout(root, || true));
+        let marker = nested.join(".GiT");
+        std::fs::write(&marker, "gitdir: other")?;
+        assert!(!plain_checkout(root, || false));
+        std::fs::remove_file(marker)?;
+        std::fs::remove_file(root.join(".git"))?;
+        std::fs::create_dir(root.join(".git"))?;
+        assert!(!plain_checkout(root, || false));
+        Ok(())
+    }
 
     #[test]
     fn paths_binary_and_checked_totals() {
