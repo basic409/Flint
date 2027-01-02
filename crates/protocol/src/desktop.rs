@@ -502,6 +502,20 @@ pub enum DesktopCommand {
         workspace_id: Option<u32>,
         limit: u32,
     },
+    SearchSessions {
+        query: String,
+        workspace_id: Option<u32>,
+        tag: Option<String>,
+        pinned_only: bool,
+        limit: u32,
+    },
+    SetSessionTags {
+        session_id: String,
+        tags: Vec<String>,
+    },
+    ListSessionTags {
+        workspace_id: Option<u32>,
+    },
     RenameSession {
         session_id: String,
         title: String,
@@ -818,6 +832,8 @@ pub struct ChatSession {
     pub label: String,
     pub after: WireU64,
     pub model: Option<ModelRef>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -828,6 +844,23 @@ pub struct SearchHit {
     pub title: String,
     /// Plain text. U+0002 / U+0003 surround matches, never interpret as HTML.
     pub snippet: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub title: String,
+    /// Plain text. U+0002 / U+0003 surround matches, never interpret as HTML.
+    pub snippet: String,
+    /// Zero identifies a title hit. Body hits use one-based turn numbers.
+    pub turn_no: u32,
+    /// Character offset in the unmarked source text returned by the index.
+    pub match_offset: u32,
+    pub updated_at: WireU64,
+    pub workspace_id: Option<u32>,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub archived: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1115,6 +1148,14 @@ pub enum DesktopReply {
     },
     SearchResults {
         results: Vec<SearchHit>,
+    },
+    SessionSearchResults {
+        results: Vec<SessionSearchHit>,
+    },
+    /// The desktop is still checking or restoring its search index.
+    SearchIndexing {},
+    SessionTags {
+        tags: Vec<String>,
     },
     /// Concatenate in cursor order. A successful last page closes the document.
     Exported {

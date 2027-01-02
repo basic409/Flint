@@ -2028,6 +2028,9 @@ sealed class DesktopCommand {
     'Shutdown' => DesktopCommandShutdown._decode(value),
     'Sessions' => DesktopCommandSessions._decode(value),
     'SearchHistory' => DesktopCommandSearchHistory._decode(value),
+    'SearchSessions' => DesktopCommandSearchSessions._decode(value),
+    'SetSessionTags' => DesktopCommandSetSessionTags._decode(value),
+    'ListSessionTags' => DesktopCommandListSessionTags._decode(value),
     'RenameSession' => DesktopCommandRenameSession._decode(value),
     'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
     'PinSession' => DesktopCommandPinSession._decode(value),
@@ -2462,6 +2465,85 @@ final class DesktopCommandSearchHistory extends DesktopCommand {
     'query': _string(query),
     'workspace_id': _optional(workspaceId, _u32),
     'limit': _u32(limit),
+  };
+}
+
+final class DesktopCommandSearchSessions extends DesktopCommand {
+  final String query;
+  final int? workspaceId;
+  final String? tag;
+  final bool pinnedOnly;
+  final int limit;
+  const DesktopCommandSearchSessions({
+    required this.query,
+    this.workspaceId,
+    this.tag,
+    required this.pinnedOnly,
+    required this.limit,
+  });
+  factory DesktopCommandSearchSessions._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'query',
+      'workspace_id',
+      'tag',
+      'pinned_only',
+      'limit',
+    });
+    return DesktopCommandSearchSessions(
+      query: _string(json['query']),
+      workspaceId: _optional(json['workspace_id'], _u32),
+      tag: _optional(json['tag'], _string),
+      pinnedOnly: _boolean(json['pinned_only']),
+      limit: _u32(json['limit']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SearchSessions',
+    'query': _string(query),
+    'workspace_id': _optional(workspaceId, _u32),
+    'tag': _optional(tag, _string),
+    'pinned_only': _boolean(pinnedOnly),
+    'limit': _u32(limit),
+  };
+}
+
+final class DesktopCommandSetSessionTags extends DesktopCommand {
+  final String sessionId;
+  final List<String> tags;
+  const DesktopCommandSetSessionTags({
+    required this.sessionId,
+    required this.tags,
+  });
+  factory DesktopCommandSetSessionTags._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'tags'});
+    return DesktopCommandSetSessionTags(
+      sessionId: _string(json['session_id']),
+      tags: _list(json['tags'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetSessionTags',
+    'session_id': _string(sessionId),
+    'tags': tags.map((v) => _string(v)).toList(growable: false),
+  };
+}
+
+final class DesktopCommandListSessionTags extends DesktopCommand {
+  final int? workspaceId;
+  const DesktopCommandListSessionTags({this.workspaceId});
+  factory DesktopCommandListSessionTags._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandListSessionTags(
+      workspaceId: _optional(json['workspace_id'], _u32),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListSessionTags',
+    'workspace_id': _optional(workspaceId, _u32),
   };
 }
 
@@ -4004,6 +4086,7 @@ final class ChatSession {
   final String label;
   final WireU64 after;
   final ModelRef? model;
+  final List<String>? tags;
   const ChatSession({
     this.pinned,
     this.archived,
@@ -4016,6 +4099,7 @@ final class ChatSession {
     required this.label,
     required this.after,
     this.model,
+    this.tags,
   });
   factory ChatSession.fromJson(Object? value) {
     final json = _object(value);
@@ -4031,6 +4115,7 @@ final class ChatSession {
       label: _string(json['label']),
       after: WireU64.fromJson(json['after']),
       model: _optional(json['model'], ModelRef.fromJson),
+      tags: _optional(json['tags'], (v) => _list(v, _string)),
     );
   }
   Map<String, Object?> toJson() => {
@@ -4045,6 +4130,7 @@ final class ChatSession {
     'label': _string(label),
     'after': after.toJson(),
     'model': model?.toJson(),
+    'tags': tags?.map((v) => _string(v)).toList(growable: false),
   };
 }
 
@@ -4073,6 +4159,58 @@ final class SearchHit {
     'turn_no': _u32(turnNo),
     'title': _string(title),
     'snippet': _string(snippet),
+  };
+}
+
+final class SessionSearchHit {
+  final String sessionId;
+  final String title;
+  final String snippet;
+  final int turnNo;
+  final int matchOffset;
+  final WireU64 updatedAt;
+  final int? workspaceId;
+  final List<String> tags;
+  final bool pinned;
+  final bool archived;
+  const SessionSearchHit({
+    required this.sessionId,
+    required this.title,
+    required this.snippet,
+    required this.turnNo,
+    required this.matchOffset,
+    required this.updatedAt,
+    this.workspaceId,
+    required this.tags,
+    required this.pinned,
+    required this.archived,
+  });
+  factory SessionSearchHit.fromJson(Object? value) {
+    final json = _object(value);
+    return SessionSearchHit(
+      sessionId: _string(json['session_id']),
+      title: _string(json['title']),
+      snippet: _string(json['snippet']),
+      turnNo: _u32(json['turn_no']),
+      matchOffset: _u32(json['match_offset']),
+      updatedAt: WireU64.fromJson(json['updated_at']),
+      workspaceId: _optional(json['workspace_id'], _u32),
+      tags: _list(json['tags'], _string),
+      pinned: _boolean(json['pinned']),
+      archived: _boolean(json['archived']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'session_id': _string(sessionId),
+    'title': _string(title),
+    'snippet': _string(snippet),
+    'turn_no': _u32(turnNo),
+    'match_offset': _u32(matchOffset),
+    'updated_at': updatedAt.toJson(),
+    'workspace_id': _optional(workspaceId, _u32),
+    'tags': tags.map((v) => _string(v)).toList(growable: false),
+    'pinned': _boolean(pinned),
+    'archived': _boolean(archived),
   };
 }
 
@@ -4637,6 +4775,9 @@ sealed class DesktopReply {
     'WorktreePrunePreview' => DesktopReplyWorktreePrunePreview._decode(value),
     'ImageProgress' => DesktopReplyImageProgress._decode(value),
     'SearchResults' => DesktopReplySearchResults._decode(value),
+    'SessionSearchResults' => DesktopReplySessionSearchResults._decode(value),
+    'SearchIndexing' => DesktopReplySearchIndexing._decode(value),
+    'SessionTags' => DesktopReplySessionTags._decode(value),
     'Exported' => DesktopReplyExported._decode(value),
     'ServerInfo' => DesktopReplyServerInfo._decode(value),
     'ShutdownBusy' => DesktopReplyShutdownBusy._decode(value),
@@ -5174,6 +5315,46 @@ final class DesktopReplySearchResults extends DesktopReply {
   Map<String, Object?> toJson() => {
     'type': 'SearchResults',
     'results': results.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplySessionSearchResults extends DesktopReply {
+  final List<SessionSearchHit> results;
+  const DesktopReplySessionSearchResults({required this.results});
+  factory DesktopReplySessionSearchResults._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySessionSearchResults(
+      results: _list(json['results'], SessionSearchHit.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SessionSearchResults',
+    'results': results.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplySearchIndexing extends DesktopReply {
+  const DesktopReplySearchIndexing();
+  factory DesktopReplySearchIndexing._decode(Object? value) {
+    _object(value);
+    return DesktopReplySearchIndexing();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'SearchIndexing'};
+}
+
+final class DesktopReplySessionTags extends DesktopReply {
+  final List<String> tags;
+  const DesktopReplySessionTags({required this.tags});
+  factory DesktopReplySessionTags._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySessionTags(tags: _list(json['tags'], _string));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SessionTags',
+    'tags': tags.map((v) => _string(v)).toList(growable: false),
   };
 }
 

@@ -908,11 +908,11 @@ void main() {
           return;
         }
         peer.add(
-          testFrame(
-            request['type'] == 'Sessions'
-                ? catalog
-                : const DesktopReplyPromptTemplates(templates: []),
-          ),
+          testFrame(switch (request['type']) {
+            'Sessions' => catalog,
+            'ListSessionTags' => const DesktopReplySessionTags(tags: []),
+            _ => const DesktopReplyPromptTemplates(templates: []),
+          }),
         );
       }
 
@@ -947,9 +947,10 @@ void main() {
         fail('Timed out waiting for loopback I/O');
       }
 
-      await until(() => a.requests.length == 2);
+      const startup = ['Sessions', 'ListSessionTags', 'PromptTemplates'];
+      await until(() => a.requests.length == startup.length);
       expect(find.textContaining('开发机'), findsNothing);
-      expect(a.requests.map((r) => r['type']), ['Sessions', 'PromptTemplates']);
+      expect(a.requests.map((r) => r['type']), startup);
       await openSettingsSection(tester, '连接与远端服务');
       expect(find.text('当前连接 · 开发机'), findsOneWidget);
       expect(find.text('已连接'), findsOneWidget);
@@ -962,7 +963,8 @@ void main() {
       expect(a.peers, hasLength(2));
       expect(a.requests.where((r) => r['session_id'] == 'same'), isNotEmpty);
       await store.setActive('build');
-      await until(() => b.requests.length == 2 && a.peers.isEmpty);
+      await until(() => b.requests.length == startup.length && a.peers.isEmpty);
+      expect(b.requests.map((r) => r['type']), startup);
       expect(find.textContaining('构建机'), findsNothing);
       expect(find.text('新对话'), findsWidgets);
       await openSettingsSection(tester, '连接与远端服务');
