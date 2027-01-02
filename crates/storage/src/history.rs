@@ -1,4 +1,5 @@
 mod ask;
+mod budget;
 mod changes;
 mod desktop;
 mod git;
@@ -300,6 +301,7 @@ impl History {
         if original < 11 {
             tx.execute_batch(include_str!("event_schema.sql"))?;
         }
+        budget::migrate(&tx)?;
         tx.commit()?;
         let blobs = BlobStore::open(root.join("blobs"))?;
         let schema_version = version(&db)?;
@@ -1795,8 +1797,8 @@ impl<'a> WriteBatch<'a> {
 
         if tx.execute(
             "INSERT INTO usage_snapshots
-                 (request_id,session_id,task_id,turn_no,snapshot_json)
-             VALUES (?1,?2,?3,?4,?5)",
+                 (request_id,session_id,task_id,turn_no,snapshot_json,recorded_at_ms)
+             VALUES (?1,?2,?3,?4,?5,CAST(unixepoch('subsec')*1000 AS INTEGER))",
             params![usage.request_id, session_id, task_id, turn_no, encoded],
         )? != 1
         {

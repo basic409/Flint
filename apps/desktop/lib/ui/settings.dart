@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../budget_monitor.dart';
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart' show CompressionLabel;
@@ -22,6 +23,7 @@ class FlintSettings extends StatefulWidget {
   const FlintSettings({
     super.key,
     required this.settings,
+    this.budgetSummary,
     required this.dark,
     required this.onToggleTheme,
     this.hideToTray = true,
@@ -37,6 +39,7 @@ class FlintSettings extends StatefulWidget {
   });
 
   final DesktopSettings settings;
+  final BudgetSummary? budgetSummary;
   final FlintUpdates? updates;
   final bool showUpdates;
   final bool showRouting;
@@ -86,6 +89,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       icon: FlintGlyph.download,
       keywords: 'update version release 检查更新 版本 升级 下载 重启',
     ),
+    (
+      label: '预算与上下文',
+      icon: FlintGlyph.shield,
+      keywords: 'budget cost context 美元 上限 费用 每日 提醒',
+    ),
   ];
 
   final _scope = FocusScopeNode();
@@ -103,6 +111,14 @@ class _FlintSettingsState extends State<FlintSettings> {
   static const _thresholdChoices = ['64K', '100K', '200K', '75%', '自定义'];
   bool _customThreshold = false;
   String? _thresholdError;
+  final _sessionCap = TextEditingController();
+  final _dailyCap = TextEditingController();
+  final _sessionCapFocus = FocusNode();
+  final _dailyCapFocus = FocusNode();
+  late int _warnPercent;
+  late bool _confirmBudget;
+  BudgetSummary? _today;
+  int _dailyRequest = 0;
   late DesktopShortcuts _bindings;
 
   // Provider form
@@ -196,6 +212,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _syncThreshold(widget.settings.compression);
+    _syncBudget(widget.settings.budget);
     _syncShortcutControllers(widget.settings.shortcuts);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _scope.requestFocus();
@@ -205,6 +222,13 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void didUpdateWidget(FlintSettings oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!widget.settings.budget.sameAs(oldWidget.settings.budget)) {
+      _syncBudget(widget.settings.budget);
+    }
+    if (widget.budgetSummary != oldWidget.budgetSummary) {
+      _dailyRequest++;
+      _today = widget.budgetSummary;
+    }
     final config = widget.settings.compression;
     if (oldWidget.settings.compression.thresholdLabel !=
             config.thresholdLabel ||
@@ -244,6 +268,8 @@ class _FlintSettingsState extends State<FlintSettings> {
     _threshold.dispose();
     _thresholdFocus.dispose();
     for (final c in [
+      _sessionCap,
+      _dailyCap,
       _provName,
       _provUrl,
       _provKey,
@@ -269,6 +295,8 @@ class _FlintSettingsState extends State<FlintSettings> {
       c.dispose();
     }
     for (final f in [
+      _sessionCapFocus,
+      _dailyCapFocus,
       _provNameFocus,
       _provUrlFocus,
       _provKeyFocus,
@@ -307,16 +335,19 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   Future<DesktopReply?> _run(DesktopCommand cmd, {String? okMessage}) async {
     if (_busy) return null;
+    final updateSettings = widget.onSettingsUpdated;
     setState(() {
       _busy = true;
       _banner = null;
     });
     try {
       final reply = await widget.onCommand(cmd);
-      if (!mounted) return null;
-      if (reply is DesktopReplySettings) {
-        widget.onSettingsUpdated(reply.settings);
+      // A saved limit also applies when the panel closed during the write.
+      if (reply is DesktopReplySettings &&
+          (mounted || cmd is DesktopCommandSetBudgetConfig)) {
+        updateSettings(reply.settings);
       }
+      if (!mounted) return null;
       if (okMessage != null) _flash(okMessage);
       return reply;
     } on BackendErrorRejected catch (e) {
@@ -767,7 +798,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              itemHeight: 38,
+                              itemHeight: 32,
                               fontSize: 14,
                               onChanged: (pos) {
                                 final next = visible[pos];
@@ -779,6 +810,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 if (next == 3 && !_mcpLoaded) {
                                   unawaited(_loadMcpServers());
                                 }
+                                if (next == 6) unawaited(_loadDaily());
                               },
                             ),
                           );
@@ -878,6 +910,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
                               5 => _buildUpdatesSection(p, widget.updates!),
+                              6 => _buildBudgetSection(p),
                               _ => _buildGeneralSection(p),
                             },
                           ),
@@ -1889,6 +1922,172 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
         ],
       ),
+    );
+  }
+
+  void _syncBudget(BudgetConfig budget) {
+    _warnPercent = budget.contextWarnPercent;
+    _confirmBudget = budget.confirmBeforeOverBudget;
+    _sessionCap.text = switch (budget.sessionBudgetUsdMicros) {
+      final amount? => formatBudgetUsd(amount),
+      null => '',
+    };
+    _dailyCap.text = switch (budget.dailyBudgetUsdMicros) {
+      final amount? => formatBudgetUsd(amount),
+      null => '',
+    };
+  }
+
+  Future<void> _loadDaily() async {
+    final request = ++_dailyRequest;
+    BudgetSummary? summary;
+    try {
+      summary = await readBudgetSummary(widget.onCommand, null);
+    } on Object {
+      // An offline ledger must never be presented as a zero balance.
+    }
+    if (mounted && request == _dailyRequest) setState(() => _today = summary);
+  }
+
+  Future<void> _saveBudget() async {
+    late final BudgetConfig budget;
+    try {
+      budget = BudgetConfig(
+        contextWarnPercent: _warnPercent,
+        sessionBudgetUsdMicros: parseBudgetUsd(_sessionCap.text),
+        dailyBudgetUsdMicros: parseBudgetUsd(_dailyCap.text),
+        confirmBeforeOverBudget: _confirmBudget,
+      );
+    } on FormatException {
+      _flash('预算请填有效的正数，最多六位小数，留空表示不限制', error: true);
+      return;
+    }
+    final reply = await _run(DesktopCommandSetBudgetConfig(budget: budget));
+    if (!mounted || reply == null) return;
+    if (reply is! DesktopReplySettings) {
+      _flash('未收到保存确认，请重试', error: true);
+      return;
+    }
+    _syncBudget(reply.settings.budget);
+    _flash('预算设置已保存');
+  }
+
+  Widget _buildBudgetSection(FlintPalette p) {
+    final today = _today;
+    final dailyCost = switch (today) {
+      null => '暂时无法获取',
+      BudgetSummary(
+        dailyHasUnknownCost: true,
+        dailyUsdMicros: WireU64(value: '0'),
+      ) =>
+        '费用未知',
+      _ => '${formatBudgetUsd(today.dailyUsdMicros)} 美元',
+    };
+    final choices = {70, 80, 90, _warnPercent}.toList()..sort();
+    final label = FlintText.style(
+      size: 14,
+      weight: FontWeight.w500,
+      color: p.fg,
+    );
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      children: [
+        const _SectionHeader(
+          title: '费用上限与上下文提醒',
+          subtitle: '按 UTC 自然日统计所有会话。提醒不会中断正在执行的任务。',
+        ),
+        _SettingsCard(
+          key: const ValueKey('budget-card'),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 14,
+            children: [
+              Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 4,
+                      children: [
+                        Text(
+                          '今日已用 · UTC',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        ),
+                        Text(
+                          dailyCost,
+                          style: FlintText.style(
+                            size: 21,
+                            weight: FontWeight.w600,
+                            color: p.fg,
+                          ),
+                        ),
+                        if (today?.dailyHasUnknownCost == true)
+                          Text(
+                            '含未定价请求，仅统计已知费用',
+                            style: FlintText.style(size: 12, color: p.muted),
+                          ),
+                      ],
+                    ),
+                  ),
+                  FlintButton(
+                    icon: FlintGlyph.refresh,
+                    tooltip: '刷新今日费用',
+                    onPressed: () => unawaited(_loadDaily()),
+                  ),
+                ],
+              ),
+              Text('上下文提醒比例', style: label),
+              FlintPillTabs(
+                labels: [for (final value in choices) '$value%'],
+                index: choices.indexOf(_warnPercent),
+                onChanged: (index) {
+                  if (!_busy) setState(() => _warnPercent = choices[index]);
+                },
+              ),
+              for (final (name, controller, focus, key) in [
+                (
+                  '单会话预算上限（美元）',
+                  _sessionCap,
+                  _sessionCapFocus,
+                  'budget-session',
+                ),
+                ('每日预算上限（美元）', _dailyCap, _dailyCapFocus, 'budget-daily'),
+              ])
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 6,
+                  children: [
+                    Text(name, style: label),
+                    FlintField(
+                      key: ValueKey(key),
+                      controller: controller,
+                      focusNode: focus,
+                      hint: '留空不限制',
+                      enabled: !_busy,
+                      onRail: true,
+                    ),
+                  ],
+                ),
+              _ToggleRow(
+                title: '发送前确认费用',
+                subtitle: '已知费用达到任一上限的 85% 后，发送下一条消息前询问。',
+                value: _confirmBudget,
+                onChanged: () {
+                  if (!_busy) setState(() => _confirmBudget = !_confirmBudget);
+                },
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: FlintButton(
+                  label: '保存预算',
+                  primary: true,
+                  onPressed: _busy ? null : () => unawaited(_saveBudget()),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -2928,7 +3127,7 @@ class _SectionHeader extends StatelessWidget {
 }
 
 class _SettingsCard extends StatelessWidget {
-  const _SettingsCard({required this.child});
+  const _SettingsCard({super.key, required this.child});
   final Widget child;
 
   @override

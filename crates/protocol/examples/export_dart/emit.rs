@@ -217,12 +217,21 @@ fn record(
                 .ok_or("expected named field")?
                 .to_string(),
         );
-        let codec = Codec::parse(field.ty)?;
+        let codec = match (name, key) {
+            // #[serde(with = "optional_micros")] uses the canonical string codec.
+            ("BudgetConfig", "session_budget_usd_micros" | "daily_budget_usd_micros") => {
+                Codec::Optional(Box::new(Codec::Model("WireU64".into())))
+            }
+            _ => Codec::parse(field.ty)?,
+        };
         writeln!(out, "final {} {ident};", codec.dart_type())?;
         write!(keys, "'{key}',")?;
         let decoded = codec.decode(&format!("json['{key}']"));
         // Match Rust defaults only for absent keys. Explicit null is invalid.
         let default = match (name, key) {
+            ("DesktopSettings", "budget") => Some("const BudgetConfig()"),
+            ("BudgetConfig", "context_warn_percent") => Some("80"),
+            ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
             ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
             ("CompressionConfig", "auto_enabled") => Some("true"),
             _ => None,
