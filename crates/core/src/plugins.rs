@@ -13,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod diagnostics;
 mod preferences;
 use preferences::preferences;
 pub use preferences::{WriteLock, lock_writes, set_enabled};
