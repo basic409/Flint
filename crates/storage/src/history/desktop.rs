@@ -124,6 +124,12 @@ impl History {
                 expected BLOB, diff_id TEXT NOT NULL, revisions INTEGER NOT NULL,
                 PRIMARY KEY(session_id,turn_no,path),
                 FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE INDEX IF NOT EXISTS desktop_change_page
+                ON desktop_changes(session_id,turn_no DESC,path,diff_id);
+             CREATE INDEX IF NOT EXISTS live_permissions
+                ON permission_requests(state,operation) WHERE state IN ('pending','approved');
+             CREATE INDEX IF NOT EXISTS live_hook_runs
+                ON stop_hook_runs(state) WHERE state='running';
              CREATE TABLE IF NOT EXISTS desktop_undo (
                 session_id TEXT NOT NULL, turn_no INTEGER NOT NULL, completed INTEGER NOT NULL,
                 PRIMARY KEY(session_id,turn_no)) STRICT;
@@ -157,9 +163,9 @@ impl History {
              CREATE TABLE IF NOT EXISTS desktop_secrets (provider_id TEXT PRIMARY KEY, protected BLOB NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_choices (
                 chat INTEGER PRIMARY KEY REFERENCES desktop_sessions(id) ON DELETE CASCADE,
-                provider_id TEXT NOT NULL, model_id TEXT NOT NULL) STRICT;
-             CREATE INDEX IF NOT EXISTS desktop_turn_events ON session_events(session_id, turn_no, sequence);"
+                provider_id TEXT NOT NULL, model_id TEXT NOT NULL) STRICT;"
         )?;
+        tx.execute_batch(super::events::TURN_INDEX)?;
         // Both old catalogs and fresh installations use the same migration path.
         if !tx.column_exists(None, "desktop_cli_choices", "profile_id")? {
             tx.execute_batch("ALTER TABLE desktop_cli_choices ADD COLUMN profile_id TEXT REFERENCES desktop_cli_engines(id) ON DELETE CASCADE")?;
@@ -676,6 +682,26 @@ impl History {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The initialized desktop catalog always has aliases and registrations.
+    /// Return only the registration bit, never the adapter path or digest.
+    pub fn desktop_workspaces(
+        &self,
+        capabilities: impl Fn() -> flint_protocol::BackendCapabilities,
+    ) -> Result<Vec<Workspace>> {
+        let mut query = self.db.prepare_cached(
+            "SELECT w.id,w.name,w.root_path,w.alias,c.workspace_id IS NOT NULL
+             FROM desktop_workspaces w LEFT JOIN desktop_cli c ON c.workspace_id=w.id
+             ORDER BY w.id DESC",
+        )?;
+        Ok(query
+            .query_map([], |row| {
+                let mut project = workspace(row)?;
+                project.cli = row.get::<_, bool>(4)?.then(&capabilities);
+                Ok(project)
+            })?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn workspace(&self, id: u32) -> Result<Option<Workspace>> {
         Ok(self
             .db
@@ -763,24 +789,33 @@ impl History {
     }
 
     pub fn desktop_settings(&self) -> Result<DesktopSettings> {
-        let data: Option<String> = self
-            .db
-            .query_row("SELECT data FROM desktop_settings WHERE id=1", [], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let mut settings: DesktopSettings = match data {
-            Some(data) => serde_json::from_str(&data)
-                .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?,
-            None => DesktopSettings::default(),
-        };
         let mut query = self
             .db
+            .prepare_cached("SELECT data FROM desktop_settings WHERE id=1")?;
+        let mut rows = query.query([])?;
+        let mut settings: DesktopSettings = if let Some(row) = rows.next()? {
+            let data = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
+            serde_json::from_str(data)
+                .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?
+        } else {
+            DesktopSettings::default()
+        };
+        // Profiles can exist before the first settings save.
+        let mut profiles = self
+            .db
             .prepare_cached("SELECT profile FROM desktop_cli_engines ORDER BY rowid")?;
+        let mut rows = profiles.query([])?;
         settings.cli_engines.clear();
-        for row in query.query_map([], |row| row.get::<_, String>(0))? {
+        while let Some(row) = rows.next()? {
+            let profile = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?;
             settings.cli_engines.push(
-                serde_json::from_str(&row?)
+                serde_json::from_str(profile)
                     .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?,
             );
         }
@@ -967,11 +1002,10 @@ impl History {
     }
 
     pub fn has_chat(&self, id: u32) -> Result<bool> {
-        Ok(self.db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM desktop_sessions WHERE id=?1)",
-            [id],
-            |r| r.get(0),
-        )?)
+        Ok(self
+            .db
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM desktop_sessions WHERE id=?1)")?
+            .query_row([id], |r| r.get(0))?)
     }
 
     /// Read the cursor in the same statement as the head turn. Replay that
@@ -987,31 +1021,30 @@ impl History {
     ) -> Result<(Vec<ChatSession>, Option<u32>)> {
         // The public cursor stays an ID. Resolve its sort key and page against
         // the same WAL snapshot, even across the pinned/unpinned boundary.
-        let tx = self.db.unchecked_transaction()?;
+        let _snapshot = before
+            .map(|_| self.db.unchecked_transaction())
+            .transpose()?;
         let (pin, updated, id) = match before {
             None => (2_i64, i64::MAX, i64::MAX),
-            Some(id) => tx.query_row(
-                "SELECT pinned,updated_at,id FROM desktop_sessions WHERE id=?1 AND archived=?2",
-                params![id, archived],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?,
+            Some(id) => self
+                .db
+                .prepare_cached(
+                    "SELECT pinned,updated_at,id FROM desktop_sessions WHERE id=?1 AND archived=?2",
+                )?
+                .query_row(params![id, archived], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?,
         };
-        let mut query = tx.prepare_cached(
-            "SELECT id, s.title,
-             COALESCE((SELECT MIN(sequence)-1 FROM session_events WHERE session_id='chat-'||s.id
-               AND turn_no=(SELECT MAX(turn_no) FROM turns WHERE session_id='chat-'||s.id)),0), c.provider_id,c.model_id,c.effort,s.workspace_id,s.mode,
-               EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=s.id),s.pinned,s.planner,
-               (SELECT profile_id FROM desktop_cli_choices WHERE chat=s.id)
-             FROM desktop_sessions s LEFT JOIN desktop_choices c ON c.chat=s.id
-             WHERE archived=?1 AND (s.pinned,s.updated_at,s.id)<(?2,?3,?4)
-             ORDER BY s.pinned DESC,s.updated_at DESC,s.id DESC LIMIT 51"
-        )?;
+        let mut query = self.db.prepare_cached(include_str!("chat_sessions.sql"))?;
         let mut rows = query.query(params![archived, pin, updated, id])?;
         let mut sessions = Vec::new();
         let mut last = None;
         while let Some(row) = rows.next()? {
             if sessions.len() == 50 {
                 return Ok((sessions, last));
+            }
+            if sessions.is_empty() {
+                sessions.reserve_exact(50);
             }
             let id: u32 = row.get(0)?;
             last = Some(id);
@@ -1130,7 +1163,17 @@ mod tests {
         };
         db.select_chat_model(2, Some(&model))?;
         db.save_cli_engine(&profile, [2; 32])?;
+        assert!(db.desktop_settings()?.cli_engines == std::slice::from_ref(&profile));
         db.select_chat_cli_engine(2, Some("reader"))?;
+        let (sessions, _) = db.chat_sessions(None)?;
+        assert_eq!(sessions.len(), 2);
+        for session in sessions {
+            assert_eq!(session.cli, Some(true));
+            assert_eq!(
+                session.cli_engine_id.as_deref(),
+                (session.session_id == "chat-2").then_some("reader")
+            );
+        }
         db.select_chat_cli_engine(2, None)?;
         assert!(!db.chat_uses_cli(2)?);
         assert!(db.chat_model(2)?.as_ref() == Some(&model));
