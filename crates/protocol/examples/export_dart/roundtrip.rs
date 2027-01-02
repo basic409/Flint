@@ -85,6 +85,33 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     }
     cases.valid::<EventPage>(json!({"head":u64::MAX.to_string(), "events":events}))?;
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"GetPriceCatalog"}))?;
+    cases.valid::<DesktopReply>(json!({"type":"PriceCatalog","entries":[{
+        "provider":"openai","model_id":"gpt-4o","input_price":"2.5","output_price":"10",
+        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2026-12"
+    }]}))?;
+    for command in ["DetectStopHookPresets", "GetStopHook", "ClearStopHook"] {
+        cases.valid::<DesktopCommand>(json!({"type":command,"workspace_id":7}))?;
+        cases.invalid::<DesktopCommand>(json!({"type":command,"workspace_id":7,"path":"."}));
+    }
+    let preset = json!({
+        "id":"rust-test@apps/core","stack":"rust","label_zh":"Rust 测试","label_en":"Rust tests",
+        "description_zh":"运行 Rust 测试","description_en":"Run Rust tests",
+        "program":"cargo","args":["test"],"timeout_secs":300,"relative_workdir":"apps/core"
+    });
+    cases.valid::<DesktopReply>(json!({"type":"StopHookPresets","presets":[preset]}))?;
+    cases.valid::<DesktopReply>(json!({"type":"StopHookPresets","presets":[]}))?;
+    cases.valid::<DesktopReply>(
+        json!({"type":"StopHook","preset":preset,"verifier_registered":true}),
+    )?;
+    cases.valid::<DesktopReply>(
+        json!({"type":"StopHook","preset":null,"verifier_registered":false}),
+    )?;
+    let mut save = json!({"type":"SaveStopHook","workspace_id":7,
+        "preset_id":"rust-test@apps/core","timeout_secs":300});
+    cases.valid::<DesktopCommand>(save.clone())?;
+    save["program"] = json!("other");
+    cases.invalid::<DesktopCommand>(save);
     cases.valid::<DesktopCommand>(json!({"type":"CheckUpdate"}))?;
     cases.valid::<DesktopCommand>(json!({"type":"UpdateStatus"}))?;
     cases.valid::<DesktopCommand>(json!({"type":"DownloadUpdate","version":"0.1.1-alpha"}))?;

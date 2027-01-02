@@ -1269,6 +1269,117 @@ final class PromptTemplate {
   };
 }
 
+final class StopHookPresetInfo {
+  final String id;
+  final String stack;
+  final String labelZh;
+  final String labelEn;
+  final String descriptionZh;
+  final String descriptionEn;
+  final String program;
+  final List<String> args;
+  final int timeoutSecs;
+  final String relativeWorkdir;
+  const StopHookPresetInfo({
+    required this.id,
+    required this.stack,
+    required this.labelZh,
+    required this.labelEn,
+    required this.descriptionZh,
+    required this.descriptionEn,
+    required this.program,
+    required this.args,
+    required this.timeoutSecs,
+    required this.relativeWorkdir,
+  });
+  factory StopHookPresetInfo.fromJson(Object? value) {
+    final json = _object(value, const {
+      'id',
+      'stack',
+      'label_zh',
+      'label_en',
+      'description_zh',
+      'description_en',
+      'program',
+      'args',
+      'timeout_secs',
+      'relative_workdir',
+    });
+    return StopHookPresetInfo(
+      id: _string(json['id']),
+      stack: _string(json['stack']),
+      labelZh: _string(json['label_zh']),
+      labelEn: _string(json['label_en']),
+      descriptionZh: _string(json['description_zh']),
+      descriptionEn: _string(json['description_en']),
+      program: _string(json['program']),
+      args: _list(json['args'], _string),
+      timeoutSecs: _u32(json['timeout_secs']),
+      relativeWorkdir: _string(json['relative_workdir']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'id': _string(id),
+    'stack': _string(stack),
+    'label_zh': _string(labelZh),
+    'label_en': _string(labelEn),
+    'description_zh': _string(descriptionZh),
+    'description_en': _string(descriptionEn),
+    'program': _string(program),
+    'args': args.map((v) => _string(v)).toList(growable: false),
+    'timeout_secs': _u32(timeoutSecs),
+    'relative_workdir': _string(relativeWorkdir),
+  };
+}
+
+final class PriceCatalogEntry {
+  final String provider;
+  final String modelId;
+  final String? inputPrice;
+  final String? outputPrice;
+  final String? cacheReadPrice;
+  final String? cacheWritePrice;
+  final String catalogVersion;
+  const PriceCatalogEntry({
+    required this.provider,
+    required this.modelId,
+    this.inputPrice,
+    this.outputPrice,
+    this.cacheReadPrice,
+    this.cacheWritePrice,
+    required this.catalogVersion,
+  });
+  factory PriceCatalogEntry.fromJson(Object? value) {
+    final json = _object(value, const {
+      'provider',
+      'model_id',
+      'input_price',
+      'output_price',
+      'cache_read_price',
+      'cache_write_price',
+      'catalog_version',
+    });
+    return PriceCatalogEntry(
+      provider: _string(json['provider']),
+      modelId: _string(json['model_id']),
+      inputPrice: _optional(json['input_price'], _string),
+      outputPrice: _optional(json['output_price'], _string),
+      cacheReadPrice: _optional(json['cache_read_price'], _string),
+      cacheWritePrice: _optional(json['cache_write_price'], _string),
+      catalogVersion: _string(json['catalog_version']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'provider': _string(provider),
+    'model_id': _string(modelId),
+    'input_price': _optional(inputPrice, _string),
+    'output_price': _optional(outputPrice, _string),
+    'cache_read_price': _optional(cacheReadPrice, _string),
+    'cache_write_price': _optional(cacheWritePrice, _string),
+    'catalog_version': _string(catalogVersion),
+  };
+}
+
 final class McpServer {
   final String id;
   final int? workspaceId;
@@ -1598,6 +1709,13 @@ sealed class DesktopCommand {
   Map<String, Object?> toJson();
   factory DesktopCommand.fromJson(Object? value) =>
       switch (_object(value)['type']) {
+        'GetPriceCatalog' => DesktopCommandGetPriceCatalog._decode(value),
+        'DetectStopHookPresets' => DesktopCommandDetectStopHookPresets._decode(
+          value,
+        ),
+        'GetStopHook' => DesktopCommandGetStopHook._decode(value),
+        'SaveStopHook' => DesktopCommandSaveStopHook._decode(value),
+        'ClearStopHook' => DesktopCommandClearStopHook._decode(value),
         'McpServers' => DesktopCommandMcpServers._decode(value),
         'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
         'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
@@ -1671,6 +1789,91 @@ sealed class DesktopCommand {
         'Cancel' => DesktopCommandCancel._decode(value),
         _ => _invalid('DesktopCommand tag'),
       };
+}
+
+final class DesktopCommandGetPriceCatalog extends DesktopCommand {
+  const DesktopCommandGetPriceCatalog();
+  factory DesktopCommandGetPriceCatalog._decode(Object? value) {
+    _object(value, const {'type'});
+    return DesktopCommandGetPriceCatalog();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'GetPriceCatalog'};
+}
+
+final class DesktopCommandDetectStopHookPresets extends DesktopCommand {
+  final int workspaceId;
+  const DesktopCommandDetectStopHookPresets({required this.workspaceId});
+  factory DesktopCommandDetectStopHookPresets._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandDetectStopHookPresets(
+      workspaceId: _u32(json['workspace_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'DetectStopHookPresets',
+    'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandGetStopHook extends DesktopCommand {
+  final int workspaceId;
+  const DesktopCommandGetStopHook({required this.workspaceId});
+  factory DesktopCommandGetStopHook._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandGetStopHook(workspaceId: _u32(json['workspace_id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'GetStopHook',
+    'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandSaveStopHook extends DesktopCommand {
+  final int workspaceId;
+  final String presetId;
+  final int timeoutSecs;
+  const DesktopCommandSaveStopHook({
+    required this.workspaceId,
+    required this.presetId,
+    required this.timeoutSecs,
+  });
+  factory DesktopCommandSaveStopHook._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'workspace_id',
+      'preset_id',
+      'timeout_secs',
+    });
+    return DesktopCommandSaveStopHook(
+      workspaceId: _u32(json['workspace_id']),
+      presetId: _string(json['preset_id']),
+      timeoutSecs: _u32(json['timeout_secs']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SaveStopHook',
+    'workspace_id': _u32(workspaceId),
+    'preset_id': _string(presetId),
+    'timeout_secs': _u32(timeoutSecs),
+  };
+}
+
+final class DesktopCommandClearStopHook extends DesktopCommand {
+  final int workspaceId;
+  const DesktopCommandClearStopHook({required this.workspaceId});
+  factory DesktopCommandClearStopHook._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandClearStopHook(workspaceId: _u32(json['workspace_id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ClearStopHook',
+    'workspace_id': _u32(workspaceId),
+  };
 }
 
 final class DesktopCommandMcpServers extends DesktopCommand {
@@ -3532,6 +3735,9 @@ sealed class DesktopReply {
   Map<String, Object?> toJson();
   factory DesktopReply.fromJson(Object? value) =>
       switch (_object(value)['type']) {
+        'PriceCatalog' => DesktopReplyPriceCatalog._decode(value),
+        'StopHookPresets' => DesktopReplyStopHookPresets._decode(value),
+        'StopHook' => DesktopReplyStopHook._decode(value),
         'UpdateState' => DesktopReplyUpdateState._decode(value),
         'McpServers' => DesktopReplyMcpServers._decode(value),
         'McpApproval' => DesktopReplyMcpApproval._decode(value),
@@ -3567,6 +3773,57 @@ sealed class DesktopReply {
         'Accepted' => DesktopReplyAccepted._decode(value),
         _ => _invalid('DesktopReply tag'),
       };
+}
+
+final class DesktopReplyPriceCatalog extends DesktopReply {
+  final List<PriceCatalogEntry> entries;
+  const DesktopReplyPriceCatalog({required this.entries});
+  factory DesktopReplyPriceCatalog._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyPriceCatalog(
+      entries: _list(json['entries'], PriceCatalogEntry.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'PriceCatalog',
+    'entries': entries.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyStopHookPresets extends DesktopReply {
+  final List<StopHookPresetInfo> presets;
+  const DesktopReplyStopHookPresets({required this.presets});
+  factory DesktopReplyStopHookPresets._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyStopHookPresets(
+      presets: _list(json['presets'], StopHookPresetInfo.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'StopHookPresets',
+    'presets': presets.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyStopHook extends DesktopReply {
+  final StopHookPresetInfo? preset;
+  final bool verifierRegistered;
+  const DesktopReplyStopHook({this.preset, required this.verifierRegistered});
+  factory DesktopReplyStopHook._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyStopHook(
+      preset: _optional(json['preset'], StopHookPresetInfo.fromJson),
+      verifierRegistered: _boolean(json['verifier_registered']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'StopHook',
+    'preset': preset?.toJson(),
+    'verifier_registered': _boolean(verifierRegistered),
+  };
 }
 
 final class DesktopReplyUpdateState extends DesktopReply {

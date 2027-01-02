@@ -16,6 +16,8 @@ import 'runtime_env_panel.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
+part 'settings_stop_hook.dart';
+
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
 /// `FlintPillTabs` navigation, single-child `FlintFadeIn(offsetY: 0)` section
 /// transitions (zero ghosting / zero vertical jump), and downward `FlintAccordion`
@@ -30,7 +32,7 @@ class FlintSettings extends StatefulWidget {
     this.hideToTray = true,
     this.onToggleHideToTray,
     this.workspaces = const [],
-    this.workspaceId,
+    this.activeWorkspaceId,
     this.reviewCommand,
     this.updates,
     this.showUpdates = false,
@@ -50,7 +52,7 @@ class FlintSettings extends StatefulWidget {
   final bool hideToTray;
   final VoidCallback? onToggleHideToTray;
   final List<Workspace> workspaces;
-  final int? workspaceId;
+  final int? activeWorkspaceId;
   final Future<DesktopReply> Function(DesktopCommand)? reviewCommand;
   final Future<DesktopReply> Function(DesktopCommand) onCommand;
   final ValueChanged<DesktopSettings> onSettingsUpdated;
@@ -64,6 +66,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   static const _runtimeSection = 5;
   static const _updatesSection = 6;
   static const _budgetSection = 7;
+  static const _stopHookSection = 8;
 
   static const _sections = [
     (
@@ -105,6 +108,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       label: '预算与上下文',
       icon: FlintGlyph.shield,
       keywords: 'budget cost context 美元 上限 费用 每日 提醒',
+    ),
+    (
+      label: '项目验证',
+      icon: FlintGlyph.shield,
+      keywords: 'stop hook 验证 预设 测试 rust node.js python flutter go',
     ),
   ];
 
@@ -165,6 +173,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   bool _modelReasoning = true;
   bool _modelEnabled = true;
   bool _customPricing = false;
+  List<PriceCatalogEntry>? _priceCatalog;
+  PriceCatalogEntry? _filledQuote;
+  bool _loadingCatalog = false;
   final _inPrice = TextEditingController();
   final _inPriceFocus = FocusNode();
   final _outPrice = TextEditingController();
@@ -225,6 +236,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     }
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
+    _modelId.addListener(_discardStaleQuote);
     _syncThreshold(widget.settings.compression);
     _syncBudget(widget.settings.budget);
     _syncShortcutControllers(widget.settings.shortcuts);
@@ -236,6 +248,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void didUpdateWidget(FlintSettings oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.settings.providers != widget.settings.providers) {
+      _discardStaleQuote();
+    }
     if (!widget.settings.budget.sameAs(oldWidget.settings.budget)) {
       _syncBudget(widget.settings.budget);
     }
@@ -368,7 +383,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       _flash(e.reason, error: true);
       return null;
     } on Object {
-      _flash('请求失败，请检查本地服务和输入内容', error: true);
+      _flash('请求失败，请检查本地服务和填写的内容', error: true);
       return null;
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -611,8 +626,18 @@ class _FlintSettingsState extends State<FlintSettings> {
   static int _formatIndex(ByokFormat format) =>
       _formats.indexWhere((item) => item.format == format);
 
+  // Older settings omit the switch. Keep their overrides when editing a model.
+  static bool _hasCustomPricing(ModelConfig model) =>
+      model.customPricing ??
+      (model.multiplier != '1' ||
+          model.inputPrice != null ||
+          model.outputPrice != null ||
+          model.cacheReadPrice != null ||
+          model.cacheWritePrice != null);
+
   void _openModelEditor({ModelConfig? existing, RemoteModel? fromRemote}) {
     setState(() {
+      _filledQuote = null;
       _editingModel = true;
       _editingModelKey = existing == null
           ? null
@@ -628,7 +653,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           '';
       _modelReasoning = existing?.supportsReasoning ?? true;
       _modelEnabled = existing?.enabled ?? true;
-      _customPricing = existing?.customPricing ?? false;
+      _customPricing = existing != null && _hasCustomPricing(existing);
       _inPrice.text = existing?.inputPrice ?? '';
       _outPrice.text = existing?.outputPrice ?? '';
       _cacheReadPrice.text = existing?.cacheReadPrice ?? '';
@@ -642,6 +667,126 @@ class _FlintSettingsState extends State<FlintSettings> {
       _tierRead.text = tier?.cacheReadPrice ?? '';
       _tierWrite.text = tier?.cacheWritePrice ?? '';
     });
+    if (_customPricing) unawaited(_loadPriceCatalog());
+  }
+
+  Future<void> _loadPriceCatalog() async {
+    if (_loadingCatalog || _priceCatalog != null) return;
+    _loadingCatalog = true;
+    try {
+      final reply = await widget.onCommand(
+        const DesktopCommandGetPriceCatalog(),
+      );
+      if (mounted && reply is DesktopReplyPriceCatalog) {
+        setState(() => _priceCatalog = reply.entries);
+      }
+    } on Object {
+      // Manual pricing also works with older daemons without a catalog.
+    } finally {
+      _loadingCatalog = false;
+    }
+  }
+
+  // Use the same exact vendor aliases and optional model prefix as PriceBook.
+  static String _catalogKey(String value) {
+    final key = value.trim();
+    // PriceBook only folds ASCII. Unicode case folding can create false matches.
+    return key.codeUnits.any((c) => c > 127) ? key : key.toLowerCase();
+  }
+
+  static String _vendor(String value) => switch (_catalogKey(value)) {
+    'alibaba' => 'qwen',
+    'zai' => 'zhipu',
+    'x-ai' => 'xai',
+    final id => id,
+  };
+
+  PriceCatalogEntry? _quote(ProviderConfig provider, String modelId) {
+    final catalog = _priceCatalog;
+    if (catalog == null) return null;
+    final id = _vendor(provider.id);
+    // Providers created in Settings have opaque local IDs.
+    final vendor = catalog.any((entry) => entry.provider == id)
+        ? id
+        : _vendor(provider.name);
+    final parts = _catalogKey(modelId).split('/');
+    if (parts.length > 2 ||
+        parts.length == 2 &&
+            (parts.first.trim() != parts.first ||
+                _vendor(parts.first) != vendor)) {
+      return null;
+    }
+    return catalog
+        .where(
+          (entry) => entry.provider == vendor && entry.modelId == parts.last,
+        )
+        .firstOrNull;
+  }
+
+  // Don't silently save the previous model's quote for a new model. Keep
+  // individual rates that the user has edited since filling the reference.
+  void _discardStaleQuote() {
+    final old = _filledQuote;
+    if (old == null) return;
+    final provider = widget.settings.providers
+        .where((item) => item.id == _modelProviderId)
+        .firstOrNull;
+    if (provider != null && _quote(provider, _modelId.text) == old) return;
+    _filledQuote = null;
+    if (_inPrice.text == old.inputPrice) _inPrice.clear();
+    if (_outPrice.text == old.outputPrice) _outPrice.clear();
+    if (_cacheReadPrice.text == old.cacheReadPrice) _cacheReadPrice.clear();
+    if (_cacheWritePrice.text == old.cacheWritePrice) _cacheWritePrice.clear();
+  }
+
+  Widget _referencePrice(FlintPalette p, ProviderConfig provider) {
+    return ValueListenableBuilder(
+      valueListenable: _modelId,
+      builder: (context, value, _) {
+        final quote = _quote(provider, value.text);
+        if (quote == null) return const SizedBox.shrink();
+        final version = quote.catalogVersion.replaceFirst(
+          RegExp(r'^text-usd-'),
+          '',
+        );
+        final rates = [
+          if (quote.inputPrice case final rate?) '输入 \$$rate',
+          if (quote.outputPrice case final rate?) '输出 \$$rate',
+        ];
+        if (rates.isEmpty) return const SizedBox.shrink();
+        return Wrap(
+          spacing: 12,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              '内置参考价（$version）：${rates.join(' / ')}',
+              style: FlintText.style(size: 13, color: p.muted),
+            ),
+            FlintButton(
+              label: '填入参考价',
+              tooltip: '按每百万个词元的美元价格填入，未收录的单价保留原值。保存模型后生效。',
+              height: 30,
+              tonal: true,
+              onPressed: () {
+                _filledQuote = quote;
+                if (quote.inputPrice case final rate?) {
+                  _inPrice.text = rate;
+                }
+                if (quote.outputPrice case final rate?) {
+                  _outPrice.text = rate;
+                }
+                if (quote.cacheReadPrice case final rate?) {
+                  _cacheReadPrice.text = rate;
+                }
+                if (quote.cacheWritePrice case final rate?) {
+                  _cacheWritePrice.text = rate;
+                }
+              },
+            ),
+          ],
+        );
+      },
+    );
   }
 
   String? _opt(TextEditingController c) {
@@ -812,7 +957,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              itemHeight: 32,
+                              // Seven rows plus gaps and padding fit in 219 px.
+                              itemHeight: 27,
                               fontSize: 14,
                               onChanged: (pos) {
                                 final next = visible[pos];
@@ -880,7 +1026,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           padding: const EdgeInsets.fromLTRB(28, 16, 28, 0),
                           child: DecoratedBox(
                             decoration: BoxDecoration(
-                              color: _bannerError ? p.dangerBg : p.surface,
+                              color: _bannerError ? p.elevated : p.surface,
                               borderRadius: BorderRadius.circular(10),
                             ),
                             child: Padding(
@@ -895,7 +1041,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                                       _banner ?? _lastBanner,
                                       style: FlintText.style(
                                         size: 13,
-                                        color: _bannerError ? p.dangerFg : p.fg,
+                                        color: p.fg,
+                                        weight: _bannerError
+                                            ? FontWeight.w600
+                                            : FontWeight.w400,
                                       ),
                                     ),
                                   ),
@@ -931,6 +1080,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 widget.updates!,
                               ),
                               _budgetSection => _buildBudgetSection(p),
+                              _stopHookSection => _StopHookSection(
+                                workspaces: widget.workspaces,
+                                activeWorkspaceId: widget.activeWorkspaceId,
+                                onCommand: widget.onCommand,
+                              ),
                               _ => _buildGeneralSection(p),
                             },
                           ),
@@ -1319,7 +1473,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                   FlintButton(
                     icon: FlintGlyph.trash,
                     tooltip: '删除厂商',
-                    danger: true,
                     height: 32,
                     iconSize: 15,
                     onPressed: _busy
@@ -1450,7 +1603,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         _SectionHeader(
           title: '模型与费率',
-          subtitle: '默认自动匹配 2026-12 内置价目表与上下文容量；仅在需要覆盖中转倍率或自定价时开启自定义定价。',
+          subtitle: '默认自动匹配内置价目表与上下文容量。开启自定义定价后可调整单价和倍率。',
           trailing: FlintButton(
             icon: FlintGlyph.plus,
             label: '添加模型',
@@ -1632,10 +1785,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                             m.modelId,
                             if (m.contextLimit case final c?)
                               '${(c / 1000).round()}K 上下文',
-                            if (m.customPricing == true)
+                            if (_hasCustomPricing(m))
                               '自定义定价 · ${m.multiplier}x'
                             else
-                              '内置参考价',
+                              '自动匹配价格',
                           ].join(' · '),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -1698,7 +1851,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                   FlintButton(
                     icon: FlintGlyph.trash,
                     tooltip: '删除模型',
-                    danger: true,
                     height: 32,
                     iconSize: 15,
                     onPressed: _busy
@@ -1754,8 +1906,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                     : providers.first.name,
                 options: [for (final pr in providers) pr.name],
                 index: provIdx >= 0 ? provIdx : 0,
-                onSelected: (i) =>
-                    setState(() => _modelProviderId = providers[i].id),
+                onSelected: (i) => setState(() {
+                  _modelProviderId = providers[i].id;
+                  _discardStaleQuote();
+                }),
               ),
             ),
           _FormRow(
@@ -1793,9 +1947,12 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
           _ToggleRow(
             title: '自定义单价与倍率',
-            subtitle: '默认关闭，自动按内置参考价目表计费。',
+            subtitle: '关闭时自动匹配参考价。未收录的模型显示费用未知。',
             value: _customPricing,
-            onChanged: () => setState(() => _customPricing = !_customPricing),
+            onChanged: () {
+              setState(() => _customPricing = !_customPricing);
+              if (_customPricing) unawaited(_loadPriceCatalog());
+            },
           ),
           FlintAccordion(
             expanded: _customPricing,
@@ -1805,6 +1962,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 spacing: 10,
                 children: [
+                  if (provIdx >= 0 && _priceCatalog != null)
+                    _referencePrice(p, providers[provIdx]),
                   Row(
                     spacing: 10,
                     children: [
@@ -1858,7 +2017,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                   ),
                   _ToggleRow(
                     title: '启用输入阶梯定价',
-                    subtitle: '当单次输入超过阈值 Token 时整笔按第二档计费。',
+                    subtitle: '单次输入达到起始数量时，整笔按第二档计费。',
                     value: _useTier,
                     onChanged: () => setState(() => _useTier = !_useTier),
                   ),
@@ -2668,7 +2827,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                   margin: const EdgeInsets.only(bottom: 14),
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: p.dangerBg,
+                    color: p.elevated,
                     borderRadius: BorderRadius.circular(14),
                   ),
                   child: Column(
@@ -2680,7 +2839,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                         style: FlintText.style(
                           size: 14,
                           weight: FontWeight.w600,
-                          color: p.dangerFg,
+                          color: p.fg,
                         ),
                       ),
                       Text(
@@ -2712,7 +2871,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                       ),
                       Text(
                         '风险提示：${_pendingMcpApproval!.risk}',
-                        style: FlintText.style(size: 12, color: p.dangerFg),
+                        style: FlintText.style(
+                          size: 12,
+                          color: p.fg,
+                          weight: FontWeight.w600,
+                        ),
                       ),
                       const SizedBox(height: 6),
                       Row(
@@ -2728,7 +2891,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                           ),
                           FlintButton(
                             label: '批准登记',
-                            danger: true,
                             onPressed: _busy
                                 ? null
                                 : () => unawaited(_resolveMcpApproval(true)),
@@ -2854,7 +3016,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
         ),
         if (_loadingMcp && !_mcpLoaded)
-          _EmptySettingsCard(title: '正在加载 MCP 服务…', subtitle: '正在读取已登记的本地服务列表。')
+          _EmptySettingsCard(title: '正在加载 MCP 服务…', subtitle: '正在从本地服务读取已登记列表。')
         else if (_mcpServers.isEmpty)
           _EmptySettingsCard(
             title: '尚未登记任何 MCP 服务',
@@ -2930,7 +3092,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                   FlintButton(
                     icon: FlintGlyph.trash,
                     tooltip: '解绑 MCP 服务',
-                    danger: true,
                     height: 32,
                     iconSize: 15,
                     onPressed: _busy ? null : () => unawaited(_removeMcp(srv)),
@@ -3085,11 +3246,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildRuntimeEnvSection() {
-    final workspace = widget.workspaceId == null
-        ? null
-        : widget.workspaces
-              .where((item) => item.workspaceId == widget.workspaceId)
-              .firstOrNull;
+    final workspace = widget.workspaces
+        .where((item) => item.workspaceId == widget.activeWorkspaceId)
+        .firstOrNull;
     return ListView(
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
       children: [

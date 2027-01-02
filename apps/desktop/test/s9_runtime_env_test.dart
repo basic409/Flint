@@ -166,7 +166,7 @@ void main() {
                 Workspace(workspaceId: 1, name: '其他', rootPath: '/other'),
                 _workspace,
               ],
-              workspaceId: 7,
+              activeWorkspaceId: 7,
               onToggleTheme: () {},
               onSettingsUpdated: (_) {},
               onClose: () {},

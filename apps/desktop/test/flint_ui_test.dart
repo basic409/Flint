@@ -2892,7 +2892,7 @@ void main() {
       expect(find.text('厂商与密钥'), findsWidgets);
       final tabs = find.byType(FlintPillTabs).first;
       final labels = tester.widget<FlintPillTabs>(tabs).labels;
-      expect(labels, containsAll(['工作区运行环境', '预算与上下文']));
+      expect(labels, containsAll(['工作区运行环境', '预算与上下文', '项目验证']));
       // Allow 4px between rows and 3px of padding at each edge.
       expect(
         tester.getSize(tabs).height,
