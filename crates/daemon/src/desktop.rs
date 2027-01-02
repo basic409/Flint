@@ -656,6 +656,7 @@ pub(crate) struct Desktop {
     mcp_permits: mcp::CallPermits,
     uploads: images::Uploads,
     active: HashMap<String, ActiveTurn>,
+    deferred_finish: Option<(String, String)>,
     queue_aborts: HashMap<String, &'static str>,
     compactions: compaction::Jobs,
     terminals: VecDeque<(String, String, flint_cli_host::Terminal)>,
@@ -737,6 +738,7 @@ impl Desktop {
             mcp_permits: mcp::CallPermits::default(),
             uploads: images::Uploads::default(),
             active: HashMap::new(),
+            deferred_finish: None,
             queue_aborts: HashMap::new(),
             compactions: compaction::Jobs::default(),
             terminals: VecDeque::new(),
@@ -1866,12 +1868,15 @@ impl Desktop {
                 self.start_turn(
                     Submission {
                         session_id,
+                        images: images.map(|ids| Images::Staged {
+                            turn: turn_id.clone(),
+                            ids,
+                        }),
                         turn_id,
                         prompt,
                         mode,
                         role,
                         cli,
-                        images: images.map(Images::Staged),
                     },
                     VecDeque::new(),
                 )?;

@@ -118,7 +118,7 @@ fn read_plans() -> Test {
     check_plan(
         &db,
         "budget",
-        include_str!("../src/history/budget_summary.sql"),
+        History::BUDGET_SUMMARY_SQL,
         [CHAT],
         &["usage_by_session", "usage_by_recorded_at"],
     )?;

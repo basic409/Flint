@@ -34,7 +34,7 @@ impl Reserved {
         self.ids.len()
     }
 
-    pub fn load(mut self, session: &str) -> Result<Vec<TurnImage>> {
+    pub fn load(&mut self, session: &str) -> Result<Vec<TurnImage>> {
         self.uploads.load(session, &self.turn, &self.ids)
     }
 }
@@ -55,11 +55,9 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Uploads {
-    pub fn reserve(
-        &mut self,
-        session: &str,
+    pub fn selection(
         attachments: Vec<flint_protocol::FollowUpAttachment>,
-    ) -> Result<Reserved> {
+    ) -> Result<(String, Vec<String>)> {
         let turn = attachments
             .first()
             .ok_or_else(|| rejected("缺少图片"))?
@@ -68,7 +66,13 @@ impl Uploads {
         if attachments.iter().any(|item| item.turn_id != turn) {
             return Err(rejected("图片必须来自同一轮上传"));
         }
-        let ids: Vec<_> = attachments.into_iter().map(|item| item.image_id).collect();
+        Ok((
+            turn,
+            attachments.into_iter().map(|item| item.image_id).collect(),
+        ))
+    }
+
+    pub fn reserve(&mut self, session: &str, turn: String, ids: Vec<String>) -> Result<Reserved> {
         self.load(session, &turn, &ids)?;
         let files = self
             .0

@@ -14,6 +14,18 @@ impl History {
         let title = title.map(Self::validate_title).transpose()?;
         let source = format!("chat-{id}");
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let mut limit = up_to_turn_number.unwrap_or(u32::MAX);
+        // A v12 code plan owns its events through a live execution record,
+        // which a conversation fork must never inherit. Stay before that
+        // boundary rather than copying events with no replay owner.
+        if tx.table_exists(None, "code_tasks")? {
+            limit = tx.query_row(
+                "SELECT coalesce(min(turn_no)-1,?2) FROM code_tasks
+                 WHERE session_id=?1 AND turn_no<=?2",
+                params![source, limit],
+                |r| r.get(0),
+            )?;
+        }
         // Legacy catalogs can contain plain committed pairs without Ask rows.
         // A failed/cancelled turn may be historical, but cannot be the fork tip.
         let through: u32 = tx.query_row(
@@ -21,9 +33,9 @@ impl History {
              LEFT JOIN ask_requests a USING(session_id,turn_no)
              WHERE t.session_id=?1 AND t.turn_no<=?2
                AND (a.state='answered' OR (a.state IS NULL AND t.assistant_text<>''))
-               AND NOT EXISTS(SELECT 1 FROM ask_requests
-                   WHERE session_id=?1 AND turn_no<=t.turn_no AND state='streaming')",
-            params![source, up_to_turn_number.unwrap_or(u32::MAX)],
+               AND t.turn_no<coalesce((SELECT min(turn_no) FROM ask_requests
+                   WHERE session_id=?1 AND state='streaming'),?2+1)",
+            params![source, limit],
             |r| r.get(0),
         )?;
         if through == 0 || up_to_turn_number.is_some_and(|n| n != through) {
@@ -89,9 +101,11 @@ fn copy_prefix(tx: &Transaction<'_>, source: &str, child: &str, through: u32) ->
          FROM ask_requests a JOIN usage_snapshots u USING(request_id)
          WHERE a.session_id=?1 AND a.turn_no<=?3", args,
     )?;
+    // Overlapping streams can interleave their events. Filtering later turns
+    // must not leave a hole in the child's session-local replay cursor.
     tx.execute(
         "INSERT INTO session_events(session_id,sequence,turn_no,timestamp_ms,payload_json)
-         SELECT ?2,sequence,turn_no,timestamp_ms,payload_json FROM session_events
+         SELECT ?2,row_number() OVER (ORDER BY sequence),turn_no,timestamp_ms,payload_json FROM session_events
          WHERE session_id=?1 AND turn_no<=?3",
         args,
     )?;

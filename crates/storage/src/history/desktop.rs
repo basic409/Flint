@@ -1047,7 +1047,27 @@ impl History {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?,
         };
-        let mut query = self.db.prepare_cached(Self::CHAT_SESSIONS_SQL)?;
+        // A read-only catalog report can precede the desktop owner's migration.
+        // Keep the indexed query unchanged on current stores.
+        let mut query = match self.db.prepare_cached(Self::CHAT_SESSIONS_SQL) {
+            Err(_)
+                if !self
+                    .db
+                    .column_exists(None, "desktop_sessions", "parent_session_id")?
+                    || !self
+                        .db
+                        .column_exists(None, "desktop_sessions", "forked_from_turn")? =>
+            {
+                self.db.prepare_cached(&format!(
+                    "WITH desktop_sessions AS (
+                       SELECT *, NULL AS parent_session_id, NULL AS forked_from_turn
+                       FROM main.desktop_sessions
+                     ) {}",
+                    Self::CHAT_SESSIONS_SQL
+                ))?
+            }
+            result => result?,
+        };
         let mut rows = query.query(params![archived, pin, updated, id])?;
         let mut sessions = Vec::new();
         let mut last = None;

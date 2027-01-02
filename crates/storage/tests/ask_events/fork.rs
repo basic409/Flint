@@ -41,9 +41,12 @@ fn fork_prefix_replays_independently_and_shares_only_blob_content() -> Test {
         created_at_ms: 2,
         files: vec![SnapshotFile {
             path: temp.path().join("file").to_string_lossy().into_owned(),
-            existed: false,
+            existed: true,
             read_only: false,
-            content: StoredBytes::Inline(vec![]),
+            content: StoredBytes::External {
+                hash,
+                bytes: text.len() as u64,
+            },
         }],
     })?;
     batch.commit()?;
@@ -90,7 +93,36 @@ fn fork_prefix_replays_independently_and_shares_only_blob_content() -> Test {
         })
     };
     assert_eq!(count("blobs")?, 1);
-    assert_eq!(count("blob_refs")?, 2);
+    assert_eq!(count("blob_refs")?, 3);
+    // Delete a nested child first. Its own pre-write snapshot and artifact
+    // share the parent's file but must release only their own references.
+    let nested = db.fork_session(2, None, None)?;
+    let batch = db.begin()?;
+    batch.add_snapshot(&SnapshotRecord {
+        snapshot_id: "nested".into(),
+        session_id: nested.session_id,
+        task_id: "a".into(),
+        turn_id: "a".into(),
+        operation_fingerprint: [2; 32],
+        created_at_ms: 4,
+        files: vec![SnapshotFile {
+            path: temp.path().join("file").to_string_lossy().into_owned(),
+            existed: true,
+            read_only: false,
+            content: StoredBytes::External {
+                hash,
+                bytes: text.len() as u64,
+            },
+        }],
+    })?;
+    batch.commit()?;
+    assert_eq!(count("blobs")?, 1);
+    assert_eq!(count("blob_refs")?, 5);
+    assert!(db.snapshot_turn("chat-1", "nested")?.is_none());
+    db.delete_session(3)?;
+    assert_eq!(count("blob_refs")?, 3);
+    assert!(db.snapshot_turn("chat-1", "original")?.is_some());
+    assert_eq!(db.blobs().read_range(hash, 0, 12)?, text.as_bytes()[..12]);
     db.start_streamed_ask("chat-2", "b", "b", "branch only", &initial("child"), 5)?
         .finish(AskOutcome::Answered("new"), 6)?;
     assert_eq!(db.chat_context("chat-1")?[1].0, "two");
@@ -153,6 +185,62 @@ fn fork_truncates_streaming_head_and_only_carries_applicable_summary() -> Test {
 }
 
 #[test]
+fn fork_replay_skips_interleaved_events_without_a_cursor_gap() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut first = History::open(root.path())?;
+    first.init_desktop()?;
+    first.create_chat()?;
+    let mut second = History::open(root.path())?;
+    let db = History::open(root.path())?;
+    let a = initial("a");
+    let b = initial("b");
+    let one = first.start_streamed_ask("chat-1", "a", "a", "one", &a, 1)?;
+    let two = second.start_streamed_ask("chat-1", "b", "b", "two", &b, 2)?;
+    one.finish(AskOutcome::Answered("done"), 3)?;
+    let child = db.fork_session(1, None, None)?;
+    assert_eq!(child.forked_from_turn, Some(1));
+    let replay = db.events_after(&child.session_id, 0, 32)?;
+    assert!(replay.iter().all(|event| event.turn_id == "a"));
+    assert_eq!(replay.len() as u64, db.event_head(&child.session_id)?);
+    two.finish(AskOutcome::Answered("also done"), 4)?;
+    assert_eq!(db.events_after(&child.session_id, 0, 32)?, replay);
+    Ok(())
+}
+
+#[test]
+fn fork_does_not_copy_a_code_execution_without_its_owner() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut db = History::open(root.path())?;
+    db.init_desktop()?;
+    db.enable_code_tasks()?;
+    db.create_chat()?;
+    db.start_streamed_ask("chat-1", "a", "a", "one", &initial("a"), 1)?
+        .finish(AskOutcome::Answered("done"), 2)?;
+    db.start_execution("chat-1", "task", "code", "run", 3)?;
+    db.attach_plan(
+        "run",
+        "write",
+        &flint_storage::WorktreeRecord {
+            repository: "repo".into(),
+            checkout: "checkout".into(),
+            branch: "flint/task".into(),
+            base_commit: "base".into(),
+        },
+        &[("file", [1; 32])],
+        false,
+    )?;
+    db.start_streamed_ask("chat-1", "b", "b", "later", &initial("b"), 4)?
+        .finish(AskOutcome::Answered("done"), 5)?;
+    assert!(db.fork_session(1, Some(3), None).is_err());
+    let child = db.fork_session(1, None, None)?;
+    assert_eq!(child.forked_from_turn, Some(1));
+    let events = db.events_after(&child.session_id, 0, 32)?;
+    assert!(events.iter().all(|event| event.turn_id == "a"));
+    assert!(db.code_plan("run")?.is_some());
+    Ok(())
+}
+
+#[test]
 fn fork_migrates_legacy_catalog_twice_and_rolls_back_late_failure() -> Test {
     let root = tempfile::tempdir()?;
     let mut db = History::open(root.path())?;
@@ -175,5 +263,43 @@ fn fork_migrates_legacy_catalog_twice_and_rolls_back_late_failure() -> Test {
     assert_eq!(db.last_turn("chat-2")?, 0);
     sql.execute_batch("DROP TRIGGER fail_copy")?;
     assert_eq!(db.fork_session(1, None, None)?.session_id, "chat-2");
+    Ok(())
+}
+
+#[test]
+fn fork_preserves_read_only_legacy_reports_and_archived_source() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut db = History::open(root.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    db.start_streamed_ask("chat-1", "a", "a", "one", &initial("a"), 1)?
+        .finish(AskOutcome::Answered("done"), 2)?;
+    db.archive_session(1, true)?;
+    let budget = db.budget_summary(Some("chat-1"), || false)?;
+    drop(db);
+    let sql = Connection::open(root.path().join("history.sqlite3"))?;
+    sql.execute_batch(
+        "ALTER TABLE desktop_sessions DROP COLUMN parent_session_id;
+         ALTER TABLE desktop_sessions DROP COLUMN forked_from_turn;
+         ALTER TABLE usage_snapshots DROP COLUMN inherited;",
+    )?;
+    let reader = History::read_only(root.path())?;
+    let original = reader.chat_sessions_in(None, true)?.0.remove(0);
+    assert_eq!(original.parent_session_id, None);
+    assert_eq!(original.forked_from_turn, None);
+    assert_eq!(reader.budget_summary(Some("chat-1"), || false)?, budget);
+
+    let db = History::open(root.path())?;
+    db.init_desktop()?;
+    db.init_desktop()?;
+    let child = db.fork_session(1, None, None)?;
+    assert_eq!(child.workspace_id, None);
+    assert_eq!(child.archived, Some(false));
+    assert_eq!(reader.chat_sessions(None)?.0[0].forked_from_turn, Some(1));
+    assert_eq!(
+        reader.chat_sessions_in(None, true)?.0[0].session_id,
+        "chat-1"
+    );
+    assert_eq!(reader.budget_summary(Some("chat-1"), || false)?, budget);
     Ok(())
 }

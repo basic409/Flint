@@ -7,7 +7,7 @@ use tokio::sync::mpsc;
 const LIMIT: usize = 8;
 
 pub(super) enum Images {
-    Staged(Vec<String>),
+    Staged { turn: String, ids: Vec<String> },
     Reserved(images::Reserved),
 }
 
@@ -46,6 +46,11 @@ impl Desktop {
     /// Wait on the existing terminal watch as well as the IPC inbox. A quiet
     /// or disconnected client need not poll to advance its queue.
     pub(crate) fn next_read<T>(&mut self, inbox: &mut mpsc::Receiver<T>) -> Option<T> {
+        if let Some((id, turn)) = self.deferred_finish.take()
+            && self.active.get(&id).is_some_and(|a| a.turn_id == turn)
+        {
+            let _ = self.finish_turn(&id);
+        }
         loop {
             let waits: Vec<_> = self
                 .active
@@ -63,13 +68,25 @@ impl Desktop {
             }
             let finished = self.runtime.block_on(async {
                 tokio::select! {
-                    read = inbox.recv() => Err(read),
+                    biased;
                     (id, _, _) = futures_util::future::select_all(waits) => Ok(id),
+                    read = inbox.recv() => Err(read),
                 }
             });
             match finished {
                 Err(read) => return read,
                 Ok(id) => {
+                    // Give an already waiting cancel/clear one chance before
+                    // dispatch. Defer only once so readers cannot starve it.
+                    match inbox.try_recv() {
+                        Ok(read) => {
+                            self.deferred_finish =
+                                Some((id.clone(), self.active[&id].turn_id.clone()));
+                            return Some(read);
+                        }
+                        Err(mpsc::error::TryRecvError::Disconnected) => return None,
+                        Err(mpsc::error::TryRecvError::Empty) => {}
+                    }
                     // A background failure is reported on that chat's snapshot.
                     let _ = self.finish_turn(&id);
                 }
@@ -98,9 +115,11 @@ impl Desktop {
         // The slot can close just before the terminal commit. Always join
         // before inspecting the durable outcome or opening the next writer.
         let joined = self.runtime.block_on(active.backend.shutdown());
-        let Some(next) = active.pending.pop_front() else {
+        // A successful stop already published its reason. An explicit clear
+        // may have acknowledged it while the worker was shutting down.
+        if active.stopped.is_some() {
             return joined.map_err(unavailable);
-        };
+        }
         if joined.is_err()
             || !self
                 .owner
@@ -110,7 +129,12 @@ impl Desktop {
         {
             self.queue_aborts
                 .insert(session.into(), "上一轮未正常完成或审批被拒绝，已清空队列");
-        } else if self.start_turn(next.turn, active.pending).is_err() {
+            if active.pending.is_empty() {
+                return joined.map_err(unavailable);
+            }
+        } else if let Some(next) = active.pending.pop_front()
+            && self.start_turn(next.turn, active.pending).is_err()
+        {
             self.queue_aborts
                 .insert(session.into(), "后续任务启动失败，已清空队列");
         }
@@ -133,13 +157,22 @@ impl Desktop {
             } => Some("审批被拒绝，已清空队列"),
             _ => None,
         };
-        self.runtime.block_on(active.backend.control(command))?;
+        let cancel_current = matches!(&command,
+            BackendControl::Cancel { task_id } if task_id == &active.turn_id);
+        if let Err(error) = self.runtime.block_on(active.backend.control(command)) {
+            // The worker may have sealed its slot but the next turn is still
+            // ours to stop. A stale task ID must never cancel a newer turn.
+            if !cancel_current || active.busy().map_err(unavailable)? {
+                return Err(error);
+            }
+            if active.pending.is_empty() {
+                return Err(error);
+            }
+        }
         if let Some(reason) = reason {
             active.stopped = Some(reason);
-            if !active.pending.is_empty() {
-                active.pending.clear();
-                self.queue_aborts.insert(session, reason);
-            }
+            active.pending.clear();
+            self.queue_aborts.insert(session, reason);
         }
         Ok(DesktopReply::Accepted {})
     }
@@ -235,7 +268,13 @@ impl Desktop {
         if !SessionBackend::valid_prompt(&prompt) {
             return Err(rejected("提示不能为空或超过 64 KiB"));
         }
+        let previous_policy = self.active.get(&session).map(|a| a.policy);
         self.reap()?;
+        // A delayed QueueFollowUp must not turn into an idle send after a
+        // failure. ClearFollowUpQueue or a new explicit send acknowledges it.
+        if let Some(reason) = self.queue_aborts.get(&session) {
+            return Err(rejected(reason));
+        }
         if let Some(active) = self.active.get(&session) {
             if let Some(reason) = active.stopped {
                 return Err(rejected(reason));
@@ -270,9 +309,14 @@ impl Desktop {
         } else if cli {
             return Err(rejected("CLI 会话不支持图片"));
         } else {
-            Some(Images::Reserved(
-                self.uploads.reserve(&session, attachments)?,
-            ))
+            let (turn, ids) = images::Uploads::selection(attachments)?;
+            Some(if self.active.contains_key(&session) {
+                Images::Reserved(self.uploads.reserve(&session, turn, ids)?)
+            } else {
+                // An idle send can still fail admission. Keep its uploads
+                // available for retry until the worker accepts the turn.
+                Images::Staged { turn, ids }
+            })
         };
         let turn = Submission {
             session_id: session.clone(),
@@ -282,7 +326,8 @@ impl Desktop {
             // one. Do not silently promote their follow-up to SandboxAuto.
             mode: mode
                 .or(persisted)
-                .or_else(|| self.active.get(&session).map(|a| a.policy)),
+                .or_else(|| self.active.get(&session).map(|a| a.policy))
+                .or(previous_policy),
             role,
             cli,
             images,
@@ -297,7 +342,6 @@ impl Desktop {
         } else {
             self.start_turn(turn, VecDeque::new())?;
         }
-        self.queue_aborts.remove(&session);
         self.queue_reply(&session, Some(queue_id))
     }
 
@@ -313,7 +357,7 @@ impl Desktop {
             mode,
             role,
             cli,
-            images,
+            mut images,
         } = turn;
         let id = self.chat_id(&session_id)?;
         if self.active.contains_key(&session_id) {
@@ -360,12 +404,12 @@ impl Desktop {
             }
         } else {
             let mut routes = routes(&self.owner, &self.mcp_permits, id, role, policy)?;
-            if let Some(images) = images {
+            if let Some(images) = &mut images {
                 if matches!(routes.primary, Route::Local { .. }) {
                     return Err(rejected("本地 CLI 暂不支持图片，请选择 API 模型"));
                 }
                 routes.images = match images {
-                    Images::Staged(ids) => self.uploads.load(&session_id, &turn_id, &ids)?,
+                    Images::Staged { turn, ids } => self.uploads.load(&session_id, turn, ids)?,
                     Images::Reserved(files) => files.load(&session_id)?,
                 };
             }
@@ -400,7 +444,15 @@ impl Desktop {
                 return Err(error);
             }
         }
-        self.uploads.remove(&session_id, Some(&turn_id), None);
+        match images {
+            Some(Images::Reserved(_)) => {}
+            Some(Images::Staged { turn, ids }) if turn != turn_id => {
+                for id in ids {
+                    self.uploads.remove(&session_id, Some(&turn), Some(&id));
+                }
+            }
+            _ => self.uploads.remove(&session_id, Some(&turn_id), None),
+        }
         self.terminals.retain(|(id, _, _)| *id != session_id);
         // Keep at most four captures total, including finished turns.
         // Never evict a live sibling when a different session starts.
@@ -414,6 +466,7 @@ impl Desktop {
         }
         self.terminals
             .push_back((session_id.clone(), turn_id.clone(), terminal));
+        self.queue_aborts.remove(&session_id);
         self.active.insert(
             session_id,
             ActiveTurn {

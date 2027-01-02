@@ -77,7 +77,7 @@ fn concurrent_follow_ups_are_bounded_redacted_and_relay_without_a_client() -> Te
     let store = temp.path().join("private");
     let (server, mut client, listener) = setup(&store)?;
     let session = "chat-1";
-    for bad in ["  ", &"a".repeat(65537)] {
+    for bad in ["  ", &"a".repeat(65537), &"你".repeat(21846)] {
         assert!(client.command(&queue(session, bad)).is_err());
     }
     let Reply::FollowUpQueue {
@@ -95,6 +95,21 @@ fn concurrent_follow_ups_are_bounded_redacted_and_relay_without_a_client() -> Te
         title: None,
     };
     assert!(client.command(&fork(Some(1))).is_err());
+    for path in ["../outside", r"C:\outside"] {
+        assert!(
+            client
+                .command(&Command::QueueFollowUp {
+                    session_id: session.into(),
+                    prompt: "invalid attachment".into(),
+                    mode: None,
+                    attachments: Some(vec![FollowUpAttachment {
+                        turn_id: "turn".into(),
+                        image_id: path.into(),
+                    }]),
+                })
+                .is_err()
+        );
+    }
     assert!(
         client
             .command(&Command::QueueFollowUp {
@@ -111,7 +126,10 @@ fn concurrent_follow_ups_are_bounded_redacted_and_relay_without_a_client() -> Te
     let Reply::FollowUpQueue {
         queue_id: Some(secret),
         queue: masked,
-    } = client.command(&queue(session, &format!("check {}", credential())))?
+    } = client.command(&queue(
+        session,
+        &format!("{}{}", "x".repeat(94), credential()),
+    ))?
     else {
         panic!("enqueue")
     };
@@ -230,6 +248,128 @@ fn concurrent_follow_ups_are_bounded_redacted_and_relay_without_a_client() -> Te
 }
 
 #[test]
+fn follow_up_controls_racing_the_terminal_commit_have_one_dispatch_owner() -> Test {
+    let temp = tempfile::tempdir()?;
+    let store = temp.path().join("private");
+    let (server, mut client, listener) = setup(&store)?;
+    let session = "chat-1";
+    client.command(&send(session, "first", "first"))?;
+    let (held, _) = receive(&listener)?;
+    let Reply::FollowUpQueue {
+        queue_id: Some(seed),
+        ..
+    } = client.command(&queue(session, "seed"))?
+    else {
+        panic!("missing queue id");
+    };
+    let barrier = std::sync::Barrier::new(5);
+    let endpoint = server.endpoint();
+    let commands = [
+        Command::CancelQueuedFollowUp {
+            session_id: session.into(),
+            queue_id: seed.clone(),
+        },
+        Command::ClearFollowUpQueue {
+            session_id: session.into(),
+        },
+        Command::Cancel {
+            session_id: session.into(),
+            task_id: "first".into(),
+        },
+        queue(session, "late"),
+    ];
+    let [removed, cleared, stopped, late] = thread::scope(|scope| {
+        let tasks = commands.map(|command| {
+            let barrier = &barrier;
+            scope.spawn(move || {
+                let mut client = LocalHistoryClient::connect(endpoint);
+                barrier.wait();
+                client.as_mut().expect("connection").command(&command)
+            })
+        });
+        barrier.wait();
+        // A winning cancellation can close the provider socket first.
+        let _ = answer(held);
+        tasks.map(|task| task.join().expect("client"))
+    });
+    cleared?;
+    for reply in [&removed, &stopped, &late] {
+        assert!(matches!(
+            reply,
+            Ok(_) | Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+        ));
+    }
+    let late_id = match late {
+        Ok(Reply::FollowUpQueue { queue_id, .. }) => queue_id,
+        Err(_) => None,
+        _ => panic!("unexpected reply"),
+    };
+    let pending = snapshot(&mut client, session)?;
+    assert!(pending.entries.len() <= 1);
+    if let Some(entry) = pending.entries.first() {
+        assert_eq!(Some(&entry.queue_id), late_id.as_ref());
+    }
+    // No second provider response is issued, so at most one successor can
+    // have been admitted. Shutdown joins any worker that won the race.
+    drop(client);
+    server.shutdown()?;
+    let history = History::read_only(&store)?;
+    let turns = history.page(session, None, 10)?;
+    assert!((1..=2).contains(&turns.len()));
+    if turns.len() == 2 {
+        let started = turns[0].task_id.as_ref().ok_or("missing task")?;
+        if started == &seed {
+            assert!(removed.is_err() && stopped.is_err());
+        } else {
+            assert_eq!(Some(started), late_id.as_ref());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn idle_follow_up_can_retry_the_same_upload_after_rejected_admission() -> Test {
+    use super::images::{PNG, upload};
+    let temp = tempfile::tempdir()?;
+    let store = temp.path().join("private");
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    client.command(&Command::Create { workspace_id: None })?;
+    let bytes = flint_core::decode_image_chunk(PNG)?;
+    client.command(&upload("img", 0, bytes.len() as u32, PNG))?;
+    let request = Command::QueueFollowUp {
+        session_id: "chat-1".into(),
+        prompt: "look".into(),
+        mode: None,
+        attachments: Some(vec![FollowUpAttachment {
+            turn_id: "turn".into(),
+            image_id: "img".into(),
+        }]),
+    };
+    // The first admission fails before there is a configured route.
+    assert!(client.command(&request).is_err());
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    listener.set_nonblocking(true)?;
+    client.command(&configure(
+        format!("http://{}/v1", listener.local_addr()?),
+        Some(credential()),
+    ))?;
+    client.command(&model("p", "local", true))?;
+    client.command(&route(None))?;
+    client.command(&request)?;
+    let (held, body) = receive(&listener)?;
+    assert_eq!(
+        body["messages"][0]["content"][1]["image_url"]["url"],
+        format!("data:image/png;base64,{PNG}")
+    );
+    assert!(client.command(&request).is_err());
+    answer(held)?;
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn queued_uploads_are_reserved_for_one_chat_and_forks_keep_the_blob() -> Test {
     use super::images::{PNG, upload};
     use flint_protocol::AgentMode;
@@ -333,6 +473,7 @@ fn clear_cancel_and_provider_failure_do_not_dispatch_any_pending_work() -> Test 
     ] {
         client.command(&send(session, task, task))?;
         let (mut held, _) = receive(&listener)?;
+        assert!(snapshot(&mut client, session)?.aborted_reason.is_none());
         client.command(&queue(session, "remove"))?;
         client.command(&Command::ClearFollowUpQueue {
             session_id: session.into(),
@@ -360,15 +501,24 @@ fn clear_cancel_and_provider_failure_do_not_dispatch_any_pending_work() -> Test 
             |p| matches!(p,Payload::TaskStateChanged {state:s} if s==state),
         )?;
         let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
+        let aborted = loop {
             let queue = snapshot(&mut client, session)?;
             if queue.entries.is_empty() {
                 assert!(queue.aborted_reason.is_some());
-                break;
+                break queue;
             }
             assert!(Instant::now() < deadline, "queue not aborted");
             thread::sleep(Duration::from_millis(10));
-        }
+        };
+        // A delayed enqueue must not be promoted to an independent idle send.
+        assert!(client.command(&queue(session, "late")).is_err());
+        let page: EventPage =
+            serde_json::from_slice(&client.query(&serde_json::to_vec(&EventQuery {
+                session_id: session.into(),
+                after: cursor.after.ok_or("missing terminal cursor")?,
+                limit: 1,
+            })?)?)?;
+        assert_eq!(page.follow_up_queue, Some(aborted));
     }
     assert_eq!(History::read_only(&store)?.last_turn(session)?, 2);
     assert_eq!(

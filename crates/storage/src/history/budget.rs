@@ -103,6 +103,9 @@ impl History {
             .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
     }
 
+    pub const BUDGET_SUMMARY_SQL: &'static str =
+        concat!(include_str!("budget_summary.sql"), " AND inherited=0");
+
     /// Freeze midnight once for the whole cursor, including scans crossing
     /// into tomorrow. A cumulative update keeps the first request timestamp.
     pub fn budget_summary(
@@ -110,7 +113,16 @@ impl History {
         session: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Result<BudgetSummary> {
-        let mut query = self.db.prepare_cached(include_str!("budget_summary.sql"))?;
+        let mut query = match self.db.prepare_cached(Self::BUDGET_SUMMARY_SQL) {
+            Err(_)
+                if !self
+                    .db
+                    .column_exists(None, "usage_snapshots", "inherited")? =>
+            {
+                self.db.prepare_cached(include_str!("budget_summary.sql"))?
+            }
+            result => result?,
+        };
         let mut rows = query.query(params![session])?;
         let mut current = Spend::default();
         let mut today = Spend::default();

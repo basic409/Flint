@@ -7,6 +7,48 @@ mod fork;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
 
+#[test]
+fn follow_up_requires_a_clean_answer_even_when_the_final_state_is_answered() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut db = History::open(dir.path())?;
+    for (turn, event, allowed) in [
+        (
+            "denied",
+            Payload::ApprovalResolved {
+                request_id: "ticket".into(),
+                approved: false,
+            },
+            false,
+        ),
+        (
+            "fatal",
+            Payload::Error {
+                code: "test".into(),
+                message: "failed".into(),
+                retryable: false,
+            },
+            false,
+        ),
+        (
+            "recovered",
+            Payload::Error {
+                code: "test".into(),
+                message: "retry".into(),
+                retryable: true,
+            },
+            true,
+        ),
+    ] {
+        let usage = initial(turn);
+        let mut writer = db.start_streamed_ask("chat-1", turn, turn, "one", &usage, 1)?;
+        writer.record_workflow(&event)?;
+        writer.finish(AskOutcome::Answered("done"), 2)?;
+        assert_eq!(db.follow_up_allowed("chat-1", turn)?, allowed);
+    }
+    assert!(!db.follow_up_allowed("chat-1", "unknown")?);
+    Ok(())
+}
+
 fn initial(id: &str) -> Usage {
     Usage {
         request_id: id.into(),
