@@ -18,6 +18,7 @@ class FlintGitPanel extends StatefulWidget {
     super.key,
     required this.workspace,
     this.directWorkspace = false,
+    this.workspaceRunning = false,
     required this.session,
     this.command,
     this.openPipe,
@@ -26,6 +27,7 @@ class FlintGitPanel extends StatefulWidget {
 
   final Workspace? workspace;
   final bool directWorkspace;
+  final bool workspaceRunning;
   final SessionController? session;
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final HistoryPipeOpener? openPipe;
@@ -38,6 +40,16 @@ class FlintGitPanel extends StatefulWidget {
 class _FlintGitPanelState extends State<FlintGitPanel> {
   bool _loading = false;
   bool _busy = false;
+  String? get _mutationBlock {
+    if (_busy) return '正在处理 Git 操作，请稍候';
+    if (widget.session?.generating.value != null) {
+      return runningHint('更改 Git 状态');
+    }
+    if (widget.workspaceRunning) return '此项目有任务正在执行，停止或等待任务完成后可操作 Git';
+    if (widget.session?.compacting == true) return '正在压缩上下文，请稍候';
+    return null;
+  }
+
   String? _error;
   String? _notice;
   String? _compareUrl;
@@ -209,7 +221,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   }
 
   Future<void> _propose(DesktopCommand cmd) async {
-    if (_busy) return;
+    if (_mutationBlock != null) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -277,6 +289,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
     final approval = _pendingApproval;
     final pipe = _reviewPipe;
     if (approval == null || pipe == null || _busy) return;
+    if (approved && _mutationBlock != null) return;
     setState(() {
       _busy = true;
       _error = null;
@@ -335,7 +348,15 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.session?.generating,
+      widget.session?.compactionFeedback,
+    ]),
+    builder: (context, _) => _buildPanel(context),
+  );
+
+  Widget _buildPanel(BuildContext context) {
     final p = FlintPalette.of(context);
     final ws = widget.workspace;
     if (ws == null || widget.directWorkspace) {
@@ -394,6 +415,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
             FlintButton(
               icon: FlintGlyph.refresh,
               tooltip: '刷新 Git 状态',
+              disabledTooltip: '正在更新 Git 状态，请稍候',
               height: 30,
               iconSize: 15,
               onPressed: _loading || _busy ? null : () => unawaited(_refresh()),
@@ -432,6 +454,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
               : _GitApprovalCard(
                   approval: _pendingApproval!,
                   busy: _busy,
+                  approveDisabledTooltip: _mutationBlock,
                   onApprove: () => unawaited(_resolveApproval(true)),
                   onDeny: () => unawaited(_resolveApproval(false)),
                 ),
@@ -461,7 +484,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     tonal: true,
                     height: 30,
                     fontSize: 12.5,
-                    onPressed: _busy
+                    disabledTooltip: _mutationBlock,
+                    onPressed: _mutationBlock != null
                         ? null
                         : () => setState(
                             () => _showCreateBranch = !_showCreateBranch,
@@ -478,7 +502,12 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                         label: currentBranch?.name ?? '选择分支',
                         options: [for (final b in localBranches) b.name],
                         index: currentIdx,
-                        onSelected: _busy
+                        disabledTooltip:
+                            widget.session?.generating.value != null
+                            ? runningHint('切换分支')
+                            : _mutationBlock,
+                        showLockBadge: true,
+                        onSelected: _mutationBlock != null
                             ? null
                             : (i) {
                                 final target = localBranches[i];
@@ -531,7 +560,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       primary: true,
                       height: 30,
                       fontSize: 12,
-                      onPressed: _busy
+                      disabledTooltip: _mutationBlock,
+                      onPressed: _mutationBlock != null
                           ? null
                           : () {
                               final name = _newBranchCtrl.text.trim();
@@ -637,7 +667,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       primary: true,
                       height: 30,
                       fontSize: 12,
-                      onPressed: _busy
+                      disabledTooltip: _mutationBlock,
+                      onPressed: _mutationBlock != null
                           ? null
                           : () {
                               final msg = _commitMsgCtrl.text.trim();
@@ -664,7 +695,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       tonal: true,
                       height: 30,
                       fontSize: 12.5,
-                      onPressed: _busy
+                      disabledTooltip: _mutationBlock,
+                      onPressed: _mutationBlock != null
                           ? null
                           : () => unawaited(
                               _propose(
@@ -681,7 +713,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       danger: true,
                       height: 30,
                       fontSize: 12.5,
-                      onPressed: _busy
+                      disabledTooltip: _mutationBlock,
+                      onPressed: _mutationBlock != null
                           ? null
                           : () => unawaited(
                               _propose(
@@ -698,7 +731,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
               ],
             ),
           ),
-        // Section 3: Remotes & Controlled L3 Push (GitHub)
+        // Section 3: Remotes and push approval
         _GitCard(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -724,7 +757,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       tonal: true,
                       height: 30,
                       fontSize: 12.5,
-                      onPressed: _busy
+                      disabledTooltip: _mutationBlock,
+                      onPressed: _mutationBlock != null
                           ? null
                           : () =>
                                 setState(() => _showPushForm = !_showPushForm),
@@ -797,7 +831,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       primary: true,
                       height: 30,
                       fontSize: 12,
-                      onPressed: _busy
+                      disabledTooltip: _mutationBlock,
+                      onPressed: _mutationBlock != null
                           ? null
                           : () {
                               final remote =
@@ -909,12 +944,14 @@ class _GitApprovalCard extends StatelessWidget {
   const _GitApprovalCard({
     required this.approval,
     required this.busy,
+    required this.approveDisabledTooltip,
     required this.onApprove,
     required this.onDeny,
   });
 
   final DesktopReplyGitApproval approval;
   final bool busy;
+  final String? approveDisabledTooltip;
   final VoidCallback onApprove;
   final VoidCallback onDeny;
 
@@ -1001,6 +1038,7 @@ class _GitApprovalCard extends StatelessWidget {
                 tonal: true,
                 height: 32,
                 fontSize: 13,
+                disabledTooltip: '正在处理 Git 操作，请稍候',
                 onPressed: busy ? null : onDeny,
               ),
               FlintButton(
@@ -1008,7 +1046,8 @@ class _GitApprovalCard extends StatelessWidget {
                 danger: true,
                 height: 32,
                 fontSize: 13,
-                onPressed: busy ? null : onApprove,
+                disabledTooltip: approveDisabledTooltip,
+                onPressed: approveDisabledTooltip != null ? null : onApprove,
               ),
             ],
           ),

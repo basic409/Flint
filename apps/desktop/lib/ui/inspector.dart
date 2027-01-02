@@ -24,6 +24,7 @@ class FlintInspector extends StatefulWidget {
     required this.session,
     this.workspace,
     this.directWorkspace = false,
+    this.workspaceRunning = false,
     this.command,
     this.openPipe,
     this.onBranchChanged,
@@ -43,6 +44,7 @@ class FlintInspector extends StatefulWidget {
   final SessionController? session;
   final Workspace? workspace;
   final bool directWorkspace;
+  final bool workspaceRunning;
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
@@ -194,6 +196,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                       session?.feed.cursor.sessionId,
                     )),
                     workspace: widget.workspace,
+                    workspaceRunning: widget.workspaceRunning,
                     directWorkspace: widget.directWorkspace,
                     session: session,
                     command: widget.command,
@@ -598,6 +601,9 @@ class _ChangesTabState extends State<_ChangesTab> {
                 FlintButton(
                   key: ValueKey('undo-turn-${first.turnId}'),
                   label: '撤销本轮',
+                  disabledTooltip: widget.session.generating.value != null
+                      ? runningHint('撤销本轮')
+                      : '请等待更改同步完成',
                   tonal: true,
                   height: 30,
                   fontSize: 12.5,
@@ -614,6 +620,9 @@ class _ChangesTabState extends State<_ChangesTab> {
                 FlintButton(
                   key: ValueKey('redo-turn-${first.turnId}'),
                   label: '恢复本轮',
+                  disabledTooltip: widget.session.generating.value != null
+                      ? runningHint('恢复本轮')
+                      : '请等待更改同步完成',
                   tonal: true,
                   height: 30,
                   fontSize: 12.5,
@@ -671,6 +680,10 @@ class _ChangesTabState extends State<_ChangesTab> {
                         if (tree.verified == true && !first.undone)
                           FlintButton(
                             label: _checking.contains(turnId) ? '核对中…' : '核对',
+                            disabledTooltip:
+                                widget.session.generating.value != null
+                                ? runningHint('核对工作树')
+                                : '请等待更改同步完成',
                             tonal: true,
                             height: 28,
                             fontSize: 12,
@@ -1019,7 +1032,7 @@ class _TerminalTabState extends State<_TerminalTab> {
           _hasTerminal = true;
           _error = null;
           _dropped |= batch.dropped.value != '0';
-          _lines.addAll(batch.lines);
+          _lines.addAll(batch.lines.map(_displayLine));
           if (_lines.length > TerminalBatch.maxLines) {
             _lines.removeRange(0, _lines.length - TerminalBatch.maxLines);
           }
@@ -1063,7 +1076,6 @@ class _TerminalTabState extends State<_TerminalTab> {
 
   @override
   Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
     if (_error != null) {
       return _EmptyInspectorState(
         icon: FlintGlyph.terminal,
@@ -1076,65 +1088,179 @@ class _TerminalTabState extends State<_TerminalTab> {
         },
       );
     }
-    if (_lines.isEmpty) {
-      return const _EmptyInspectorState(
-        icon: FlintGlyph.terminal,
-        title: '暂无终端输出',
-        subtitle: '执行经批准的验证命令或只读 CLI 时，只读流式日志将显示在这里。',
-      );
+    return _TerminalLog(
+      key: ValueKey((widget.session, _turn)),
+      lines: _lines,
+      dropped: _dropped,
+    );
+  }
+}
+
+// The daemon already redacts complete lines. Keep one display/copy buffer
+// and mask sensitive assignments before they can be searched, too.
+final _sensitiveAssignment = RegExp(
+  r'(?:(?:api|access|private)[_ -]?key|token|password|secret|author'
+  r'''ization|credential|cookie)["']?\s*[:=]|bear'''
+  r'er\s+\S',
+  caseSensitive: false,
+);
+
+String _displayLine(String line) =>
+    _sensitiveAssignment.hasMatch(line) ? '[redacted sensitive output]' : line;
+
+class _TerminalLog extends StatefulWidget {
+  const _TerminalLog({super.key, required this.lines, required this.dropped});
+
+  final List<String> lines;
+  final bool dropped;
+
+  @override
+  State<_TerminalLog> createState() => _TerminalLogState();
+}
+
+class _TerminalLogState extends State<_TerminalLog> {
+  final _search = TextEditingController();
+  final _focus = FocusNode();
+  Timer? _feedback;
+  String? _notice;
+  bool _copying = false;
+
+  @override
+  void dispose() {
+    _feedback?.cancel();
+    _search.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  Future<void> _copyAll() async {
+    if (_copying || widget.lines.isEmpty) return;
+    _feedback?.cancel();
+    setState(() => _copying = true);
+    var notice = '已复制';
+    try {
+      await Clipboard.setData(ClipboardData(text: widget.lines.join('\n')));
+    } on Object {
+      notice = '复制失败';
     }
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 2, 12, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 8,
-        children: [
-          FlintAccordion(
-            expanded: _dropped,
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 8),
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: p.surface,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
+    if (!mounted) return;
+    setState(() {
+      _notice = notice;
+      _copying = false;
+    });
+    _feedback = Timer(const Duration(milliseconds: 1500), () {
+      setState(() => _notice = null);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: _search,
+    builder: (context, _) {
+      final p = FlintPalette.of(context);
+      final query = _search.text.toLowerCase();
+      final matches = query.isEmpty
+          ? widget.lines
+          : widget.lines
+                .where((line) => line.toLowerCase().contains(query))
+                .toList();
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(12, 2, 12, 14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          spacing: 8,
+          children: [
+            FlintField(
+              controller: _search,
+              focusNode: _focus,
+              prefix: FlintGlyph.search,
+              hint: '搜索终端日志',
+              clearable: true,
+              onRail: true,
+              fontSize: 12.5,
+              padding: const EdgeInsets.symmetric(vertical: 7),
+            ),
+            Row(
+              children: [
+                Expanded(
                   child: Text(
-                    '输出超过 5MB 有界环形缓冲，早期内容已截断。',
+                    '${matches.length} / ${widget.lines.length} 行',
                     style: FlintText.style(size: 12, color: p.muted),
                   ),
                 ),
-              ),
+                FlintButton(
+                  label: _copying ? '复制中…' : _notice ?? '复制全部',
+                  icon: _notice == '已复制' ? FlintGlyph.check : FlintGlyph.copy,
+                  height: 28,
+                  fontSize: 12,
+                  iconSize: 13,
+                  onPressed: _copying || widget.lines.isEmpty ? null : _copyAll,
+                ),
+              ],
             ),
-          ),
-          Expanded(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                color: p.bg,
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: SelectionArea(
-                child: ListView.builder(
-                  key: ValueKey(_turn),
-                  reverse: true,
-                  padding: const EdgeInsets.all(10),
-                  itemCount: _lines.length,
-                  itemBuilder: (context, i) => Text(
-                    _lines[_lines.length - 1 - i],
-                    style: FlintText.code.copyWith(fontSize: 12, color: p.fg),
+            FlintAccordion(
+              expanded: widget.dropped,
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 10,
+                      vertical: 6,
+                    ),
+                    child: Text(
+                      '输出超过 5MB 有界环形缓冲，早期内容已截断。',
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
-        ],
-      ),
-    );
-  }
+            Expanded(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: p.bg,
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: widget.lines.isEmpty
+                    ? const _EmptyInspectorState(
+                        icon: FlintGlyph.terminal,
+                        title: '暂无终端输出',
+                        subtitle: '执行经批准的验证命令或只读 CLI 时，只读流式日志将显示在这里。',
+                      )
+                    : matches.isEmpty
+                    ? Center(
+                        child: Text(
+                          '没有匹配的日志行',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        ),
+                      )
+                    : SelectionArea(
+                        child: ListView.builder(
+                          key: ValueKey(query),
+                          reverse: true,
+                          padding: const EdgeInsets.all(10),
+                          itemCount: matches.length,
+                          itemBuilder: (context, i) => Text(
+                            matches[matches.length - 1 - i],
+                            style: FlintText.code.copyWith(
+                              fontSize: 12,
+                              color: p.fg,
+                            ),
+                          ),
+                        ),
+                      ),
+              ),
+            ),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 class _EmptyInspectorState extends StatelessWidget {

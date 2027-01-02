@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 mod mcp;
 mod orchestration;
+mod output;
 mod verification;
 mod web;
 
@@ -167,7 +168,7 @@ struct Read {
     max_bytes: u64,
 }
 fn read_size() -> u64 {
-    32768
+    1024 * 1024
 }
 
 #[derive(Deserialize)]
@@ -320,7 +321,7 @@ fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConve
     let mut tools = ToolConversation::with_input_capacity(route.format, route.input_capacity());
     let path = json!({"type":"string"});
     let schema = |properties, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
-    tools.define("read_file", "Read a UTF-8 byte range. Paths are relative to the workspace.", schema(json!({"path":path,"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}), &["path"]));
+    tools.define("read_file", "Read a UTF-8 byte range up to 1048576 bytes. Large ranges show the start and end only. Use read_lines or smaller ranges for details. Paths are relative to the workspace.", schema(json!({"path":path,"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}), &["path"]));
     tools.define(
         "glob",
         "Find workspace files matching a glob.",
@@ -535,6 +536,7 @@ impl Turn<'_> {
         review: &mut Option<orchestration::Review>,
     ) -> Result<String> {
         let mut audit = History::open(self.store)?;
+        let compression = audit.desktop_settings()?.compression;
         let deadline = self.allowance.deadline;
         let mut verification = verification::Verification::freeze(self, native, &audit, deadline)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -765,6 +767,7 @@ impl Turn<'_> {
                     Err(error) => return Err(error),
                 }
             };
+            let request_bytes = prepared.bytes();
             drop(prepared);
             let transcript = match work {
                 Some(child) => &mut child.step.transcript,
@@ -810,11 +813,35 @@ impl Turn<'_> {
                 }
                 return Err(ByokError::BudgetExceeded.into());
             }
-            transcript.prepare_replay(
-                usage.and_then(|u| u.cache_read_tokens),
-                usage.and_then(|u| u.input_tokens),
-            )?;
+            // Only reclaim results the model has already seen. A new batch is
+            // appended below and must survive its first trip to the provider.
+            if compression.auto_enabled && compression.is_valid() {
+                let window = meter
+                    .initial
+                    .context_limit
+                    .map_or(128 * 1024, |n| n as usize);
+                if let Some(threshold) = compression.threshold(window) {
+                    let used = usage
+                        .and_then(|u| {
+                            u.context_used
+                                .or(u.input_tokens)
+                                .map(|n| n.saturating_add(u.output_tokens.unwrap_or(0)) as usize)
+                        })
+                        .unwrap_or_else(|| request_bytes.div_ceil(3));
+                    if used >= threshold {
+                        self.trim.request()?;
+                        transcript.compact_requested()?;
+                    }
+                } else {
+                    transcript.prepare_replay(
+                        usage.and_then(|u| u.cache_read_tokens),
+                        usage.and_then(|u| u.input_tokens),
+                    )?;
+                }
+            }
             let mut expansion_left = transcript.expansion_limit();
+            let excerpt_bytes =
+                (meter.initial.context_limit.unwrap_or(128 * 1024) as usize / 4).clamp(1024, 8192);
             // Registering display metadata alone needs no checkout.
             if round.as_ref().is_some_and(|round| {
                 round
@@ -1149,18 +1176,28 @@ impl Turn<'_> {
                     preview,
                 } = stored
                 {
-                    let preview = preview.as_str();
-                    let brief = format!(
-                        "[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n{}",
-                        &preview[..preview.floor_char_boundary(1024)]
+                    let header = format!(
+                        "[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n"
                     );
-                    if (executor.is_some() && work.is_none()) || output.len() > expansion_left {
+                    let large = output.len() > output::FULL_RESULT_LIMIT;
+                    let brief = if large {
+                        format!("{header}{}", output::excerpt(&output, 768))
+                    } else {
+                        let preview = preview.as_str();
+                        format!("{header}{}", &preview[..preview.floor_char_boundary(1024)])
+                    };
+                    let expanded = if large {
+                        format!("{header}{}", output::excerpt(&output, excerpt_bytes))
+                    } else {
+                        output
+                    };
+                    if (executor.is_some() && work.is_none()) || expanded.len() > expansion_left {
                         brief
                     } else {
-                        expansion_left -= output.len();
+                        expansion_left -= expanded.len();
                         let from_end = round.calls.len() - results.len() - 1;
                         summaries.push((from_end, brief, self.trim.register()?));
-                        output
+                        expanded
                     }
                 } else {
                     output

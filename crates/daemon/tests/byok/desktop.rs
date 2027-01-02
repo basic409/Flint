@@ -7,6 +7,8 @@ use flint_protocol::{
 };
 use std::{io::Write, net::TcpListener, thread, time::Duration};
 
+#[path = "desktop/budget.rs"]
+mod budget;
 #[path = "desktop/harness.rs"]
 mod harness;
 #[path = "desktop/images.rs"]
@@ -259,7 +261,8 @@ fn usage_pages_scope_cursors_and_preserve_legacy_snapshots_on_restart() -> Test 
         });
         db.execute("INSERT INTO turns VALUES (?1,?2,'q','a')", (&session, turn))?;
         db.execute(
-            "INSERT INTO usage_snapshots VALUES (?1,?2,?3,'shared',?4,?5)",
+            "INSERT INTO usage_snapshots (sequence,request_id,session_id,task_id,turn_no,snapshot_json)
+             VALUES (?1,?2,?3,'shared',?4,?5)",
             (i64::MAX - offset, request, session, turn, usage.to_string()),
         )?;
     }

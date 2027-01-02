@@ -1,53 +1,34 @@
-# Flint CLI Reference
+# Flint CLI reference
 
-**English** &nbsp;|&nbsp; [简体中文](zh-CN/CLI.md)
+[Home](../README.md) · **English** · [简体中文](zh-CN/CLI.md)
 
-`flint` is a thin terminal client for the local `flint-daemon`. It shares sessions, workspaces, approvals, usage totals, and running tasks live with the desktop workbench. Query commands emit structured JSON for clean scripting and automation.
+[Quick start](#quick-start) · [Service](#service) · [Workspaces](#workspaces-and-sessions) · [Sending](#sending-streaming-and-metering) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
 
----
+## Quick start
 
-## Quick Start
+1. Launch the desktop app or run `flint-daemon desktop-serve` in a separate terminal. On Windows the CLI is `bin\flint.exe` under the application folder. Put `bin` on `PATH` to use the examples.
+2. Run `flint status`, then `flint workspaces`. To register the current project root in PowerShell, use `flint add-workspace (Get-Location).Path`. In a POSIX shell, use `flint add-workspace "$PWD"`.
+3. Run `flint new 1` with the returned workspace ID. For chat only, run `flint new`. Replace `chat-1` below with the new session ID. A [configured provider and executor](USER_GUIDE.md#models-and-context) are required to send a model request. The CLI has no provider setup command.
 
-### 1. Ensure the Daemon Is Running
-
-Launch the Flint desktop app, or start the headless daemon in a terminal:
-
-```bash
-flint-daemon desktop-serve &
-flint status
+```sh
+echo "Explain the project layout" | flint send chat-1 --mode ask --text
+flint history chat-1
+flint usage chat-1
 ```
 
-> **Windows Note**: `flint.exe` in the root install directory launches the desktop UI; the CLI binary is `bin\flint.exe` (available globally as `flint` when added to `PATH`).
+`send` reads one interactive line or up to 65,536 bytes of piped UTF-8. For lists with `next_before`, pass its value to `--before`. Use `flint --help` (or `flint -h`) for the installed syntax and `flint --version` for the CLI package version.
 
-### 2. Run Your First Turn
-
-Configure at least one provider and model before sending. Prompts are always read from `stdin`:
-
-```bash
-# Register a workspace and create a session
-flint add-workspace /path/to/repo
-flint new 1
-
-# Stream a plain-text reply
-echo "Summarize this repository's module boundaries" | flint send chat-1 --text
-
-# Run Planner + Executor orchestration in workspace Full-Auto mode
-echo "Locate and fix the failing unit tests" | flint send chat-1 --planner --full-auto --text
-```
-
----
-
-## Command Reference
+## Command reference
 
 ### Service
 
 | Command | Description |
 | --- | --- |
-| `flint status` | Check daemon connectivity, CLI version, active session count, and workspace count |
-| `flint server-info` | Print running daemon version, executable path, and PID |
-| `flint daemon-stop [--force]` | Gracefully stop the daemon (refuses if tasks are active unless `--force` is passed) |
+| `flint status` | Check daemon connectivity, CLI package version, unarchived session count and workspace count |
+| `flint server-info` | Print the running daemon’s package version, executable path and PID |
+| `flint daemon-stop [--force]` | Stop the daemon. Active tasks block shutdown unless `--force` cancels them. |
 
-### Workspaces & Sessions
+### Workspaces and sessions
 
 | Command | Description |
 | --- | --- |
@@ -61,26 +42,39 @@ echo "Locate and fix the failing unit tests" | flint send chat-1 --planner --ful
 | `flint pin <SESSION> [--undo]` | Pin or unpin a session |
 | `flint delete <SESSION> --confirm` | Permanently delete local session history (preserves disk files) |
 | `flint search <QUERY> [--workspace ID] [--limit N] [--text]` | FTS5 full-text search across session titles and messages |
-| `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted session transcript (defaults to Markdown) |
+| `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted transcript after the task finishes (default format is Markdown) |
 
-### Sending, Streaming & Metering
+### Sending, streaming and metering
 
 | Command | Description |
 | --- | --- |
 | `flint send <SESSION> [--planner\|--cli] [--full-auto\|--mode MODE] [--detach] [--text]` | Read a prompt from `stdin` and run a turn |
 | `flint history <SESSION> [--before N]` | Page through recent turns |
-| `flint events <SESSION> [--after N] [--follow]` | Read or tail session events as JSONL |
+| `flint events <SESSION> [--after N] [--follow]` | Read a JSON page, or stream one event per line with `--follow` |
 | `flint terminal <SESSION> <TURN_ID> [--follow]` | Read or tail hosted terminal output |
 | `flint usage <SESSION>` | Print cumulative session token and cost totals |
 | `flint cancel <SESSION> <TASK_ID>` | Request cancellation of a running task |
 
-**Key `send` flags:**
-- `--planner` / `--cli`: Select Planner–Executor orchestration or a registered external CLI (defaults to the session executor model).
-- `--mode <ask\|plan\|sandbox-auto\|full-auto>`: Set the turn's permission policy (`--full-auto` is shorthand for `--mode full-auto`).
-- `--text`: Stream reply text directly to `stdout` while writing progress, approval prompts, and errors to `stderr`.
-- `--detach`: Return immediately with a JSON receipt (`session_id`, `task_id`, `after`) while the task runs in the background. Pressing `Ctrl+C` detaches without cancelling the task.
+Select the execution route and permission policy separately.
 
-### Approvals, Diffs & Rollback
+- `--planner` uses the configured planner. It can delegate work to the executor in a workspace when the mode permits edits. The default route uses the executor. Either route follows the session policy.
+- `--cli` requires a [registered adapter](../crates/cli-host/README.md) selected in the Windows desktop session. It excludes `--planner` and mode flags. Review each launch and, for adapters that use a worktree, approve its preparation separately.
+- `--mode` applies to one model turn. A conflicting saved session policy is rejected. Sessions without a workspace remain read-only.
+
+| Mode | Effect |
+| --- | --- |
+| `ask` | Read-only questions |
+| `plan` | Require approval of the proposed file scope before editing |
+| `sandbox-auto` | Default workspace policy when unset. Ordinary edits require snapshots and sensitive actions prompt for review. |
+| `full-auto` | Allow eligible operations, including deletion, without repeated prompts. `--full-auto` is shorthand. |
+
+With `--text`, reply text goes to standard output and progress and approval notices go to standard error. `--detach` returns a JSON receipt containing `session_id`, `task_id` and `after`, on standard error if combined with `--text`. Disconnecting with `Ctrl+C` after submission leaves the task running. Use `flint cancel` to request cancellation.
+
+If submission was unconfirmed, check events before sending again. Resume with `flint events SESSION --after N --follow` using the last sequence you received. Use task and request IDs from the same pending event for approval.
+
+### Approvals, diffs and rollback
+
+Finish tasks in overlapping folders before undoing a turn. Preview first. [Restore changes](USER_GUIDE.md#review-a-turn) is available only on the desktop when the record can be restored.
 
 | Command | Description |
 | --- | --- |
@@ -89,11 +83,11 @@ echo "Locate and fix the failing unit tests" | flint send chat-1 --planner --ful
 | `flint check-worktree <SESSION> <TURN_ID>` | Verify worktree files against recorded native edits |
 | `flint undo <SESSION> <TURN_ID> [--confirm]` | Preview affected files, or roll back via turn snapshots with `--confirm` |
 
-### Git Worktree Delivery
+### Git worktree delivery
 
 | Command | Description |
 | --- | --- |
-| `flint git branches <WORKSPACE_ID>` | List local and remote branches |
+| `flint git branches <WORKSPACE_ID>` | List local and remote-tracking branches |
 | `flint git remotes <WORKSPACE_ID>` | List redacted remote URLs |
 | `flint git summary <SESSION> <TURN_ID>` | Inspect worktree commits, diff stats, and fast-forward status |
 | `flint git switch <WORKSPACE_ID> <BRANCH> [--create] [--approve \| --deny]` | Switch or create a branch |
@@ -102,9 +96,9 @@ echo "Locate and fix the failing unit tests" | flint send chat-1 --planner --ful
 | `flint git discard <SESSION> <TURN_ID> --confirm [--approve \| --deny]` | Discard an unmerged worktree |
 | `flint git push <WORKSPACE_ID> <REMOTE> <SRC> <DST> [--approve \| --deny]` | Push a branch to a remote |
 
-> All Git write operations and MCP registrations disclose exact targets and impact on `stderr` and default to deny unless `--approve` is explicitly passed.
+> Git writes and MCP registration show targets and impact on `stderr`. Without `--approve` the request is denied. For discard, `--confirm` alone is insufficient.
 
-### MCP, Templates & Shortcuts
+### MCP, templates and shortcuts
 
 | Command | Description |
 | --- | --- |
@@ -112,11 +106,11 @@ echo "Locate and fix the failing unit tests" | flint send chat-1 --planner --ful
 | `flint mcp register <ID> <ABS_PROGRAM> [--workspace ID] [--read-only] [--arg VAL]... [--approve \| --deny]` | Register a local MCP server after review |
 | `flint mcp remove <ID> --confirm` | Remove an MCP server registration |
 | `flint prompts [--workspace ID]` | List available Slash prompt templates |
-| `flint shortcuts` / `set ACTION=CHORD...` / `reset` | Inspect, update, or reset keyboard shortcuts |
+| `flint shortcuts` / `flint shortcuts set ACTION=CHORD...` / `flint shortcuts reset` | Inspect, replace or reset the saved shortcut list |
 
 ---
 
-## Exit Codes
+## Exit codes
 
 | Code | Meaning |
 | --- | --- |
