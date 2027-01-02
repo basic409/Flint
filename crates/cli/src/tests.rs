@@ -965,6 +965,15 @@ mod windows {
         )?;
         let report: Value = serde_json::from_slice(&diagnosis)?;
         assert_eq!(result, ExitCode::SUCCESS, "{report}");
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["strict"], false);
+        assert!(
+            report["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .all(|c| c["status"] != "error")
+        );
         assert_eq!(report["catalog"]["models"]["count"], 1);
         assert!(!report.to_string().contains("fixture"));
         assert!(!report.to_string().contains("127.0.0.1"));
@@ -1010,6 +1019,23 @@ mod windows {
         drop(client);
         invoke(&server, &["send", "chat-1"], "second")?;
         worker.join().expect("fixture server")?;
+        for args in [
+            &["sessions", "list"][..],
+            &["sessions", "list", "--json"],
+            &["sessions", "show", "chat-1"],
+            &["sessions", "show", "cha", "--json"],
+        ] {
+            let view = String::from_utf8(invoke(&server, args, "")?)?;
+            assert!(
+                !view.contains("fixture-"),
+                "{args:?} exposed a configured value"
+            );
+            assert!(view.contains("[redacted]"));
+        }
+        let summary = query(&server, &["sessions", "show", "chat-1", "--json"])?;
+        assert_eq!(summary["session"]["title"], "[redacted]");
+        assert_eq!(summary["turns"][1]["user"], "[redacted]");
+        assert_eq!(summary["turns"][0]["user"], "second");
         let value = query(&server, &["usage", "--days", "1", "--json"])?;
         assert_eq!(value["sessions"], 1);
         assert_eq!(value["messages"], 4);
@@ -1240,8 +1266,24 @@ fn report_errors_do_not_echo_backend_or_file_details() {
 fn power_tools_parse_doctor_and_stats_options() {
     assert!(matches!(
         parse(&["doctor", "--json"]),
-        Some(Action::Doctor { json: true })
+        Some(Action::Doctor {
+            json: true,
+            strict: false
+        })
     ));
+    for args in [
+        ["doctor", "--json", "--strict"],
+        ["doctor", "--strict", "--json"],
+    ] {
+        assert!(matches!(
+            parse(&args),
+            Some(Action::Doctor {
+                json: true,
+                strict: true
+            })
+        ));
+    }
+    assert!(parse(&["doctor", "--strict", "--strict"]).is_none());
     assert!(matches!(
         parse(&["stats", "--days", "7", "--json"]),
         Some(Action::Stats {
@@ -1489,7 +1531,7 @@ fn doctor_json_reports_each_offline_check_without_private_paths() -> Result<()> 
     let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
     let mut out = Vec::new();
     let status = run(
-        parse(&["doctor", "--json"]).expect("doctor command"),
+        parse(&["doctor", "--json", "--strict"]).expect("doctor command"),
         server.endpoint(),
         &mut io::empty(),
         false,
@@ -1498,6 +1540,7 @@ fn doctor_json_reports_each_offline_check_without_private_paths() -> Result<()> 
     assert_eq!(status, ExitCode::FAILURE);
     let value: Value = serde_json::from_slice(&out)?;
     assert_eq!(value["ok"], false);
+    assert_eq!(value["strict"], true);
     assert_eq!(value["checks"].as_array().expect("checks").len(), 6);
     assert_eq!(value["schema_version"], 11);
     assert_eq!(value["catalog"]["providers"]["count"], 0);
@@ -1517,7 +1560,7 @@ fn doctor_text_includes_plain_repair_guidance() -> Result<()> {
     let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
     let mut out = Vec::new();
     let status = run(
-        parse(&["doctor"]).expect("doctor command"),
+        parse(&["doctor", "--strict"]).expect("doctor command"),
         server.endpoint(),
         &mut io::empty(),
         false,

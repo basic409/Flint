@@ -1,11 +1,20 @@
 //! Read-only session views. The catalog cursor is an opaque ID, not a time.
 use super::{
     ARGUMENT, Command, HistoryQuery, LocalHistoryClient, LocalIpcError, MISSING, Reply, Result,
-    display, events, failure, history_page, line, next_cursor, positive,
+    display, events, failure, line, next_cursor, positive,
 };
-use flint_protocol::{AgentMode, AskState, BackendError, ChatSession, HistoryPage, Workspace};
+use flint_daemon::{ReportChange as Change, ReportPage, ReportTurn as Turn};
+use flint_protocol::{AgentMode, BackendError, ChatSession, Workspace};
 use serde::Serialize;
-use std::{cmp::Reverse, collections::HashSet, io::Write};
+use std::{
+    cmp::Reverse,
+    collections::{BTreeSet, HashSet},
+    io::Write,
+};
+
+fn chat_number(id: &str) -> Option<u32> {
+    positive(id.strip_prefix("chat-")?)
+}
 
 pub(super) struct Catalog {
     archived: bool,
@@ -48,6 +57,35 @@ impl Catalog {
         else {
             return Err(LocalIpcError::InvalidFrame);
         };
+        self.advance(next_before)?;
+        Ok(Some(Page {
+            sessions,
+            workspaces,
+        }))
+    }
+
+    fn preview(
+        &mut self,
+        client: &mut LocalHistoryClient,
+        workspace: Option<u32>,
+    ) -> Result<Option<Vec<ChatSession>>> {
+        if self.done {
+            return Ok(None);
+        }
+        let page = client.report_sessions(self.before, self.archived, workspace)?;
+        self.advance(page.next_before)?;
+        // Only canonical desktop IDs may reach stdout or a diagnostic.
+        if page.items.iter().any(|chat| {
+            chat_number(&chat.session_id).is_none()
+                || chat.archived.unwrap_or(false) != self.archived
+                || (workspace.is_some() && chat.workspace_id != workspace)
+        }) {
+            return Err(LocalIpcError::InvalidFrame.into());
+        }
+        Ok(Some(page.items))
+    }
+
+    fn advance(&mut self, next_before: Option<u32>) -> std::result::Result<(), LocalIpcError> {
         // A pin change can cross numeric ID boundaries. Detect cycles, not magnitude.
         if let Some(next) = next_before
             && (next == 0 || !self.seen.insert(next))
@@ -56,10 +94,7 @@ impl Catalog {
         }
         self.before = next_before;
         self.done = next_before.is_none();
-        Ok(Some(Page {
-            sessions,
-            workspaces,
-        }))
+        Ok(())
     }
 }
 
@@ -211,23 +246,8 @@ pub(super) fn list(
         rows.sort_by_key(|row| Reverse(row.updated_at_ms));
         rows.truncate(options.limit);
     };
-    while let Some(page) = catalog.next(client)? {
-        if let Some(id) = options.workspace
-            && !page
-                .workspaces
-                .ok_or(LocalIpcError::InvalidFrame)?
-                .iter()
-                .any(|w| w.workspace_id == id)
-        {
-            return Err(failure(
-                MISSING,
-                "工作区不存在，请运行 flint workspaces 核对 ID",
-            ));
-        }
-        for chat in page.sessions {
-            if options.workspace.is_some() && chat.workspace_id != options.workspace {
-                continue;
-            }
+    while let Some(page) = catalog.preview(client, options.workspace)? {
+        for chat in page {
             rows.push(Session::read(client, chat)?);
             count += 1;
             // Do not allocate based on the user-supplied limit.
@@ -262,7 +282,7 @@ pub(super) fn list(
         writeln!(
             out,
             "{:<16} {:<13} {:<20} {}",
-            clip(&display::plain(&row.session_id), 12),
+            row.session_id,
             row.mode,
             utc(row.updated_at_ms),
             clip(&row.title, 48)
@@ -282,28 +302,31 @@ pub(super) fn list(
 
 fn resolve(client: &mut LocalHistoryClient, prefix: &str) -> Result<ChatSession> {
     let mut candidate: Option<ChatSession> = None;
-    let mut ambiguous = false;
+    let mut matches = BTreeSet::new();
     for archived in [false, true] {
         let mut catalog = Catalog::new(archived);
-        while let Some(page) = catalog.next(client)? {
-            for chat in page.sessions {
+        while let Some(page) = catalog.preview(client, None)? {
+            for chat in page {
                 if chat.session_id == prefix {
                     return Ok(chat);
                 }
                 if chat.session_id.starts_with(prefix) {
-                    if let Some(first) = &candidate {
-                        ambiguous |= first.session_id != chat.session_id;
-                    } else {
-                        candidate = Some(chat);
-                    }
+                    matches
+                        .insert(chat_number(&chat.session_id).ok_or(LocalIpcError::InvalidFrame)?);
+                    candidate.get_or_insert(chat);
                 }
             }
         }
     }
-    if ambiguous {
+    if matches.len() > 1 {
+        let ids = matches
+            .into_iter()
+            .map(|n| format!("chat-{n}"))
+            .collect::<Vec<_>>()
+            .join("、");
         return Err(failure(
             ARGUMENT,
-            "会话 ID 前缀有歧义，请运行 flint sessions list 并使用完整 ID（归档加 --archived）",
+            format!("会话 ID 前缀有歧义，请使用完整 ID。候选（含归档）：{ids}"),
         ));
     }
     candidate.ok_or_else(|| {
@@ -314,20 +337,11 @@ fn resolve(client: &mut LocalHistoryClient, prefix: &str) -> Result<ChatSession>
     })
 }
 
-#[derive(Serialize)]
-struct Turn {
-    number: u32,
-    state: Option<AskState>,
-    user: String,
-    assistant: String,
-    artifacts: usize,
-}
-
 // Large turns may exceed the owner's byte budget even below the row limit.
 // Only retry that specific read rejection, with a strictly smaller page.
 fn recent_turns(
     id: &str,
-    mut fetch: impl FnMut(&HistoryQuery) -> Result<HistoryPage>,
+    mut fetch: impl FnMut(&HistoryQuery) -> Result<ReportPage<Turn>>,
 ) -> Result<(Vec<Turn>, Option<u32>)> {
     const RECENT: u32 = 20;
     let mut query = HistoryQuery {
@@ -352,14 +366,12 @@ fn recent_turns(
             result => result?,
         };
         let mut last = query.before;
-        for turn in page.turns {
+        for turn in page.items {
             last = Some(next_cursor(last, turn.number)?);
             turns.push(Turn {
-                number: turn.number,
-                state: turn.ask_state,
-                user: clip(&field(turn.user_text), 120),
-                assistant: clip(&field(turn.assistant_text), 120),
-                artifacts: turn.artifacts.len(),
+                user: clip(&field(turn.user), 120),
+                assistant: clip(&field(turn.assistant), 120),
+                ..turn
             });
         }
         if page.next_before.is_some() && (page.next_before != last || last == query.before) {
@@ -373,34 +385,18 @@ fn recent_turns(
     }
 }
 
-#[derive(Serialize)]
-struct Change {
-    number: u32,
-    path: String,
-    undone: bool,
-}
-
 fn changes(client: &mut LocalHistoryClient, id: &str) -> Result<Vec<Change>> {
     let mut before = None;
     let mut changes = Vec::new();
     loop {
-        let Reply::Changes {
-            files, next_before, ..
-        } = client.command(&Command::Changes {
-            session_id: id.into(),
-            before,
-        })?
-        else {
-            return Err(LocalIpcError::InvalidFrame.into());
-        };
-        for file in files {
+        let page = client.report_changes(id, before)?;
+        for file in page.items {
             changes.push(Change {
-                number: file.number,
                 path: field(file.path),
-                undone: file.undone,
+                ..file
             });
         }
-        let Some(next) = next_before else {
+        let Some(next) = page.next_before else {
             return Ok(changes);
         };
         before = Some(next_cursor(before, next)?);
@@ -416,7 +412,7 @@ pub(super) fn show(
     let chat = resolve(client, prefix)?;
     let session = Session::read(client, chat)?;
     let (turns, next_before) =
-        recent_turns(&session.session_id, |query| history_page(client, query))?;
+        recent_turns(&session.session_id, |query| Ok(client.report_turns(query)?))?;
     let changed_files = changes(client, &session.session_id)?;
     if json {
         #[derive(Serialize)]
@@ -487,7 +483,24 @@ pub(super) fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_protocol::HistoryTurn;
+
+    #[test]
+    fn previews_bound_utf8_and_strip_terminal_controls_before_clipping() {
+        let head = format!("{}🦀", "界".repeat(47));
+        let text = field(format!("{head}{}", "🛠".repeat(4096)));
+        assert_eq!(clip(&text, 48), format!("{head}…"));
+        assert_eq!(clip(&head, 48), head);
+        let controls = field("行\r\n\t\u{1b}[31m字\u{9b}\u{2028}\u{202e}\u{2069}\u{0}".into());
+        assert_eq!(controls, "行  [31m字");
+        assert_eq!(
+            field(concat!("pass", "\u{200b}", "word").into()),
+            "[redacted]"
+        );
+        assert_eq!(
+            field(format!("{}{}", "界".repeat(47), concat!("api", "_key"))),
+            "[redacted]"
+        );
+    }
 
     #[test]
     fn calendar_is_utc_and_bounds_out_of_range_clocks() {
@@ -512,19 +525,16 @@ mod tests {
             }
             let start = query.before.unwrap_or(31);
             let turns = (1..=query.limit)
-                .map(|offset| HistoryTurn {
+                .map(|offset| Turn {
                     number: start - offset,
-                    user_text: format!("{}{}", "字".repeat(119), concat!("pass", "word")),
-                    assistant_text: format!("{}🦀\n尾部", "测".repeat(119)),
-                    ask_state: None,
-                    task_id: None,
-                    turn_id: None,
-                    artifacts: Vec::new(),
+                    user: format!("{}{}", "字".repeat(119), concat!("pass", "word")),
+                    assistant: format!("{}🦀\n尾部", "测".repeat(119)),
+                    state: None,
+                    artifacts: 0,
                 })
                 .collect();
-            Ok(HistoryPage {
-                session_id: query.session_id.clone(),
-                turns,
+            Ok(ReportPage {
+                items: turns,
                 next_before: Some(start - query.limit),
             })
         })?;

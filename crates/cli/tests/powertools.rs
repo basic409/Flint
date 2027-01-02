@@ -64,6 +64,8 @@ fn invalid_command_lines_fail_before_resolving_a_service() -> Result {
         &["sessions", "show", "chat-1", "--json", "--json"],
         &["sessions", "show", "chat-1", "--force"],
         &["doctor", "--json", "unexpected"],
+        &["doctor", "--strict", "--json", "--strict"],
+        &["doctor", "--strict", "--json", "--json"],
         &["usage", "--days", "0", "--json"],
         &["completions"],
         &["completions", "sh"],
@@ -165,6 +167,16 @@ fn workspace_filter_reaches_later_pages_and_limit_applies_after_filtering() -> R
     let exact = report(endpoint, &["sessions", "show", "chat-1", "--json"], 0);
     assert_eq!(exact["session"]["session_id"], "chat-1");
     assert_eq!(exact["session"]["workspace_id"], 1);
+    let ambiguous = invoke(endpoint, &["sessions", "show", "chat-", "--json"], 2);
+    let ids = (1..=55)
+        .map(|n| format!("chat-{n}"))
+        .collect::<Vec<_>>()
+        .join("、");
+    assert!(
+        ambiguous.contains(&ids),
+        "every catalog page must contribute candidates"
+    );
+    assert!(!ambiguous.contains("新对话"));
     server.shutdown()?;
     Ok(())
 }
@@ -178,9 +190,19 @@ fn show_resolves_archived_ids_and_rejects_cross_catalog_ambiguity() -> Result {
         report(endpoint, &["sessions", "list", "--json"], 0),
         json!({"ok":true, "sessions":[], "total":0})
     );
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--archived", "--json"], 0),
+        json!({"ok":true, "sessions":[], "total":0})
+    );
+    assert!(invoke(endpoint, &["sessions", "list"], 0).contains("暂无会话"));
+    assert!(invoke(endpoint, &["sessions", "show", "chat-", "--json"], 4).contains("会话不存在"));
     invoke(endpoint, &["new"], 0);
     invoke(endpoint, &["rename", "chat-1", "终端🦀"], 0);
     invoke(endpoint, &["archive", "chat-1"], 0);
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--json"], 0)["total"],
+        0
+    );
     let archived = report(endpoint, &["sessions", "list", "--json", "--archived"], 0);
     assert_eq!(archived["total"], 1);
     assert_eq!(archived["sessions"][0]["archived"], true);
@@ -201,12 +223,23 @@ fn show_resolves_archived_ids_and_rejects_cross_catalog_ambiguity() -> Result {
     invoke(endpoint, &["new"], 0);
     let err = invoke(endpoint, &["sessions", "show", "chat-", "--json"], 2);
     assert!(err.contains("歧义") && err.contains("完整 ID"));
+    assert!(err.contains("chat-1、chat-2") && !err.contains("终端"));
+    assert_eq!(invoke(endpoint, &["sessions", "show", "cha"], 2), err);
     let active = report(endpoint, &["sessions", "list", "--json"], 0);
     assert_eq!(active["total"], 1);
     assert_eq!(active["sessions"][0]["session_id"], "chat-2");
     assert_eq!(
         report(endpoint, &["sessions", "show", "chat-1", "--json"], 0),
         detail
+    );
+    invoke(endpoint, &["archive", "chat-1", "--undo"], 0);
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--json"], 0)["total"],
+        2
+    );
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--archived", "--json"], 0)["total"],
+        0
     );
     for args in [
         &["sessions", "show", "chat-99", "--json"][..],
@@ -266,6 +299,9 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
     }
     invoke(&endpoint, &["usage", "--json"], 4);
     let data = report(&endpoint, &["doctor", "--json"], 3);
+    let strict = report(&endpoint, &["doctor", "--strict", "--json"], 3);
+    assert_eq!(strict["strict"], true);
+    assert_eq!(strict["daemon_connected"], false);
     assert_eq!(data["cli_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(data["daemon_connected"], false);
     assert!(data["keyring_backend"].is_string());
@@ -304,13 +340,61 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
 }
 
 #[test]
+fn connected_daemon_without_a_store_path_reports_errors_in_both_modes() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    // An address-only endpoint connects but cannot infer a history directory.
+    let address = LocalHistoryEndpoint::new(server.endpoint().path())?;
+    for args in [&["doctor", "--json"][..], &["doctor", "--strict", "--json"]] {
+        let data = report(&address, args, 1);
+        assert_eq!(data["daemon_connected"], true);
+        assert_eq!(data["strict"], args.contains(&"--strict"));
+        let checks = data["checks"].as_array().expect("checks");
+        for name in ["storage", "sqlite"] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c["name"] == name && c["status"] == "error")
+            );
+        }
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "daemon" && c["status"] == "ok")
+        );
+    }
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn reachable_daemon_reports_versions_and_closed_store_still_supports_usage() -> Result {
     let tmp = tempfile::tempdir()?;
     let server = LocalHistoryServer::desktop(&tmp.path().join("private-history"))?;
     let endpoint = server.endpoint().clone();
     invoke(&endpoint, &["new"], 0);
     // The empty provider catalog is a warning, distinct from an unreachable daemon.
-    let doctor = report(&endpoint, &["doctor", "--json"], 1);
+    let default = report(&endpoint, &["doctor", "--json"], 0);
+    let doctor = report(&endpoint, &["doctor", "--json", "--strict"], 1);
+    assert_eq!(default["strict"], false);
+    assert_eq!(doctor["strict"], true);
+    for data in [&default, &doctor] {
+        let checks = data["checks"].as_array().expect("checks");
+        assert!(checks.iter().all(|c| c["status"] != "error"));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "catalog" && c["status"] == "warn")
+        );
+        for core in ["storage", "sqlite", "daemon"] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c["name"] == core && c["status"] == "ok")
+            );
+        }
+    }
+    assert!(invoke(&endpoint, &["doctor"], 0).contains("体检结果：通过（有警告）"));
     assert_eq!(doctor["cli_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(doctor["daemon_connected"], true);
     assert_eq!(doctor["daemon_version"], env!("CARGO_PKG_VERSION"));

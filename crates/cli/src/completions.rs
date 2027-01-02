@@ -7,7 +7,7 @@ const RULES: &[(&str, usize, &str)] = &[
     (
         "root",
         0,
-        "status server-info daemon-stop daemon workspaces add-workspace sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help --version",
+        "status server-info daemon-stop daemon workspaces add-workspace sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
     ),
     ("daemon", 1, "stop"),
     ("daemon stop", 2, "--force"),
@@ -55,7 +55,7 @@ const RULES: &[(&str, usize, &str)] = &[
     ("terminal", 3, "--follow"),
     ("usage", 1, "--days --json"),
     ("stats", 1, "--days --json"),
-    ("doctor", 1, "--json"),
+    ("doctor", 1, "--json --strict"),
     ("events", 2, "--after --follow"),
     (
         "send",
@@ -113,6 +113,9 @@ const BASH: &str = r#"_flint() {
     local n=$((COMP_CWORD - 1)) cur="${COMP_WORDS[COMP_CWORD]}"
     local first="${COMP_WORDS[1]-}" second="${COMP_WORDS[2]-}"
     local prev="${COMP_WORDS[COMP_CWORD-1]}" used=" ${COMP_WORDS[*]:0:COMP_CWORD} "
+    if (( n >= 6 )) && [[ $first == mcp && ${COMP_WORDS[COMP_CWORD-2]} == --arg ]]; then
+        prev=
+    fi
     COMPREPLY=()
 "#;
 
@@ -121,6 +124,9 @@ _flint() {
     emulate -L zsh
     local n=$((CURRENT - 2)) first="${words[2]-}" second="${words[3]-}"
     local prev="${words[CURRENT-1]}" used=" ${(j: :)words[1,CURRENT-1]} "
+    if (( n >= 6 )) && [[ $first == mcp && $words[CURRENT-2] == --arg ]]; then
+        prev=
+    fi
     if [[ $prev == --output || $first == add-workspace ]]; then
         _files
         return
@@ -180,7 +186,11 @@ const FISH: &str = r#"function __flint_candidates
         end
     end
     if test $n -gt 0
-        switch $words[-1]
+        set -l prev $words[-1]
+        if test "$key" = 'mcp register'; and test $n -ge 6; and test "$words[-2]" = --arg
+            set prev ''
+        end
+        switch "$prev"
             case --mode --format
                 set key "$key $words[-1]"
             case --message --arg --days --before --after --limit --workspace --output --approve --deny --allow-once --follow
@@ -231,7 +241,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
         if ($key -in 'sessions','git','mcp','shortcuts','daemon') { $key += ' ' + $words[1] }
         elseif ($key -eq 'completions' -or ($key -eq 'usage' -and $words[1] -notlike '--*')) { return }
     }
-    if ($n -gt 0) {
+    if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
         $prev = $words[-1]
         if ($prev -in '--mode','--format') { $key += ' ' + $prev }
         elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }

@@ -59,6 +59,7 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint status                              服务连通性、CLI 版本、会话数与工作区数
   flint server-info                         服务端版本、可执行路径与进程号
   flint daemon-stop [--force]               有活跃任务时拒绝停服，--force 取消全部任务并停服
+  flint daemon stop [--force]               同 daemon-stop
   flint workspaces                          列出已登记的工作区
   flint add-workspace ABS_PATH              用本地目录的绝对路径登记工作区
   flint sessions [--archived] [--before N]  会话和工作区
@@ -103,7 +104,7 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint usage SESSION                       单个会话用量和费用
   flint usage [--days N] [--json]             本地用量、消息和已知费用汇总
   flint stats [--days N] [--json]             本地用量、消息和已知费用汇总
-  flint doctor [--json]                       离线检查本机环境
+  flint doctor [--json] [--strict]            离线检查本机环境，--strict 将警告也视为失败
   flint completions bash|zsh|fish|powershell 输出对应 Shell 的补全脚本
   flint events SESSION [--after N] [--follow]
                                             读取一页事件或持续订阅
@@ -122,7 +123,8 @@ Git 写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒
 仅 --approve 批准本次操作。discard 的 --confirm 不能代替 --approve。
 体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
 会话更新时间取最近事件的 UTC 时间，无事件时为 null。--workspace 使用 flint workspaces 中的数字 ID。
-退出码 0 成功，1 操作失败或体检异常，2 参数错误，3 服务不可达，4 资源不存在。";
+doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
+退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
 
 enum Action<'a> {
     Status,
@@ -164,6 +166,7 @@ enum Action<'a> {
     },
     Doctor {
         json: bool,
+        strict: bool,
     },
     Events(&'a str, WireU64, bool),
     Send {
@@ -292,8 +295,17 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
             let (days, json) = diagnostics::parse_stats(rest)?;
             Action::Stats { days, json }
         }
-        ["doctor"] => Action::Doctor { json: false },
-        ["doctor", "--json"] => Action::Doctor { json: true },
+        ["doctor", flags @ ..] => {
+            let (mut json, mut strict) = (false, false);
+            for flag in flags {
+                match *flag {
+                    "--json" if !json => json = true,
+                    "--strict" if !strict => strict = true,
+                    _ => return None,
+                }
+            }
+            Action::Doctor { json, strict }
+        }
         ["cancel", id, task] => Action::Cancel(id, task),
         ["approve", session, task, request, flag]
             if [session, task, request]
@@ -910,7 +922,9 @@ fn run_with_err(
         Action::Stats { days, json } => {
             diagnostics::stats(endpoint, days, json, out)?;
         }
-        Action::Doctor { json } => return diagnostics::doctor(Some(endpoint), json, out),
+        Action::Doctor { json, strict } => {
+            return diagnostics::doctor(Some(endpoint), json, strict, out);
+        }
         Action::Cancel(id, task) => {
             let reply = command(Command::Cancel {
                 session_id: id.into(),
@@ -1158,8 +1172,8 @@ pub fn run_cli(
             None
         };
         let Some(endpoint) = endpoint.or(default.as_ref()) else {
-            if let Action::Doctor { json } = action {
-                return diagnostics::doctor(None, json, out);
+            if let Action::Doctor { json, strict } = action {
+                return diagnostics::doctor(None, json, strict, out);
             }
             return Err(failure(
                 OFFLINE,

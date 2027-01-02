@@ -53,10 +53,6 @@ impl CheckState {
             Self::Error => "error",
         }
     }
-
-    fn attention(self) -> bool {
-        !matches!(self, Self::Ok)
-    }
 }
 
 struct Check {
@@ -238,9 +234,15 @@ fn keyring_probe() -> Option<Command> {
     Some(cmd)
 }
 
+// Use only the system tools, independent of the working directory and PATH.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn system_tool(name: &str) -> std::path::PathBuf {
+    Path::new("/").join("usr/bin").join(name)
+}
+
 #[cfg(target_os = "macos")]
 fn keyring_probe() -> Option<Command> {
-    let mut cmd = Command::new("/usr/bin/security");
+    let mut cmd = Command::new(system_tool("security"));
     cmd.env_clear()
         .current_dir("/")
         .args(["default-keychain", "-d", "user"]);
@@ -250,11 +252,11 @@ fn keyring_probe() -> Option<Command> {
 #[cfg(target_os = "linux")]
 fn keyring_probe() -> Option<Command> {
     use std::os::unix::fs::PermissionsExt;
-    let tool = fs::metadata("/usr/bin/secret-tool").ok()?;
+    let tool = fs::metadata(system_tool("secret-tool")).ok()?;
     if !tool.is_file() || tool.permissions().mode() & 0o111 == 0 {
         return None;
     }
-    let mut cmd = Command::new("/usr/bin/gdbus");
+    let mut cmd = Command::new(system_tool("gdbus"));
     cmd.env_clear().current_dir("/");
     for name in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME"] {
         if let Some(value) = std::env::var_os(name) {
@@ -289,8 +291,8 @@ fn keyring_probe() -> Option<Command> {
     None
 }
 
-fn keyring_check() -> Check {
-    let available = keyring_probe().is_some_and(|mut probe| {
+fn keyring_available() -> bool {
+    keyring_probe().is_some_and(|mut probe| {
         let Ok(mut child) = probe
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -311,7 +313,10 @@ fn keyring_check() -> Check {
                 }
             }
         }
-    });
+    })
+}
+
+fn keyring_check(available: bool) -> Check {
     if !available {
         return Check {
             name: "keyring",
@@ -352,28 +357,23 @@ fn git_check() -> Check {
         && let Some(version) = text.trim().strip_prefix("git version ")
         && let Some(version) = version.split_whitespace().next()
         && let Some((major, minor)) = version.split_once('.')
-        && !major.is_empty()
-        && major.bytes().all(|c| c.is_ascii_digit())
-        && minor.starts_with(|c: char| c.is_ascii_digit())
+        && let Ok(major) = major.parse::<u32>()
+        && let Some(minor) = minor.split('.').next()
+        && let Ok(minor) = minor.parse::<u32>()
     {
         return Check {
             name: "git",
             state: CheckState::Ok,
-            detail: format!(
-                "Git {major}.{} 可用",
-                minor
-                    .split(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .unwrap_or_default()
-            ),
+            detail: format!("Git {major}.{minor} 可用"),
             suggestion: None,
         };
     }
-    error(
-        "git",
-        "无法确认 Git 版本",
-        "安装 Git 并在终端运行 git --version 验证",
-    )
+    Check {
+        name: "git",
+        state: CheckState::Warn,
+        detail: "无法确认 Git 版本".into(),
+        suggestion: Some("安装 Git 并在终端运行 git --version 验证"),
+    }
 }
 
 fn catalog_check(report: Option<&LocalReport>) -> (Check, Value) {
@@ -408,9 +408,28 @@ fn catalog_check(report: Option<&LocalReport>) -> (Check, Value) {
     (check, catalog)
 }
 
+// Keep the observed severity independent of the caller's exit policy.
+fn conclusion(checks: &[Check], strict: bool) -> (ExitCode, &'static str) {
+    if checks
+        .iter()
+        .any(|c| c.name == "daemon" && c.state == CheckState::Error)
+    {
+        return (ExitCode::from(OFFLINE), "需要处理");
+    }
+    let warnings = checks.iter().any(|c| c.state == CheckState::Warn);
+    if checks.iter().any(|c| c.state == CheckState::Error) || (strict && warnings) {
+        (ExitCode::FAILURE, "需要处理")
+    } else if warnings {
+        (ExitCode::SUCCESS, "通过（有警告）")
+    } else {
+        (ExitCode::SUCCESS, "正常")
+    }
+}
+
 pub(super) fn doctor(
     endpoint: Option<&LocalHistoryEndpoint>,
     json_output: bool,
+    strict: bool,
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
     let storage = store_check(endpoint.and_then(LocalHistoryEndpoint::store_directory));
@@ -425,15 +444,16 @@ pub(super) fn doctor(
             .ok()
     });
     let daemon = daemon_check(daemon_version.as_deref());
-    let keyring = keyring_check();
+    let keyring = keyring_check(keyring_available());
     let git = git_check();
     let checks = [storage, sqlite, daemon, keyring, git, catalog];
-    let healthy = checks.iter().all(|check| !check.state.attention());
+    let (code, summary) = conclusion(&checks, strict);
     if json_output {
         line(
             out,
             &json!({
-                "ok": healthy,
+                "ok": code == ExitCode::SUCCESS,
+                "strict": strict,
                 "cli_version": env!("CARGO_PKG_VERSION"),
                 "daemon_connected": daemon_version.is_some(),
                 "daemon_version": daemon_version.as_deref().filter(|v| numeric_version(v)),
@@ -457,20 +477,10 @@ pub(super) fn doctor(
                 writeln!(out, "  建议：{suggestion}")?;
             }
         }
-        writeln!(
-            out,
-            "体检结果：{}",
-            if healthy { "正常" } else { "需要处理" }
-        )?;
+        writeln!(out, "体检结果：{summary}")?;
         out.flush()?;
     }
-    Ok(if healthy {
-        ExitCode::SUCCESS
-    } else if daemon_version.is_none() {
-        ExitCode::from(OFFLINE)
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(code)
 }
 
 pub(super) fn stats(
@@ -555,4 +565,57 @@ pub(super) fn stats(
         out.flush()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn healthy_checks_pass_both_policies() {
+        let checks = [
+            sqlite_check(Some(EXPECTED_SCHEMA_VERSION)),
+            daemon_check(Some(env!("CARGO_PKG_VERSION"))),
+            keyring_check(true),
+        ];
+        assert!(checks.iter().all(|c| c.json()["status"] == "ok"));
+        for strict in [false, true] {
+            assert_eq!(conclusion(&checks, strict), (ExitCode::SUCCESS, "正常"));
+        }
+    }
+
+    #[test]
+    fn unconfirmed_keyring_is_a_warning_even_in_strict_mode() {
+        let checks = [keyring_check(false)];
+        assert_eq!(
+            conclusion(&checks, false),
+            (ExitCode::SUCCESS, "通过（有警告）")
+        );
+        assert_eq!(conclusion(&checks, true).0, ExitCode::FAILURE);
+        let value = checks[0].json();
+        assert_eq!(value["status"], "warn");
+        assert_eq!(value["detail"], "无法确认系统密钥库可用");
+        assert!(value["suggestion"].is_string());
+    }
+
+    #[test]
+    fn unreadable_sqlite_fails_even_with_a_connected_daemon() {
+        let checks = [
+            daemon_check(Some(env!("CARGO_PKG_VERSION"))),
+            sqlite_check(None),
+            keyring_check(false),
+        ];
+        assert_eq!(checks[1].json()["status"], "error");
+        for strict in [false, true] {
+            assert_eq!(conclusion(&checks, strict).0, ExitCode::FAILURE);
+        }
+    }
+
+    #[test]
+    fn disconnection_takes_precedence_over_other_errors() {
+        let checks = [sqlite_check(None), daemon_check(None), keyring_check(false)];
+        for strict in [false, true] {
+            assert_eq!(conclusion(&checks, strict).0, ExitCode::from(3));
+        }
+    }
 }

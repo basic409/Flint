@@ -53,11 +53,26 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
                 "{shell} lacks {command}"
             );
         }
+        // Check exact tokens, so e.g. --cli cannot be supplied by a longer flag.
+        let words = |c: char| !c.is_ascii_alphanumeric() && c != '-';
+        let vocabulary = text.split(words).collect::<std::collections::HashSet<_>>();
+        for flag in help
+            .split(words)
+            .filter(|s| s.starts_with("--") && s.len() > 2)
+        {
+            assert!(vocabulary.contains(flag), "{shell} lacks {flag}");
+        }
         for fragment in [
+            "list show export --archived --before",
+            "branches remotes summary switch commit merge discard push",
+            "list register remove",
+            "set reset",
+            "--workspace --read-only --arg --approve --deny",
             "sessions list",
             "sessions show",
             "sessions export --format",
             "--workspace --limit --archived --json",
+            "--json --strict",
             "--include-tools --include-thinking",
             "ask plan sandbox-auto full-auto",
             "bash zsh fish powershell",
@@ -163,6 +178,58 @@ fn installed_shells_parse_their_scripts() -> Result {
 }
 
 #[test]
+fn zsh_offers_contextual_choices_when_installed() -> Result {
+    let Some(program) = executable("zsh") else {
+        return Ok(());
+    };
+    let mut body = String::from("compdef() { :; }\ncompadd() { results+=(\"$2\"); }\n");
+    body.push_str(&script("zsh"));
+    body.push_str(
+        r#"
+check() {
+    local expected=$1
+    shift
+    local -a words results
+    words=(flint "$@" '')
+    local CURRENT=${#words}
+    _flint
+    [[ "${(j: :)results}" == "$expected" ]] || exit 1
+}
+check '--strict' doctor --json
+check '--json' sessions show chat-1
+check 'md txt markdown json' sessions export chat-1 --format
+check '--detach --text' send chat-1 --cli
+check '--workspace --read-only --arg --approve --deny' mcp register tool /bin/tool --arg --mode
+"#,
+    );
+    run(&program, &["-f"], &body)
+}
+
+#[test]
+fn fish_offers_contextual_choices_when_installed() -> Result {
+    let Some(program) = executable("fish") else {
+        return Ok(());
+    };
+    let mut body = script("fish");
+    body.push_str(
+        r#"
+function check
+    set -l actual (complete -C "$argv[1]" | string split -f 1 \t)
+    contains -- "$argv[2]" $actual; or exit 1
+    contains -- "$argv[3]" $actual; and exit 1
+    return 0
+end
+check 'flint doctor --json --' --strict --json
+check 'flint sessions show chat-1 --' --json --limit
+check 'flint sessions export chat-1 --format m' md txt
+check 'flint send chat-1 --cli --' --text --planner
+check 'flint mcp register tool /bin/tool --arg --mode --' --arg --mode
+"#,
+    );
+    run(&program, &["--no-config"], &body)
+}
+
+#[test]
 fn bash_completes_subcommands_values_and_mutually_exclusive_flags() -> Result {
     let Some(program) = executable("bash") else {
         return Ok(());
@@ -179,6 +246,16 @@ check() {
     [[ "${COMPREPLY[*]}" == "$expected" ]] || exit 1
 }
 check 'list show export --archived --before' sessions ''
+check '--json --strict' doctor ''
+check '--strict' doctor --json ''
+check '--json' doctor --strict ''
+check '' doctor --strict --json ''
+check 'stop' daemon s
+check '--force' daemon stop ''
+check '--arg' mcp register tool /bin/tool --arg --mode --ar
+check '--approve --deny' git commit chat-1 t --message 'test message' ''
+check '--follow' events chat-1 --after 1 ''
+check '' usage chat-1 ''
 check '--limit' sessions list --l
 check '--json' sessions show chat-1 --j
 check 'md markdown' sessions export chat-1 --format m
@@ -204,6 +281,12 @@ $ErrorActionPreference = 'Stop'
 . ([ScriptBlock]::Create([Console]::In.ReadToEnd()))
 foreach ($sample in @(
     @('flint sessions list --w', '--workspace'),
+    @('flint doctor --js', '--json'),
+    @('flint doctor --json --', '--strict'),
+    @('flint doctor --strict --', '--json'),
+    @('flint mcp register tool /bin/tool --arg --mode --ar', '--arg'),
+    @('flint git commit chat-1 t --message "test message" --', '--approve --deny'),
+    @('flint daemon stop --f', '--force'),
     @('flint sessions show chat-1 --j', '--json'),
     @('flint sessions export chat-1 --format m', 'md markdown'),
     @('flint send chat-1 --cli --', '--detach --text'),

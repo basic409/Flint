@@ -29,12 +29,15 @@ flint usage --days 7 --json
 
 | Command | Description |
 | --- | --- |
-| `flint doctor [--json]` | Check local storage, SQLite, daemon connectivity, the Git version and the number of configured providers, models and MCP servers. Warnings and errors return exit code 1. |
+| `flint doctor [--json] [--strict]` | Check local storage, SQLite, daemon connectivity, the system keyring, Git and counts of configured providers, models and MCP servers. |
+| `flint completions bash\|zsh\|fish\|powershell` | Write a completion script for the selected shell to stdout. No daemon is required. |
 | `flint status` | Check daemon connectivity, CLI package version, unarchived session count and workspace count |
 | `flint server-info` | Print the running daemon’s package version, executable path and PID |
 | `flint daemon-stop [--force]` | Stop the daemon. Active tasks block shutdown unless `--force` cancels them. |
 
 `doctor` and aggregate usage reports read local history without starting the daemon or migrating the database. If the daemon is stopped, the connectivity check fails, but you can still get aggregate usage reports.
+
+`doctor --json` writes one JSON object to stdout even when a check fails. Each check reports `ok`, `warn` or `error`. A headless session may leave keyring availability unconfirmed (`warn`). The probe reads no stored credentials. Warnings alone return 0 by default and 1 with `--strict`. Errors return 1, with exit code 3 taking precedence when the daemon is unreachable. The top-level `ok` is true exactly when the exit code is 0. The `strict` field records which policy was used.
 
 ### Workspaces and sessions
 
@@ -44,6 +47,8 @@ flint usage --days 7 --json
 | `flint add-workspace <ABS_PATH>` | Register a local project directory (absolute path required) |
 | `flint remove-workspace <WORKSPACE_ID> --confirm` | Unbind a workspace (preserves source files on disk) |
 | `flint sessions [--archived] [--before N]` | List active or archived sessions with pagination |
+| `flint sessions list [--workspace ID] [--limit N] [--archived] [--json]` | List the 20 most recently updated active sessions by default. Use `--archived` for archived sessions only. JSON includes the total after filtering, before the limit. |
+| `flint sessions show ID [--json]` | Show the most recent 20 turns and changed files. An exact ID wins. A prefix must be unique across active and archived sessions. Ambiguous prefixes list candidate IDs on stderr and return 2. |
 | `flint new [WORKSPACE_ID]` | Create a session (omit workspace for a chat-only session) |
 | `flint rename <SESSION> <TITLE>` | Rename a session |
 | `flint archive <SESSION> [--undo]` | Archive or restore a session |
@@ -53,7 +58,9 @@ flint usage --days 7 --json
 | `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | Export a redacted transcript in chronological order. By default, the CLI writes Markdown to standard output and omits tool summaries and recorded thinking. |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted transcript after the task finishes (default format is Markdown) |
 
-Both commands require a running local daemon and an idle session. Neither contacts a model provider. The daemon checks the text against configured keys. The CLI masks fields containing recognized credentials or private paths. Review the text before sharing, especially if you include tool summaries or recorded thinking.
+`sessions list` and `sessions show` require a matching daemon. The daemon masks titles, turn text and changed paths that contain configured keys. If it cannot check those keys, it hides these fields. The CLI also masks recognizable credentials and private paths. Check the output before sharing it.
+
+Both export commands require a running local daemon and an idle session. Neither contacts a model provider. The daemon checks the text against configured keys. The CLI masks fields containing recognized credentials or private paths. Review the text before sharing, especially if you include tool summaries or recorded thinking.
 
 With `sessions export`, use `--output FILE` to save the transcript. The CLI writes a temporary file in the destination directory so the final path shows only the complete file. Replacing an existing regular file requires `--force`. Use a local path. Windows UNC paths are rejected. The older `export` command overwrites existing files and includes tool summaries by default.
 
@@ -137,6 +144,7 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 | Code | Meaning |
 | --- | --- |
 | `0` | Success (synchronous `send` completed, or `--detach` accepted) |
-| `1` | A warning or error from `doctor`, or a runtime error such as an unreachable daemon, empty or oversized input, a rejected request or active tasks blocking shutdown |
+| `1` | A failed check, a warning under `doctor --strict`, a runtime error, or a synchronous task that failed, was cancelled or exceeded its budget |
 | `2` | Invalid arguments or flag combination |
-| `3` | Synchronous `send` ended in `Failed`, `Cancelled`, or `BudgetExceeded` |
+| `3` | Daemon unreachable or connection lost |
+| `4` | Requested session, workspace or local history store not found |

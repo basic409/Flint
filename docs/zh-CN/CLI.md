@@ -29,12 +29,15 @@ flint usage --days 7 --json
 
 | 命令 | 说明 |
 | --- | --- |
-| `flint doctor [--json]` | 检查本地存储、SQLite、后台服务连接、Git 版本，以及已配置的厂商、模型和 MCP 服务数量。出现警告或错误时退出码为 1。 |
+| `flint doctor [--json] [--strict]` | 检查本地存储、SQLite、后台服务连接、系统密钥库、Git 版本，以及已配置的厂商、模型和 MCP 服务数量。 |
+| `flint completions bash\|zsh\|fish\|powershell` | 将指定 Shell 的补全脚本写入标准输出，无需启动后台服务。 |
 | `flint status` | 检查后台服务连通性、CLI 包版本、未归档会话数与工作区数 |
 | `flint server-info` | 查看运行中服务的包版本、可执行路径与 PID |
 | `flint daemon-stop [--force]` | 停止后台服务。有任务运行时拒绝停服，加 `--force` 可取消任务并停服。 |
 
 `doctor` 和用量汇总只读本地历史记录，不会启动后台服务或迁移数据库。后台服务停止时，连接检查会失败，仍可查询用量汇总。
+
+`doctor --json` 在检查失败时也会向标准输出写入一个 JSON 对象。各项状态为 `ok`、`warn` 或 `error`。无桌面会话时可能无法确认密钥库可用，此时显示 `warn`。探测不会读取已保存的凭据。只有警告时默认返回 0，加 `--strict` 返回 1。发生错误时返回 1，后台服务不可达时优先返回 3。仅当退出码为 0 时，顶层 `ok` 为 true。`strict` 字段表示是否启用了严格模式。
 
 ### 工作区与会话
 
@@ -44,6 +47,8 @@ flint usage --days 7 --json
 | `flint add-workspace <ABS_PATH>` | 登记本地项目目录（须为绝对路径） |
 | `flint remove-workspace <WORKSPACE_ID> --confirm` | 解除工作区登记（保留磁盘源码） |
 | `flint sessions [--archived] [--before N]` | 分页列出活跃或已归档会话 |
+| `flint sessions list [--workspace ID] [--limit N] [--archived] [--json]` | 默认列出最近更新的 20 个活跃会话，加 `--archived` 仅查归档。JSON 的总数按筛选后的全部结果计算，不受条数限制。 |
+| `flint sessions show ID [--json]` | 查看最近 20 轮和变更文件。完整 ID 优先，前缀须在活跃与归档会话中唯一。歧义时向标准错误列出候选 ID 并返回 2。 |
 | `flint new [WORKSPACE_ID]` | 创建会话（省略工作区时为纯对话会话） |
 | `flint rename <SESSION> <TITLE>` | 重命名会话 |
 | `flint archive <SESSION> [--undo]` | 归档或恢复会话 |
@@ -52,6 +57,8 @@ flint usage --days 7 --json
 | `flint search <QUERY> [--workspace ID] [--limit N] [--text]` | FTS5 全文检索会话标题与内容 |
 | `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | 按时间顺序脱敏导出会话记录。默认将 Markdown 写入标准输出，省略工具摘要和已记录的思考内容。 |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | 脱敏导出会话（默认 Markdown，运行中需等任务结束） |
+
+`sessions list` 和 `sessions show` 需要匹配的后台服务。后台服务会遮盖包含已配置密钥的标题、轮次文本和变更路径。无法核对密钥时，会隐藏这些字段。CLI 还会遮盖可识别的凭据和私密路径。分享前请检查输出。
 
 两个导出命令都要求本地后台服务正在运行且会话空闲。导出时不会连接模型厂商。后台服务会将文本与已配置的密钥比对，CLI 会遮盖含有可识别凭据或私密路径的字段。分享前请检查文本，尤其是选择导出的工具摘要和已记录的思考内容。
 
@@ -137,6 +144,7 @@ flint usage --days 7 --json
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令执行成功（同步 `send` 已完成，或 `--detach` 已成功受理） |
-| `1` | `doctor` 发现警告或错误，或命令发生运行时错误，例如无法连接后台服务、输入为空或超限、请求被拒绝或运行中的任务阻止停服 |
+| `1` | 体检发现错误、`doctor --strict` 发现警告、命令运行出错，或同步任务失败、取消或超出预算 |
 | `2` | 参数或选项组合错误 |
-| `3` | 同步 `send` 的任务状态为失败（`Failed`）、取消（`Cancelled`）或超出预算（`BudgetExceeded`） |
+| `3` | 后台服务不可达或连接中断 |
+| `4` | 指定的会话、工作区或本地历史库不存在 |
