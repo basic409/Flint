@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 
@@ -15,12 +16,14 @@ final class DaemonTransport {
     this.profile, {
     this.commandOverride,
     this.startDaemon,
+    this.unixHost,
     required this.onChanged,
   });
 
   final DaemonEndpointProfile profile;
   final Future<DesktopReply> Function(DesktopCommand)? commandOverride;
   final Future<void> Function()? startDaemon;
+  final UnixSocketHost? unixHost;
   final void Function() onChanged;
   late final supervisor = ConnectionSupervisor(
     connect: _connect,
@@ -49,23 +52,40 @@ final class DaemonTransport {
   static Future<HistoryPipe> connectProfile(
     DaemonEndpointProfile profile, {
     void Function(HistoryPipe)? onOpening,
+    UnixSocketHost? unixHost,
   }) async {
+    final error = validateDaemonEndpointProfile(profile);
+    if (error != null) throw FormatException(error);
+    if (!profile.enabled) throw const FormatException('连接已停用。');
     switch (profile.kind) {
       case DaemonEndpointKind.localDefault:
-        final error = validateDaemonEndpointProfile(profile);
-        if (error != null) throw FormatException(error);
-        return HistoryPipe.connect(HistoryPipe.desktop);
+        return HistoryPipe.connect(
+          HistoryPipe.desktop,
+          onOpening: onOpening,
+          unixHost: unixHost,
+        );
       case DaemonEndpointKind.loopbackTcp:
         return LoopbackTcpPipe.connect(profile, onOpening: onOpening);
       case DaemonEndpointKind.unixSocket:
-        throw UnsupportedError('Unix socket');
+        if (Platform.isWindows && unixHost == null) {
+          throw UnsupportedError('当前平台不支持 Unix 套接字，请使用本机端口转发。');
+        }
+        return HistoryPipe.connect(
+          profile.socketPath!,
+          onOpening: onOpening,
+          unixHost: unixHost,
+        );
     }
   }
 
-  Future<HistoryPipe> _open() async {
+  Future<HistoryPipe> _open({void Function(HistoryPipe)? onOpening}) async {
     if (_disposed) throw const PipeDisconnected();
     final pipes = _pipes;
     void track(HistoryPipe pipe) {
+      if (pipes != _pipes) {
+        unawaited(pipe.close());
+        return;
+      }
       if (!pipes.add(pipe)) return;
       unawaited(
         pipe.done.then((_) {
@@ -79,12 +99,21 @@ final class DaemonTransport {
 
     final HistoryPipe pipe;
     try {
-      pipe = await connectProfile(profile, onOpening: track);
+      pipe = await connectProfile(
+        profile,
+        onOpening: (opening) {
+          track(opening);
+          if (!opening.isClosed) onOpening?.call(opening);
+        },
+        unixHost: unixHost,
+      );
+    } on PipeOpeningCancelled {
+      rethrow;
     } on PipeDisconnected catch (error) {
       // Local commands each open a new handle. Only a failed open signals
       // daemon loss. A lost acknowledgement can be reconciled immediately
       // on another handle, without interrupting unrelated subscriptions.
-      if (pipes == _pipes && profile.kind == DaemonEndpointKind.localDefault) {
+      if (pipes == _pipes && profile.kind != DaemonEndpointKind.loopbackTcp) {
         supervisor.connectionLost(error);
       }
       rethrow;
@@ -104,9 +133,6 @@ final class DaemonTransport {
       final error = validateDaemonEndpointProfile(profile);
       if (error != null) throw FormatException(error);
       if (!profile.enabled) throw const FormatException('连接已停用。');
-      if (profile.kind == DaemonEndpointKind.unixSocket) {
-        throw UnsupportedError('Unix socket');
-      }
     } else if (profile.kind == DaemonEndpointKind.loopbackTcp) {
       final pipe = await _open();
       if (pipes != _pipes || pipe.isClosed) throw const PipeDisconnected();
@@ -157,7 +183,7 @@ final class DaemonTransport {
     throw const PipeDisconnected();
   }
 
-  Future<HistoryPipe> openPipe() async {
+  Future<HistoryPipe> openPipe({void Function(HistoryPipe)? onOpening}) async {
     // Disconnect clears the control channel before notifying listeners. A
     // synchronous listener may still see 'connected' during that transition.
     if (status.phase != ConnectionPhase.connected ||
@@ -165,7 +191,7 @@ final class DaemonTransport {
             _control?.isClosed != false)) {
       throw const PipeDisconnected();
     }
-    return _open();
+    return _open(onOpening: onOpening);
   }
 
   Future<DesktopReply> _send(DesktopCommand request) async {
@@ -182,10 +208,17 @@ final class DaemonTransport {
       }
       return reply;
     }
-    // Native commands retain their original one-shot worker and handle.
+    // Named pipes and UDS use a dedicated worker per command. Only a
+    // read-only catalog refresh is safe after a lost acknowledgement.
+    final pipes = _pipes;
     final pipe = await _open();
     try {
       return await pipe.send(request);
+    } on PipeDisconnected catch (error) {
+      if (pipes == _pipes && profile.kind == DaemonEndpointKind.unixSocket) {
+        supervisor.connectionLost(error);
+      }
+      rethrow;
     } finally {
       await pipe.close();
     }

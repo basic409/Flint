@@ -562,6 +562,18 @@ void main() {
       final server = await ServerSocket.bind(address, 0);
       server.listen((socket) => socket.destroy());
       try {
+        // Probes enforce the same private socket mode as a live connection.
+        expect(
+          (await Process.run('/bin/chmod', ['660', file.path])).exitCode,
+          0,
+        );
+        final insecure = await probeDaemonProfile(_unix(file.path));
+        expect(insecure.state, DaemonHealthState.unreachable);
+        expect(insecure.reason, contains('访问权限'));
+        expect(
+          (await Process.run('/bin/chmod', ['600', file.path])).exitCode,
+          0,
+        );
         expect(
           (await probeDaemonProfile(_unix(file.path))).state,
           DaemonHealthState.reachable,

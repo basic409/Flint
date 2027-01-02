@@ -7,7 +7,9 @@ desktop_inputs "$@"
 PACKAGE_ARCH="amd64"
 PACKAGE_ROOT="$OUT_DIR/flint_${VERSION}_${PACKAGE_ARCH}"
 DEB_PATH="$PACKAGE_ROOT.deb"
-[[ ! -e "$DEB_PATH" && ! -L "$DEB_PATH" ]] || die "output already exists: $DEB_PATH"
+for path in "$DEB_PATH" "$DEB_PATH.sha256"; do
+  [[ ! -e "$path" && ! -L "$path" ]] || die "output already exists: $path"
+done
 if [[ "$DRY_RUN" == 0 ]] && ! command -v dpkg-deb >/dev/null 2>&1; then
   die "dpkg-deb is required to create a .deb package"
 fi
@@ -35,13 +37,8 @@ Depends: libgtk-3-0
 Description: Flint desktop coding workbench
  Flutter desktop application with its local daemon.
 EOF
+chmod 0644 "$PACKAGE_ROOT/DEBIAN/control"
 
 dpkg-deb --build --root-owner-group "$PACKAGE_ROOT" "$DEB_PATH"
-
-if command -v sha256sum >/dev/null 2>&1; then
-  sha256sum "$DEB_PATH"
-elif command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 "$DEB_PATH"
-else
-  echo "build-deb.sh: package created, but sha256sum/shasum is unavailable." >&2
-fi
+chmod 0644 "$DEB_PATH"
+"$PYTHON" "$SCRIPT_DIR/../release-checksums.py" --version "$VERSION" --artifact-dir "$OUT_DIR" --desktop deb

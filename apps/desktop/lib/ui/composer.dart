@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -12,6 +13,8 @@ import 'budget_banner.dart';
 import 'primitives.dart';
 import 'prompt_snippets.dart';
 import 'tokens.dart';
+
+part 'composer_menu.dart';
 
 const int kMaxVisionImagesPerTurn = 4;
 const int kMaxVisionImageBytes = 10 * 1024 * 1024;
@@ -107,6 +110,7 @@ class FlintComposer extends StatefulWidget {
     required this.session,
     required this.onSend,
     required this.onStop,
+    this.onApprovalKey,
     required this.onSelectModel,
     this.onSelectEffort,
     required this.onSelectCli,
@@ -126,12 +130,16 @@ class FlintComposer extends StatefulWidget {
     this.approvalMode = AgentMode.sandboxAuto,
     this.onSelectApprovalMode,
     this.promptTemplates = const [],
+    this.command,
+    this.onMention,
+    this.onSlash,
     this.snippetStore = const PromptSnippetStore(),
     this.activeFile,
   });
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final bool Function(KeyEvent event)? onApprovalKey;
   final DesktopSettings settings;
   final BudgetSummary? budgetSummary;
   final List<Workspace> workspaces;
@@ -171,6 +179,9 @@ class FlintComposer extends StatefulWidget {
   final AgentMode approvalMode;
   final ValueChanged<AgentMode>? onSelectApprovalMode;
   final List<PromptTemplate> promptTemplates;
+  final Future<DesktopReply> Function(DesktopCommand)? command;
+  final ValueChanged<String>? onMention;
+  final ValueChanged<SlashCommand>? onSlash;
   final PromptSnippetStore snippetStore;
   final String? activeFile;
 
@@ -193,12 +204,9 @@ class _PasteAction extends Action<PasteTextIntent> {
 }
 
 class _FlintComposerState extends State<FlintComposer> {
+  final _menu = GlobalKey<_ComposerMenuState>();
   bool _focused = false;
   bool _pasting = false;
-  bool _pickingSnippet = false;
-  int _slashIndex = 0;
-  bool _slashDismissed = false;
-  String _lastText = '';
   bool get _running => widget.busy || widget.session?.generating.value != null;
   bool get _locked =>
       _running || _blocked || widget.session?.compacting == true;
@@ -219,6 +227,7 @@ class _FlintComposerState extends State<FlintComposer> {
   List<PendingQuote> _lastQuotes = const [];
   List<PendingImage> _lastImages = const [];
   late final _pasteAction = _PasteAction(_paste);
+  final _editMenu = GlobalKey<_EditMenuState>();
   bool get _blocked =>
       widget.syncing || widget.sending || widget.onResync != null;
 
@@ -226,7 +235,6 @@ class _FlintComposerState extends State<FlintComposer> {
   void initState() {
     super.initState();
     _syncCachedAttachments();
-    widget.controller.addListener(_resetSlash);
     widget.focusNode.addListener(_syncFocus);
   }
 
@@ -246,15 +254,6 @@ class _FlintComposerState extends State<FlintComposer> {
         !widget.settings.budget.sameAs(oldWidget.settings.budget)) {
       _draftBudgetDismissed = false;
     }
-    if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_resetSlash);
-      widget.controller.addListener(_resetSlash);
-    }
-    if (oldWidget.session != widget.session ||
-        oldWidget.controller != widget.controller) {
-      _slashIndex = 0;
-      _slashDismissed = false;
-    }
     _syncCachedAttachments();
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_syncFocus);
@@ -269,7 +268,6 @@ class _FlintComposerState extends State<FlintComposer> {
 
   @override
   void dispose() {
-    widget.controller.removeListener(_resetSlash);
     widget.focusNode.removeListener(_syncFocus);
     super.dispose();
   }
@@ -299,38 +297,42 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 
   Widget _contextMenu(BuildContext context, EditableTextState editor) {
-    if (Theme.of(context).platform != TargetPlatform.windows ||
-        widget.useCli ||
-        widget.onPasteImage == null) {
+    final platform = Theme.of(context).platform;
+    if (platform != TargetPlatform.windows &&
+        platform != TargetPlatform.macOS &&
+        platform != TargetPlatform.linux) {
       return AdaptiveTextSelectionToolbar.editableText(
         editableTextState: editor,
       );
     }
-    // Flutter checks for strings only, so a screenshot can have no Paste item.
     final items = [...editor.contextMenuButtonItems];
-    final index = items.indexWhere(
-      (i) => i.type == ContextMenuButtonType.paste,
-    );
-    final paste = ContextMenuButtonItem(
-      type: ContextMenuButtonType.paste,
-      onPressed: () {
-        editor.hideToolbar();
-        unawaited(
-          _paste(() {
-            if (editor.mounted) editor.pasteText(SelectionChangedCause.toolbar);
-          }),
-        );
-      },
-    );
-    if (index == -1) {
-      items.add(paste);
-    } else {
-      items[index] = paste;
+    if (platform == TargetPlatform.windows &&
+        !widget.useCli &&
+        widget.onPasteImage != null) {
+      // Flutter checks for strings only, so a screenshot can have no Paste item.
+      final index = items.indexWhere(
+        (i) => i.type == ContextMenuButtonType.paste,
+      );
+      final paste = ContextMenuButtonItem(
+        type: ContextMenuButtonType.paste,
+        onPressed: () {
+          editor.hideToolbar();
+          unawaited(
+            _paste(() {
+              if (editor.mounted) {
+                editor.pasteText(SelectionChangedCause.toolbar);
+              }
+            }),
+          );
+        },
+      );
+      if (index == -1) {
+        items.add(paste);
+      } else {
+        items[index] = paste;
+      }
     }
-    return AdaptiveTextSelectionToolbar.buttonItems(
-      anchors: editor.contextMenuAnchors,
-      buttonItems: items,
-    );
+    return _EditMenu(key: _editMenu, editor: editor, items: items);
   }
 
   void _send() {
@@ -350,121 +352,44 @@ class _FlintComposerState extends State<FlintComposer> {
     widget.focusNode.requestFocus();
   }
 
-  Future<void> _insertSnippet() async {
-    final controller = widget.controller;
-    final before = controller.value;
-    if (isComposingText(before)) return;
-    final session = widget.session;
-    final range = before.selection.isValid
-        ? before.selection
-        : TextSelection.collapsed(offset: before.text.length);
-    if (_pickingSnippet) return;
-    _pickingSnippet = true;
-    final String? text;
-    try {
-      text = await pickPromptSnippet(
-        context,
-        store: widget.snippetStore,
-        selection: range.textInside(before.text),
-        file: widget.activeFile,
-      );
-    } finally {
-      _pickingSnippet = false;
-    }
-    if (!mounted ||
-        widget.controller != controller ||
-        widget.session != session ||
-        controller.text != before.text ||
-        isComposingText(controller.value)) {
-      return;
-    }
-    if (text != null && text.isNotEmpty) {
-      // Preserve EditableText's undo history and replace even a reversed selection
-      // in one update, without a transient empty value or clipboard write.
-      controller.value = before
-          .replaced(range, text)
-          .copyWith(
-            selection: TextSelection.collapsed(
-              offset: range.start + text.length,
-            ),
-            composing: TextRange.empty,
-          );
-    }
-    widget.focusNode.requestFocus();
-  }
-
-  void _resetSlash() {
-    final text = widget.controller.text;
-    if (text == _lastText) return;
-    _lastText = text;
-    _slashIndex = 0;
-    _slashDismissed = false;
-  }
-
-  // The built-in command has no prompt body. Both key and pointer dispatch
-  // use the same filtered order, including the six-row menu limit.
-  List<PromptTemplate?> _slashOptions() {
-    final raw = widget.controller.text;
-    if (_slashDismissed ||
-        !raw.startsWith('/') ||
-        raw.contains(RegExp(r'\s'))) {
-      return const [];
-    }
-    final query = raw.substring(1).toLowerCase();
-    return [
-      if ('compact'.startsWith(query)) null,
-      for (final template in widget.promptTemplates)
-        if (template.name.toLowerCase() != 'compact' &&
-            template.name.toLowerCase().contains(query))
-          template,
-    ].take(6).toList();
-  }
-
-  void _selectSlash(PromptTemplate? template, {bool complete = false}) {
-    if (isComposingText(widget.controller.value)) return;
-    if (template == null && _locked) return;
-    if (template == null && !complete) return _compact();
-    final content = template?.content ?? '/compact';
-    widget.controller.value = TextEditingValue(
-      text: content,
-      selection: TextSelection.collapsed(offset: content.length),
-    );
-    widget.focusNode.requestFocus();
-  }
-
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
+    // Never steal keys while Windows Chinese IME is composing!
     if (isComposingText(widget.controller.value)) {
       return KeyEventResult.skipRemainingHandlers;
     }
+    final menu = _editMenu.currentState;
+    if (menu != null) return menu.handleKey(event);
+    if (FlintMenuFocus.blocksKey(context, event)) return KeyEventResult.handled;
     final hw = HardwareKeyboard.instance;
-    if (hw.isShiftPressed ||
-        hw.isAltPressed ||
+    if (hw.isAltPressed ||
         hw.isControlPressed ||
-        hw.isMetaPressed) {
+        hw.isMetaPressed ||
+        hw.isShiftPressed) {
       return KeyEventResult.ignored;
     }
+    // Holding Enter after a completion must not submit the inserted draft.
     final key = event.logicalKey;
+    if (event is KeyRepeatEvent &&
+        (key == LogicalKeyboardKey.enter ||
+            key == LogicalKeyboardKey.numpadEnter ||
+            key == LogicalKeyboardKey.tab)) {
+      return KeyEventResult.handled;
+    }
+    if (_menu.currentState?.handle(key) ?? false) {
+      return KeyEventResult.handled;
+    }
+    // The shell normally returns focus here. Only an empty editor may
+    // delegate these keys after IME, context menu and workbench navigation.
+    if (widget.controller.text.isEmpty &&
+        widget.attachedImages.isEmpty &&
+        widget.attachedQuotes.isEmpty &&
+        widget.onApprovalKey?.call(event) == true) {
+      return KeyEventResult.handled;
+    }
     final enter =
         key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter;
-    final options = _slashOptions();
-    if (options.isNotEmpty) {
-      if (key == LogicalKeyboardKey.escape) {
-        setState(() => _slashDismissed = true);
-      } else if (key == LogicalKeyboardKey.arrowUp ||
-          key == LogicalKeyboardKey.arrowDown) {
-        final step = key == LogicalKeyboardKey.arrowUp ? -1 : 1;
-        setState(() => _slashIndex = (_slashIndex + step) % options.length);
-      } else if (enter || key == LogicalKeyboardKey.tab) {
-        if (event is KeyDownEvent) {
-          _selectSlash(options[_slashIndex % options.length], complete: !enter);
-        }
-      } else {
-        return KeyEventResult.ignored;
-      }
-      return KeyEventResult.handled;
-    }
     if (!enter) return KeyEventResult.ignored;
     if (event is KeyDownEvent &&
         !_locked &&
@@ -473,70 +398,6 @@ class _FlintComposerState extends State<FlintComposer> {
     }
     return KeyEventResult.handled;
   }
-
-  Widget _slashMenu(FlintPalette p) => ListenableBuilder(
-    listenable: Listenable.merge([
-      widget.controller,
-      widget.session?.compactionFeedback,
-      widget.session?.generating,
-    ]),
-    builder: (context, _) {
-      final options = _slashOptions();
-      final composing = isComposingText(widget.controller.value);
-      return FlintAccordion(
-        expanded: options.isNotEmpty,
-        child: Align(
-          alignment: Alignment.centerLeft,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: FlintButtonSize.standard.maxWidth + 12,
-            ),
-            child: Container(
-              margin: const EdgeInsets.only(bottom: 4),
-              padding: const EdgeInsets.all(6),
-              decoration: BoxDecoration(
-                color: p.popover,
-                border: p.hairline,
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  for (final (i, template) in options.indexed)
-                    FlintButton(
-                      key: ValueKey(
-                        template == null
-                            ? 'slash-compact'
-                            : 'slash-tpl-${template.name}',
-                      ),
-                      label: template != null
-                          ? '/${template.name}'
-                          : widget.useCli || widget.session?.command == null
-                          ? '/compact  请先打开模型会话'
-                          : '/compact  压缩上下文',
-                      selected: !composing && i == _slashIndex % options.length,
-                      expand: true,
-                      alignment: Alignment.centerLeft,
-                      disabledTooltip: composing
-                          ? '请先完成文字输入'
-                          : template == null
-                          ? _compactReason
-                          : null,
-                      showLockBadge: template == null && _running,
-                      onPressed:
-                          composing || (template == null && _compactBlocked)
-                          ? null
-                          : () => _selectSlash(template),
-                    ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-    },
-  );
 
   bool _draftBudgetDismissed = false;
 
@@ -613,48 +474,45 @@ class _FlintComposerState extends State<FlintComposer> {
     final crossEngine = routing.plannerCli != null || localExecutor != null;
     final hasPlannerOption = plannerName != null || models.isNotEmpty;
 
+    final choices = <_ModelChoice>[];
     final profiles = widget.settings.cliEngines.where((p) => p.enabled);
     final activeEngine = profiles
         .where((p) => p.id == widget.cliEngineId)
         .firstOrNull;
     final headings = <int, String>{};
-    final options = <String>[];
-    final actions = <VoidCallback>[];
     var selectedIdx = -1;
 
     final canDelegate =
         widget.selectedWorkspace != null &&
         widget.approvalMode != AgentMode.ask;
     if (hasPlannerOption) {
-      final idx = options.length;
-      options.add(
-        crossEngine && plannerName != null
+      final idx = choices.length;
+      choices.add((
+        label: crossEngine && plannerName != null
             ? (canDelegate || executorName != null)
                   ? '编排 · $plannerName → $executorLabel'
                   : '编排 · $plannerName'
             : '双模型编排',
-      );
-      actions.add(
-        plannerName == null
+        select: plannerName == null
             ? widget.onOpenRouting ?? widget.onOpenSettings
             : () => widget.onToggleOrchestration(true),
-      );
+      ));
       if (widget.orchestrating && !widget.useCli) selectedIdx = idx;
     }
 
     if (models.isNotEmpty) {
-      headings[options.length] = profiles.isEmpty ? '单独模型' : 'API 模型';
+      headings[choices.length] = profiles.isEmpty ? '单独模型' : 'API 模型';
     }
     for (final m in models) {
-      final idx = options.length;
-      options.add(widget.settings.displayModel(m));
-      actions.add(
-        () => widget.onSelectModel(
+      final idx = choices.length;
+      choices.add((
+        label: widget.settings.displayModel(m),
+        select: () => widget.onSelectModel(
           m.matchesRef(widget.selectedModel)
               ? widget.selectedModel!
               : m.modelRef,
         ),
-      );
+      ));
       if (!widget.useCli &&
           !widget.orchestrating &&
           m.matchesRef(widget.selectedModel)) {
@@ -664,20 +522,21 @@ class _FlintComposerState extends State<FlintComposer> {
 
     if (profiles.isNotEmpty && widget.onSelectEngine != null) {
       if (hasPlannerOption) headings[0] = '编排';
-      headings[options.length] = '本地订阅 CLI';
+      headings[choices.length] = '本地订阅 CLI';
       for (final profile in profiles) {
         if (widget.useCli && profile.id == widget.cliEngineId) {
-          selectedIdx = options.length;
+          selectedIdx = choices.length;
         }
-        options.add(profile.name);
-        actions.add(() => widget.onSelectEngine!(profile.id));
+        choices.add((
+          label: profile.name,
+          select: () => widget.onSelectEngine!(profile.id),
+        ));
       }
     }
     if (widget.canUseCli) {
-      headings[options.length] = profiles.isNotEmpty ? '工作区程序' : '其他';
-      final idx = options.length;
-      options.add('只读 CLI · 每轮审批');
-      actions.add(widget.onSelectCli);
+      headings[choices.length] = profiles.isNotEmpty ? '工作区程序' : '其他';
+      final idx = choices.length;
+      choices.add((label: '只读 CLI · 每轮审批', select: widget.onSelectCli));
       if (widget.useCli && widget.cliEngineId == null) selectedIdx = idx;
     }
 
@@ -770,7 +629,18 @@ class _FlintComposerState extends State<FlintComposer> {
                     onDismiss: () =>
                         setState(() => _draftBudgetDismissed = true),
                   ),
-                _slashMenu(p),
+                _ComposerMenu(
+                  key: _menu,
+                  composer: widget,
+                  onCompact: _compact,
+                  compactDisabledTooltip: _compactBlocked
+                      ? _compactReason ?? '当前会话无法压缩上下文'
+                      : null,
+                  modeDisabledTooltip: _lockReason('切换协作模式'),
+                  modelDisabledTooltip: _lockReason('切换模型'),
+                  modelChoices: choices,
+                  selectedModel: selectedIdx,
+                ),
                 AnimatedContainer(
                   key: const ValueKey('composer-card'),
                   duration: FlintMotion.resolve(context, FlintMotion.fast),
@@ -859,7 +729,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                 border: InputBorder.none,
                                 hintText: _running
                                     ? '正在执行中… 点击右侧停止，或等待本轮完成'
-                                    : '描述任务或提出问题',
+                                    : '描述任务，输入 / 选命令、模板或技能，@ 引用文件',
                                 hintStyle: FlintText.body.copyWith(
                                   color: p.muted,
                                   fontSize: 15,
@@ -895,13 +765,6 @@ class _FlintComposerState extends State<FlintComposer> {
                                   ? null
                                   : widget.onAddImage,
                             ),
-                          FlintButton(
-                            key: const ValueKey('composer-snippets'),
-                            size: FlintButtonSize.toolbar,
-                            icon: FlintGlyph.quote,
-                            tooltip: '插入提示模板',
-                            onPressed: _insertSnippet,
-                          ),
                         ],
                         controls: [
                           if (widget.onResync != null && !widget.syncing)
@@ -910,7 +773,7 @@ class _FlintComposerState extends State<FlintComposer> {
                               label: '重新同步引擎',
                               onPressed: widget.onResync,
                             )
-                          else if (options.isEmpty)
+                          else if (choices.isEmpty)
                             FlintButton(
                               size: FlintButtonSize.toolbar,
                               label: '配置模型',
@@ -928,7 +791,9 @@ class _FlintComposerState extends State<FlintComposer> {
                                   showExecutor,
                                   showEffort,
                                 )) {
-                                  (true, _) => 136.0,
+                                  (true, _) when bounds.maxWidth < 480 => 144.0,
+                                  (true, true) => 172.0,
+                                  (true, false) => 206.0,
                                   (false, true) when bounds.maxWidth < 610 =>
                                     146.0,
                                   _ => 184.0,
@@ -953,7 +818,10 @@ class _FlintComposerState extends State<FlintComposer> {
                                         : widget.useCli
                                         ? FlintGlyph.terminal
                                         : null,
-                                    options: options,
+                                    options: [
+                                      for (final choice in choices)
+                                        choice.label,
+                                    ],
                                     index: selectedIdx,
                                     above: true,
                                     compact: true,
@@ -965,8 +833,8 @@ class _FlintComposerState extends State<FlintComposer> {
                                     onSelected: _locked
                                         ? null
                                         : (i) {
-                                            if (i >= 0 && i < actions.length) {
-                                              actions[i]();
+                                            if (i >= 0 && i < choices.length) {
+                                              choices[i].select();
                                             }
                                           },
                                   ),
@@ -980,7 +848,7 @@ class _FlintComposerState extends State<FlintComposer> {
                             ),
                           if (showExecutor)
                             ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 124),
+                              constraints: const BoxConstraints(maxWidth: 112),
                               child: FlintButton(
                                 size: FlintButtonSize.toolbar,
                                 key: const ValueKey(
@@ -1044,7 +912,14 @@ class _FlintComposerState extends State<FlintComposer> {
                               ),
                             ),
                         ],
-                        usage: usage,
+                        usage: showExecutor
+                            ? ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 106,
+                                ),
+                                child: usage,
+                              )
+                            : usage,
                         send: ListenableBuilder(
                           listenable: Listenable.merge([
                             widget.controller,
@@ -1197,6 +1072,102 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 }
 
+// Moving focus to the overlay would dismiss EditableText's toolbar and
+// collapse its selection. Route navigation from the focused field instead.
+class _EditMenu extends StatefulWidget {
+  const _EditMenu({super.key, required this.editor, required this.items});
+
+  final EditableTextState editor;
+  final List<ContextMenuButtonItem> items;
+
+  @override
+  State<_EditMenu> createState() => _EditMenuState();
+}
+
+class _EditMenuState extends State<_EditMenu> {
+  static const _keys = {
+    ContextMenuButtonType.copy: LogicalKeyboardKey.keyC,
+    ContextMenuButtonType.cut: LogicalKeyboardKey.keyX,
+    ContextMenuButtonType.paste: LogicalKeyboardKey.keyV,
+    ContextMenuButtonType.selectAll: LogicalKeyboardKey.keyA,
+  };
+  int? _index;
+
+  KeyEventResult handleKey(KeyEvent event) {
+    final key = event.logicalKey;
+    final items = widget.items;
+    if (key == LogicalKeyboardKey.escape) {
+      widget.editor.hideToolbar();
+    } else if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      if (event is KeyDownEvent) {
+        final index = _index;
+        if (index == null || index >= items.length) {
+          widget.editor.hideToolbar();
+        } else {
+          items[index].onPressed?.call();
+        }
+      }
+    } else if (items.isNotEmpty &&
+        (key == LogicalKeyboardKey.arrowDown ||
+            key == LogicalKeyboardKey.arrowUp)) {
+      final down = key == LogicalKeyboardKey.arrowDown;
+      setState(() {
+        _index = ((_index ?? (down ? -1 : 0)) + (down ? 1 : -1)) % items.length;
+      });
+    } else {
+      // Let the field perform keyboard edits, including the image paste action.
+      if (_keys.containsValue(key) &&
+          (HardwareKeyboard.instance.isControlPressed ||
+              HardwareKeyboard.instance.isMetaPressed)) {
+        widget.editor.hideToolbar();
+      }
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final prefix = Theme.of(context).platform == TargetPlatform.macOS
+        ? '⌘'
+        : 'Ctrl+';
+    return AdaptiveTextSelectionToolbar(
+      anchors: widget.editor.contextMenuAnchors,
+      children: [
+        for (final (i, item) in widget.items.indexed)
+          ColoredBox(
+            color: i == _index ? p.popoverActive : Colors.transparent,
+            child: DesktopTextSelectionToolbarButton(
+              onPressed: item.onPressed,
+              child: Row(
+                spacing: 16,
+                children: [
+                  Expanded(
+                    child: Text(
+                      AdaptiveTextSelectionToolbar.getButtonLabel(
+                        context,
+                        item,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (_keys[item.type] case final key?)
+                    Text(
+                      '$prefix${key.keyLabel}',
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
+                ],
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 /// Keep the meter by Send on wide desktops. With the inspector open,
 /// share the full row with the model pair and wrap the meter with the tools.
 class _ComposerToolbar extends StatelessWidget {
@@ -1323,7 +1294,7 @@ class FlintUsageButton extends StatefulWidget {
 
 class _FlintUsageButtonState extends State<FlintUsageButton>
     with SingleTickerProviderStateMixin {
-  final _overlay = OverlayPortalController();
+  final _overlay = FlintMenuPortal();
   final _trigger = FocusNode();
   final _popoverFocus = FocusScopeNode();
   late final AnimationController _motion =
@@ -1378,6 +1349,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
 
   @override
   void dispose() {
+    _overlay.dispose();
     _trigger.dispose();
     _popoverFocus.dispose();
     _motion.dispose();
@@ -1389,7 +1361,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final coldOpen = show && !_overlay.isShowing;
     setState(() => _open = show);
     if (show) {
-      if (!_overlay.isShowing) _overlay.show();
+      if (!_overlay.isShowing) _overlay.show(context);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _open) _popoverFocus.requestFocus();
       });
@@ -1826,7 +1798,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
         groupId: _overlay,
         onTapOutside: _open ? (_) => _toggle(false, restoreFocus: false) : null,
         child: OverlayPortal.overlayChildLayoutBuilder(
-          controller: _overlay,
+          controller: _overlay.controller,
           overlayChildBuilder: _popover,
           child: Tooltip(
             message: '本轮用量与费用',

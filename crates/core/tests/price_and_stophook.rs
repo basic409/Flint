@@ -8,7 +8,7 @@ use std::{fs, io, path::Path, time::Duration};
 
 #[test]
 fn catalog_exposes_exact_versioned_quotes_and_vendor_aliases() {
-    assert_eq!(PriceBook::catalog_version(), "text-usd-2026-12");
+    assert_eq!(PriceBook::catalog_version(), "text-usd-2027-01");
     for (provider, model, canonical, input, limit) in [
         (
             " OpenAI ",
@@ -24,7 +24,7 @@ fn catalog_exposes_exact_versioned_quotes_and_vendor_aliases() {
             "3",
             200_000,
         ),
-        ("GOOGLE", "gemini-2.5-pro", "google", "1.25", 1_000_000),
+        ("GOOGLE", "gemini-2.5-pro", "google", "1.25", 1_048_576),
         ("deepseek", "DEEPSEEK-FLASH", "deepseek", "0.30", 1_000_000),
         ("Alibaba", "qwen/Qwen3.5-PLUS", "qwen", "0.40", 1_000_000),
         ("zai", "zhipu/glm-5", "zhipu", "1", 200_000),
@@ -102,6 +102,116 @@ fn usd() -> CostConversion {
         exchange_rate: "1".into(),
         multiplier: "1".into(),
     }
+}
+
+#[test]
+fn reference_tiers_reprice_the_request_when_cached_tokens_cross_the_boundary()
+-> Result<(), Box<dyn std::error::Error>> {
+    // One cache read and one output token in every request. With Sonnet,
+    // the last input token is a five-minute cache write.
+    for (id, input, writes, expected) in [
+        ("anthropic/claude-sonnet-4-5", 200_000, 1, "0.60001305"),
+        ("anthropic/claude-sonnet-4-5", 200_001, 1, "1.2000246"),
+        ("anthropic/claude-sonnet-4-5", 200_002, 1, "1.2000306"),
+        ("google/gemini-2.5-pro", 200_000, 0, "0.250008875"),
+        ("google/gemini-2.5-pro", 200_001, 0, "0.50001525"),
+        ("google/gemini-3-pro-preview", 200_000, 0, "0.4000102"),
+        ("google/gemini-3-pro-preview", 200_001, 0, "0.8000184"),
+        ("openai/gpt-5.4", 272_000, 0, "0.68001275"),
+        ("openai/gpt-5.4", 272_001, 0, "1.360023"),
+    ] {
+        let quote = PriceBook::reference(id).expect("listed quote");
+        let cost = calculate_cost_snapshot(&usage(input, 1, writes, 1), &quote, &usd())?;
+        assert_eq!(cost.input_tier, quote.input_tier);
+        assert_eq!(cost.confidence, Confidence::Estimated);
+        assert_eq!(
+            Decimal::from_str_exact(&cost.original_cost.expect("priced"))?,
+            Decimal::from_str_exact(expected)?,
+            "{id}: {input}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn one_token_cache_charges_and_unknown_categories_remain_distinct()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (id, read, write, amount) in [
+        ("openai/gpt-5-nano", 1, 0, "0.000000005"),
+        ("deepseek/deepseek-v3", 1, 0, "0.00000007"),
+        ("deepseek/deepseek-r1", 1, 0, "0.00000014"),
+        ("anthropic/claude-haiku-4-5", 0, 1, "0.00000125"),
+        ("anthropic/claude-opus-4", 0, 1, "0.00001875"),
+    ] {
+        let quote = PriceBook::reference(id).expect("listed quote");
+        let cost = calculate_cost_snapshot(&usage(1, read, write, 0), &quote, &usd())?;
+        assert_eq!(
+            Decimal::from_str_exact(&cost.original_cost.expect("priced"))?,
+            Decimal::from_str_exact(amount)?,
+            "{id}"
+        );
+    }
+    for (id, counts) in [
+        ("o3-pro", usage(1, 1, 0, 0)),
+        ("deepseek-r1", usage(1, 0, 1, 0)),
+        ("gemini-3-pro", usage(200_001, 0, 1, 0)),
+        ("gpt-5.4-pro", usage(272_001, 1, 0, 0)),
+    ] {
+        let quote = PriceBook::reference(id).expect("listed quote");
+        let cost = calculate_cost_snapshot(&counts, &quote, &usd())?;
+        assert_eq!(cost.confidence, Confidence::Unknown, "{id}");
+        assert_eq!((cost.original_cost, cost.display_cost), (None, None));
+    }
+    Ok(())
+}
+
+#[test]
+fn maximum_token_counts_keep_tier_and_cache_charges_exact() -> Result<(), AccountingError> {
+    let quote = PriceBook::reference("claude-sonnet-4-5").expect("tiered quote");
+    for (read, write, rate) in [(0, 0, "6"), (u32::MAX, 0, "0.6"), (0, u32::MAX, "7.5")] {
+        let counts = usage(u32::MAX, read, write, u32::MAX);
+        let cost = calculate_cost_snapshot(&counts, &quote, &usd())?;
+        let expected = Decimal::from(u32::MAX)
+            * (Decimal::from_str_exact(rate).expect("input") + Decimal::new(225, 1))
+            / Decimal::from(1_000_000);
+        assert_eq!(
+            Decimal::from_str_exact(&cost.original_cost.expect("priced")).expect("exact"),
+            expected
+        );
+    }
+    let mut invalid = usage(u32::MAX, u32::MAX, 0, 0);
+    invalid.cache_write_tokens = Some(1);
+    assert_eq!(
+        calculate_cost_snapshot(&invalid, &quote, &usd()),
+        Err(AccountingError::InconsistentUsage)
+    );
+    Ok(())
+}
+
+#[test]
+fn custom_cache_charges_cannot_silently_round_at_decimal_limits() {
+    let mut prices = PriceBook::reference("gpt-4o-mini").expect("quote");
+    let hit = usage(1, 1, 0, 0);
+    prices.cache_read_price = Some("12345678901234567890123456789.1".into());
+    assert_eq!(
+        calculate_cost_snapshot(&hit, &prices, &usd()),
+        Err(AccountingError::InvalidDecimal("cache read price"))
+    );
+
+    prices.cache_read_price = Some("1.0000000000000000000001".into());
+    let hits = usage(u32::MAX, u32::MAX, 0, 0);
+    assert_eq!(
+        calculate_cost_snapshot(&hits, &prices, &usd()),
+        Err(AccountingError::PrecisionLimit)
+    );
+
+    prices.input_price = Some("1".into());
+    prices.cache_read_price = Some("0.0000000000000000000001".into());
+    let mixed = usage(9_000_001, 1, 0, 0);
+    assert_eq!(
+        calculate_cost_snapshot(&mixed, &prices, &usd()),
+        Err(AccountingError::PrecisionLimit)
+    );
 }
 
 #[test]
@@ -265,8 +375,10 @@ fn ignores_external_marker_links_and_redirected_subprojects() -> io::Result<()> 
             .args(["/D", "/C", "mklink", "/J", "redirect", r"..\other"])
             .output()?;
         assert!(result.status.success(), "junction creation failed");
-        assert!(StopHook::detect_presets(&root.join("redirect")).is_err());
-        assert!(StopHook::detect_presets(&root.join("redirect/nested")).is_err());
+        for path in ["redirect", "redirect/nested"] {
+            assert!(StopHook::detect_presets(&root.join(path)).is_err());
+            assert!(StopHook::suggest_presets(&root.join(path)).is_err());
+        }
     }
     let suggestions = StopHook::detect_presets(&root)?;
     assert_eq!(suggestions.len(), 1);

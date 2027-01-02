@@ -661,6 +661,12 @@ fn planner_delegation_and_retry_keep_exactly_one_reference_and_read_only_scope()
     client.command(&model("p", "planner", true))?;
     client.command(&route(Some(reference("p", "planner"))))?;
     save(&mut client, id, None, draft("delegate-anchor"))?;
+    let skill = root.join(".flint/skills/review");
+    fs::create_dir_all(&skill)?;
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: review\ndescription: Review\n---\nskill-anchor",
+    )?;
     let worker = thread::spawn(move || {
         let mut task = json!({"description":"inspect","read_only":true,"paths":[]});
         let first = respond(&listener, &calls(&[("delegate_task", task.clone())]));
@@ -674,13 +680,15 @@ fn planner_delegation_and_retry_keep_exactly_one_reference_and_read_only_scope()
         let last = respond(&listener, &full_body());
         [first, child, review, retry, another, crowded, last]
     });
-    client.command(&orchestrate(&session, "review", "只读检查"))?;
+    client.command(&orchestrate(&session, "review", "/skill:review 只读检查"))?;
     workflow(&mut client, &mut cursor(&session), completed)?;
     for (index, request) in worker.join().expect("provider").iter().enumerate() {
         assert_eq!(
             request["model"],
             if index % 2 == 0 { "planner" } else { "local" }
         );
+        // The explicit skill survives retries even when optional memory cannot fit.
+        assert_eq!(request.to_string().matches("skill-anchor").count(), 1);
         if index == 5 {
             assert!(!request.to_string().contains("workspace_memory"));
             assert!(!request.to_string().contains("delegate-anchor"));

@@ -60,9 +60,10 @@ pub(super) fn run(
     notify: &watch::Sender<Option<u64>>,
     desktop: DesktopTurn<'_>,
     driver: &Driver,
+    constraints: &str,
 ) -> Result<()> {
     let Job {
-        task,
+        mut task,
         cancellation,
         admitted,
         approval,
@@ -137,6 +138,8 @@ pub(super) fn run(
     let root = desktop.workspace.unwrap_or(&owner.store);
     let deadline = allowance.deadline;
     let mut audit = History::open(&owner.store)?;
+    // Pin and approve the actual expanded question, retaining the draft in history.
+    task.prompt.push_str(constraints);
     let reserved = allowance.budget.reserve(
         None,
         task.prompt.len(),
@@ -550,6 +553,7 @@ mod tests {
         std::fs::create_dir(&project)?;
         let owner = ExecutionWorker::acquire(&temp.path().join("store"))?;
         owner.history.init_desktop()?;
+        owner.history.create_chat()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;

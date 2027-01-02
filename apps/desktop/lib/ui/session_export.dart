@@ -59,13 +59,21 @@ typedef _Turn = ({
   int characters,
 });
 
+typedef _ExportGoal = ({
+  String objective,
+  GoalStatus status,
+  List<({String text, bool done})> criteria,
+});
+
 /// Only the local service's redacted export supplies message text. Live
 /// activity contributes counts only, never arguments, output or reasoning.
 final class SessionExporter {
-  SessionExporter._(this._title, this._turns);
+  SessionExporter._(this._title, this._goal, this._turns);
 
   final String _title;
+  final _ExportGoal? _goal;
   final List<_Turn> _turns;
+  bool get hasGoal => _goal != null;
   bool get hasThinking => _turns.any((t) => t.thoughts > 0);
 
   static Future<SessionExporter> load({
@@ -76,6 +84,7 @@ final class SessionExporter {
   }) async {
     final turns = <_Turn>[];
     var title = '';
+    _ExportGoal? goal;
     int? through;
     int? after;
     do {
@@ -122,6 +131,7 @@ final class SessionExporter {
           throw const FormatException();
         }
         title = _clean(data['title'] as String).replaceAll('\n', ' ').trim();
+        goal = _readGoal(data['goal']);
       }
       final rows = data['turns'] as List;
       if (through == 0 && rows.isEmpty && !more) break;
@@ -177,7 +187,32 @@ final class SessionExporter {
       ));
       after = page.nextAfter;
     } while (after != null);
-    return SessionExporter._(title.isEmpty ? '未命名会话' : title, turns);
+    return SessionExporter._(title.isEmpty ? '未命名会话' : title, goal, turns);
+  }
+
+  // The export projection deliberately omits the editor's criterion IDs.
+  static _ExportGoal? _readGoal(Object? value) {
+    if (value == null) return null;
+    if (value
+        case {
+          'objective': String objective,
+          'status': String status,
+          'criteria': List items,
+        }
+        when items.length <= 20) {
+      return (
+        objective: _goalText(objective),
+        status: GoalStatus.fromJson(status),
+        criteria: [
+          for (final item in items)
+            if (item case {'text': String text, 'done': bool done})
+              (text: _goalText(text), done: done)
+            else
+              throw const FormatException(),
+        ],
+      );
+    }
+    throw const FormatException();
   }
 
   static final _internal = RegExp(
@@ -218,6 +253,35 @@ final class SessionExporter {
   static final _diagnostic = RegExp(
     r'''\b(?:status_code|error_code)["']?[ \t]*[:=][ \t]*(["']?)[\w.-]+\1''',
   );
+  // Goal fields are literal single lines. Only the exporter may introduce a
+  // heading, a checkbox, or a line break, even for a pasted multiline goal.
+  static String _goalText(String text) {
+    final line = _clean(
+      text.replaceAll(RegExp(r'[\u061c\u200e\u200f\u2060\ufeff]'), ''),
+    ).replaceAll(_diagnostic, '（已隐藏）').replaceAll(RegExp(r'\s+'), ' ').trim();
+    return line.isEmpty ? '（已隐藏）' : line;
+  }
+
+  static final _markup = RegExp(
+    r'[\\`*_\[\]<>~|&!$@:#]|(?<=www)\.',
+    caseSensitive: false,
+  );
+  static Iterable<String> _goalLines(_ExportGoal goal, bool md) sync* {
+    String literal(String text) => md
+        ? text.replaceAllMapped(_markup, (m) => '&#${m[0]!.codeUnitAt(0)};')
+        : text;
+    yield '\n${md ? '## ' : ''}会话目标';
+    final status = goal.status == GoalStatus.completed ? '已完成' : '进行中';
+    yield '\n目标（$status）：${literal(goal.objective)}';
+    if (goal.criteria.isEmpty) return;
+    final done = goal.criteria.where((item) => item.done).length;
+    yield '\n验收进度：$done / ${goal.criteria.length}';
+    if (md) yield '';
+    for (final item in goal.criteria) {
+      yield '- [${item.done ? 'x' : ' '}] ${literal(item.text)}';
+    }
+  }
+
   static final _heading = RegExp(r'^ {0,3}(?:#{1,6}|>+)\s+');
   static final _bullet = RegExp(r'^(\s*)[-*+]\s+');
   static final _link = RegExp(r'!?\[([^\[\]]*)\]\(([^()]*)\)');
@@ -276,29 +340,32 @@ final class SessionExporter {
 
   String format({
     SessionExportFormat format = SessionExportFormat.markdown,
+    bool includeGoal = true,
     bool includeTools = false,
     bool includeThinking = false,
-  }) => _chunks(format, includeTools, includeThinking).join();
+  }) => _chunks(format, includeGoal, includeTools, includeThinking).join();
 
   Future<String> save(
     Directory directory, {
     SessionExportFormat format = SessionExportFormat.markdown,
+    bool includeGoal = true,
     bool includeTools = false,
     bool includeThinking = false,
   }) => format._saveChunks(
     directory,
-    _chunks(format, includeTools, includeThinking),
+    _chunks(format, includeGoal, includeTools, includeThinking),
   );
 
   // Bound temporary buffers by a batch of complete lines (or one long line).
   // Only clipboard export needs the complete formatted string in memory.
   Iterable<String> _chunks(
     SessionExportFormat format,
+    bool goal,
     bool tools,
     bool thinking,
   ) sync* {
     final buffer = StringBuffer();
-    for (final line in _lines(format, tools, thinking)) {
+    for (final line in _lines(format, goal, tools, thinking)) {
       buffer.writeln(line);
       if (buffer.length >= 64 * 1024) {
         yield buffer.toString();
@@ -310,12 +377,14 @@ final class SessionExporter {
 
   Iterable<String> _lines(
     SessionExportFormat format,
+    bool includeGoal,
     bool includeTools,
     bool includeThinking,
   ) sync* {
     final md = format == SessionExportFormat.markdown;
     final title = _line(_title, md);
     yield '${md ? '# ' : ''}${title.trim().isEmpty ? '未命名会话' : title}';
+    if (_goal case final goal? when includeGoal) yield* _goalLines(goal, md);
     Iterable<String> section(String role, String body) sync* {
       if (body.isEmpty) return;
       yield md ? '\n### $role\n' : '\n$role：';
@@ -410,6 +479,7 @@ class _ExportDialog extends StatefulWidget {
 class _ExportDialogState extends State<_ExportDialog> {
   SessionExporter? _exporter;
   SessionExportFormat _format = SessionExportFormat.markdown;
+  bool _goal = true;
   bool _tools = false;
   bool _thinking = false;
   bool _busy = false;
@@ -450,7 +520,12 @@ class _ExportDialogState extends State<_ExportDialog> {
       final preview = StringBuffer();
       var length = 0;
       var shown = 0;
-      for (final chunk in _exporter!._chunks(_format, _tools, _thinking)) {
+      for (final chunk in _exporter!._chunks(
+        _format,
+        _goal,
+        _tools,
+        _thinking,
+      )) {
         // Every chunk ends in LF, so a grapheme never straddles two chunks.
         final characters = chunk.characters;
         if (length == shown && shown < 480) {
@@ -475,10 +550,14 @@ class _ExportDialogState extends State<_ExportDialog> {
       _feedback = null;
     });
     final format = _format;
+    final goal = _goal;
     final tools = _tools;
     final thinking = _thinking;
     bool unchanged() =>
-        _format == format && _tools == tools && _thinking == thinking;
+        _format == format &&
+        _goal == goal &&
+        _tools == tools &&
+        _thinking == thinking;
     final exporter = _exporter!;
     String? result;
     try {
@@ -493,6 +572,7 @@ class _ExportDialogState extends State<_ExportDialog> {
         final name = await exporter.save(
           Directory(directory),
           format: format,
+          includeGoal: goal,
           includeTools: tools,
           includeThinking: thinking,
         );
@@ -500,6 +580,7 @@ class _ExportDialogState extends State<_ExportDialog> {
       } else {
         final text = exporter.format(
           format: format,
+          includeGoal: goal,
           includeTools: tools,
           includeThinking: thinking,
         );
@@ -601,6 +682,12 @@ class _ExportDialogState extends State<_ExportDialog> {
                         () => _format = SessionExportFormat.values[i],
                       ),
                     ),
+                    if (exporter.hasGoal)
+                      _option(
+                        '包含会话目标与验收进度',
+                        _goal,
+                        () => _update(() => _goal = !_goal),
+                      ),
                     _option(
                       '包含工具活动摘要',
                       _tools,
@@ -677,7 +764,12 @@ class _ExportDialogState extends State<_ExportDialog> {
                           onPressed: _busy ? null : () => _export(save: false),
                         ),
                       ] else if (_feedback != null)
-                        FlintButton(label: '重试', tonal: true, onPressed: _load),
+                        FlintButton(
+                          label: '重试',
+                          size: FlintButtonSize.standard,
+                          tonal: true,
+                          onPressed: _load,
+                        ),
                     ],
                   ),
                 ],

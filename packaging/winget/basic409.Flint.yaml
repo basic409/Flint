@@ -17,6 +17,7 @@ PackageName: Flint
 PackageUrl: "https://github.com/basic409/Flint"
 License: MIT
 LicenseUrl: "https://github.com/basic409/Flint/blob/main/LICENSE"
+ReleaseNotesUrl: "https://github.com/basic409/Flint/releases/tag/v{{VERSION}}"
 ShortDescription: Local-first AI coding workbench
 Description: Flint is a local-first AI coding workbench with a desktop application and CLI.
 Moniker: flint

@@ -14,9 +14,10 @@ use std::{
 
 mod preferences;
 use preferences::preferences;
-pub use preferences::set_enabled;
+pub use preferences::{WriteLock, lock_writes, set_enabled};
 
-const MAX_ENTRIES: usize = 128;
+/// Maximum entries per plugin collection or Markdown directory, including dotfiles.
+pub const MAX_ENTRIES: usize = 128;
 const MAX_MARKDOWN_FILES: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

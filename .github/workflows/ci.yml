@@ -134,6 +134,20 @@ jobs:
           cargo --version
           git --no-lazy-fetch --version
 
+      # Save once after successful default-branch tests. No build products,
+      # Cargo configuration or credentials belong in the offline snapshot.
+      - &perf-cache
+        name: Prepare offline performance dependencies
+        if: github.event_name == 'push' && runner.os != 'macOS'
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          lookup-only: true
+          key: perf-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          path: |
+            ~/.rustup/toolchains/1.*-x86_64-*
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: "win-test"
@@ -395,6 +409,8 @@ jobs:
           rustc --version
           cargo --version
           git --no-lazy-fetch --version
+
+      - *perf-cache
 
       - uses: Swatinem/rust-cache@v2
         with:

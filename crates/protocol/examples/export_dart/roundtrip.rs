@@ -84,6 +84,33 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         events.push(envelope);
     }
     cases.valid::<EventPage>(json!({"head":u64::MAX.to_string(), "events":events}))?;
+    let goal = json!({"objective":"发布","criteria":[{"id":"a","text":"验收","done":true}],"status":"completed"});
+    for command in [
+        json!({"type":"ListWorkspaceFiles","workspace_id":1,"query":"src","limit":12}),
+        json!({"type":"ListWorkspaceFiles","workspace_id":1,"limit":10}),
+        json!({"type":"ListSkills","workspace_id":1}),
+        json!({"type":"ListSkills"}),
+        json!({"type":"GetSessionGoal","chat_id":"chat-1"}),
+        json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":goal}),
+        json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":null}),
+        json!({"type":"ToggleGoalCriterion","chat_id":"chat-1","criterion_id":"a","done":true}),
+    ] {
+        cases.valid::<DesktopCommand>(command)?;
+    }
+    cases.invalid::<DesktopCommand>(json!({"type":"ListSkills","workspace_id":1,"path":"."}));
+    cases.invalid::<DesktopCommand>(json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":{"objective":"x","status":"unknown"}}));
+    cases.valid::<DesktopReply>(json!({"type":"WorkspaceFiles","entries":[{"relative_path":"src","is_dir":true,"score":6}]}))?;
+    for source in ["workspace", "user"] {
+        cases.valid::<DesktopReply>(json!({"type":"Skills","skills":[{"name":"review","description":"审查","source":source,"relative_path":"review/SKILL.md","enabled":true}]}))?;
+    }
+    for value in [
+        goal,
+        json!({"objective":"测试","criteria":[{"id":"b","text":"检查"}]}),
+        json!(null),
+    ] {
+        cases
+            .valid::<DesktopReply>(json!({"type":"SessionGoal","chat_id":"chat-1","goal":value}))?;
+    }
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
     let mut note = json!({"title":"构建","content":"本地验证","pinned":true,"enabled":false});
     let mut save_note = json!({"type":"UpsertWorkspaceMemory","workspace_id":7,"memory":note});
@@ -103,7 +130,7 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"GetPriceCatalog"}))?;
     cases.valid::<DesktopReply>(json!({"type":"PriceCatalog","entries":[{
         "provider":"openai","model_id":"gpt-4o","input_price":"2.5","output_price":"10",
-        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2026-12"
+        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2027-01"
     }]}))?;
     for command in ["DetectStopHookPresets", "GetStopHook", "ClearStopHook"] {
         cases.valid::<DesktopCommand>(json!({"type":command,"workspace_id":7}))?;
