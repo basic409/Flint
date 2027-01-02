@@ -28,7 +28,7 @@ pub use http::{
 };
 pub use native_tools::{
     NativeToolCancellationToken, NativeToolContext, NativeToolError, NativeToolKind,
-    NativeToolResult, NativeTools,
+    NativeToolResult, NativeTools, WorkspaceCommand,
 };
 pub use path_guard::{GitRootIdentity, lock_directories};
 pub use permission::{

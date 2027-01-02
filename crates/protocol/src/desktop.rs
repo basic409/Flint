@@ -81,6 +81,35 @@ pub struct PromptTemplate {
     pub workspace_id: Option<u32>,
 }
 
+/// Display data only. A detection result never grants permission to run a check.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StopHookPresetInfo {
+    pub id: String,
+    pub stack: String,
+    pub label_zh: String,
+    pub label_en: String,
+    pub description_zh: String,
+    pub description_en: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub timeout_secs: u32,
+    pub relative_workdir: String,
+}
+
+/// Decimal USD per million tokens. Unlisted rates remain unknown.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceCatalogEntry {
+    pub provider: String,
+    pub model_id: String,
+    pub input_price: Option<String>,
+    pub output_price: Option<String>,
+    pub cache_read_price: Option<String>,
+    pub cache_write_price: Option<String>,
+    pub catalog_version: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct McpServer {
@@ -330,6 +359,22 @@ pub enum DesktopCommand {
         chat_id: String,
         criterion_id: String,
         done: bool,
+    },
+    GetPriceCatalog {},
+    DetectStopHookPresets {
+        workspace_id: u32,
+    },
+    GetStopHook {
+        workspace_id: u32,
+    },
+    /// Only a detected ID may be selected. Never accept a path or command line.
+    SaveStopHook {
+        workspace_id: u32,
+        preset_id: String,
+        timeout_secs: u32,
+    },
+    ClearStopHook {
+        workspace_id: u32,
     },
     McpServers {},
     RegisterMcp {
@@ -740,6 +785,17 @@ pub enum DesktopReply {
         chat_id: String,
         #[serde(default)]
         goal: Option<SessionGoal>,
+    },
+    PriceCatalog {
+        entries: Vec<PriceCatalogEntry>,
+    },
+    StopHookPresets {
+        presets: Vec<StopHookPresetInfo>,
+    },
+    StopHook {
+        preset: Option<Box<StopHookPresetInfo>>,
+        /// Registration alone never grants approval for a launch.
+        verifier_registered: bool,
     },
     UpdateState {
         phase: UpdatePhase,
