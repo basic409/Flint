@@ -1,10 +1,17 @@
 use super::*;
 use flint_daemon::LocalHistoryServer;
 use serde_json::{Value, json};
+use std::env;
 
 mod arguments;
 mod decisions;
 mod parity;
+
+fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>) -> ExitCode {
+    super::dispatch(args, &mut io::sink(), &mut io::sink(), |action, _, _| {
+        execute(action)
+    })
+}
 
 #[test]
 fn requires_explicit_confirmation_and_rejects_ambiguous_arguments() {
@@ -137,6 +144,15 @@ fn query(server: &LocalHistoryServer, args: &[&str]) -> Result<Value> {
 }
 
 fn assert_failure(endpoint: &LocalHistoryEndpoint, args: &[&str], message: &str) {
+    assert_error_code(endpoint, args, message, ExitCode::FAILURE);
+}
+
+fn assert_error_code(
+    endpoint: &LocalHistoryEndpoint,
+    args: &[&str],
+    message: &str,
+    expected: ExitCode,
+) {
     let mut out = Vec::new();
     let code = dispatch(args, |action| {
         let result = run(action, endpoint, &mut io::empty(), false, &mut out);
@@ -147,7 +163,7 @@ fn assert_failure(endpoint: &LocalHistoryEndpoint, args: &[&str], message: &str)
         );
         result
     });
-    assert_eq!(code, ExitCode::FAILURE);
+    assert_eq!(code, expected);
     assert!(out.is_empty());
 }
 
@@ -214,14 +230,20 @@ fn workspace_commands_share_registration_and_report_daemon_failures() -> Result<
         &["undo", "chat-1", "unknown", "--confirm"],
         "没有可安全撤销",
     );
-    assert_failure(
+    assert_error_code(
         server.endpoint(),
         &["approve", "chat-1", "task-1", "request-1", "--allow-once"],
         "没有找到对应的 ApprovalRequested",
+        ExitCode::from(4),
     );
     let endpoint = server.endpoint().to_owned();
     server.shutdown()?;
-    assert_failure(&endpoint, &["status"], "flint-daemon desktop-serve");
+    assert_error_code(
+        &endpoint,
+        &["status"],
+        "flint-daemon desktop-serve",
+        ExitCode::from(3),
+    );
     Ok(())
 }
 
@@ -607,6 +629,11 @@ mod windows {
             assert!(reply == format!("response-{n}").as_bytes());
         }
         worker.join().expect("fixture server")?;
+        let summary = query(&server, &["sessions", "show", "chat-1", "--json"])?;
+        assert_eq!(summary["turns"].as_array().expect("summary").len(), 20);
+        assert_eq!(summary["turns"][0]["number"], turns);
+        assert_eq!(summary["turns"][19]["user"], "[redacted]");
+        assert_eq!(summary["next_before"], 2);
         let exported = query(&server, &["export", "chat-1", "--format", "json"])?;
         let items = exported["turns"].as_array().expect("turn list");
         assert_eq!(items.len(), turns);
@@ -695,6 +722,28 @@ mod windows {
         let progress = String::from_utf8(progress)?;
         assert!(progress.lines().any(|line| line.starts_with("[tool] ")));
         assert!(!progress.contains(r"\\?\"));
+
+        let summary = query(&server, &["sessions", "show", "chat-2", "--json"])?;
+        assert_eq!(summary["turns"][0]["user"], "create note");
+        assert_eq!(summary["turns"][0]["assistant"], "done");
+        assert_eq!(summary["turns"][0]["state"], "Answered");
+        assert_eq!(
+            summary["changed_files"],
+            json!([
+                {"number": 1, "path": "note.txt", "undone": false}
+            ])
+        );
+        assert!(
+            summary["session"]["updated_at_ms"]
+                .as_u64()
+                .is_some_and(|ms| ms > 0)
+        );
+        query(&server, &["pin", "chat-1"])?;
+        let recent = query(&server, &["sessions", "list", "--limit", "1", "--json"])?;
+        assert_eq!(recent["sessions"][0], summary["session"]);
+        let text = String::from_utf8(invoke(&server, &["sessions", "show", "chat-2"], "")?)?;
+        assert!(text.contains("note.txt") && text.contains("Answered"));
+        assert!(!text.contains("base_commit"));
 
         let json = query(&server, &["export", "chat-2", "--format", "json"])?;
         assert!(json["turns"][0]["assistant"] == "done");
@@ -876,6 +925,12 @@ mod windows {
         )?;
         assert_eq!(status, ExitCode::SUCCESS);
         assert_eq!(decode(&replay)?, events[1..]);
+        let summary = query(&server, &["sessions", "show", "cha", "--json"])?;
+        assert_eq!(
+            summary["session"]["updated_at_ms"],
+            events.last().expect("end").timestamp.0
+        );
+        assert_eq!(summary["turns"][0]["user"], "第一行 第二行");
         let history = query(&server, &["history", "chat-1"])?;
         assert_eq!(history["turns"].as_array().expect("turns").len(), 1);
         assert_eq!(history["turns"][0]["user_text"], "第一行\n第二行");
@@ -1041,7 +1096,7 @@ mod windows {
                 Some(task),
                 &mut out
             )?,
-            ExitCode::from(3)
+            ExitCode::FAILURE
         );
         assert!(matches!(
             decode(&out)?.last().expect("end").payload,
@@ -1443,7 +1498,7 @@ fn doctor_json_reports_each_offline_check_without_private_paths() -> Result<()> 
     assert_eq!(status, ExitCode::FAILURE);
     let value: Value = serde_json::from_slice(&out)?;
     assert_eq!(value["ok"], false);
-    assert_eq!(value["checks"].as_array().expect("checks").len(), 5);
+    assert_eq!(value["checks"].as_array().expect("checks").len(), 6);
     assert_eq!(value["schema_version"], 11);
     assert_eq!(value["catalog"]["providers"]["count"], 0);
     assert!(!value.to_string().contains("history.sqlite3"));
@@ -1491,7 +1546,7 @@ fn doctor_json_missing_store_is_nonzero_and_stays_sanitized() -> Result<()> {
         false,
         &mut out,
     )?;
-    assert_eq!(status, ExitCode::FAILURE);
+    assert_eq!(status, ExitCode::from(3));
     let value: Value = serde_json::from_slice(&out)?;
     assert_eq!(value["ok"], false);
     assert_eq!(std::fs::read_dir(&missing)?.count(), 0);
@@ -1558,7 +1613,7 @@ fn offline_reports_leave_a_closed_store_untouched() -> Result<()> {
         )?;
         let value: Value = serde_json::from_slice(&output)?;
         if command == "doctor" {
-            assert_eq!(status, ExitCode::FAILURE);
+            assert_eq!(status, ExitCode::from(3));
             assert_eq!(value["schema_version"], 11, "{value}");
             assert_eq!(value["catalog"]["models"]["count"], 0);
         } else {

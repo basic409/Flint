@@ -5,14 +5,14 @@ use flint_protocol::{
     HistoryQuery, ModelRole, Payload, WireU64,
 };
 use std::{
-    env,
-    io::{self, BufRead, IsTerminal, Read, Write},
+    io::{self, BufRead, Read, Write},
     path::Path,
     process::ExitCode,
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+mod completions;
 mod diagnostics;
 mod display;
 mod events;
@@ -22,10 +22,37 @@ use export::Format as ExportFormat;
 use export::Options as ExportOptions;
 mod manage;
 mod review;
+mod sessions;
 #[cfg(test)]
 mod tests;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const ARGUMENT: u8 = 2;
+const OFFLINE: u8 = 3;
+const MISSING: u8 = 4;
+
+#[derive(Debug)]
+struct CliError {
+    code: u8,
+    message: String,
+}
+
+impl std::fmt::Display for CliError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CliError {}
+
+fn failure(code: u8, message: impl Into<String>) -> Box<dyn std::error::Error> {
+    Box::new(CliError {
+        code,
+        message: message.into(),
+    })
+}
+
 const HELP: &str = "\
 flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
 
@@ -35,6 +62,9 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint workspaces                          列出已登记的工作区
   flint add-workspace ABS_PATH              用本地目录的绝对路径登记工作区
   flint sessions [--archived] [--before N]  会话和工作区
+  flint sessions list [--workspace ID] [--limit N] [--archived] [--json]
+                                            按最近事件倒序，默认 20 条，--archived 仅查归档
+  flint sessions show ID [--json]            完整 ID 或唯一前缀，含归档、最近 20 轮和变更文件
   flint search QUERY [--workspace ID] [--limit N] [--text]
                                             全文检索，最多 256 字节，默认 20 条，范围 1–100
   flint rename SESSION TITLE               修改标题
@@ -74,6 +104,7 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint usage [--days N] [--json]             本地用量、消息和已知费用汇总
   flint stats [--days N] [--json]             本地用量、消息和已知费用汇总
   flint doctor [--json]                       离线检查本机环境
+  flint completions bash|zsh|fish|powershell 输出对应 Shell 的补全脚本
   flint events SESSION [--after N] [--follow]
                                             读取一页事件或持续订阅
   flint send SESSION [--planner|--cli] [--full-auto|--mode MODE] [--detach] [--text]
@@ -89,7 +120,9 @@ MODE 可选 ask、plan、sandbox-auto、full-auto。--full-auto 等同于 --mode
 任务审批可在桌面逐次处理。--detach 只返回提交回执。Ctrl+C 断开订阅，任务继续。
 Git 写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒绝并返回非零。
 仅 --approve 批准本次操作。discard 的 --confirm 不能代替 --approve。
-体检和汇总可加 --json，订阅逐行输出 EventDelta。--version 显示版本。";
+体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
+会话更新时间取最近事件的 UTC 时间，无事件时为 null。--workspace 使用 flint workspaces 中的数字 ID。
+退出码 0 成功，1 操作失败或体检异常，2 参数错误，3 服务不可达，4 资源不存在。";
 
 enum Action<'a> {
     Status,
@@ -98,6 +131,11 @@ enum Action<'a> {
     Workspaces,
     AddWorkspace(&'a str),
     Sessions(Option<u32>, bool),
+    List(sessions::List),
+    Show {
+        prefix: &'a str,
+        json: bool,
+    },
     Search {
         query: &'a str,
         workspace_id: Option<u32>,
@@ -196,6 +234,21 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["workspaces"] => Action::Workspaces,
         ["add-workspace", path] if Path::new(path).is_absolute() => Action::AddWorkspace(path),
         ["sessions", "export", id, rest @ ..] => return export::parse(id, rest, true),
+        ["sessions", "list", rest @ ..] => Action::List(sessions::parse_list(rest)?),
+        ["sessions", "show", prefix, rest @ ..]
+            if !prefix.is_empty()
+                && !prefix.starts_with('-')
+                && !prefix.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            Action::Show {
+                prefix,
+                json: match rest {
+                    [] => false,
+                    ["--json"] => true,
+                    _ => return None,
+                },
+            }
+        }
         ["sessions", "--archived", rest @ ..] => Action::Sessions(before(rest)?, true),
         ["sessions", rest @ ..] => Action::Sessions(before(rest)?, false),
         ["rename", id, title] => Action::Manage(Command::RenameSession {
@@ -337,11 +390,11 @@ fn prompt(input: &mut dyn BufRead, interactive: bool) -> Result<String> {
         bounded.read_to_end(&mut bytes)?;
     }
     if bytes.len() > LIMIT {
-        return Err("问题超过 65536 字节".into());
+        return Err(failure(ARGUMENT, "问题超过 65536 字节，请缩短输入"));
     }
-    let text = String::from_utf8(bytes).map_err(|_| "标准输入需要 UTF-8")?;
+    let text = String::from_utf8(bytes).map_err(|_| failure(ARGUMENT, "标准输入需要 UTF-8"))?;
     if text.trim().is_empty() {
-        return Err("标准输入缺少问题".into());
+        return Err(failure(ARGUMENT, "请从标准输入提供问题"));
     }
     Ok(text)
 }
@@ -359,7 +412,7 @@ fn open_local(endpoint: &LocalHistoryEndpoint) -> Result<LocalHistoryClient> {
         let hint = "请先启动桌面或运行 flint-daemon desktop-serve";
         #[cfg(unix)]
         let hint = "请先运行 flint-daemon desktop-serve，并检查 ~/.flint 目录权限";
-        format!("无法连接当前用户的 Flint 服务。{hint}").into()
+        failure(OFFLINE, format!("无法连接当前用户的 Flint 服务。{hint}"))
     })
 }
 
@@ -391,7 +444,10 @@ fn handshake(
             return Err(error.into());
         }
         let Some(ms) = backoff.next() else {
-            return Err(format!("服务握手期间连接关闭，尚未发送操作，请稍后再试。{error}").into());
+            return Err(failure(
+                OFFLINE,
+                "服务握手期间连接关闭，尚未发送操作，请运行 flint doctor",
+            ));
         };
         drop(client);
         wait(Duration::from_millis(ms));
@@ -413,38 +469,20 @@ fn next_cursor(before: Option<u32>, next: u32) -> std::result::Result<u32, Local
 }
 
 fn status(client: &mut LocalHistoryClient, out: &mut dyn Write) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
-    let mut before = None;
+    let mut catalog = sessions::Catalog::new(false);
     let mut total = 0_u64;
-    loop {
-        let Reply::Sessions {
-            sessions,
-            workspaces: Some(workspaces),
-            next_before,
-            ..
-        } = client.command(&Command::Sessions {
-            before,
-            archived: None,
-        })?
-        else {
-            return Err(LocalIpcError::InvalidFrame.into());
-        };
-        total += sessions.len() as u64;
-        let Some(next) = next_before else {
-            // Each page carries the full workspace list.
-            return line(
-                out,
-                &serde_json::json!({
-                    "ok": true, "version": env!("CARGO_PKG_VERSION"),
-                    "sessions": total, "workspaces": workspaces.len()
-                }),
-            );
-        };
-        if next == 0 || !seen.insert(next) {
-            return Err(LocalIpcError::InvalidFrame.into());
-        }
-        before = Some(next);
+    let mut workspaces = 0;
+    while let Some(page) = catalog.next(client)? {
+        total += page.sessions.len() as u64;
+        workspaces = page.workspaces.ok_or(LocalIpcError::InvalidFrame)?.len();
     }
+    line(
+        out,
+        &serde_json::json!({
+            "ok": true, "version": env!("CARGO_PKG_VERSION"),
+            "sessions": total, "workspaces": workspaces
+        }),
+    )
 }
 
 fn history_page(client: &mut LocalHistoryClient, query: &HistoryQuery) -> Result<HistoryPage> {
@@ -537,14 +575,20 @@ fn find_approval(
             }
         }
         let Some(last) = page.events.last().map(|event| event.sequence) else {
-            return Err("没有找到对应的 ApprovalRequested，请先运行 flint events 核对任务".into());
+            return Err(failure(
+                MISSING,
+                "没有找到对应的 ApprovalRequested，请先运行 flint events 核对任务",
+            ));
         };
         if last == after {
             return Err("审批事件游标没有前进".into());
         }
         after = last;
         if after == page.head {
-            return Err("没有找到对应的 ApprovalRequested，请先运行 flint events 核对任务".into());
+            return Err(failure(
+                MISSING,
+                "没有找到对应的 ApprovalRequested，请先运行 flint events 核对任务",
+            ));
         }
     }
 }
@@ -620,7 +664,10 @@ fn terminal_page(
     } = reply
     else {
         return match reply {
-            Reply::NoTerminal {} => Err("该轮次没有托管终端".into()),
+            Reply::NoTerminal {} => Err(failure(
+                MISSING,
+                "该轮次没有托管终端，请运行 flint history 核对轮次",
+            )),
             _ => Err(LocalIpcError::InvalidFrame.into()),
         };
     };
@@ -752,6 +799,10 @@ fn run_with_err(
             line(out, &reply)?;
         }
         Action::Export(options) => export::run(&mut connect(endpoint)?, options, out)?,
+        Action::List(options) => sessions::list(&mut connect(endpoint)?, options, out)?,
+        Action::Show { prefix, json } => {
+            sessions::show(&mut connect(endpoint)?, prefix, json, out)?
+        }
         Action::Search {
             query,
             workspace_id,
@@ -859,7 +910,7 @@ fn run_with_err(
         Action::Stats { days, json } => {
             diagnostics::stats(endpoint, days, json, out)?;
         }
-        Action::Doctor { json } => return diagnostics::doctor(endpoint, json, out),
+        Action::Doctor { json } => return diagnostics::doctor(Some(endpoint), json, out),
         Action::Cancel(id, task) => {
             let reply = command(Command::Cancel {
                 session_id: id.into(),
@@ -956,7 +1007,12 @@ fn send(
     match client.command(&command) {
         Ok(reply) => accepted(reply)?,
         Err(err @ LocalIpcError::Backend(_)) => return Err(err.into()),
-        Err(_) => return Err(format!("发送未确认，请先在事件中核对 {turn}，不要重复提交").into()),
+        Err(_) => {
+            return Err(failure(
+                OFFLINE,
+                format!("发送未确认，请先在事件中核对 {turn}，不要重复提交"),
+            ));
+        }
     }
     if options.detach {
         line(
@@ -972,20 +1028,11 @@ fn send(
     }
 }
 
-fn main() -> ExitCode {
-    let args = env::args_os().skip(1).collect::<Vec<_>>();
-    let Some(args) = args.iter().map(|s| s.to_str()).collect::<Option<Vec<_>>>() else {
-        eprintln!("参数需要有效的 Unicode 字符");
-        return ExitCode::from(2);
-    };
-    dispatch(&args, start)
-}
-
 fn report_message(error: &(dyn std::error::Error + 'static)) -> String {
     // Backend reasons, parser diagnostics and filesystem errors may quote
     // arbitrary input. Only CLI-authored guidance is safe to pass through.
     if error.is::<LocalIpcError>() || error.is::<serde_json::Error>() {
-        return "无法读取本地会话，请确认服务版本匹配、会话存在且导出时空闲".into();
+        return "无法读取本地会话，请运行 flint doctor 核对服务版本，并确保导出时会话空闲".into();
     }
     if let Some(io) = error.downcast_ref::<io::Error>() {
         return match io.kind() {
@@ -999,54 +1046,130 @@ fn report_message(error: &(dyn std::error::Error + 'static)) -> String {
     message.as_str().unwrap_or_default().to_owned()
 }
 
-fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>) -> ExitCode {
-    match args {
-        [] | ["--help" | "-h"] => {
-            println!("{HELP}");
-            return ExitCode::SUCCESS;
+fn diagnostic(error: &(dyn std::error::Error + 'static), reporting: bool) -> (u8, String) {
+    if let Some(err) = error.downcast_ref::<CliError>() {
+        return (err.code, err.message.clone());
+    }
+    match error.downcast_ref::<LocalIpcError>() {
+        Some(
+            LocalIpcError::Closed
+            | LocalIpcError::Io(_)
+            | LocalIpcError::Private(_)
+            | LocalIpcError::InvalidEndpoint,
+        ) => {
+            return (
+                OFFLINE,
+                "服务连接中断，请运行 flint doctor，重试前请核对操作状态".into(),
+            );
         }
-        ["--version"] => {
-            println!("flint {}", env!("CARGO_PKG_VERSION"));
-            return ExitCode::SUCCESS;
+        Some(LocalIpcError::Backend(flint_protocol::BackendError::Rejected { reason })) => {
+            match reason.as_str() {
+                "会话不存在" => {
+                    return (
+                        MISSING,
+                        "会话不存在，请运行 flint sessions list 核对 ID".into(),
+                    );
+                }
+                "工作区不存在" | "项目不存在" => {
+                    return (
+                        MISSING,
+                        "工作区不存在，请运行 flint workspaces 核对 ID".into(),
+                    );
+                }
+                "无效会话" => {
+                    return (
+                        ARGUMENT,
+                        "会话 ID 无效，请运行 flint sessions list 核对 ID".into(),
+                    );
+                }
+                _ => {}
+            }
         }
         _ => {}
     }
+    (
+        1,
+        if reporting {
+            report_message(error)
+        } else {
+            error.to_string()
+        },
+    )
+}
+
+fn dispatch(
+    args: &[&str],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    execute: impl FnOnce(Action<'_>, &mut dyn Write, &mut dyn Write) -> Result<ExitCode>,
+) -> ExitCode {
+    let local = match args {
+        [] | ["--help" | "-h"] => Some(writeln!(out, "{HELP}")),
+        ["--version"] => Some(writeln!(out, "flint {}", env!("CARGO_PKG_VERSION"))),
+        ["completions", shell] => completions::generate(shell, out),
+        _ => None,
+    };
+    if let Some(result) = local {
+        return match result.and_then(|()| out.flush()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(_) => {
+                let _ = writeln!(err, "无法写入标准输出，请检查输出目标");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let Some(action) = parse(args) else {
-        eprintln!("参数无效。请运行 flint --help");
-        return ExitCode::from(2);
+        let _ = writeln!(err, "参数无效。请运行 flint --help");
+        return ExitCode::from(ARGUMENT);
     };
     let reporting = matches!(
         action,
-        Action::Usage(_) | Action::Stats { .. } | Action::Doctor { .. } | Action::Export(_)
+        Action::Usage(_)
+            | Action::Stats { .. }
+            | Action::Doctor { .. }
+            | Action::Export(_)
+            | Action::List(_)
+            | Action::Show { .. }
     );
-    match execute(action) {
+    match execute(action, out, err) {
         Ok(code) => code,
         Err(error) => {
-            if reporting {
-                eprintln!("flint: {}", report_message(error.as_ref()));
-            } else {
-                eprintln!("flint: {error}");
-            }
-            ExitCode::FAILURE
+            let (code, message) = diagnostic(error.as_ref(), reporting);
+            let _ = writeln!(err, "flint: {message}");
+            ExitCode::from(code)
         }
     }
 }
 
-fn start(action: Action<'_>) -> Result<ExitCode> {
-    let endpoint = LocalHistoryEndpoint::default_desktop()
-        .map_err(|_| "无法解析当前用户的 Flint 服务地址，请检查用户目录与路径长度")?;
-    let stdin = io::stdin();
-    let interactive = stdin.is_terminal();
-    if interactive && matches!(action, Action::Send { .. }) {
-        eprint!("输入问题后按 Enter 发送，Ctrl+C 退出 > ");
-    }
-    let stderr = io::stderr();
-    run_with_err(
-        action,
-        &endpoint,
-        &mut stdin.lock(),
-        interactive,
-        &mut io::stdout().lock(),
-        &mut stderr.lock(),
-    )
+/// Run with arguments excluding the executable name. An explicit endpoint
+/// selects an isolated local owner without changing the process environment.
+pub fn run_cli(
+    args: &[&str],
+    endpoint: Option<&LocalHistoryEndpoint>,
+    input: &mut dyn BufRead,
+    interactive: bool,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    dispatch(args, out, err, |action, out, err| {
+        let default = if endpoint.is_none() {
+            LocalHistoryEndpoint::default_desktop().ok()
+        } else {
+            None
+        };
+        let Some(endpoint) = endpoint.or(default.as_ref()) else {
+            if let Action::Doctor { json } = action {
+                return diagnostics::doctor(None, json, out);
+            }
+            return Err(failure(
+                OFFLINE,
+                "无法解析 Flint 服务地址，请检查用户目录与路径长度",
+            ));
+        };
+        if interactive && matches!(action, Action::Send { .. }) {
+            write!(err, "输入问题后按 Enter 发送，Ctrl+C 退出 > ")?;
+            err.flush()?;
+        }
+        run_with_err(action, endpoint, input, interactive, out, err)
+    })
 }
