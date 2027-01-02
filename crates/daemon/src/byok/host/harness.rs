@@ -20,6 +20,7 @@ use tokio::sync::watch;
 
 mod mcp;
 mod orchestration;
+mod output;
 mod verification;
 mod web;
 
@@ -167,7 +168,7 @@ struct Read {
     max_bytes: u64,
 }
 fn read_size() -> u64 {
-    32768
+    1024 * 1024
 }
 
 #[derive(Deserialize)]
@@ -326,7 +327,7 @@ fn definitions(route: &Route, mode: AgentMode, read_only: bool) -> ToolConversat
     );
     let path = json!({"type":"string"});
     let schema = |properties, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
-    tools.define("read_file", "Read a UTF-8 byte range. Paths are relative to the workspace.", schema(json!({"path":path,"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}), &["path"]));
+    tools.define("read_file", "Read a UTF-8 byte range up to 1048576 bytes. Large ranges show the start and end only. Use read_lines or smaller ranges for details. Paths are relative to the workspace.", schema(json!({"path":path,"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}), &["path"]));
     tools.define(
         "glob",
         "Find workspace files matching a glob.",
@@ -893,6 +894,8 @@ impl Turn<'_> {
                 }
             }
             let mut expansion_left = transcript.expansion_limit();
+            let excerpt_bytes =
+                (meter.initial.context_limit.unwrap_or(128 * 1024) as usize / 4).clamp(1024, 8192);
             // Registering display metadata alone needs no checkout.
             if round.as_ref().is_some_and(|round| {
                 round
@@ -1227,18 +1230,28 @@ impl Turn<'_> {
                     preview,
                 } = stored
                 {
-                    let preview = preview.as_str();
-                    let brief = format!(
-                        "[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n{}",
-                        &preview[..preview.floor_char_boundary(1024)]
+                    let header = format!(
+                        "[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n"
                     );
-                    if (executor.is_some() && work.is_none()) || output.len() > expansion_left {
+                    let large = output.len() > output::FULL_RESULT_LIMIT;
+                    let brief = if large {
+                        format!("{header}{}", output::excerpt(&output, 768))
+                    } else {
+                        let preview = preview.as_str();
+                        format!("{header}{}", &preview[..preview.floor_char_boundary(1024)])
+                    };
+                    let expanded = if large {
+                        format!("{header}{}", output::excerpt(&output, excerpt_bytes))
+                    } else {
+                        output
+                    };
+                    if (executor.is_some() && work.is_none()) || expanded.len() > expansion_left {
                         brief
                     } else {
-                        expansion_left -= output.len();
+                        expansion_left -= expanded.len();
                         let from_end = round.calls.len() - results.len() - 1;
                         summaries.push((from_end, brief, self.trim.register()?));
-                        output
+                        expanded
                     }
                 } else {
                     output

@@ -716,6 +716,9 @@ impl History {
         settings: &DesktopSettings,
         rotation: Option<(&str, &[u8])>,
     ) -> Result<()> {
+        if !settings.budget.is_valid() {
+            return Err(HistoryError::Invalid("invalid budget settings"));
+        }
         if !settings.compression.is_valid() {
             return Err(HistoryError::Invalid("invalid compression threshold"));
         }
@@ -733,7 +736,11 @@ impl History {
                 return Err(HistoryError::Invalid("invalid CLI role target"));
             }
         }
-        tx.execute("INSERT INTO desktop_settings VALUES (1,json_remove(?1,'$.cli_engines')) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [&data])?;
+        tx.execute(
+            "INSERT INTO desktop_settings VALUES (1,json_remove(?1,'$.cli_engines'))
+             ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE data<>excluded.data",
+            [&data],
+        )?;
         if let Some((id, protected)) = rotation {
             tx.execute("INSERT INTO desktop_secrets VALUES (?1,?2) ON CONFLICT(provider_id) DO UPDATE SET protected=excluded.protected",params![id,protected])?;
         }
@@ -1027,6 +1034,7 @@ mod tests {
         let mut settings = db.desktop_settings()?;
         assert!(settings.routing.executor_cli.is_none());
         assert!(settings.cli_engines.is_empty());
+        settings.budget.daily_budget_usd_micros = Some(u64::MAX);
         settings.routing.planner_cli = Some("local".into());
         settings.routing.summarizer_cli = Some("local".into());
         assert!(db.save_desktop_settings(&settings, None).is_err());
@@ -1047,12 +1055,21 @@ mod tests {
         db.save_desktop_settings(&settings, None)?;
         drop(db);
         let mut db = History::open(tmp.path())?;
-        let mixed = db.desktop_settings()?.routing;
+        let reopened = db.desktop_settings()?;
+        assert_eq!(reopened.budget, settings.budget);
+        assert_eq!(reopened.cli_engines.len(), 1);
+        // Reloading the separate CLI catalog must not turn a repeated save into a write.
+        let changes = db.db.total_changes();
+        db.save_desktop_settings(&reopened, None)?;
+        assert_eq!(db.db.total_changes(), changes);
+        let mixed = reopened.routing;
         assert_eq!(mixed.planner_cli.as_deref(), Some("local"));
         assert_eq!(mixed.summarizer_cli, mixed.planner_cli);
         assert_eq!(db.chat_sessions(None)?.0[0].planner, Some(true));
         db.remove_cli_engine("local")?;
-        let cleaned = db.desktop_settings()?.routing;
+        let detached = db.desktop_settings()?;
+        assert_eq!(detached.budget, settings.budget);
+        let cleaned = detached.routing;
         assert!(cleaned.planner_cli.is_none() && cleaned.summarizer_cli.is_none());
         assert_eq!(
             cleaned.executor.as_ref().map(|m| m.model_id.as_str()),
@@ -1097,6 +1114,8 @@ mod tests {
             [r#"{"providers":[],"models":[],"routing":{},"left_width":250,"right_width":320}"#],
         )?;
         let mut settings = db.desktop_settings()?;
+        assert_eq!(settings.budget, flint_protocol::BudgetConfig::default());
+        settings.budget.daily_budget_usd_micros = Some(123);
         assert_eq!(
             settings.compression,
             flint_protocol::CompressionConfig::default()
@@ -1110,6 +1129,7 @@ mod tests {
         let db = History::open(tmp.path())?;
         db.init_desktop()?;
         let saved = db.desktop_settings()?;
+        assert_eq!(saved.budget, settings.budget);
         assert_eq!(saved.left_width, 250);
         assert!(!saved.compression.auto_enabled);
         assert_eq!(saved.compression.threshold_tokens, Some(100_000));

@@ -230,6 +230,11 @@ impl History {
         if batch.upsert_usage(session, task, turn, initial)? != UsageWrite::Inserted {
             return Err(HistoryError::UsageIdentity);
         }
+        // Admission may precede the first write across a UTC day boundary.
+        tx.execute(
+            "UPDATE usage_snapshots SET recorded_at_ms=?1 WHERE request_id=?2",
+            params![timestamp(now_ms)?, initial.request_id],
+        )?;
         if tx.execute(
             "INSERT INTO ask_requests(session_id,turn_no,request_id,state,started_at_ms,stream_turn,stream_task)
              VALUES (?1,?2,?3,'streaming',?4,?5,?6)",
