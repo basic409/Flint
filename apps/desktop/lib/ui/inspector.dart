@@ -172,7 +172,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                 FlintButton(
                   icon: FlintGlyph.close,
                   tooltip: '关闭检查器 (${widget.toggleShortcut})',
-                  height: 30,
+                  height: FlintControl.toolbar,
                   iconSize: 15,
                   onPressed: widget.onClose,
                 ),
@@ -605,7 +605,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                       ? runningHint('撤销本轮')
                       : '请等待更改同步完成',
                   tonal: true,
-                  height: 30,
+                  height: FlintControl.toolbar,
                   fontSize: 12.5,
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
@@ -624,7 +624,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                       ? runningHint('恢复本轮')
                       : '请等待更改同步完成',
                   tonal: true,
-                  height: 30,
+                  height: FlintControl.toolbar,
                   fontSize: 12.5,
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
@@ -844,7 +844,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                         key: ValueKey('change-ask-${file.path}'),
                         icon: FlintGlyph.quote,
                         tooltip: '针对此文件提要求',
-                        height: 26,
+                        height: FlintControl.compact,
                         iconSize: 13,
                         onPressed: () => widget.onRequestFileChange!(file.path),
                       ),
@@ -878,7 +878,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                       child: FlintButton(
                         label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
                         tonal: true,
-                        height: 30,
+                        height: FlintControl.toolbar,
                         fontSize: 12.5,
                         onPressed: _loadingDiffs.contains(key)
                             ? null
@@ -1410,7 +1410,7 @@ class _FilesTab extends StatelessWidget {
                         FlintButton(
                           icon: FlintGlyph.close,
                           tooltip: '关闭文件标签',
-                          height: 24,
+                          height: FlintControl.compact,
                           iconSize: 11,
                           onPressed: () => onClose!(i),
                         ),
@@ -1579,14 +1579,14 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                   FlintButton(
                     icon: FlintGlyph.quote,
                     tooltip: '针对此文件提要求',
-                    height: 30,
+                    height: FlintControl.toolbar,
                     iconSize: 14,
                     onPressed: () => widget.onRequestFileChange!(cleanPath),
                   ),
                 FlintButton(
                   icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
                   tooltip: _copied ? '已复制' : '复制全文',
-                  height: 30,
+                  height: FlintControl.toolbar,
                   iconSize: 14,
                   onPressed: _copy,
                 ),
@@ -1637,7 +1637,7 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                     FlintButton(
                       label: _loadingMore ? '读取中…' : '继续读取更多内容',
                       tonal: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12.5,
                       onPressed: _loadingMore ? null : _loadMore,
                     ),

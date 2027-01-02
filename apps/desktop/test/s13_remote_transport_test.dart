@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/connection_supervisor.dart';
@@ -18,6 +17,8 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'loopback_test_server.dart';
 
 const _catalog = DesktopReplySessions(
   sessions: [],
@@ -47,69 +48,6 @@ DaemonEndpointProfile _profile(
   port: port,
   enabled: enabled,
 );
-
-Uint8List _header(int length) =>
-    (ByteData(4)..setUint32(0, length, Endian.big)).buffer.asUint8List();
-
-List<int> _frame(Object reply, {int status = 0}) {
-  final body = utf8.encode(jsonEncode(reply));
-  return [..._header(body.length + 1), status, ...body];
-}
-
-// Decode requests independently of the client, including multiple requests
-// arriving in a single read. Requests carry no response status byte.
-class _Server {
-  _Server(this.listener, this.respond) {
-    listener.listen((peer) {
-      connections++;
-      peers.add(peer);
-      final buffer = <int>[];
-      peer.listen(
-        (chunk) {
-          buffer.addAll(chunk);
-          while (buffer.length >= 4) {
-            final length = ByteData.sublistView(
-              Uint8List.fromList(buffer.sublist(0, 4)),
-            ).getUint32(0, Endian.big);
-            expect(length, inInclusiveRange(1, 400 * 1024));
-            if (buffer.length < length + 4) return;
-            final request = jsonDecode(
-              utf8.decode(buffer.sublist(4, length + 4)),
-            ) as Map<String, dynamic>;
-            buffer.removeRange(0, length + 4);
-            requests.add(request);
-            respond(peer, request);
-          }
-        },
-        onDone: () {
-          peers.remove(peer);
-          peer.destroy();
-        },
-      );
-    });
-  }
-
-  final ServerSocket listener;
-  final void Function(Socket, Map<String, dynamic>) respond;
-  final requests = <Map<String, dynamic>>[];
-  final peers = <Socket>{};
-  int connections = 0;
-  int get port => listener.port;
-
-  static Future<_Server> bind(
-    void Function(Socket, Map<String, dynamic>) respond,
-  ) async => _Server(
-    await ServerSocket.bind(InternetAddress.loopbackIPv4, 0),
-    respond,
-  );
-
-  Future<void> close() async {
-    await listener.close();
-    for (final peer in peers) {
-      peer.destroy();
-    }
-  }
-}
 
 class _LateSocket extends Fake implements Socket {
   int destroys = 0;
@@ -300,9 +238,9 @@ void main() {
   test('big-endian FIFO frames survive split headers, split UTF-8 and coalesced replies', () async {
     final ready = Completer<Socket>();
     var count = 0;
-    final server = await _Server.bind((peer, request) {
+    final server = await LoopbackTestServer.bind((peer, request) {
       if (++count == 4) ready.complete(peer);
-      if (count == 5) peer.add(_frame(const DesktopReplyAccepted()));
+      if (count == 5) peer.add(testFrame(const DesktopReplyAccepted()));
     });
     addTearDown(server.close);
     final pipe = await DaemonTransport.connectProfile(
@@ -325,7 +263,7 @@ void main() {
       const Subscribe(cursor: SessionCursor(sessionId: '会话')).toJson(),
     ]);
 
-    final first = _frame(const HistoryPage(sessionId: '会话', turns: []));
+    final first = testFrame(const HistoryPage(sessionId: '会话', turns: []));
     final split = first.indexOf(utf8.encode('会').first) + 1;
     peer.add(first.sublist(0, 2));
     await peer.flush();
@@ -335,9 +273,9 @@ void main() {
     await Future<void>.delayed(const Duration(milliseconds: 10));
     peer.add([
       ...first.sublist(split),
-      ..._frame(const BackendErrorRejected(reason: '操作已失效'), status: 1),
-      ..._frame(_catalog),
-      ..._frame(EventPage(head: WireU64('0'), events: const [])),
+      ...testFrame(const BackendErrorRejected(reason: '操作已失效'), status: 1),
+      ...testFrame(_catalog),
+      ...testFrame(EventPage(head: WireU64('0'), events: const [])),
     ]);
     expect((await history).sessionId, '会话');
     await rejected;
@@ -351,10 +289,13 @@ void main() {
     const limit = 16 * 1024 * 1024;
     expect(() => historyFrameLength(Uint8List(3)), throwsFormatException);
     expect(() => historyFrameLength(Uint8List(5)), throwsFormatException);
-    expect(historyFrameLength(_header(2)), 2);
-    expect(historyFrameLength(_header(limit)), limit);
+    expect(historyFrameLength(testHeader(2)), 2);
+    expect(historyFrameLength(testHeader(limit)), limit);
     for (final length in [0, 1, limit + 1, 0xffffffff]) {
-      expect(() => historyFrameLength(_header(length)), throwsFormatException);
+      expect(
+        () => historyFrameLength(testHeader(length)),
+        throwsFormatException,
+      );
     }
   });
 
@@ -362,14 +303,14 @@ void main() {
     'out-of-range lengths and invalid responses close the whole queue',
     () async {
       for (final frame in [
-        _header(0),
-        _header(1),
-        _header(16 * 1024 * 1024 + 1),
-        _header(0xffffffff),
-        _frame(_catalog, status: 2),
-        [..._header(2), 0, 255],
+        testHeader(0),
+        testHeader(1),
+        testHeader(16 * 1024 * 1024 + 1),
+        testHeader(0xffffffff),
+        testFrame(_catalog, status: 2),
+        [...testHeader(2), 0, 255],
       ]) {
-        final server = await _Server.bind((peer, request) {
+        final server = await LoopbackTestServer.bind((peer, request) {
           if (request['type'] == 'Cancel') peer.add(frame);
         });
         addTearDown(server.close);
@@ -389,10 +330,10 @@ void main() {
   );
 
   test('partial EOF fails every pending request, reconnects and never replays a mutation', () async {
-    final server = await _Server.bind((peer, request) {
+    final server = await LoopbackTestServer.bind((peer, request) {
       switch (request['type']) {
         case 'Sessions':
-          peer.add(_frame(_catalog));
+          peer.add(testFrame(_catalog));
         case 'Cancel':
           peer.add([0, 0, 0, 12, 0]);
         case 'PromptTemplates':
@@ -831,11 +772,11 @@ void main() {
       void respond(Socket peer, Map<String, dynamic> request) {
         if (request.containsKey('cursor')) return; // Hold the long poll open.
         if (request.containsKey('session_id') && !request.containsKey('type')) {
-          peer.add(_frame(const HistoryPage(sessionId: 'same', turns: [])));
+          peer.add(testFrame(const HistoryPage(sessionId: 'same', turns: [])));
           return;
         }
         peer.add(
-          _frame(
+          testFrame(
             request['type'] == 'Sessions'
                 ? catalog
                 : const DesktopReplyPromptTemplates(templates: []),
@@ -843,8 +784,12 @@ void main() {
         );
       }
 
-      final a = (await tester.runAsync(() => _Server.bind(respond)))!;
-      final b = (await tester.runAsync(() => _Server.bind(respond)))!;
+      final a = (await tester.runAsync(
+        () => LoopbackTestServer.bind(respond),
+      ))!;
+      final b = (await tester.runAsync(
+        () => LoopbackTestServer.bind(respond),
+      ))!;
       addTearDown(a.close);
       addTearDown(b.close);
       final store = DaemonProfileStore.memory();

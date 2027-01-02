@@ -781,7 +781,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                   FlintButton(
                                     key: const ValueKey('composer-add-image'),
                                     icon: FlintGlyph.image,
-                                    height: 30,
+                                    height: FlintControl.toolbar,
                                     iconSize: 15,
                                     tooltip: '添加图片',
                                     disabledTooltip:
@@ -797,7 +797,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                 if (widget.onResync != null && !widget.syncing)
                                   FlintButton(
                                     label: '重新同步引擎',
-                                    height: 30,
+                                    height: FlintControl.toolbar,
                                     fontSize: 12.5,
                                     onPressed: widget.onResync,
                                   )
@@ -805,7 +805,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                   FlintButton(
                                     label: '配置模型',
                                     icon: FlintGlyph.spark,
-                                    height: 30,
+                                    height: FlintControl.toolbar,
                                     fontSize: 12.5,
                                     iconSize: 14,
                                     disabledTooltip: _lockReason('配置模型'),
@@ -1618,7 +1618,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             session.canTrimTools(live))
           FlintButton(
             label: '裁剪工具输出释放上下文',
-            height: 26,
+            height: FlintControl.compact,
             fontSize: 12,
             onPressed: () => unawaited(session.trimTools(live)),
           ),
@@ -2062,7 +2062,7 @@ void _showImagePreview(BuildContext context, PendingImage image) {
                       icon: FlintGlyph.close,
                       tooltip: '关闭预览 (Esc)',
                       circular: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       iconSize: 15,
                       onPressed: () => Navigator.of(dialogContext).pop(),
                     ),

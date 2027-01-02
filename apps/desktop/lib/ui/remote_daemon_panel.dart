@@ -25,12 +25,14 @@ class DaemonConnectionPill extends StatelessWidget {
     super.key,
     required this.profile,
     required this.status,
+    this.latencyMs,
     required this.onManage,
     required this.onRetry,
   });
 
   final DaemonEndpointProfile profile;
   final ConnectionStatus status;
+  final int? latencyMs;
   final VoidCallback onManage;
   final VoidCallback onRetry;
 
@@ -47,25 +49,50 @@ class DaemonConnectionPill extends StatelessWidget {
       ConnectionPhase.reconnecting => '正在重连…',
       ConnectionPhase.disconnected => '已断开',
     };
-    final retry = status.phase == ConnectionPhase.reconnecting;
     final text = '$destination（$label）';
+    final latency =
+        status.phase == ConnectionPhase.connected && latencyMs != null
+        ? '$latencyMs ms'
+        : null;
+    final action = switch (status.phase) {
+      ConnectionPhase.reconnecting => '立即重连（第 ${status.attempt} 次）',
+      ConnectionPhase.disconnected => '立即重连',
+      _ => '管理连接',
+    };
     return LayoutBuilder(
       builder: (context, constraints) {
-        // Put the status first if an ellipsis could hide it after a long name.
         final em = MediaQuery.textScalerOf(context).scale(12);
-        final compact = constraints.maxWidth < text.runes.length * em + 24;
+        final width = constraints.maxWidth;
+        final timeWidth = latency == null ? 0.0 : latency.length * em + 6;
+        final timeOnly = latency != null && width < timeWidth + 3 * em + 8;
+        // Preserve the state and timing before spending width on a long name.
+        final room = width - timeWidth;
+        final compact = room < text.runes.length * em + 20;
+        final tight = room < 9 * em;
+        final caption = switch (status.phase) {
+          _ when timeOnly => latency,
+          ConnectionPhase.reconnecting when tight => '重连',
+          _ when tight => label,
+          _ when compact => '$label · $destination',
+          _ => text,
+        };
         return ClipRRect(
           borderRadius: BorderRadius.circular(14),
           child: FlintButton(
-            label: compact ? '$label · $destination' : text,
-            tooltip: retry
-                ? '立即重连（第 ${status.attempt} 次）\n$text'
-                : '管理连接\n$text',
+            label: caption,
+            trailing: latency != null && !timeOnly
+                ? Text(latency, style: FlintText.style(size: 12))
+                : null,
+            tooltip: [
+              action,
+              text,
+              if (latency != null) '最近一次请求往返 $latency',
+            ].join('\n'),
             tonal: true,
-            height: 28,
+            height: FlintControl.compact,
             fontSize: 12,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            onPressed: retry ? onRetry : onManage,
+            padding: EdgeInsets.symmetric(horizontal: tight ? 4 : 10),
+            onPressed: status.canRetry ? onRetry : onManage,
           ),
         );
       },
@@ -96,7 +123,7 @@ class DaemonStatusButton extends StatelessWidget {
         tooltip: '管理连接与检测结果\n$label',
         expand: true,
         alignment: Alignment.centerLeft,
-        height: 30,
+        height: FlintControl.compact,
         fontSize: 12,
         iconSize: 14,
         onPressed: onPressed,

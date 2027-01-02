@@ -410,7 +410,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                                       ? '当前仅搜索 ${ws.displayName}，点击切换为全部'
                                       : '当前搜索全部工作区，点击限定到 ${ws.displayName}',
                                   selected: _scopeCurrentWorkspace,
-                                  height: 30,
+                                  height: FlintControl.toolbar,
                                   fontSize: 12.5,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 10,
@@ -421,7 +421,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                             FlintButton(
                               icon: FlintGlyph.close,
                               tooltip: '关闭 (Esc)',
-                              height: 30,
+                              height: FlintControl.toolbar,
                               iconSize: 14,
                               onPressed: widget.onClose,
                             ),
@@ -656,7 +656,7 @@ class _CommandTile extends StatelessWidget {
         child: AnimatedContainer(
           duration: FlintMotion.fast,
           margin: const EdgeInsets.only(bottom: 4),
-          height: 34,
+          height: FlintControl.regular,
           padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: BoxDecoration(
             color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),

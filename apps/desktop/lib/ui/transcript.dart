@@ -447,7 +447,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                     FlintButton(
                                       icon: FlintGlyph.copy,
                                       label: '复制',
-                                      height: 30,
+                                      height: FlintControl.compact,
                                       fontSize: 12.5,
                                       iconSize: 14,
                                       onPressed: () {
@@ -467,7 +467,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                       ),
                                       icon: FlintGlyph.quote,
                                       label: '引用',
-                                      height: 30,
+                                      height: FlintControl.compact,
                                       fontSize: 12.5,
                                       iconSize: 14,
                                       onPressed: () {
@@ -477,7 +477,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                     ),
                                   FlintButton(
                                     label: '全选',
-                                    height: 30,
+                                    height: FlintControl.compact,
                                     fontSize: 12.5,
                                     onPressed: () => regionState.selectAll(
                                       SelectionChangedCause.toolbar,
@@ -547,7 +547,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                       FlintButton(
                                         label: '重试',
                                         tonal: true,
-                                        height: 30,
+                                        height: FlintControl.compact,
                                         fontSize: 12,
                                         onPressed: () =>
                                             unawaited(session.older()),
@@ -2233,7 +2233,7 @@ final class WorkspaceCommandOutput {
     if (code == null) return null;
     final body = text
         .substring(match.end)
-        .replaceAll('\n', '\n')
+        .replaceAll('\r\n', '\n')
         .replaceAll('[redacted sensitive output]', '〔已隐藏敏感内容〕')
         .replaceAll('[truncated]', '〔输出已截断〕');
     return WorkspaceCommandOutput._(code, match[2]!, body);
@@ -2957,7 +2957,7 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
                       FlintButton(
                         icon: FlintGlyph.sidebarRight,
                         tooltip: '在右侧检查器查看',
-                        height: 24,
+                        height: FlintControl.compact,
                         iconSize: 13,
                         onPressed: () {
                           final raw =
@@ -3149,7 +3149,7 @@ class _ExternalArtifactBody extends StatelessWidget {
                 FlintButton(
                   label: loading ? '读取中…' : '继续读取',
                   tonal: true,
-                  height: 30,
+                  height: FlintControl.compact,
                   fontSize: 12,
                   onPressed: loading ? null : onLoadMore,
                 ),
@@ -3287,7 +3287,7 @@ class _PatchDiagnostic extends StatelessWidget {
   );
   static final _values = RegExp(
     r'\b(expected first line|expected here|expected|actual|got|(?<!not )found)\b"?'
-    r'\s*[:=]?\s*("(?:[^"\\]|\\.)*"|[^,;\n}]+?(?=[,;\n}]|$| +(?:actual|got|found)\b))',
+    r'\s*[:=]?\s*("(?:[^"\\]|\\.)*"|[^,;\r\n}]+?(?=[,;\r\n}]|$| +(?:actual|got|found)\b))',
     caseSensitive: false,
   );
   static final _counts = RegExp(
@@ -3463,7 +3463,7 @@ class _OutputBoxState extends State<_OutputBox> {
                           icon: FlintGlyph.sidebarRight,
                           label: '侧栏查看',
                           tooltip: '在右侧检查器展开查看完整内容',
-                          height: 24,
+                          height: FlintControl.compact,
                           fontSize: 11.5,
                           iconSize: 12.5,
                           padding: const EdgeInsets.symmetric(horizontal: 7),
@@ -3472,7 +3472,7 @@ class _OutputBoxState extends State<_OutputBox> {
                       FlintButton(
                         icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
                         label: _copied ? '已复制' : '复制',
-                        height: 24,
+                        height: FlintControl.compact,
                         fontSize: 11.5,
                         iconSize: 12.5,
                         padding: const EdgeInsets.symmetric(horizontal: 7),
@@ -3547,7 +3547,7 @@ class _ErrorNotice extends StatelessWidget {
               icon: FlintGlyph.refresh,
               label: '重试',
               tonal: true,
-              height: 30,
+              height: FlintControl.compact,
               fontSize: 12.5,
               iconSize: 13.5,
               onPressed: onRetry,
@@ -4005,7 +4005,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                       child: FlintButton(
                         label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
                         tonal: true,
-                        height: 30,
+                        height: FlintControl.compact,
                         fontSize: 11,
                         onPressed: _loadingDiffs.contains(key)
                             ? null
@@ -4095,7 +4095,7 @@ class _TurnWorktreeState extends State<_TurnWorktree> {
             FlintButton(
               icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
               tooltip: _copied ? '已复制工作树路径' : '复制工作树路径',
-              height: 30,
+              height: FlintControl.compact,
               onPressed: _copy,
             ),
           ],
@@ -4180,13 +4180,13 @@ class _CliArgumentsState extends State<_CliArguments> {
             ),
             FlintButton(
               label: _expanded ? '收起' : '展开',
-              height: 30,
+              height: FlintControl.compact,
               fontSize: 12,
               onPressed: () => setState(() => _expanded = !_expanded),
             ),
             FlintButton(
               icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
-              height: 30,
+              height: FlintControl.compact,
               tooltip: '按顺序复制全部参数（JSON）',
               onPressed: _copyArgs,
             ),
@@ -5129,7 +5129,7 @@ class _TurnChangesCard extends StatelessWidget {
                                 : '请等待更改同步完成',
                             label: '撤销',
                             tonal: true,
-                            height: 30,
+                            height: FlintControl.compact,
                             fontSize: 12.5,
                             onPressed: session.canUndo
                                 ? () => unawaited(
@@ -5148,7 +5148,7 @@ class _TurnChangesCard extends StatelessWidget {
                                 : '请等待更改同步完成',
                             label: '恢复更改',
                             tonal: true,
-                            height: 30,
+                            height: FlintControl.compact,
                             fontSize: 12.5,
                             onPressed: session.canUndo
                                 ? () => unawaited(
@@ -5165,7 +5165,7 @@ class _TurnChangesCard extends StatelessWidget {
                             icon: FlintGlyph.fileCode,
                             label: '审查',
                             tonal: true,
-                            height: 30,
+                            height: FlintControl.compact,
                             fontSize: 13,
                             iconSize: 14,
                             onPressed: onReview,
@@ -5315,7 +5315,7 @@ String _pathLabel(String raw) =>
         .replaceAll(r'\', '/')
         .replaceFirst(RegExp(r'^(?:\./)+'), '');
 
-final _diffHeader = RegExp(r'^(?:\+\+\+ b/|--- a/)([^\n]+)', multiLine: true);
+final _diffHeader = RegExp(r'^(?:\+\+\+ b/|--- a/)([^\r\n]+)', multiLine: true);
 final _editResult = RegExp(r'^(?:Wrote \d+ bytes to |Deleted )(.+)$');
 final _replacementResult = RegExp(
   r'^Replaced \d+ occurrence\(s\) in (.+) \(\+(\d+) -(\d+)\)$',

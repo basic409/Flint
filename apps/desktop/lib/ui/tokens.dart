@@ -23,6 +23,12 @@ class FlintDisplay extends InheritedNotifier<DisplayPrefs> {
       compactOf(context) ? 31 : 38;
 }
 
+abstract final class FlintControl {
+  static const regular = 36.0;
+  static const toolbar = 32.0;
+  static const compact = 28.0;
+}
+
 /// Platform-aware typography with balanced Regular (w400) weight across
 /// Windows, macOS, and Linux.
 abstract final class FlintText {

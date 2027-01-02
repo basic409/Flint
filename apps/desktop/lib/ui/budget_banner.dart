@@ -35,7 +35,7 @@ class FlintBudgetBanner extends StatelessWidget {
             disabledTooltip: compactDisabledTooltip,
             showLockBadge: true,
             tonal: true,
-            height: 30,
+            height: FlintControl.compact,
             fontSize: 13,
           )
         : null;

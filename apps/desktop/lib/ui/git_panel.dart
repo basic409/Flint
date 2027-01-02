@@ -416,7 +416,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
               icon: FlintGlyph.refresh,
               tooltip: '刷新 Git 状态',
               disabledTooltip: '正在更新 Git 状态，请稍候',
-              height: 30,
+              height: FlintControl.toolbar,
               iconSize: 15,
               onPressed: _loading || _busy ? null : () => unawaited(_refresh()),
             ),
@@ -482,7 +482,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   FlintButton(
                     label: _showCreateBranch ? '收起' : '新建分支',
                     tonal: true,
-                    height: 30,
+                    height: FlintControl.toolbar,
                     fontSize: 12.5,
                     disabledTooltip: _mutationBlock,
                     onPressed: _mutationBlock != null
@@ -558,7 +558,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       label: '创建并切换',
                       primary: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
@@ -665,7 +665,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       label: '提交',
                       primary: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
@@ -693,7 +693,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       label: '合并回 ${currentBranch?.name ?? 'main'}',
                       tonal: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12.5,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
@@ -711,7 +711,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       label: '清理工作树',
                       danger: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12.5,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
@@ -755,7 +755,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       label: _showPushForm ? '收起' : '推送分支',
                       tonal: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12.5,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
@@ -829,7 +829,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       label: '发起推送审批',
                       primary: true,
-                      height: 30,
+                      height: FlintControl.toolbar,
                       fontSize: 12,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
@@ -923,7 +923,7 @@ class _GitBanner extends StatelessWidget {
             FlintButton(
               label: actionLabel!,
               tonal: true,
-              height: 30,
+              height: FlintControl.toolbar,
               fontSize: 12.5,
               onPressed: onAction,
             ),

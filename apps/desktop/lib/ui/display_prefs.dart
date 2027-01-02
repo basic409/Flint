@@ -59,9 +59,24 @@ class DisplayPrefs extends ChangeNotifier {
   }
 
   static File? get localFile {
-    final root = Platform.environment['LOCALAPPDATA'];
-    if (root == null || root.isEmpty) return null;
-    return File('$root/Flint/display-prefs.json');
+    final env = Platform.environment;
+    final root = env[Platform.isWindows ? 'LOCALAPPDATA' : 'HOME'];
+    if (root == null || !Directory(root).isAbsolute) return null;
+    final base = Directory(root).uri;
+    if (Platform.isWindows) {
+      return File.fromUri(base.resolve('Flint/display-prefs.json'));
+    }
+    // Keep UI preferences outside the daemon's private socket directory.
+    if (Platform.isMacOS) {
+      return File.fromUri(
+        base.resolve('Library/Application Support/Flint/display-prefs.json'),
+      );
+    }
+    final xdg = env['XDG_CONFIG_HOME'];
+    final config = xdg != null && Directory(xdg).isAbsolute
+        ? Directory(xdg).uri
+        : base.resolve('.config/');
+    return File.fromUri(config.resolve('flint/display-prefs.json'));
   }
 
   final File? _file;

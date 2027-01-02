@@ -264,7 +264,7 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
                     key: const ValueKey('ai-choice-dismiss'),
                     icon: FlintGlyph.close,
                     tooltip: '收起选项 (Esc)',
-                    height: 26,
+                    height: FlintControl.compact,
                     iconSize: 13,
                     onPressed: widget.onDismiss,
                   ),
@@ -321,7 +321,7 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
                           ? '请选择至少一项'
                           : '发送已选 (${_picked.length})',
                       primary: _picked.isNotEmpty,
-                      height: 30,
+                      height: FlintControl.compact,
                       fontSize: 12.5,
                       onPressed: _picked.isEmpty ? null : _sendSelectedMultiple,
                     ),
@@ -468,7 +468,7 @@ class _ChoiceOptionRowState extends State<_ChoiceOptionRow> {
                               behavior: HitTestBehavior.opaque,
                               onTap: widget.onFill,
                               child: Container(
-                                height: 24,
+                                height: FlintControl.compact,
                                 padding: const EdgeInsets.symmetric(
                                   horizontal: 7,
                                 ),

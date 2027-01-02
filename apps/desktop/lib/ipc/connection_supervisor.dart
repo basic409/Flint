@@ -26,6 +26,10 @@ final class ConnectionStatus {
   final int attempt;
   final Duration nextRetryIn;
   final Object? reason;
+
+  bool get canRetry =>
+      phase == ConnectionPhase.reconnecting ||
+      phase == ConnectionPhase.disconnected;
 }
 
 /// One retry timer and one connection attempt per owner. The owner releases

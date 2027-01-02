@@ -777,7 +777,7 @@ class _FlintSettingsState extends State<FlintSettings> {
             FlintButton(
               label: '填入参考价',
               tooltip: '按每百万个词元的美元价格填入，未收录的单价保留原值。保存模型后生效。',
-              height: 30,
+              height: FlintControl.toolbar,
               tonal: true,
               onPressed: () {
                 _filledQuote = quote;
@@ -909,7 +909,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         selected: _section == section,
         tonal: tonal,
         expand: true,
-        height: 38,
+        height: FlintControl.regular,
         alignment: Alignment.centerLeft,
         onPressed: () => _selectSection(section),
       );
@@ -940,7 +940,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                         label: '返回应用',
                         expand: true,
                         alignment: Alignment.centerLeft,
-                        height: 38,
+                        height: FlintControl.regular,
                         fontSize: 14,
                         iconSize: 16,
                         onPressed: widget.onClose,
@@ -995,8 +995,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              // Seven rows plus gaps and padding fit in 219 px.
-                              itemHeight: 27,
+                              // Seven compact rows plus gaps and padding fit in 214 px.
+                              itemHeight: FlintControl.compact,
                               fontSize: 14,
                               onChanged: (pos) => _selectSection(visible[pos]),
                             ),
@@ -1073,7 +1073,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                   FlintButton(
                                     icon: FlintGlyph.close,
                                     tooltip: '关闭提示',
-                                    height: 30,
+                                    height: FlintControl.toolbar,
                                     iconSize: 14,
                                     onPressed: () =>
                                         setState(() => _banner = null),
@@ -1745,7 +1745,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 FlintButton(
                                   label: exists ? '已添加' : '添加',
                                   tonal: !exists,
-                                  height: 30,
+                                  height: FlintControl.toolbar,
                                   fontSize: 13,
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 12,

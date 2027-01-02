@@ -27,6 +27,7 @@ import 'search_palette.dart';
 import 'session_export.dart';
 import 'settings.dart';
 import 'sidebar.dart';
+import 'status_strip.dart';
 import 'tokens.dart';
 import 'transcript.dart';
 import 'updates.dart';
@@ -659,9 +660,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 
   void _retryConnection() {
     // A previous frame's retry action may still be clickable after recovery.
-    final phase = _transport.status.phase;
-    if (phase == ConnectionPhase.reconnecting ||
-        phase == ConnectionPhase.disconnected) {
+    if (_transport.status.canRetry) {
       _transport.supervisor.reconnectNow();
     }
   }
@@ -2011,7 +2010,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      _buildTopBar(p, activeCtrl, activeWs),
+                      LayoutBuilder(
+                        builder: (_, bounds) => _buildTopBar(
+                          p,
+                          activeCtrl,
+                          activeWs,
+                          bounds.maxWidth,
+                        ),
+                      ),
                       FlintAccordion(
                         expanded: _statusMessage != null,
                         child: _buildOfflineBanner(
@@ -2190,12 +2196,15 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                 ),
               if (_showSearchPalette)
                 Positioned.fill(
-                  child: FlintSearchPalette(
-                    activeWorkspace: activeWs,
-                    commands: _quickPaletteCommands(),
-                    onSearch: _searchHistory,
-                    onSelectHit: _openSearchHit,
-                    onClose: _closeSearchPalette,
+                  child: ListenableBuilder(
+                    listenable: _display,
+                    builder: (_, _) => FlintSearchPalette(
+                      activeWorkspace: activeWs,
+                      commands: _quickPaletteCommands(),
+                      onSearch: _searchHistory,
+                      onSelectHit: _openSearchHit,
+                      onClose: _closeSearchPalette,
+                    ),
                   ),
                 ),
             ],
@@ -2316,19 +2325,31 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     FlintPalette p,
     SessionController? activeCtrl,
     Workspace? activeWs,
+    double width,
   ) {
     final activeMeta = _activeMeta;
     final sessionTitle = activeMeta?.label ?? '新对话';
     final wsName = activeWs?.displayName;
     final pending = activeCtrl?.pendingCount ?? 0;
     if (pending > 0) _lastPending = pending;
+    final pendingLabel = '${pending > 0 ? pending : _lastPending} 待审批';
+    final strip = FlintStatusStrip(
+      profile: widget.profile,
+      status: _transport.status,
+      latencyMs: _transport.latencyMs,
+      display: _display,
+      onManage: () => _openSettings(connections: true),
+      onRetry: _retryConnection,
+    );
+    final narrow = width < 800;
+    final minimal = width < 420 && strip.showConnection;
 
     return SizedBox(
       height: 48,
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14),
+        padding: EdgeInsets.symmetric(horizontal: narrow ? 6 : 14),
         child: Row(
-          spacing: 10,
+          spacing: narrow ? 4 : 8,
           children: [
             FlintButton(
               icon: FlintGlyph.sidebarLeft,
@@ -2338,138 +2359,133 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
               iconSize: 16,
               onPressed: () => _setLeftOpen(!_leftOpen),
             ),
-            Expanded(
-              child: Row(
-                spacing: 6,
-                children: [
-                  if (wsName != null) ...[
-                    Flexible(
-                      child: Text(
-                        wsName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 13,
-                          weight: FontWeight.w500,
-                          color: p.muted,
+            if (!minimal)
+              Expanded(
+                child: Row(
+                  spacing: 6,
+                  children: [
+                    if (wsName != null) ...[
+                      Flexible(
+                        child: Text(
+                          wsName,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FlintText.style(
+                            size: 13,
+                            weight: FontWeight.w500,
+                            color: p.muted,
+                          ),
                         ),
                       ),
-                    ),
-                    Text(
-                      '/',
-                      style: FlintText.style(
-                        size: 13,
-                        color: p.muted.withValues(alpha: 0.5),
+                      Text(
+                        '/',
+                        style: FlintText.style(
+                          size: 13,
+                          color: p.muted.withValues(alpha: 0.5),
+                        ),
                       ),
-                    ),
-                  ],
-                  Flexible(
-                    child:
-                        _renamingTopTitle &&
-                            activeMeta != null &&
-                            activeMeta.archived != true
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 320),
-                            child: Container(
-                              height: 30,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                              alignment: Alignment.centerLeft,
-                              decoration: BoxDecoration(
-                                color: p.surface,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: TextField(
-                                key: const ValueKey('top-title-editor'),
-                                controller: _topTitleCtrl,
-                                focusNode: _topTitleFocus,
-                                style: FlintText.style(
-                                  size: 14,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
+                    ],
+                    Flexible(
+                      child:
+                          _renamingTopTitle &&
+                              activeMeta != null &&
+                              activeMeta.archived != true
+                          ? ConstrainedBox(
+                              constraints: const BoxConstraints(maxWidth: 320),
+                              child: Container(
+                                height: FlintControl.toolbar,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
                                 ),
-                                cursorColor: p.fg,
-                                decoration: const InputDecoration(
-                                  isDense: true,
-                                  border: InputBorder.none,
-                                  contentPadding: EdgeInsets.symmetric(
-                                    vertical: 4,
+                                alignment: Alignment.centerLeft,
+                                decoration: BoxDecoration(
+                                  color: p.surface,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: TextField(
+                                  key: const ValueKey('top-title-editor'),
+                                  controller: _topTitleCtrl,
+                                  focusNode: _topTitleFocus,
+                                  style: FlintText.style(
+                                    size: 14,
+                                    weight: FontWeight.w600,
+                                    color: p.fg,
                                   ),
+                                  cursorColor: p.fg,
+                                  decoration: const InputDecoration(
+                                    isDense: true,
+                                    border: InputBorder.none,
+                                    contentPadding: EdgeInsets.symmetric(
+                                      vertical: 4,
+                                    ),
+                                  ),
+                                  onSubmitted: (_) =>
+                                      _commitTopTitleRename(activeMeta),
+                                  onTapOutside: (_) =>
+                                      _commitTopTitleRename(activeMeta),
                                 ),
-                                onSubmitted: (_) =>
-                                    _commitTopTitleRename(activeMeta),
-                                onTapOutside: (_) =>
-                                    _commitTopTitleRename(activeMeta),
                               ),
-                            ),
-                          )
-                        : GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onDoubleTap:
-                                activeMeta != null &&
-                                    activeMeta.archived != true
-                                ? () => _beginTopTitleRename(activeMeta)
-                                : null,
-                            child: Tooltip(
-                              message:
+                            )
+                          : GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onDoubleTap:
                                   activeMeta != null &&
                                       activeMeta.archived != true
-                                  ? '双击重命名会话'
-                                  : '',
-                              waitDuration: const Duration(milliseconds: 600),
-                              child: Text(
-                                sessionTitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FlintText.style(
-                                  size: 14,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
+                                  ? () => _beginTopTitleRename(activeMeta)
+                                  : null,
+                              child: Tooltip(
+                                message:
+                                    activeMeta != null &&
+                                        activeMeta.archived != true
+                                    ? '双击重命名会话'
+                                    : '',
+                                waitDuration: const Duration(milliseconds: 600),
+                                child: Text(
+                                  sessionTitle,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 14,
+                                    weight: FontWeight.w600,
+                                    color: p.fg,
+                                  ),
                                 ),
                               ),
                             ),
-                          ),
-                  ),
-                  if (activeMeta?.archived == true)
-                    FlintButton(
-                      label: '已归档 · 恢复',
-                      tonal: true,
-                      height: 30,
-                      fontSize: 12.5,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      onPressed: () =>
-                          unawaited(_archiveSession(activeMeta!, false)),
                     ),
-                ],
+                  ],
+                ),
               ),
-            ),
+            if (activeMeta?.archived == true)
+              FlintButton(
+                label: narrow ? null : '已归档 · 恢复',
+                icon: narrow ? FlintGlyph.refresh : null,
+                tooltip: '恢复已归档会话',
+                tonal: true,
+                height: FlintControl.compact,
+                fontSize: 12.5,
+                onPressed: () => unawaited(_archiveSession(activeMeta!, false)),
+              ),
             FlintPresence(
               visible: pending > 0,
               collapseWidth: true,
               child: FlintButton(
                 icon: FlintGlyph.shield,
-                label: '${pending > 0 ? pending : _lastPending} 待审批',
+                label: narrow ? null : pendingLabel,
+                tooltip: pendingLabel,
                 danger: true,
-                height: 30,
+                height: FlintControl.compact,
                 fontSize: 12.5,
                 iconSize: 14,
                 onPressed: () => _setRightOpen(true, tab: 2),
               ),
             ),
-            if (!_local ||
-                _transport.status.phase == ConnectionPhase.reconnecting ||
-                _transport.status.phase == ConnectionPhase.disconnected)
-              Expanded(
-                child: Align(
-                  alignment: Alignment.centerRight,
-                  child: DaemonConnectionPill(
-                    profile: widget.profile,
-                    status: _transport.status,
-                    onManage: () => _openSettings(connections: true),
-                    onRetry: _retryConnection,
-                  ),
-                ),
+            if (minimal)
+              Expanded(child: strip)
+            else
+              ConstrainedBox(
+                constraints: BoxConstraints(maxWidth: width * 0.48),
+                child: strip,
               ),
             // Global FTS5 search & quick commands trigger (Ctrl+K).
             FlintButton(
@@ -2532,7 +2548,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   FlintButton(
                     label: '重试连接',
                     tonal: true,
-                    height: 30,
+                    height: FlintControl.toolbar,
                     fontSize: 12.5,
                     onPressed: _retryConnection,
                   ),
@@ -2571,7 +2587,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   FlintButton(
                     icon: FlintGlyph.close,
                     tooltip: '关闭提示',
-                    height: 30,
+                    height: FlintControl.toolbar,
                     iconSize: 14,
                     onPressed: () => setState(() {
                       _selectionErrors.remove(_selectedSessionId);
@@ -2613,14 +2629,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   FlintButton(
                     label: '继续后台运行',
                     tonal: true,
-                    height: 30,
+                    height: FlintControl.toolbar,
                     fontSize: 12.5,
                     onPressed: () => setState(() => _confirmingQuit = false),
                   ),
                   FlintButton(
                     label: '仍要完全退出',
                     danger: true,
-                    height: 30,
+                    height: FlintControl.toolbar,
                     fontSize: 12.5,
                     onPressed: () => unawaited(_forceQuitAll()),
                   ),
@@ -3081,6 +3097,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     QuickPaletteCommand(
       id: 'font-reset',
       label: '重置字号',
+      shortcut: '当前 ${_display.size.percent}%',
       icon: FlintGlyph.refresh,
       keywords: 'reset font size|reset zoom|default|恢复默认|标准|重置字体|100%',
       onRun: () => _display.update(size: ReadingSize.standard),
@@ -3824,7 +3841,7 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                             if (!active)
                               FlintButton(
                                 label: '隐藏',
-                                height: 26,
+                                height: FlintControl.compact,
                                 fontSize: 11.5,
                                 onPressed: () =>
                                     setState(() => _dismissed = live),
@@ -3832,7 +3849,7 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                             FlintButton(
                               label: '查看详情',
                               tonal: true,
-                              height: 26,
+                              height: FlintControl.compact,
                               fontSize: 11.5,
                               onPressed: widget.onOpenPlan,
                             ),

@@ -1,5 +1,7 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
+
 import '../generated/protocol.dart';
 import 'connection_supervisor.dart';
 import 'history_pipe.dart';
@@ -32,6 +34,10 @@ final class DaemonTransport {
     onChanged: onChanged,
   );
   ConnectionStatus get status => supervisor.status;
+  // Measure existing control requests only. A manual probe, long poll or a
+  // connection handshake would describe a different round trip.
+  final _latencyMs = ValueNotifier<int?>(null);
+  ValueListenable<int?> get latencyMs => _latencyMs;
   late DesktopReplySessions initialSessions;
   Set<HistoryPipe> _pipes = {};
   HistoryPipe? _control;
@@ -146,7 +152,14 @@ final class DaemonTransport {
 
   Future<DesktopReply> _send(DesktopCommand request) async {
     if (commandOverride case final command?) return command(request);
-    if (_control case final pipe?) return pipe.send(request);
+    if (_control case final pipe?) {
+      final clock = Stopwatch()..start();
+      final reply = await pipe.send(request);
+      if (pipe == _control && !pipe.isClosed) {
+        _latencyMs.value = clock.elapsedMilliseconds;
+      }
+      return reply;
+    }
     // Native commands retain their original one-shot worker and handle.
     final pipe = await _open();
     try {
@@ -170,13 +183,16 @@ final class DaemonTransport {
     final pipes = _pipes;
     _pipes = {};
     _control = null;
+    if (!_disposed) _latencyMs.value = null;
     for (final pipe in pipes) {
       unawaited(pipe.close());
     }
   }
 
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     supervisor.dispose();
+    _latencyMs.dispose();
   }
 }

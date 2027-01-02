@@ -767,13 +767,14 @@ class FlintButton extends StatefulWidget {
     this.showLockBadge = false,
     this.icon,
     this.trailingIcon,
+    this.trailing,
     this.focusNode,
     this.primary = false,
     this.tonal = false,
     this.selected = false,
     this.danger = false,
     this.circular = false,
-    this.height = 32,
+    this.height = FlintControl.regular,
     this.padding,
     this.fontSize = 14,
     this.iconSize = 16,
@@ -788,6 +789,7 @@ class FlintButton extends StatefulWidget {
   final bool showLockBadge;
   final FlintGlyph? icon;
   final FlintGlyph? trailingIcon;
+  final Widget? trailing;
   final FocusNode? focusNode;
   final bool primary;
   final bool tonal;
@@ -1052,6 +1054,7 @@ class _FlintButtonState extends State<FlintButton>
                     ),
                   ),
                 ),
+              ?widget.trailing,
               if (locked)
                 const FlintIcon(FlintGlyph.lock, size: 13)
               else if (widget.trailingIcon case final g?)
@@ -1064,6 +1067,7 @@ class _FlintButtonState extends State<FlintButton>
       statesController: _states,
       onPressed: widget.onPressed,
       style: ButtonStyle(
+        visualDensity: VisualDensity.standard,
         alignment: widget.alignment,
         minimumSize: WidgetStatePropertyAll(
           iconOnly ? Size.square(widget.height) : Size(0, widget.height),
@@ -1508,7 +1512,7 @@ class FlintPillTabs extends StatefulWidget {
     this.vertical = false,
     this.icons,
     this.groupTitles = const {},
-    this.itemHeight = 30,
+    this.itemHeight = FlintControl.toolbar,
     this.fontSize = 13,
   });
 
@@ -1528,7 +1532,7 @@ class FlintPillTabs extends StatefulWidget {
 class _FlintPillTabsState extends State<FlintPillTabs>
     with SingleTickerProviderStateMixin {
   static const _headingHeight = 30.0;
-  static const _verticalGap = 4.0;
+  double get _verticalGap => widget.itemHeight == FlintControl.compact ? 2 : 4;
   static const _horizontalGap = 4.0;
 
   late final AnimationController _pos = AnimationController.unbounded(
@@ -1987,7 +1991,7 @@ class FlintField extends StatelessWidget {
                         tooltip: '清空搜索',
                         icon: FlintGlyph.close,
                         iconSize: 12,
-                        height: 24,
+                        height: FlintControl.compact,
                         onPressed: () {
                           controller.clear();
                           focusNode.requestFocus();
@@ -2052,7 +2056,7 @@ class FlintPopoverMenu extends StatefulWidget {
 
 class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     with SingleTickerProviderStateMixin {
-  static const _rowHeight = 38.0;
+  static const _rowHeight = FlintControl.regular;
   static const _inset = 6.0;
 
   final _overlay = OverlayPortalController();
@@ -2431,7 +2435,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
             : FlintGlyph.chevronDown,
         selected: _open,
         tonal: !widget.compact && !widget.above,
-        height: widget.compact ? 32 : 34,
+        height: widget.compact ? FlintControl.toolbar : FlintControl.regular,
         fontSize: 13,
         iconSize: 15,
         expand: widget.expand,

@@ -642,7 +642,7 @@ class FlintSidebarState extends State<FlintSidebar>
                       tonal: true,
                       expand: true,
                       alignment: Alignment.centerLeft,
-                      height: 34,
+                      height: FlintControl.regular,
                       fontSize: 13,
                       onPressed: widget.onOpenUpdates,
                     ),
@@ -667,7 +667,7 @@ class FlintSidebarState extends State<FlintSidebar>
                     tooltip: '设置 (${widget.settingsShortcut})',
                     expand: true,
                     alignment: Alignment.centerLeft,
-                    height: 38,
+                    height: FlintControl.regular,
                     fontSize: 14,
                     iconSize: 16,
                     onPressed: widget.onOpenSettings,
@@ -676,7 +676,7 @@ class FlintSidebarState extends State<FlintSidebar>
                 FlintButton(
                   icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
                   tooltip: widget.dark ? '切换到亮色主题' : '切换到暗色主题',
-                  height: 38,
+                  height: FlintControl.regular,
                   iconSize: 16,
                   onPressed: widget.onToggleTheme,
                 ),
@@ -1232,7 +1232,7 @@ class _NewSessionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final button = SizedBox(
-      height: 38,
+      height: FlintControl.regular,
       child: TextButton(
         onPressed: onPressed,
         style: ButtonStyle(
@@ -2091,8 +2091,8 @@ class _MiniIconActionState extends State<_MiniIconAction> {
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
           child: Container(
-            width: 26,
-            height: 26,
+            width: FlintControl.compact,
+            height: FlintControl.compact,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: _hovered ? p.pressed : null,
@@ -2148,8 +2148,8 @@ class _MiniMenuTriggerState extends State<_MiniMenuTrigger> {
           behavior: HitTestBehavior.opaque,
           onTap: _trigger,
           child: Container(
-            width: 26,
-            height: 26,
+            width: FlintControl.compact,
+            height: FlintControl.compact,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: _hovered ? p.pressed : null,
