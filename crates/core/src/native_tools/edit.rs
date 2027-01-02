@@ -162,6 +162,12 @@ impl NativeTools {
         &self,
         relative: &Path,
     ) -> Result<PathBuf, NativeToolError> {
+        Self::workspace_path(&self.workspace_root, relative)
+    }
+
+    /// Lexical checks only, for projecting stored paths before any filesystem
+    /// lookup. Opening a target still requires guarded_target.
+    pub(super) fn workspace_path(root: &Path, relative: &Path) -> Result<PathBuf, NativeToolError> {
         let invalid = NativeToolError::InvalidInput("invalid workspace-relative path");
         let text = relative
             .to_str()
@@ -174,7 +180,7 @@ impl NativeTools {
         {
             return Err(invalid);
         }
-        let mut path = self.workspace_root.to_owned();
+        let mut path = root.to_owned();
         for part in relative.components() {
             if part == Component::CurDir {
                 continue;
@@ -208,10 +214,7 @@ impl NativeTools {
             }
             path.push(name);
         }
-        if path == self.workspace_root
-            || !path.starts_with(&self.workspace_root)
-            || path.ancestors().take(257).count() > 256
-        {
+        if path == root || !path.starts_with(root) || path.ancestors().take(257).count() > 256 {
             return Err(invalid);
         }
         Ok(path)
@@ -509,7 +512,7 @@ impl EditTarget {
 
     fn create_parents(
         &self,
-        context: &NativeToolContext<'_>,
+        check_active: &dyn Fn() -> Result<(), NativeToolError>,
     ) -> Result<Vec<File>, NativeToolError> {
         let parent = self.path.parent().ok_or(NativeToolError::TargetChanged)?;
         #[cfg(not(windows))]
@@ -520,7 +523,7 @@ impl EditTarget {
             .map_err(|_| NativeToolError::TargetChanged)?
             .components()
         {
-            context.check_active()?;
+            check_active()?;
             #[cfg(windows)]
             {
                 // Create exactly one component relative to the pinned parent.
@@ -553,7 +556,7 @@ impl EditTarget {
     #[cfg(windows)]
     pub(super) fn publish(
         &self,
-        context: &NativeToolContext<'_>,
+        check_active: &dyn Fn() -> Result<(), NativeToolError>,
         baseline: &FileState,
         bytes: &[u8],
         locked: Option<File>,
@@ -567,7 +570,7 @@ impl EditTarget {
             let mut file = locked.ok_or(NativeToolError::TargetChanged)?;
             let id = baseline.identity.ok_or(NativeToolError::TargetChanged)?;
             require_single_link(&file)?;
-            context.check_active()?;
+            check_active()?;
             // A rename over this exclusive handle is forbidden on Windows.
             // Never unlock and look up the destination again. Existing files
             // retain their identity and ACL, and no reader sees partial bytes.
@@ -583,7 +586,7 @@ impl EditTarget {
             return Ok(PublishedEdit::new(file, id, bytes, Vec::new()));
         }
 
-        let parents = self.create_parents(context)?;
+        let parents = self.create_parents(check_active)?;
         let parent = parents
             .last()
             .or_else(|| self._locks.last())
@@ -607,13 +610,13 @@ impl EditTarget {
         )?;
         let publish = (|| -> Result<_, NativeToolError> {
             for chunk in bytes.chunks(256 * 1024) {
-                context.check_active()?;
+                check_active()?;
                 file.write_all(chunk)?;
             }
             file.sync_all()?;
             require_single_link(&file)?;
             let id = file_identity(&file)?;
-            context.check_active()?;
+            check_active()?;
             arcforge_platform_fs::publish_open_file(&file, parent, name)?;
             Ok(id)
         })();
@@ -634,12 +637,12 @@ impl EditTarget {
     #[cfg(not(windows))]
     pub(super) fn publish(
         &self,
-        context: &NativeToolContext<'_>,
+        check_active: &dyn Fn() -> Result<(), NativeToolError>,
         baseline: &FileState,
         bytes: &[u8],
         _locked: Option<File>,
     ) -> Result<PublishedEdit, NativeToolError> {
-        let parents = self.create_parents(context)?;
+        let parents = self.create_parents(check_active)?;
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(|_| io::Error::other("edit nonce unavailable"))?;
         let stage = self
@@ -649,7 +652,7 @@ impl EditTarget {
         let id = file_identity(&file)?;
         let prepared = (|| -> Result<(), NativeToolError> {
             for chunk in bytes.chunks(256 * 1024) {
-                context.check_active()?;
+                check_active()?;
                 file.write_all(chunk)?;
             }
             if let Some(metadata) = &baseline.metadata {
@@ -669,7 +672,7 @@ impl EditTarget {
                     return Err(NativeToolError::TargetChanged);
                 }
             }
-            context.check_active()
+            check_active()
         })();
         let published = prepared.and_then(|()| {
             if baseline.exists {
@@ -734,7 +737,10 @@ fn edit_and_shell_publication_preserves_a_competing_create()
     let state = edit.capture(&tools)?;
     let guard = edit.verify(&tools, &state)?;
     fs::write(&edit.path, b"competing")?;
-    assert!(edit.publish(&context, &state, b"requested", guard).is_err());
+    assert!(
+        edit.publish(&|| context.check_active(), &state, b"requested", guard)
+            .is_err()
+    );
     assert_eq!(fs::read(&edit.path)?, b"competing");
     assert_eq!(fs::read_dir(&root)?.count(), 1);
     Ok(())

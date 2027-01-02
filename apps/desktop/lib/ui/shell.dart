@@ -2834,6 +2834,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       keywords: 'inspector diff terminal 右侧 检查器 终端',
       onRun: () => _setRightOpen(!_rightOpen),
     ),
+    QuickPaletteCommand(
+      id: 'snapshots',
+      label: '打开快照与回滚',
+      shortcut: '',
+      icon: FlintGlyph.archive,
+      keywords: 'snapshots restore rollback 快照 恢复 备份 时间线',
+      onRun: () => _setRightOpen(true, tab: snapshotTab),
+    ),
   ];
 
   Future<List<SearchHit>> _searchHistory(String query, int? workspaceId) async {

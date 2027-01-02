@@ -13,3 +13,4 @@ pub use history::{
     UsageWrite, WriteBatch,
 };
 pub use history::{CliAdapter, CodePlan, CodeStep, TurnImage, WorktreeRecord, mcp_binding};
+pub use history::{SnapshotRow, snapshot_diff};

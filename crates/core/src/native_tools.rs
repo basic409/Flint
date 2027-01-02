@@ -28,6 +28,7 @@ mod edit;
 mod git_stat;
 mod outline;
 mod shell;
+mod snapshots;
 mod undo;
 
 pub use shell::WorkspaceCommand;
@@ -942,7 +943,7 @@ impl NativeTools {
             context.approval_request_id,
         )?;
         context.check_active()?;
-        let installed = edit.publish(context, &baseline, new_bytes, locked)?;
+        let installed = edit.publish(&|| context.check_active(), &baseline, new_bytes, locked)?;
         effect.complete_change(change, Some(installed.stamp))?;
         Ok(NativeToolResult::Completed {
             output: format!("Wrote {} bytes to {}", new_bytes.len(), target.display()),
@@ -1316,11 +1317,6 @@ impl NativeTools {
             }
             return Ok(snapshot_id);
         }
-        let stored = if state.exists {
-            self.history.blobs().put_reader(Cursor::new(&state.bytes))?
-        } else {
-            StoredBytes::Inline(Vec::new())
-        };
         let snapshot = SnapshotRecord {
             snapshot_id: snapshot_id.clone(),
             session_id: context.session_id.to_owned(),
@@ -1328,17 +1324,29 @@ impl NativeTools {
             turn_id: context.turn_id.to_owned(),
             operation_fingerprint: fingerprint,
             created_at_ms: context.now_ms,
-            files: vec![SnapshotFile {
-                path: target.display().to_string(),
-                existed: state.exists,
-                read_only: state.read_only,
-                content: stored,
-            }],
+            files: vec![self.snapshot_file(target, state)?],
         };
         let tx = self.history.begin()?;
         tx.add_snapshot(&snapshot)?;
         tx.commit()?;
         Ok(snapshot_id)
+    }
+
+    fn snapshot_file(
+        &self,
+        target: &Path,
+        state: &FileState,
+    ) -> Result<SnapshotFile, NativeToolError> {
+        Ok(SnapshotFile {
+            path: target.display().to_string(),
+            existed: state.exists,
+            read_only: state.read_only,
+            content: if state.exists {
+                self.history.blobs().put_reader(Cursor::new(&state.bytes))?
+            } else {
+                StoredBytes::Inline(Vec::new())
+            },
+        })
     }
 
     fn operation_identity(&self, material: &[u8], state: &FileState) -> Vec<u8> {

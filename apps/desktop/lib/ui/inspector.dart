@@ -10,6 +10,7 @@ import '../session_controller.dart';
 import 'git_panel.dart';
 import 'markdown.dart';
 import 'primitives.dart';
+import 'snapshot_panel.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 import 'transcript.dart';
@@ -62,6 +63,7 @@ class FlintInspector extends StatefulWidget {
   State<FlintInspector> createState() => _FlintInspectorState();
 }
 
+const snapshotTab = 6;
 const List<({String label, String description, FlintGlyph icon})>
 kInspectorPanels = [
   (label: '计划', description: '任务步骤与进度', icon: FlintGlyph.plan),
@@ -70,6 +72,7 @@ kInspectorPanels = [
   (label: '终端', description: '受控命令输出', icon: FlintGlyph.terminal),
   (label: 'Git', description: '分支与远端推送', icon: FlintGlyph.branch),
   (label: '文件', description: '代码侧栏预览', icon: FlintGlyph.fileCode),
+  (label: '快照', description: '变更时间线与回滚', icon: FlintGlyph.archive),
 ];
 
 class _FlintInspectorState extends State<FlintInspector> {
@@ -170,7 +173,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                 FlintButton(
                   icon: FlintGlyph.close,
                   tooltip: '关闭检查器 (${widget.toggleShortcut})',
-                  height: 30,
+                  height: 32,
                   iconSize: 15,
                   onPressed: widget.onClose,
                 ),
@@ -218,6 +221,11 @@ class _FlintInspectorState extends State<FlintInspector> {
                           onRequestFileChange: widget.onRequestFileChange,
                         ),
                         2 => _ApprovalsTab(session: session),
+                        snapshotTab => SnapshotPanel(
+                          session: session,
+                          workspaceRunning: widget.workspaceRunning,
+                          visible: widget.visible,
+                        ),
                         _ => _TerminalTab(
                           session: session,
                           visible: widget.visible,
