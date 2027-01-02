@@ -15,7 +15,8 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parent
-DOWNLOAD = "https://github.com/basic409/Flint/releases/download"
+PROJECT = "https://github.com/basic409/Flint"
+DOWNLOAD = f"{PROJECT}/releases/download"
 WINGET = Path("winget/basic409.Flint.yaml")
 SCOOP = Path("scoop/flint.json")
 HOMEBREW = Path("homebrew/flint.rb")
@@ -96,7 +97,7 @@ def resolve_digests(
     return digests
 
 
-def render(version: str, digests: dict[str, str]) -> dict[Path, str]:
+def render(version: str, digests: dict[str, str], root: Path = ROOT) -> dict[Path, str]:
     replacements = {
         WINGET: {"SHA256": digests["windows_installer"]},
         SCOOP: {"SHA256": digests["windows_zip"]},
@@ -105,18 +106,33 @@ def render(version: str, digests: dict[str, str]) -> dict[Path, str]:
             "LINUX_CLI_SHA256": digests["linux_cli"],
         },
     }
-    files = {}
+    templates = {}
     for path, fields in replacements.items():
-        text = (ROOT / path).read_text(encoding="utf-8")
-        for key, value in {"VERSION": version, **fields}.items():
-            token = "{{" + key + "}}"
-            if token not in text:
-                raise ManifestError(f"{path} is missing {token}")
-            text = text.replace(token, value)
-        if "{{" in text or "}}" in text:
-            raise ManifestError(f"unresolved placeholder in {path}")
+        text = (root / path).read_bytes().decode("utf-8")
         if any(not char.isprintable() and char != "\n" for char in text):
             raise ManifestError(f"illegal control character in {path}")
+        stripped = text
+        for key in ("VERSION", *fields):
+            stripped = stripped.replace("{{" + key + "}}", "")
+        if "{{" in stripped or "}}" in stripped:
+            raise ManifestError(f"unresolved placeholder in {path}")
+        if re.search(r"[0-9a-fA-F]{64}", text):
+            raise ManifestError(f"literal SHA256 in {path}")
+        templates[path] = text
+
+    # Check each field before substitution too. A pinned release number or
+    # swapped hash must fail even when the supplied values happen to match.
+    tokens = {
+        "windows_installer": "{{SHA256}}", "windows_zip": "{{SHA256}}",
+        "macos_cli": "{{MACOS_CLI_SHA256}}", "linux_cli": "{{LINUX_CLI_SHA256}}",
+    }
+    names = {key: "Flint-v{{VERSION}}-" + suffix for key, suffix in ASSETS.items()}
+    verify(templates, "{{VERSION}}", names, tokens)
+    files = {}
+    for path, fields in replacements.items():
+        text = templates[path]
+        for key, value in {"VERSION": version, **fields}.items():
+            text = text.replace("{{" + key + "}}", value)
         files[path] = text
     return files
 
@@ -181,6 +197,12 @@ def require_keys(path: Path, record: dict, *keys: str) -> None:
         raise ManifestError(f"{path}: missing or unexpected manifest fields")
 
 
+def require_description(path: Path, record: dict, field: str) -> None:
+    value = record.get(field)
+    if not isinstance(value, str) or not value.strip() or "{{" in value:
+        raise ManifestError(f"{path}: missing or invalid {field}")
+
+
 def verify_winget(text: str, version: str, url: str, digest: str) -> None:
     documents = read_yaml(text)
     if len(documents) != 3:
@@ -190,12 +212,34 @@ def verify_winget(text: str, version: str, url: str, digest: str) -> None:
             WINGET, doc, PackageIdentifier="basic409.Flint", PackageVersion=version,
             ManifestType=kind, ManifestVersion="1.6.0",
         )
+    common = ("PackageIdentifier", "PackageVersion", "ManifestType", "ManifestVersion")
     require_fields(WINGET, documents[0], DefaultLocale="en-US")
-    require_fields(WINGET, documents[1], PackageLocale="en-US", PackageName="Flint")
-    require_fields(WINGET, documents[2], InstallerType="exe")
+    require_keys(WINGET, documents[0], *common, "DefaultLocale")
+    locale = documents[1]
+    require_fields(
+        WINGET, locale, PackageLocale="en-US", PackageName="Flint", Publisher="basic409",
+        PublisherUrl="https://github.com/basic409", PublisherSupportUrl=f"{PROJECT}/issues",
+        Author="basic409", PackageUrl=PROJECT, License="MIT", LicenseUrl=f"{PROJECT}/blob/main/LICENSE",
+        Moniker="flint",
+    )
     require_keys(
-        WINGET, documents[2], "PackageIdentifier", "PackageVersion", "ManifestType",
-        "ManifestVersion", "InstallerType", "Installers",
+        WINGET, locale, *common, "PackageLocale", "PackageName", "Publisher", "PublisherUrl",
+        "PublisherSupportUrl", "Author", "PackageUrl", "License", "LicenseUrl", "Moniker",
+        "ShortDescription", "Description", "Tags",
+    )
+    for key in ("ShortDescription", "Description"):
+        require_description(WINGET, locale, key)
+    tags = locale["Tags"]
+    if not isinstance(tags, list) or not tags or not all(
+        isinstance(tag, str) and re.fullmatch("[a-zA-Z0-9-]+", tag) for tag in tags
+    ):
+        raise ManifestError(f"{WINGET}: invalid Tags")
+    require_fields(
+        WINGET, documents[2], InstallerType="nullsoft", Scope="user",
+        AppsAndFeaturesEntries=[{"DisplayName": "Flint", "Publisher": "Flint"}],
+    )
+    require_keys(
+        WINGET, documents[2], *common, "InstallerType", "Scope", "AppsAndFeaturesEntries", "Installers",
     )
     installers = documents[2].get("Installers")
     if not isinstance(installers, list) or len(installers) != 1:
@@ -221,8 +265,9 @@ def verify_scoop(text: str, version: str, url: str, digest: str) -> None:
         SCOOP, manifest, version=version, url=url, hash=digest,
         extract_dir=f"Flint-v{version}-windows-x64",
         bin=[["bin/flint.exe", "flint"]], shortcuts=[["flint.exe", "Flint"]],
-        checkver={"github": "basic409/Flint"},
+        checkver={"github": PROJECT}, homepage=PROJECT, license="MIT",
     )
+    require_description(SCOOP, manifest, "description")
     require_keys(
         SCOOP, manifest, "version", "description", "homepage", "license", "url", "hash",
         "extract_dir", "bin", "shortcuts", "checkver", "autoupdate",
@@ -248,7 +293,8 @@ def verify_homebrew(
     if (
         len(lines) < 2
         or lines[0] != "class Flint < Formula"
-        or not re.fullmatch(r'desc "[^"\\#]+"', lines[1])
+        or not re.fullmatch(r'desc "[^"\\#{}]+"', lines[1])
+        or not lines[1][6:-1].strip()
     ):
         raise ManifestError(f"invalid Ruby formula header in {HOMEBREW}")
     expected = [
