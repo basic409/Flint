@@ -14,6 +14,7 @@ import 'snapshot_panel.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 import 'transcript.dart';
+import 'worktree_cockpit.dart';
 
 /// Clean right-hand desktop Inspector drawer (`计划 / 变更 / 审批 / 终端`) with
 /// borderless `FlintPillTabs`, single-child `FlintFadeIn` tab switching,
@@ -66,6 +67,7 @@ class FlintInspector extends StatefulWidget {
 }
 
 const snapshotTab = 6;
+const worktreeTab = 7;
 const List<({String label, String description, FlintGlyph icon})>
 kInspectorPanels = [
   (label: '计划', description: '任务步骤与进度', icon: FlintGlyph.plan),
@@ -75,6 +77,7 @@ kInspectorPanels = [
   (label: 'Git', description: '分支与远端推送', icon: FlintGlyph.branch),
   (label: '文件', description: '代码侧栏预览', icon: FlintGlyph.fileCode),
   (label: '快照', description: '变更时间线与回滚', icon: FlintGlyph.archive),
+  (label: '工作树', description: '合并预检与安全清理', icon: FlintGlyph.branch),
 ];
 
 class _FlintInspectorState extends State<FlintInspector> {
@@ -111,6 +114,7 @@ class _FlintInspectorState extends State<FlintInspector> {
               children: [
                 FlintPopoverMenu(
                   key: const ValueKey('inspector-panel-picker'),
+                  maxHeight: 320,
                   label: meta.label,
                   icon: meta.icon,
                   options: menuOptions,
@@ -188,6 +192,8 @@ class _FlintInspectorState extends State<FlintInspector> {
                     openPipe: widget.openPipe,
                     onBranchChanged: widget.onBranchChanged,
                   )
+                : safeTab == worktreeTab
+                ? _worktrees()
                 : session == null
                 ? _EmptyInspectorState(
                     icon: meta.icon,
@@ -225,6 +231,25 @@ class _FlintInspectorState extends State<FlintInspector> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _worktrees() {
+    if (!widget.visible) return const SizedBox.shrink();
+    final workspace = widget.workspace;
+    if (workspace == null) {
+      return const _EmptyInspectorState(
+        icon: FlintGlyph.branch,
+        title: '尚未选择工作区',
+        subtitle: '选择工作区后即可查看受管工作树。',
+      );
+    }
+    return WorktreeCockpit(
+      key: ValueKey(workspace.workspaceId),
+      workspaceId: workspace.workspaceId,
+      workspaceRunning: widget.workspaceRunning,
+      command: widget.command,
+      openPipe: widget.openPipe,
     );
   }
 }
