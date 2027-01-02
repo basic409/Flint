@@ -53,6 +53,11 @@ impl History {
             12 => (),
             other => return Err(HistoryError::Version(other)),
         }
+        // The v12 table swap drops the catalog index. Also repair stores
+        // upgraded by older writers before a desktop reader uses them.
+        if tx.table_exists(None, "desktop_sessions")? {
+            tx.execute_batch(events::TURN_INDEX)?;
+        }
         tx.commit()?;
         self.schema_version = 12;
         Ok(())

@@ -743,6 +743,8 @@ fn worktree_upgrade_preserves_ask_and_recovers_one_unfinished_step() -> Test {
         .finish(AskOutcome::Answered("回答"), 2)?;
     let saved = db.events_after("s", 0, 100)?;
     assert_eq!(db.schema_version(), 11);
+    let reader = History::read_only(root.path())?;
+    assert_eq!(reader.events_after("s", 0, 100)?, saved);
     db.enable_code_tasks()?;
     db.enable_code_tasks()?;
     assert_eq!(db.schema_version(), 12);
@@ -757,6 +759,16 @@ fn worktree_upgrade_preserves_ask_and_recovers_one_unfinished_step() -> Test {
     let digest = *blake3::hash(b"change").as_bytes();
     let writes = [("a.txt", digest), ("b.txt", digest)];
     db.attach_plan("run", "编辑", &tree, &writes, false)?;
+    // A reader opened before the table swap must see both kinds of owner.
+    let mixed = db.events_after("s", 0, 100)?;
+    assert_eq!(reader.events_after("s", 0, 100)?, mixed);
+    assert_eq!(reader.page("s", None, 1)?, db.page("s", None, 1)?);
+    let mut cursor = 0;
+    for pair in mixed.chunks(2) {
+        let page = reader.events_after("s", cursor, 2)?;
+        assert_eq!(page, pair);
+        cursor += pair.len() as u64;
+    }
     assert!(
         db.start_streamed_ask("s", "new", "t", "冲突", &initial("other"), 4)
             .is_err()
@@ -792,6 +804,51 @@ fn worktree_upgrade_preserves_ask_and_recovers_one_unfinished_step() -> Test {
         }
     ));
     assert!(db.begin_code_write("run", 1, "a.txt", &digest).is_err());
+    Ok(())
+}
+
+#[test]
+fn bounded_replay_keeps_high_keys_byte_boundaries_and_missing_owners_visible() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut db = History::open(root.path())?;
+    db.start_streamed_ask("s", "ask", "a", "question", &initial("usage"), 1)?
+        .finish(AskOutcome::Answered("answer"), 2)?;
+    db.enable_code_tasks()?;
+    let writer = Connection::open(root.path().join("history.sqlite3"))?;
+    writer.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         DELETE FROM session_events;
+         WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<100)
+         INSERT INTO session_events
+         SELECT 's',9223372036854775707+i,1,i,json_object('type','TextDelta','text','x') FROM n;",
+    )?;
+    let last = i64::MAX as u64;
+    for limit in [1, 2, 32, 100] {
+        let mut cursor = last - 101;
+        while cursor < last {
+            let page = db.events_after("s", cursor, limit)?;
+            assert_eq!(page.len() as u64, (last - cursor).min(u64::from(limit)));
+            for item in page {
+                cursor += 1;
+                assert_eq!(item.sequence, WireU64(cursor));
+            }
+        }
+        assert!(db.events_after("s", cursor, limit)?.is_empty());
+    }
+    assert!(db.events_after("s", last + 1, 1).is_err());
+    writer.execute(
+        "UPDATE session_events SET payload_json=json_object('type','TextDelta','text',?1)
+         WHERE sequence=?2",
+        rusqlite::params!["x".repeat(256 * 1024), i64::MAX - 1],
+    )?;
+    for cursor in last - 3..last {
+        let page = db.events_after("s", cursor, 3)?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].sequence, WireU64(cursor + 1));
+    }
+    // v12's foreign key still permits events for a turn with no stream owner.
+    writer.execute("DELETE FROM ask_requests", [])?;
+    assert!(db.events_after("s", last - 1, 1).is_err());
     Ok(())
 }
 
