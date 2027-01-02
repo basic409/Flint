@@ -163,8 +163,10 @@ Future<void> _checkLock(
   );
   final color = button.style!.foregroundColor!.resolve(disabled)!;
   expect(color.a, lessThan(1));
-  expect(color.r, color.g);
-  expect(color.g, color.b);
+  expect(
+    color,
+    FlintPalette.of(tester.element(root)).muted.withValues(alpha: 0.78),
+  );
   final hint = runningHint(action);
   final tooltip = tester.widget<Tooltip>(
     find.descendant(of: root, matching: find.byType(Tooltip)),

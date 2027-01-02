@@ -13,6 +13,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 class _Ledger {
   BudgetConfig budget = const BudgetConfig();
   String daily = '1250001';
@@ -144,8 +146,7 @@ void _flat(WidgetTester tester, Finder root) {
       expect(decoration.boxShadow, isNull);
       expect(decoration.gradient, isNull);
       if (decoration.color case final color?) {
-        expect(color.r, color.g);
-        expect(color.g, color.b);
+        expect(color, isCoolNeutral);
       }
     }
   }

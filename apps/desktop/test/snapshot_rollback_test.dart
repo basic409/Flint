@@ -12,6 +12,8 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 SnapshotEntry _row(
   String id, {
   String? path,
@@ -238,8 +240,8 @@ void main() {
     );
     expect(find.byType(EditableText), findsNothing);
     expect(
-      t.widget<FlintDiffView>(find.byType(FlintDiffView)).monochrome,
-      isTrue,
+      t.widget<Text>(find.text('+saved')).style?.color,
+      FlintPalette.of(t.element(find.byType(FlintDiffView))).diffAddFg,
     );
     await _tap(t, find.byTooltip('关闭预览'));
     expect(_restore, findsNothing);
@@ -524,8 +526,7 @@ void main() {
           expect(box.boxShadow ?? [], isEmpty);
           expect(box.gradient, isNull);
           if (box.color case final c?) {
-            expect(c.r, c.g);
-            expect(c.g, c.b);
+            expect(c, isFlintSurface);
           }
         }
       }

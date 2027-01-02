@@ -80,7 +80,7 @@ class FlintMarkdown extends StatelessWidget {
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: compact ? 6 : 10,
+      spacing: compact ? 6 : 14,
       children: [
         for (final block in blocks)
           if (block.kind == BlockKind.code)
@@ -116,18 +116,18 @@ class _CodeBlock extends StatelessWidget {
         : code;
     final lines = cleanCode.isEmpty ? const [''] : cleanCode.split('\n');
     final lineCount = lines.length;
-    final fontSize = compact ? 12.0 : 12.5;
+    final fontSize = compact ? 12.0 : 13.5;
     final gutterDigits = lineCount.toString().length.clamp(2, 5);
     final gutterWidth = gutterDigits * 8.0 + 18.0;
     final label = language.trim().isEmpty ? 'code' : language.trim();
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
-      child: DecoratedBox(
+      child: Container(
         decoration: BoxDecoration(
-          color: dark ? p.bg : p.popover,
+          color: p.sidebar,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: p.divider),
+          border: p.hairline,
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -135,31 +135,43 @@ class _CodeBlock extends StatelessWidget {
             DecoratedBox(
               decoration: BoxDecoration(
                 color: p.surface,
-                border: Border(bottom: BorderSide(color: p.divider)),
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(9),
+                ),
               ),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
                 child: Row(
                   spacing: 8,
                   children: [
-                    Text(
-                      label,
-                      style: FlintText.style(
-                        size: 11.5,
-                        weight: FontWeight.w500,
-                        color: p.fg,
-                        monospace: true,
+                    Expanded(
+                      child: Row(
+                        spacing: 8,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12,
+                                weight: FontWeight.w500,
+                                color: p.fg,
+                                monospace: true,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '$lineCount 行',
+                            style: FlintText.style(
+                              size: 11,
+                              color: p.muted,
+                              monospace: true,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
-                    Text(
-                      '$lineCount 行',
-                      style: FlintText.style(
-                        size: 11,
-                        color: p.muted,
-                        monospace: true,
-                      ),
-                    ),
-                    const Spacer(),
                     _CopyChip(text: cleanCode),
                   ],
                 ),
@@ -174,16 +186,13 @@ class _CodeBlock extends StatelessWidget {
                     child: Container(
                       width: gutterWidth,
                       padding: const EdgeInsets.only(right: 10),
-                      decoration: BoxDecoration(
-                        border: Border(right: BorderSide(color: p.divider)),
-                      ),
                       child: Text(
                         [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
                         textAlign: TextAlign.right,
                         style: FlintText.code.copyWith(
                           fontSize: fontSize,
                           height: 1.55,
-                          color: p.muted.withValues(alpha: 0.65),
+                          color: p.muted,
                         ),
                       ),
                     ),
@@ -780,19 +789,16 @@ class FlintDiffView extends StatelessWidget {
     super.key,
     required this.text,
     this.maxHeight = 260,
-    this.monochrome = false,
     this.includeHeaders = false,
   });
 
   final String text;
   final double maxHeight;
-  final bool monochrome;
   final bool includeHeaders;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final base = FlintText.code.copyWith(
       fontSize: 12,
       height: 1.5,
@@ -808,16 +814,16 @@ class FlintDiffView extends StatelessWidget {
     final gutterStyle = FlintText.code.copyWith(
       fontSize: 11,
       height: 1.5,
-      color: p.muted.withValues(alpha: 0.7),
+      color: p.muted,
     );
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
-      child: DecoratedBox(
+      child: Container(
         decoration: BoxDecoration(
-          color: dark ? p.bg : p.popover,
+          color: p.bg,
           borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: p.divider),
+          border: p.hairline,
         ),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -862,18 +868,14 @@ class FlintDiffView extends StatelessWidget {
     FlintPalette p,
   ) {
     final bg = switch (row.kind) {
-      _DiffRowKind.added => monochrome ? p.active : p.diffAddBg,
-      _DiffRowKind.removed => monochrome ? p.surface : p.diffDelBg,
+      _DiffRowKind.added => p.diffAddBg,
+      _DiffRowKind.removed => p.diffDelBg,
       _DiffRowKind.hunk => p.diffHunkBg,
       _DiffRowKind.context || _DiffRowKind.meta => null,
     };
     final style = switch (row.kind) {
-      _DiffRowKind.added => base.copyWith(
-        color: monochrome ? p.fg : p.diffAddFg,
-      ),
-      _DiffRowKind.removed => base.copyWith(
-        color: monochrome ? p.muted : p.diffDelFg,
-      ),
+      _DiffRowKind.added => base.copyWith(color: p.diffAddFg),
+      _DiffRowKind.removed => base.copyWith(color: p.diffDelFg),
       _DiffRowKind.hunk => base.copyWith(
         color: p.muted,
         fontWeight: FontWeight.w500,
@@ -915,10 +917,6 @@ class FlintDiffView extends StatelessWidget {
                       style: gutterStyle,
                     ),
                   ),
-                ),
-                ColoredBox(
-                  color: p.divider,
-                  child: const SizedBox(width: 1, height: 18),
                 ),
               ],
             ),

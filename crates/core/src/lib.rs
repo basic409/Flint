@@ -5,6 +5,7 @@ mod conversation;
 pub mod hooks;
 mod http;
 pub mod mcp;
+pub mod memory;
 mod native_tools;
 mod path_guard;
 mod permission;

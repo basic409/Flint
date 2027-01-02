@@ -18,6 +18,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 const _worker = ModelRef(providerId: 'local', modelId: 'worker');
 const _planner = ModelRef(providerId: 'local', modelId: 'plan');
 const _configured = DesktopSettings(
@@ -264,15 +266,8 @@ void _checkTree(WidgetTester tester) {
     };
     expect(shadows, anyOf(isNull, isEmpty), reason: box.toStringShort());
   }
-  const cursors = [
-    MouseCursor.defer,
-    SystemMouseCursors.basic,
-    SystemMouseCursors.click,
-    SystemMouseCursors.text,
-    SystemMouseCursors.resizeColumn,
-  ];
   for (final region in regions) {
-    expect(region.cursor, isIn(cursors));
+    expect(region.cursor, isDesktopCursor);
   }
   for (final button in widgets.whereType<ButtonStyleButton>()) {
     final states = button.enabled ? <WidgetState>{} : {WidgetState.disabled};
@@ -300,8 +295,10 @@ Future<void> _hoverLock(
   expect(button.style!.mouseCursor!.resolve(states), SystemMouseCursors.basic);
   final color = button.style!.foregroundColor!.resolve(states)!;
   expect(color.a, inExclusiveRange(0, 1));
-  expect(color.r, color.g);
-  expect(color.g, color.b);
+  expect(
+    color,
+    FlintPalette.of(tester.element(root)).muted.withValues(alpha: 0.78),
+  );
   final hint = '本轮正在执行，停止或等待本轮完成后可$action';
   final tooltip = tester.widget<Tooltip>(
     find.descendant(of: root, matching: find.byType(Tooltip)),
