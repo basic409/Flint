@@ -21,6 +21,7 @@ class FlintGitPanel extends StatefulWidget {
     this.workspaceRunning = false,
     required this.session,
     this.command,
+    this.openPipe,
     this.onBranchChanged,
   });
 
@@ -29,6 +30,7 @@ class FlintGitPanel extends StatefulWidget {
   final bool workspaceRunning;
   final SessionController? session;
   final Future<DesktopReply> Function(DesktopCommand)? command;
+  final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
 
   @override
@@ -154,9 +156,11 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
       final branchReply = await _exec(
         DesktopCommandGitBranches(workspaceId: ws.workspaceId),
       );
+      if (!mounted) return;
       final remoteReply = await _exec(
         DesktopCommandGitRemotes(workspaceId: ws.workspaceId),
       );
+      if (!mounted) return;
       DesktopReplyWorktreeSummary? summary;
       final s = widget.session;
       final turnId = _latestWorktreeTurnId;
@@ -225,8 +229,16 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
       _compareUrl = null;
     });
     await _closeReviewPipe();
+    if (!mounted) return;
     try {
-      final pipe = await DesktopReviewSession.open(command: widget.command);
+      final pipe = await DesktopReviewSession.open(
+        command: widget.command,
+        openPipe: widget.openPipe,
+      );
+      if (!mounted) {
+        await pipe.close();
+        return;
+      }
       _reviewPipe = pipe;
       final reply = await pipe.send(cmd);
       if (!mounted) {
@@ -241,6 +253,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
         return;
       }
       await _closeReviewPipe();
+      if (!mounted) return;
       if (reply is DesktopReplyGitResult) {
         setState(() {
           _busy = false;
@@ -266,7 +279,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
       if (mounted) {
         setState(() {
           _busy = false;
-          _error = '发起 Git 操作失败，请检查本地连接。';
+          _error = '发起 Git 操作失败，请检查服务连接。';
         });
       }
     }

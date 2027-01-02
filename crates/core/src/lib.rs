@@ -19,6 +19,7 @@ mod stable_prefix;
 mod stop_hook;
 pub mod web_tools;
 pub mod workspace_index;
+pub mod worktree_cockpit;
 
 pub use accounting::{
     AccountingError, ChargeGroups, CostAggregate, CostConversion, CostSubtotal, PriceSnapshot,

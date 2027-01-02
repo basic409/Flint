@@ -28,6 +28,7 @@ class FlintInspector extends StatefulWidget {
     this.directWorkspace = false,
     this.workspaceRunning = false,
     this.command,
+    this.openPipe,
     this.onBranchChanged,
     this.onRequestFileChange,
     this.openedFiles = const [],
@@ -48,6 +49,7 @@ class FlintInspector extends StatefulWidget {
   final bool directWorkspace;
   final bool workspaceRunning;
   final Future<DesktopReply> Function(DesktopCommand)? command;
+  final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
   final ValueChanged<String>? onRequestFileChange;
   final List<InspectorFilePreview> openedFiles;
@@ -176,11 +178,16 @@ class _FlintInspectorState extends State<FlintInspector> {
                   )
                 : safeTab == 4
                 ? FlintGitPanel(
+                    key: ValueKey((
+                      widget.workspace?.workspaceId,
+                      session?.feed.cursor.sessionId,
+                    )),
                     workspace: widget.workspace,
                     workspaceRunning: widget.workspaceRunning,
                     directWorkspace: widget.directWorkspace,
                     session: session,
                     command: widget.command,
+                    openPipe: widget.openPipe,
                     onBranchChanged: widget.onBranchChanged,
                   )
                 : session == null && safeTab == 0 && widget.goalCard != null

@@ -501,6 +501,10 @@ void main() {
   test('conflict comparison rejects reserved, invalid, and duplicate chord semantics', () {
     for (final key in [
       'Ctrl+1',
+      'Ctrl+=',
+      'Ctrl+Shift+=',
+      'Ctrl+-',
+      'Ctrl+0',
       'Alt+Down',
       'Shift+F10',
       'Ctrl+V',
