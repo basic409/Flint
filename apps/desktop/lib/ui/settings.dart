@@ -314,7 +314,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       _flash(e.reason, error: true);
       return null;
     } on Object {
-      _flash('请求失败，请检查 Daemon 连接与参数', error: true);
+      _flash('请求失败，请检查本地服务和输入内容', error: true);
       return null;
     } finally {
       if (mounted) setState(() => _busy = false);
@@ -2279,10 +2279,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
         ),
         if (_loadingMcp && !_mcpLoaded)
-          _EmptySettingsCard(
-            title: '正在加载 MCP 服务…',
-            subtitle: '正在从本地 Daemon 读取已登记列表。',
-          )
+          _EmptySettingsCard(title: '正在加载 MCP 服务…', subtitle: '正在读取已登记的本地服务列表。')
         else if (_mcpServers.isEmpty)
           _EmptySettingsCard(
             title: '尚未登记任何 MCP 服务',
@@ -2523,7 +2520,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         const _SectionHeader(
           title: '工作区运行环境',
-          subtitle: '为当前工作区保存环境配置。现有本机工具和验证程序仍在本机运行。',
+          subtitle: '此设置只保存当前工作区的配置。工具和验证程序仍在本机运行。',
         ),
         RuntimeEnvPanel(workspace: workspace, onCommand: widget.onCommand),
       ],

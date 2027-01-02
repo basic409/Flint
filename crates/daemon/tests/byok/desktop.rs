@@ -1443,16 +1443,22 @@ fn workspace_runtime_environment_round_trips_rejects_invalid_values_and_restarts
                 }),
                 Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
             ));
+            let wsl = WorkspaceRuntimeEnv::Wsl2 {
+                distro: "Ubuntu".into(),
+            };
             #[cfg(windows)]
-            {
-                let wsl = WorkspaceRuntimeEnv::Wsl2 {
-                    distro: "Ubuntu".into(),
-                };
-                assert!(matches!(
-                    client.command(&Command::SetWorkspaceRuntimeEnv { workspace_id, env: wsl.clone() })?,
-                    Reply::WorkspaceRuntimeEnv { workspace_id: id, env } if id == workspace_id && env == wsl
-                ));
-            }
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv { workspace_id, env: wsl.clone() })?,
+                Reply::WorkspaceRuntimeEnv { workspace_id: id, env } if id == workspace_id && env == wsl
+            ));
+            #[cfg(not(windows))]
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv {
+                    workspace_id,
+                    env: wsl
+                }),
+                Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+            ));
             let Reply::WorkspaceRuntimeEnv { env, .. } =
                 client.command(&Command::SetWorkspaceRuntimeEnv {
                     workspace_id,
@@ -1462,6 +1468,20 @@ fn workspace_runtime_environment_round_trips_rejects_invalid_values_and_restarts
                 panic!("saved runtime environment")
             };
             assert_eq!(env, environment);
+            // A named entry is enough to exercise the guard without Docker.
+            std::fs::write(root.join("docker.sock"), [])?;
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv {
+                    workspace_id,
+                    env: WorkspaceRuntimeEnv::Docker {
+                        image: "debian".into(),
+                        network_disabled: false,
+                        read_only_rootfs: false,
+                    },
+                }),
+                Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+            ));
+            std::fs::remove_file(root.join("docker.sock"))?;
             let other = temp.path().join("other,project");
             std::fs::create_dir(&other)?;
             let Reply::WorkspaceAdded { workspace } = client.command(&Command::AddWorkspace {

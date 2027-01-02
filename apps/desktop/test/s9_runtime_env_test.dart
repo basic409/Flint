@@ -80,18 +80,28 @@ void main() {
 
     await tester.tap(find.text('WSL2 发行版'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), 'bad/name');
-    await tester.tap(find.text('保存运行环境'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('发行版名只能包含'), findsOneWidget);
+    for (final input in ['bad/name', '-d', '..', ' Ubuntu', 'a' * 65]) {
+      await tester.enterText(find.byType(TextField), input);
+      await tester.tap(find.text('保存运行环境'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('发行版名只能包含'), findsOneWidget);
+    }
     expect(commands.whereType<DesktopCommandSetWorkspaceRuntimeEnv>(), isEmpty);
 
     await tester.tap(find.text('Docker 容器'));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextField), '--privileged');
-    await tester.tap(find.text('保存运行环境'));
-    await tester.pumpAndSettle();
-    expect(find.textContaining('合法的 Docker 镜像名'), findsOneWidget);
+    for (final input in [
+      '--privileged',
+      'a/-b',
+      'a//b',
+      'ubuntu ',
+      'a' * 513,
+    ]) {
+      await tester.enterText(find.byType(TextField), input);
+      await tester.tap(find.text('保存运行环境'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('合法的 Docker 镜像名'), findsOneWidget);
+    }
     expect(commands.whereType<DesktopCommandSetWorkspaceRuntimeEnv>(), isEmpty);
   });
 
@@ -261,19 +271,60 @@ void main() {
     expect(find.text('Ubuntu'), findsNothing);
   });
 
-  testWidgets('runtime panel contains no box shadows', (tester) async {
+  testWidgets('mismatched replies never replace a workspace draft', (
+    tester,
+  ) async {
+    var reads = 0;
+    var writes = 0;
+    await _pumpPanel(
+      tester,
+      onCommand: (command) async {
+        if (command is DesktopCommandGetWorkspaceRuntimeEnv) {
+          if (++reads == 2) {
+            return _envReply(const WorkspaceRuntimeEnvWsl2(distro: 'Ubuntu'));
+          }
+        } else {
+          writes++;
+        }
+        return const DesktopReplyWorkspaceRuntimeEnv(
+          workspaceId: 8,
+          env: WorkspaceRuntimeEnvWsl2(distro: 'Other'),
+        );
+      },
+    );
+    expect(find.text('重新读取'), findsOneWidget);
+    expect(find.text('保存运行环境'), findsNothing);
+    await tester.tap(find.text('重新读取'));
+    await tester.pumpAndSettle();
+    await tester.enterText(_hint('例如 Ubuntu-24.04'), 'Debian');
+    await tester.tap(find.text('保存运行环境'));
+    await tester.pumpAndSettle();
+    expect(writes, 1);
+    expect(find.text('Debian'), findsOneWidget);
+    expect(find.text('Other'), findsNothing);
+    expect(find.textContaining('已保存'), findsNothing);
+    expect(find.textContaining('保存失败'), findsOneWidget);
+    expect(find.textContaining('Daemon'), findsNothing);
+  });
+
+  testWidgets('all runtime modes use flat surfaces', (tester) async {
     await _pumpPanel(
       tester,
       onCommand: (command) async =>
           _envReply(const WorkspaceRuntimeEnvNative()),
     );
-    final decorations = tester
-        .widgetList<DecoratedBox>(find.byType(DecoratedBox))
-        .map((box) => box.decoration)
-        .whereType<BoxDecoration>();
-    expect(
-      decorations.every((decoration) => decoration.boxShadow == null),
-      isTrue,
-    );
+    for (final mode in ['本机环境', 'WSL2 发行版', 'Docker 容器']) {
+      await tester.tap(find.text(mode));
+      await tester.pumpAndSettle();
+      final decorations = tester
+          .widgetList<DecoratedBox>(find.byType(DecoratedBox))
+          .map((box) => box.decoration)
+          .whereType<BoxDecoration>();
+      expect(decorations, isNotEmpty);
+      for (final decoration in decorations) {
+        expect(decoration.boxShadow, isNull);
+        expect(decoration.gradient, isNull);
+      }
+    }
   });
 }

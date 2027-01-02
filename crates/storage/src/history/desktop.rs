@@ -952,10 +952,11 @@ mod tests {
     fn workspace_runtime_environment_migrates_and_is_isolated() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let db = History::open(tmp.path())?;
-        db.init_desktop()?;
-        db.add_workspace("fixture", "fixture")?;
-        db.db
-            .execute("DROP TABLE desktop_workspace_runtime_env", [])?;
+        db.db.execute_batch(
+            "CREATE TABLE desktop_workspaces (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE) STRICT;
+             INSERT INTO desktop_workspaces VALUES (1, 'fixture', 'fixture')",
+        )?;
         db.init_desktop()?;
         assert_eq!(db.workspace_runtime_env(1)?, WorkspaceRuntimeEnv::Native);
         let env = WorkspaceRuntimeEnv::Wsl2 {
@@ -969,6 +970,44 @@ mod tests {
         db.init_desktop()?;
         assert_eq!(db.workspace_runtime_env(2)?, env);
         assert_eq!(db.workspace_runtime_env(1)?, WorkspaceRuntimeEnv::Native);
+        Ok(())
+    }
+
+    #[test]
+    fn removing_workspace_clears_only_its_runtime_and_retires_the_id() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        let kept = db.add_workspace("kept", "kept")?.workspace_id;
+        let removed = db.add_workspace("project", "project")?.workspace_id;
+        let env = WorkspaceRuntimeEnv::Docker {
+            image: "ubuntu:24.04".into(),
+            network_disabled: false,
+            read_only_rootfs: true,
+        };
+        db.set_workspace_runtime_env(kept, &env)?;
+        db.set_workspace_runtime_env(removed, &env)?;
+        db.remove_workspace(removed)?;
+        // Check the child table directly: the workspace JOIN hides orphan rows.
+        let remaining: Vec<u32> = db
+            .db
+            .prepare("SELECT workspace_id FROM desktop_workspace_runtime_env")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        assert_eq!(remaining, [kept]);
+        drop(db);
+
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        let replacement = db.add_workspace("project", "project")?.workspace_id;
+        assert_ne!(replacement, removed);
+        assert!(db.workspace_runtime_env(removed).is_err());
+        assert!(db.set_workspace_runtime_env(removed, &env).is_err());
+        assert_eq!(
+            db.workspace_runtime_env(replacement)?,
+            WorkspaceRuntimeEnv::Native
+        );
+        assert_eq!(db.workspace_runtime_env(kept)?, env);
         Ok(())
     }
 }

@@ -1554,6 +1554,18 @@ impl Desktop {
                     .map_err(|_| rejected("发行版名或 Docker 镜像名无效"))?;
                 flint_core::validate_workspace_runtime_path(&env, dunce::simplified(&root))
                     .map_err(|_| rejected("当前工作区路径不支持所选运行环境"))?;
+                // A custom socket can also live directly in an otherwise ordinary
+                // workspace. Inspect the entry without following a symlink.
+                if matches!(env, flint_protocol::WorkspaceRuntimeEnv::Docker { .. })
+                    && !matches!(
+                        std::fs::symlink_metadata(root.join("docker.sock")),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    )
+                {
+                    return Err(rejected(
+                        "无法确认工作区内没有 Docker 控制接口，请检查 docker.sock 和目录权限",
+                    ));
+                }
                 db.set_workspace_runtime_env(workspace_id, &env)
                     .map_err(unavailable)?;
                 Ok(DesktopReply::WorkspaceRuntimeEnv { workspace_id, env })

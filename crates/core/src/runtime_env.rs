@@ -128,8 +128,9 @@ pub fn build_wsl_argv(
     Ok(argv)
 }
 
-/// Bind only a verified workspace directory. The caller must resolve and
-/// validate the directory on the host before passing it to this pure builder.
+/// Bind only a verified workspace directory. This pure builder checks path
+/// syntax and known socket locations. Before launching, the host must verify
+/// the resolved directory and ensure its contents are safe to share.
 pub fn build_docker_argv<P: AsRef<Path>>(
     config: &WorkspaceRuntimeEnv,
     workspace_host_dir: P,
@@ -189,15 +190,29 @@ fn validate_bind_source(root: &Path) -> Result<(), RuntimeEnvError> {
     } else {
         return Err(RuntimeEnvError::InvalidPath);
     };
-    let components: Vec<_> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    // Compare components without case, but preserve the original bind source.
+    // macOS resolves /var to /private/var, and rootless Docker uses /run/user/<uid>.
+    let folded = path.to_ascii_lowercase();
+    let parts: Vec<_> = folded
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let system_path = if source.starts_with('/') {
+        parts.strip_prefix(&["private"]).unwrap_or(&parts)
+    } else {
+        parts.as_slice()
+    };
+    let runtime_path = system_path.strip_prefix(&["var"]).unwrap_or(system_path);
     if matches!(
-        components.as_slice(),
-        [] | ["var"] | ["run"] | ["var", "run"]
-    ) || components.iter().any(|part| {
-        matches!(*part, "." | "..")
-            || part.eq_ignore_ascii_case("docker.sock")
-            || part.eq_ignore_ascii_case("docker_engine")
-    }) {
+        runtime_path,
+        [] | ["run"] | ["run", "user"] | ["run", "user", _]
+    ) || matches!(
+        parts.as_slice(),
+        [.., ".docker"] | [.., ".docker", "run" | "desktop"]
+    ) || parts
+        .iter()
+        .any(|part| matches!(*part, "." | ".." | "docker.sock" | "docker_engine"))
+    {
         return Err(RuntimeEnvError::InvalidPath);
     }
     Ok(())
@@ -457,6 +472,28 @@ mod tests {
     }
 
     #[test]
+    fn wsl_rejects_ambiguous_paths_before_building_argv() {
+        for source in [
+            r"\\?\D:\work",
+            "//server/share",
+            "project",
+            r"\project",
+            r"D:/work\../other",
+            "D:/work/./project",
+            "D:/work./project",
+            "D:/work /project",
+            "D:/work:stream",
+            "D:/work\u{85}project",
+        ] {
+            assert_eq!(
+                build_wsl_argv("Ubuntu", source, "cargo", &[]),
+                Err(RuntimeEnvError::InvalidPath),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
     fn wsl_argv_has_fixed_structural_prefix() -> Result<(), RuntimeEnvError> {
         let argv = build_wsl_argv(
             "Ubuntu",
@@ -556,6 +593,7 @@ mod tests {
 
     #[test]
     fn docker_argv_accepts_windows_host_directory() -> Result<(), RuntimeEnvError> {
+        build_docker_argv(&docker(true, false), r"D:\private", "cargo", &[])?;
         let argv = build_docker_argv(&docker(true, false), r"D:\work\project", "cargo", &[])?;
         assert_eq!(
             argv.iter()
@@ -580,6 +618,10 @@ mod tests {
             r"\\server\share",
             r"D:\",
             r"D:\work\docker.sock",
+            r"D:\VAR\Run",
+            r"D:\work\Docker_Engine",
+            r"D:\Users\dev\.docker\run",
+            r"D:\work\DOCKER.SOCK\project",
             r"\\.\pipe\docker_engine",
             "/var/run/docker.sock",
             "/run",
@@ -591,6 +633,33 @@ mod tests {
                 "{source}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn docker_checks_unix_socket_directories_without_changing_project_paths()
+    -> Result<(), RuntimeEnvError> {
+        let env = docker(true, true);
+        for source in [
+            "/private/var/run",
+            "/run/user",
+            "/run/user/1000",
+            "/var/run/user/1000",
+            "/home/dev/.docker/desktop",
+            "/Users/dev/.docker/run",
+        ] {
+            assert_eq!(
+                build_docker_argv(&env, source, "cargo", &[]),
+                Err(RuntimeEnvError::InvalidPath),
+                "{source}"
+            );
+        }
+        let argv = build_docker_argv(&env, "/home/dev/My Project", "cargo", &[])?;
+        assert_eq!(
+            argv[7],
+            "type=bind,source=/home/dev/My Project,target=/workspace"
+        );
+        Ok(())
     }
 
     #[test]
@@ -619,6 +688,9 @@ mod tests {
             network_disabled: true,
             read_only_rootfs: false,
         };
-        assert!(build_docker_argv(&config, "/workspace", "sh", &[]).is_err());
+        assert_eq!(
+            build_docker_argv(&config, r"D:\workspace", "sh", &[]),
+            Err(RuntimeEnvError::InvalidImage)
+        );
     }
 }

@@ -148,7 +148,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
     } on BackendErrorRejected catch (error) {
       _message = error.reason;
     } on Object {
-      _message = env == null ? '读取工作区运行环境失败' : '保存失败，请检查 Daemon 连接';
+      _message = env == null ? '读取工作区运行环境失败' : '保存失败，请检查本地服务后重试';
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -159,7 +159,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
       case _Mode.native:
         unawaited(_request(const WorkspaceRuntimeEnvNative()));
       case _Mode.wsl2:
-        final distro = _wslDistro.text.trim();
+        final distro = _wslDistro.text;
         if (!RegExp(r'^[A-Za-z0-9._-]{1,64}$').hasMatch(distro) ||
             distro.startsWith('-') ||
             distro == '.' ||
@@ -171,7 +171,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
         }
         unawaited(_request(WorkspaceRuntimeEnvWsl2(distro: distro)));
       case _Mode.docker:
-        final image = _dockerImage.text.trim();
+        final image = _dockerImage.text;
         if (image.length > 512 ||
             !RegExp(r'^[A-Za-z0-9._:/@-]+$').hasMatch(image) ||
             image.contains('::') ||
@@ -235,17 +235,17 @@ class _RuntimeFormState extends State<_RuntimeForm> {
           else if (_mode == _Mode.docker) ...[
             _field('Docker 镜像', '例如 ubuntu:24.04', _dockerImage, _dockerFocus),
             _toggle(
-              '默认断开网络',
+              '禁用容器网络',
               _networkDisabled,
               () => _networkDisabled = !_networkDisabled,
             ),
             _toggle(
-              '只读根文件系统',
+              '将容器文件系统设为只读',
               _readOnlyRootfs,
               () => _readOnlyRootfs = !_readOnlyRootfs,
             ),
             Text(
-              '仅挂载当前工作区，不启用特权模式，也不挂载 Docker socket。根文件系统设为只读时，工作区仍可写。',
+              '仅挂载当前工作区，不启用特权模式，也不挂载 Docker 控制接口。即使容器文件系统设为只读，工作区仍可写。',
               style: note,
             ),
           ],

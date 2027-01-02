@@ -338,6 +338,12 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"WorkspaceStatus","workspace_id":7}))?;
     cases.valid::<DesktopCommand>(json!({"type":"GetWorkspaceRuntimeEnv","workspace_id":7}))?;
     cases.invalid::<DesktopCommand>(json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7}));
+    cases.invalid::<WorkspaceRuntimeEnv>(json!({"type":"Native","image":"ubuntu"}));
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","read_only_rootfs":null}),
+    );
+    cases.invalid::<DesktopCommand>(json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7,
+               "env":{"type":"Docker","image":"ubuntu","network_disabled":0}}));
     cases.invalid::<WorkspaceRuntimeEnv>(
         json!({"type":"Docker","image":"ubuntu","network_disabled":null}),
     );
@@ -350,6 +356,7 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         json!({"type":"Wsl2","distro":"Ubuntu-24.04"}),
         json!({"type":"Docker","image":"ubuntu"}),
         json!({"type":"Docker","image":"ubuntu","network_disabled":false}),
+        json!({"type":"Docker","image":"ubuntu","read_only_rootfs":true}),
         json!({"type":"Docker","image":"ubuntu:24.04","network_disabled":true,"read_only_rootfs":true}),
     ] {
         cases.valid::<WorkspaceRuntimeEnv>(env.clone())?;

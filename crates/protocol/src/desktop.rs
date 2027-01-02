@@ -127,10 +127,20 @@ fn default_network_disabled() -> bool {
     true
 }
 
+// Serde ignores extra fields on internally tagged unit variants. Decode the
+// payload as an empty record so Native is as strict as the Dart decoder.
+fn deserialize_native<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Native {}
+    Native::deserialize(deserializer).map(|_| ())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum WorkspaceRuntimeEnv {
     #[default]
+    #[serde(deserialize_with = "deserialize_native")]
     Native,
     Wsl2 {
         distro: String,
