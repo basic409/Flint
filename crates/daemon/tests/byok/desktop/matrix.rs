@@ -312,10 +312,17 @@ fn matrix_cancel_reaps_child_and_failure_is_terminal() -> Test {
         approve(&mut client, &mut cursor, "stale", "planner")?;
     }
     let reply = approval(&mut client, &mut cursor, "stale", "wait")?;
-    client.command(&Command::SelectPlanner {
-        session_id: session.clone(),
-        enabled: false,
-    })?;
+    // The session is locked while approval is pending. Changing the global
+    // executor must still invalidate the ticket for the previous engine.
+    assert!(
+        client
+            .command(&Command::SelectPlanner {
+                session_id: session.clone(),
+                enabled: false,
+            })
+            .is_err()
+    );
+    client.command(&matrix("planner", "worker"))?;
     client.command(&reply)?;
     workflow(&mut client, &mut cursor, |e| {
         assert!(!matches!(

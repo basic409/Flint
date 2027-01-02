@@ -28,6 +28,7 @@ Key files touched:
 
 ## Verification / 验证记录
 Record exact commands run and actual results (explicitly note any untested platforms or scenarios):
+- `python scripts/check-docs.py` (documentation changes)
 - `cargo fmt --all -- --check`:
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`:
 - `cargo test --workspace --locked`:
@@ -40,5 +41,5 @@ Record exact commands run and actual results (explicitly note any untested platf
 - [ ] PR title follows `<type>(<scope>): <concise English summary>` (<= 72 chars, no trailing period).
 - [ ] Single focused topic; no unrelated refactors or stray files.
 - [ ] No real API keys, tokens, credentials, personal emails, or local absolute paths in code, tests, commits, or screenshots.
-- [ ] No bypassed L1/L2/L3 permission checks, pre-write snapshots, Stop Hook checks, or weakened test assertions.
+- [ ] No bypassed permission checks, pre-write snapshots, Stop Hook checks, or weakened test assertions.
 - [ ] `apps/desktop/lib/generated/protocol.dart` was not edited by hand (regenerated via `export_dart` if protocol changed).

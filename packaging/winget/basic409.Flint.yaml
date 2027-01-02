@@ -1,0 +1,43 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.version.1.6.0.schema.json
+PackageIdentifier: basic409.Flint
+PackageVersion: "{{VERSION}}"
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.6.0
+---
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: basic409.Flint
+PackageVersion: "{{VERSION}}"
+PackageLocale: en-US
+Publisher: basic409
+PublisherUrl: "https://github.com/basic409"
+PublisherSupportUrl: "https://github.com/basic409/Flint/issues"
+Author: basic409
+PackageName: Flint
+PackageUrl: "https://github.com/basic409/Flint"
+License: MIT
+LicenseUrl: "https://github.com/basic409/Flint/blob/main/LICENSE"
+ShortDescription: Local-first AI coding workbench
+Description: Flint is a local-first AI coding workbench with a desktop application and CLI.
+Moniker: flint
+Tags:
+  - AI
+  - code
+  - development
+  - workbench
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0
+---
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+PackageIdentifier: basic409.Flint
+PackageVersion: "{{VERSION}}"
+InstallerType: exe
+Installers:
+  - Architecture: x64
+    InstallerUrl: "https://github.com/basic409/Flint/releases/download/v{{VERSION}}/Flint-v{{VERSION}}-windows-x64-setup.exe"
+    InstallerSha256: "{{SHA256}}"
+    InstallerSwitches:
+      Silent: /S
+      SilentWithProgress: /S
+ManifestType: installer
+ManifestVersion: 1.6.0

@@ -60,6 +60,42 @@ fn percentiles(row: &Value, suffix: &str) -> Result<()> {
 }
 
 #[test]
+fn heavy_gate_reports_percentiles_and_removes_the_temporary_database() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_seed_heavy_db"))
+        .env("TMP", dir.path())
+        .env("TEMP", dir.path())
+        .env("TMPDIR", dir.path())
+        .args(["check", "--markdown", "--p99-us", "60000000"])
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8(output.stderr)?
+    );
+    assert!(fs::read_dir(dir.path())?.next().is_none());
+    let table = String::from_utf8(output.stdout)?;
+    assert!(table.contains("HeavyDB-v1") && table.contains("recent 50 of 2000"));
+    assert!(table.contains("| P50 µs | P95 µs | P99 µs |"));
+    let row = table
+        .trim_end()
+        .lines()
+        .last()
+        .ok_or("missing latency summary")?;
+    let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+    assert_eq!(cells.len(), 6);
+    assert_eq!(cells[0], "1000");
+    let times = cells[1..=3]
+        .iter()
+        .map(|s| s.parse::<f64>())
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert!(times[0] > 0.0 && times.is_sorted());
+    assert_eq!(&cells[4..], ["60000000", "PASS"]);
+    Ok(())
+}
+
+#[test]
 fn fts5_uneven_sessions_and_miss_are_exact() -> Result<()> {
     let (data, _) = report(example("seed_heavy_db", "bench_fts5").args([
         "--sessions",

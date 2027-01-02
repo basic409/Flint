@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Flint
+GenericName=AI coding workbench
+Comment=Local-first AI coding workbench
+Icon=flint
+Exec=flint %U
+TryExec=flint
+Terminal=false
+StartupNotify=true
+StartupWMClass=Flint
+Categories=Development;Utility;
+Keywords=AI;code;development;workbench;

@@ -1,6 +1,7 @@
 //! Incremental summaries never replace the source turns. A draft for one
 //! oversized turn is visible only to the next summarizer, not to chat_context.
 use super::{History, HistoryError, Result};
+use flint_protocol::{CompressionConfig, ModelRole, Usage};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 
@@ -190,6 +191,7 @@ fn chat_limits(capacity: usize) -> (usize, usize) {
 /// An owner-created cursor. Neither the model nor IPC supplies the range to commit.
 pub struct SummaryBatch {
     session: String,
+    manual: bool,
     through: u32,
     target: u32,
     start: usize,
@@ -198,12 +200,23 @@ pub struct SummaryBatch {
     limit: usize,
 }
 
+enum Trigger {
+    Legacy(usize),
+    Custom(CompressionConfig),
+    Manual,
+}
+
 impl SummaryBatch {
     /// Persisted preflight outcome for requests cancelled before dispatch.
     pub const CANCELLED: &str = "Summary cancelled. Source cursor unchanged.";
 
     pub fn input(&self) -> &str {
         &self.input
+    }
+
+    /// Apply to individual decoded fields, before escaping the summary request.
+    pub fn sensitive_line(line: &str) -> bool {
+        sensitive(line)
     }
 
     pub fn target(&self) -> u32 {
@@ -405,6 +418,52 @@ impl History {
         pressure: usize,
         input_limit: usize,
     ) -> Result<Option<SummaryBatch>> {
+        self.select_summary(session, capacity, Trigger::Legacy(pressure), input_limit)
+    }
+
+    pub fn automatic_summary_batch(
+        &self,
+        session: &str,
+        capacity: usize,
+        input_limit: usize,
+    ) -> Result<Option<SummaryBatch>> {
+        let settings = self.desktop_settings()?;
+        let mut config = settings.compression;
+        if !config.auto_enabled || !config.is_valid() {
+            return Ok(None);
+        }
+        // A dedicated summary route retains its legacy byte/row policy.
+        // For the new primary-model fallback, charge an extra model request
+        // only at the token waterline, never just because a page filled up.
+        if settings.routing.target(ModelRole::Summarizer) == (None, None)
+            && config.threshold(capacity).is_none()
+        {
+            config.threshold_percent = Some(75);
+        }
+        let trigger = if config.threshold(capacity).is_some() {
+            Trigger::Custom(config)
+        } else {
+            Trigger::Legacy(capacity * 3 / 4)
+        };
+        self.select_summary(session, capacity, trigger, input_limit)
+    }
+
+    pub fn manual_summary_batch(
+        &self,
+        session: &str,
+        capacity: usize,
+        input_limit: usize,
+    ) -> Result<Option<SummaryBatch>> {
+        self.select_summary(session, capacity, Trigger::Manual, input_limit)
+    }
+
+    fn select_summary(
+        &self,
+        session: &str,
+        capacity: usize,
+        trigger: Trigger,
+        input_limit: usize,
+    ) -> Result<Option<SummaryBatch>> {
         let (chat_bytes, pairs) = chat_limits(capacity);
         let limit = input_limit.min(MAX_SUMMARY_INPUT);
         if limit == 0 || pending(&self.db, session)? {
@@ -447,19 +506,65 @@ impl History {
             (offset, 1)
         } else {
             let bytes = rows.iter().map(|(_, u, a)| u + a).sum::<usize>();
-            if rows.len() == 1 && bytes + super::PAGE_ROW_OVERHEAD > chat_bytes {
-                (0, 1)
-            } else if rows.len() < 2 || (rows.len() < pairs && bytes < pressure) {
+            if rows.is_empty() {
                 return Ok(None);
-            } else {
-                (0, (rows.len() / 2).min(8))
             }
+            match trigger {
+                Trigger::Legacy(pressure) => {
+                    if (rows.len() == 1 && bytes + super::PAGE_ROW_OVERHEAD <= chat_bytes)
+                        || (rows.len() > 1 && rows.len() < pairs && bytes < pressure)
+                    {
+                        return Ok(None);
+                    }
+                }
+                Trigger::Custom(config) => {
+                    // Exclude the summarizer and measurements predating a manual
+                    // compaction. Use an estimate only for unmetered providers.
+                    let last = self
+                        .db
+                        .query_row(
+                            "SELECT snapshot_json FROM usage_snapshots u
+                         JOIN ask_requests a USING(session_id,turn_no)
+                         WHERE u.session_id=?1 AND a.state='answered'
+                           AND u.turn_no>?2 AND u.snapshot_json->>'role'<>'Summarizer'
+                           AND u.sequence>coalesce((SELECT sequence FROM usage_snapshots
+                             JOIN desktop_summaries USING(request_id)
+                             WHERE desktop_summaries.session_id=?1),0)
+                         ORDER BY u.sequence DESC LIMIT 1",
+                            params![session, through],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()?;
+                    let usage = last
+                        .as_deref()
+                        .map(serde_json::from_str::<Usage>)
+                        .transpose()
+                        .map_err(|_| HistoryError::Invalid("invalid summary usage"))?;
+                    let window = usage
+                        .as_ref()
+                        .and_then(|u| u.context_limit)
+                        .map_or(capacity, |limit| limit as usize);
+                    let used = usage
+                        .and_then(|u| {
+                            u.context_used.or(u.input_tokens).map(|input| {
+                                input.saturating_add(u.output_tokens.unwrap_or(0)) as usize
+                            })
+                        })
+                        .unwrap_or_else(|| (bytes + previous.len()).div_ceil(3));
+                    if config.threshold(window).is_none_or(|limit| used < limit) {
+                        return Ok(None);
+                    }
+                }
+                Trigger::Manual => {}
+            }
+            (0, (rows.len() / 2).clamp(1, 8))
         };
         let mut items = Vec::new();
         let mut accepted = None;
         for (number, user, answer) in rows.into_iter().take(count) {
             let batch = |input, next| SummaryBatch {
                 session: session.into(),
+                manual: matches!(trigger, Trigger::Manual),
                 through,
                 target: number,
                 start,
@@ -489,6 +594,31 @@ impl History {
         Ok(accepted)
     }
 
+    /// Bill a standalone summary against its last source turn without creating
+    /// a synthetic user turn or changing an answered request's lifecycle.
+    pub fn record_manual_summary_usage(
+        &mut self,
+        batch: &SummaryBatch,
+        usage: &Usage,
+    ) -> Result<()> {
+        if !batch.manual
+            || usage.role != ModelRole::Summarizer
+            || !usage.request_id.starts_with("compact:")
+        {
+            return Err(HistoryError::UsageIdentity);
+        }
+        let write = self.begin()?;
+        super::WriteBatch::store_usage(
+            write.transaction()?,
+            &batch.session,
+            &usage.request_id,
+            batch.target,
+            usage,
+            true,
+        )?;
+        write.commit()
+    }
+
     /// Compare the exact prior cursor under the write lock. A stale completion,
     /// reused request, or failed final publication must leave the draft intact.
     pub fn save_summary(&mut self, batch: &SummaryBatch, request: &str, body: &str) -> Result<()> {
@@ -504,14 +634,18 @@ impl History {
                 SELECT 1 FROM usage_snapshots u JOIN ask_requests a USING(session_id,turn_no)
                 LEFT JOIN desktop_summaries s ON s.session_id=u.session_id
                 LEFT JOIN desktop_summary_parts p ON p.session_id=u.session_id
-                WHERE u.session_id=?1 AND u.request_id=?2 AND u.turn_no>?3 AND a.state='streaming'
+                WHERE u.session_id=?1 AND u.request_id=?2
+                  AND ((NOT ?6 AND u.turn_no>?3 AND a.state='streaming')
+                    OR (?6 AND u.turn_no=?3 AND a.state='answered' AND u.task_id=u.request_id
+                        AND u.request_id LIKE 'compact:%' AND NOT EXISTS (
+                            SELECT 1 FROM ask_requests WHERE session_id=?1 AND state='streaming')))
                   AND json_extract(u.snapshot_json,'$.role')='Summarizer'
                   AND coalesce(s.through_no,0)=?4 AND coalesce(p.next_byte,0)=?5
                   AND (p.turn_no IS NULL OR p.turn_no=?3)
                   AND u.sequence>coalesce((SELECT sequence FROM usage_snapshots
                       WHERE request_id=coalesce(p.request_id,s.request_id)),0))
              AND EXISTS(SELECT 1 FROM ask_requests WHERE session_id=?1 AND turn_no=?3 AND state='answered')",
-            params![session, request, batch.target, batch.through, batch.start as i64], |r| r.get(0),
+            params![session, request, batch.target, batch.through, batch.start as i64, batch.manual], |r| r.get(0),
         )?;
         let rejected = HistoryError::Invalid("summary publication rejected");
         if !valid || pending(&tx, session)? {

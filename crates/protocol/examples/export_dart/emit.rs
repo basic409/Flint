@@ -109,6 +109,7 @@ impl Codec {
             "String" => Ok(Self::Primitive("String", "_string")),
             "bool" => Ok(Self::Primitive("bool", "_boolean")),
             "f64" => Ok(Self::Primitive("double", "_double")),
+            "u8" => Ok(Self::Primitive("int", "_u8")),
             "u32" => Ok(Self::Primitive("int", "_u32")),
             "i32" => Ok(Self::Primitive("int", "_i32")),
             _ if name.starts_with(char::is_uppercase) => Ok(Self::Model(name)),
@@ -223,24 +224,28 @@ fn record(
                 field.attrs.default(),
                 serde_derive_internals::attr::Default::Default
             );
-        if empty_list {
-            write!(params, "this.{ident} = const [],")?;
+        write!(keys, "'{key}',")?;
+        let decoded = codec.decode(&format!("json['{key}']"));
+        // Match Rust defaults only for absent keys. Explicit null is invalid.
+        let default = match (name, key) {
+            ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
+            ("CompressionConfig", "auto_enabled") => Some("true"),
+            _ if empty_list => Some("const []"),
+            _ => None,
+        };
+        if let Some(value) = default {
+            write!(params, "this.{ident} = {value},")?;
+            write!(
+                decode,
+                "{ident}: json.containsKey('{key}') ? {decoded} : {value},"
+            )?;
         } else {
             if !matches!(codec, Codec::Optional(_)) {
                 params.push_str("required ");
             }
             write!(params, "this.{ident},")?;
+            write!(decode, "{ident}: {decoded},")?;
         }
-        write!(keys, "'{key}',")?;
-        write!(
-            decode,
-            "{ident}: {},",
-            codec.decode(&if empty_list {
-                format!("json.containsKey('{key}') ? json['{key}'] : const []")
-            } else {
-                format!("json['{key}']")
-            })
-        )?;
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
     if fields.is_empty() {
