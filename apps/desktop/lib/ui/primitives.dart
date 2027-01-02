@@ -2116,6 +2116,7 @@ class FlintPopoverMenu extends StatefulWidget {
     this.showLockBadge = false,
     this.compact = false,
     this.expand = false,
+    this.maxHeight = 288,
   });
 
   final String label;
@@ -2133,6 +2134,7 @@ class FlintPopoverMenu extends StatefulWidget {
   final bool showLockBadge;
   final bool compact;
   final bool expand;
+  final double maxHeight;
 
   @override
   State<FlintPopoverMenu> createState() => _FlintPopoverMenuState();
@@ -2282,7 +2284,10 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
         widget.options.length * _rowHeight +
         widget.sectionLabels.length * sectionHeight +
         widget.subtitles.length * subtitleHeight;
-    final desiredH = math.min(288.0, contentH + _inset * 2 + footerH);
+    final desiredH = math.min(
+      widget.maxHeight,
+      contentH + _inset * 2 + footerH,
+    );
     final aboveRoom = origin.dy - 14.0;
     final belowRoom = size.height - bottom - 14.0;
     final showAbove = widget.above

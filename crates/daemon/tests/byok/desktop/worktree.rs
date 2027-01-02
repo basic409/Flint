@@ -1,40 +1,26 @@
 use super::*;
-use std::{path::PathBuf, process::Command as Git};
+use std::path::PathBuf;
+
+#[path = "../../fixtures/git.rs"]
+mod fixture_git;
+pub(super) use fixture_git::git;
 
 #[path = "worktree/delivery.rs"]
 mod delivery;
 
-pub(super) fn git(root: &Path, args: &[&str]) -> Result<String, Box<dyn std::error::Error>> {
-    let output = Git::new("git")
-        .arg("-C")
-        .arg(root)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "user.name=Flint Dev",
-            "-c",
-            "user.email=flint-dev@local.invalid",
-            "-c",
-            "core.autocrlf=false",
-        ])
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err("fixture Git failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().into())
+pub(super) fn fixture(root: &Path) -> Test {
+    fixture_with_file(root, "AGENTS.md")
 }
 
-pub(super) fn fixture(root: &Path) -> Test {
+fn fixture_with_file(root: &Path, name: &str) -> Test {
     fs::create_dir(root)?;
     git(root, &["init", "--quiet", "-b", "main"])?;
-    fs::write(root.join("AGENTS.md"), "old rules")?;
+    fs::write(root.join(name), "old rules")?;
     fs::write(root.join("src.txt"), "base\n")?;
-    git(root, &["add", "--", "AGENTS.md", "src.txt"])?;
+    git(root, &["add", "--", name, "src.txt"])?;
     git(root, &["commit", "--no-gpg-sign", "-qm", "base"])?;
     fs::write(root.join("src.txt"), "未提交的修改\n")?;
-    fs::write(root.join("AGENTS.md"), "当前规则")?;
+    fs::write(root.join(name), "当前规则")?;
     fs::write(root.join(".gitignore"), "generated/\n")?;
     Ok(())
 }

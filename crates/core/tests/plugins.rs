@@ -6,8 +6,6 @@ use flint_core::{
 use serde_json::{Value, json};
 #[cfg(unix)]
 use std::os::unix::fs::{symlink as link_dir, symlink as link_file};
-#[cfg(windows)]
-use std::os::windows::fs::{symlink_dir as link_dir, symlink_file as link_file};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -16,6 +14,42 @@ use std::{
 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
+
+// Windows without Developer Mode can still exercise the directory reparse
+// point and file link-count checks. Propagate all other fixture errors.
+#[cfg(windows)]
+fn link_dir(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+    let (target, link) = (target.as_ref(), link.as_ref());
+    match std::os::windows::fs::symlink_dir(target, link) {
+        Err(e) if e.raw_os_error() == Some(1314) => junction(target, link),
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+fn junction(target: &Path, link: &Path) -> io::Result<()> {
+    let base = target
+        .ancestors()
+        .find(|p| link.starts_with(p))
+        .expect("fixture base");
+    let output = Command::new("cmd.exe")
+        .current_dir(base)
+        .args(["/D", "/C", "mklink", "/J"])
+        .arg(link.strip_prefix(base).expect("fixture link"))
+        .arg(target.strip_prefix(base).expect("fixture target"))
+        .output()?;
+    assert!(output.status.success());
+    Ok(())
+}
+
+#[cfg(windows)]
+fn link_file(target: impl AsRef<Path>, link: impl AsRef<Path>) -> io::Result<()> {
+    let (target, link) = (target.as_ref(), link.as_ref());
+    match std::os::windows::fs::symlink_file(target, link) {
+        Err(e) if e.raw_os_error() == Some(1314) => fs::hard_link(target, link),
+        result => result,
+    }
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -347,18 +381,7 @@ fn workspace_junction_cannot_supply_a_bundle_or_select_global_fallback() -> Test
     f.bundle(Scope::Global, "demo", json!({}))?;
     let collection = f.root.join(".flint/plugins");
     fs::create_dir_all(&collection)?;
-    let result = Command::new("cmd.exe")
-        .current_dir(&collection)
-        .args([
-            "/D",
-            "/C",
-            "mklink",
-            "/J",
-            "demo",
-            r"..\..\..\store\plugins\demo",
-        ])
-        .output()?;
-    assert!(result.status.success());
+    junction(&f.store.join("plugins/demo"), &collection.join("demo"))?;
     assert!(collection.join("demo/plugin.json").is_file());
     let report = inventory(&f.store, Some(&f.root))?;
     assert!(report.plugins.is_empty());

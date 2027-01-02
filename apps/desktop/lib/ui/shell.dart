@@ -1108,6 +1108,50 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     unawaited(_refreshPromptTemplates(s.workspaceId));
   }
 
+  Future<void> _openWorktreeSession(
+    String id,
+    ChatSession? created,
+    bool git,
+  ) async {
+    final workspace = _activeWorkspace?.workspaceId;
+    final initial = _selectedSessionId;
+    bool current() =>
+        mounted &&
+        initial == _selectedSessionId &&
+        workspace != null &&
+        workspace == _activeWorkspace?.workspaceId;
+    var session = created ?? _metaFor(id);
+    // A worktree can outlive the first page of conversations, or be archived.
+    for (final archived in [false, true]) {
+      final seen = <int>{};
+      int? before;
+      while (session == null && current()) {
+        final page = await _readSessions(
+          DesktopCommandSessions(
+            before: before,
+            archived: archived ? true : null,
+          ),
+          only: id,
+        );
+        session = page.sessions.where((s) => s.sessionId == id).firstOrNull;
+        before = page.nextBefore;
+        if (before == null || !seen.add(before)) break;
+      }
+    }
+    if (!current()) return;
+    if (session == null ||
+        session.workspaceId != workspace ||
+        session.sessionId != id) {
+      throw const BackendErrorRejected(reason: '找不到工作树绑定的会话，请刷新后重试。');
+    }
+    if (created != null && _metaFor(id) == null) {
+      _sessions = [created, ..._sessions];
+    }
+    _selectSession(session);
+    if (git) _setRightOpen(true, tab: 4);
+    _composerFocus.requestFocus();
+  }
+
   Future<void> _loadMoreSessions() async {
     final before = _nextSessionsBefore;
     if (before == null || _loadingMoreSessions) return;
@@ -2341,10 +2385,15 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         if (entry.value.generating.value != null) entry.key,
     };
 
-    final runningWorkspaces = {
-      for (final id in runningIds)
-        ?(_metaFor(id) ?? _selections[id]?.session)?.workspaceId,
-    };
+    final runningWorkspaces = <int>{};
+    final runningInWorkspace = <String>{};
+    for (final id in runningIds) {
+      final workspaceId =
+          (_metaFor(id) ?? _selections[id]?.session)?.workspaceId;
+      if (workspaceId == null) continue;
+      runningWorkspaces.add(workspaceId);
+      if (workspaceId == activeWs?.workspaceId) runningInWorkspace.add(id);
+    }
 
     // Share the remaining space between the two resizable panes without
     // overwriting the user's preferred widths when the window shrinks.
@@ -2590,6 +2639,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                     child: RepaintBoundary(
                       child: FlintInspector(
                         session: activeCtrl,
+                        workspaceRunning: runningInWorkspace.isNotEmpty,
+                        runningSessionIds: runningInWorkspace,
                         goalCard: GoalCard(
                           key: ValueKey(_selectedSessionId),
                           chatId: _selectedSessionId,
@@ -2605,9 +2656,6 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                           onSaveDraft: _saveDraftGoal,
                           titleFocus: _goalFocus,
                         ),
-                        workspaceRunning: runningWorkspaces.contains(
-                          activeWs?.workspaceId,
-                        ),
                         toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
                         workspace: activeWs,
                         directWorkspace:
@@ -2620,6 +2668,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                             : () => unawaited(
                                 _refreshBranch(activeWs.workspaceId),
                               ),
+                        onOpenWorktreeSession: _openWorktreeSession,
                         onRequestFileChange: _attachFileQuote,
                         openedFiles: _openedFiles,
                         activeFileIndex: _activeFileIndex,

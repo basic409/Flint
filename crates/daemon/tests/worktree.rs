@@ -1,31 +1,15 @@
 use flint_core::{NativeToolCancellationToken, StopHookRunIdentity};
 use flint_daemon::{Worktree, run_headless};
-use std::{error::Error, fs, path::Path, process::Command};
+use std::{error::Error, fs, path::Path};
+
+#[path = "fixtures/git.rs"]
+mod fixture_git;
+use fixture_git::git;
 
 #[path = "worktree/restart.rs"]
 mod restart;
 
 type Test = Result<(), Box<dyn Error>>;
-
-fn git(repo: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(repo)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "user.name=Flint Dev",
-            "-c",
-            "user.email=flint-dev@local.invalid",
-        ])
-        .args(args)
-        .output()?;
-    if !output.status.success() {
-        return Err("fixture Git failed".into());
-    }
-    Ok(String::from_utf8(output.stdout)?.trim().into())
-}
 
 fn fixture(repo: &Path) -> Test {
     fs::create_dir(repo)?;
