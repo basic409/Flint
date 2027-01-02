@@ -10,6 +10,8 @@
 2. For a standalone installation, keep `flint-daemon desktop-serve` running in one terminal and run `flint status` in another under the same OS account. The CLI connects to an existing service.
 3. Check the executable path and PID in `flint server-info`. Its version and `flint --version` report package versions, which may differ from the release number in **设置 → 应用更新**. If several builds are installed, finish work and fully exit the old one before launching the intended copy.
 
+Run [`flint doctor --json`](CLI.md#service) to separate connection errors from storage problems. If only the daemon check fails, try `flint usage --days 7 --json` to read local totals while the service is stopped. If SQLite cannot open, preserve the complete store before attempting recovery.
+
 ## Why does private storage fail on Windows 10?
 
 On Windows 10 build 19045, opening a drive root could report `STATUS_REPARSE_POINT_ENCOUNTERED` even on an ordinary local NTFS volume. Builds containing the fix in [#13](../CHANGELOG.md#unreleased) retry that step only for a verified local disk mapping.
@@ -53,10 +55,12 @@ flint sessions
 flint history chat-1
 flint events chat-1 > events.json
 flint terminal chat-1 TURN_ID > terminal.txt
-flint export chat-1 --format markdown --output conversation.md
+flint sessions export chat-1 --format md --output conversation.md
 ```
 
 `events` returns one page. Use `--after N` with the last consumed sequence for the next page. `terminal` captures available output and reports truncation on standard error. The transcript is redacted on export. Review **all** files manually and remove private paths, source, prompts and credentials. Share only the smallest relevant excerpt with the OS build, app version and steps. For vulnerabilities, [report privately](../SECURITY.md).
+
+If export fails, verify the session ID, wait for pending work and check the daemon connection. Retry with a new filename in an existing writable folder. For a readable copy without a terminal, use [desktop export](USER_GUIDE.md#export-a-session).
 
 ## Why is an update blocked?
 

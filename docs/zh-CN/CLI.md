@@ -36,6 +36,8 @@ flint usage --days 7 --json
 
 `doctor` 和用量汇总只读本地历史记录，不会启动后台服务或迁移数据库。后台服务停止时，连接检查会失败，仍可查询用量汇总。
 
+脚本执行 `flint doctor --json` 时，即使退出码为 `1`，也请读取 `checks`。每项均有 `name`、`status`（`ok`、`warn` 或 `error`）和 `detail`，部分还带有 `suggestion`。后台服务警告可能表示与 CLI 版本不一致。配置目录警告可能表示尚未配置厂商或模型。统计数量时不会测试端点。
+
 ### 工作区与会话
 
 | 命令 | 说明 |
@@ -57,6 +59,8 @@ flint usage --days 7 --json
 
 使用 `sessions export` 时，加上 `--output FILE` 可将会话记录保存到文件。CLI 先在目标目录写入临时文件，写完后才会在目标路径显示完整文件。覆盖已有普通文件需要 `--force`。请使用本地路径，Windows 下不接受 UNC 路径。旧命令 `export` 默认覆盖已有文件并包含工具摘要。
 
+例如，在可写的私有目录运行 `flint sessions export chat-1 --format json --output conversation.json`。若文件已存在，可改用新文件名。即使指定 `--force`，目标也不能是目录或符号链接。[桌面导出窗口](USER_GUIDE.md#导出会话)提供 Markdown 和纯文本两种格式。
+
 ### 发送、流式订阅与计量
 
 | 命令 | 说明 |
@@ -77,7 +81,7 @@ flint usage --days 7 --json
 
 | 模式 | 作用 |
 | --- | --- |
-| `ask` | 只读问答 |
+| `ask` | 禁止内置编辑。经单次审批仍可执行[工作区命令](SECURITY.md#工作区命令)。 |
 | `plan` | 编辑前需要批准计划中的文件范围 |
 | `sandbox-auto` | 工作区未设模式时的默认策略。普通编辑需要快照，敏感操作请求审批。 |
 | `full-auto` | 符合条件的操作可免去重复确认，包括删除。可简写为 `--full-auto`。 |
@@ -93,6 +97,8 @@ flint usage --days 7 --json
 用户和助手的每条非空消息各计一次。每个请求只计最新的用量快照。任一请求缺少某类 Token 计数时，JSON 中该类合计为 `null`。
 
 `costs.known` 按原币种汇总费用，分别列出上报金额和估算金额。金额为十进制字符串，费用为零的组显示 `"0"`。CLI 只显示由三个 ASCII 字母组成的币种代码，其余标签均会遮盖。缺少金额的请求单独计入 `costs.unknown_pricing_requests`。
+
+`--days` 和 `--json` 仅用于汇总报告。查看单个会话时，直接运行 `flint usage chat-1`，不加汇总选项。与桌面端比较时，请核对[每日预算的统计时段](PROTOCOLS.md#预算提醒)。
 
 ### 审批、变更审查与回滚
 
@@ -139,4 +145,4 @@ flint usage --days 7 --json
 | `0` | 命令执行成功（同步 `send` 已完成，或 `--detach` 已成功受理） |
 | `1` | `doctor` 发现警告或错误，或命令发生运行时错误，例如无法连接后台服务、输入为空或超限、请求被拒绝或运行中的任务阻止停服 |
 | `2` | 参数或选项组合错误 |
-| `3` | 同步 `send` 的任务状态为失败（`Failed`）、取消（`Cancelled`）或超出预算（`BudgetExceeded`） |
+| `3` | 同步 `send` 失败、被取消或超出本轮预算 |
