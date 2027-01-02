@@ -81,7 +81,10 @@ String? detectImageMime(Uint8List bytes) {
   return null;
 }
 
-/// Bottom dock with a growing editor and session-scoped controls.
+/// Floating borderless chat composer (`maxWidth: 780`, `18px` radius) with
+/// Windows IME composition guard, standalone Orchestrator model entry,
+/// content-fitted Effort picker, integrated borderless Usage popover, and
+/// morphing Send / Stop button.
 class FlintComposer extends StatefulWidget {
   const FlintComposer({
     super.key,
@@ -91,6 +94,7 @@ class FlintComposer extends StatefulWidget {
     this.budgetSummary,
     required this.workspaces,
     required this.selectedWorkspace,
+    required this.branch,
     this.directWorkspace = false,
     required this.selectedModel,
     required this.useCli,
@@ -130,6 +134,7 @@ class FlintComposer extends StatefulWidget {
   final BudgetSummary? budgetSummary;
   final List<Workspace> workspaces;
   final Workspace? selectedWorkspace;
+  final String? branch;
   final bool directWorkspace;
   final ModelRef? selectedModel;
   final bool useCli;
@@ -216,19 +221,17 @@ class _FlintComposerState extends State<FlintComposer> {
   @override
   void initState() {
     super.initState();
-    _focused = widget.focusNode.hasFocus;
     _syncCachedAttachments();
     widget.controller.addListener(_resetSlash);
     widget.focusNode.addListener(_syncFocus);
   }
 
   void _syncCachedAttachments() {
-    final images = widget.useCli
-        ? const <PendingImage>[]
-        : widget.attachedImages;
-    if (widget.attachedQuotes.isNotEmpty || images.isNotEmpty) {
+    if (widget.attachedQuotes.isNotEmpty) {
       _lastQuotes = widget.attachedQuotes;
-      _lastImages = images;
+    }
+    if (!widget.useCli && widget.attachedImages.isNotEmpty) {
+      _lastImages = widget.attachedImages;
     }
   }
 
@@ -247,12 +250,9 @@ class _FlintComposerState extends State<FlintComposer> {
         oldWidget.controller != widget.controller) {
       _slashIndex = 0;
       _slashDismissed = false;
-      _lastImages = const [];
-      _lastQuotes = const [];
     }
     _syncCachedAttachments();
     if (oldWidget.focusNode != widget.focusNode) {
-      _focused = widget.focusNode.hasFocus;
       oldWidget.focusNode.removeListener(_syncFocus);
       widget.focusNode.addListener(_syncFocus);
     }
@@ -330,7 +330,7 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 
   void _send() {
-    if (_locked || isComposingText(widget.controller.value)) return;
+    if (_locked) return;
     if (widget.controller.text.trim() != '/compact') {
       widget.onSend();
       return;
@@ -374,31 +374,18 @@ class _FlintComposerState extends State<FlintComposer> {
         isComposingText(controller.value)) {
       return;
     }
-    if (text != null && text.isNotEmpty) _insertDraft(before, range, text);
-    widget.focusNode.requestFocus();
-  }
-
-  // Use one editing update so replacement works with undo and reversed selections.
-  void _insertDraft(TextEditingValue before, TextSelection range, String text) {
-    widget.controller.value = before
-        .replaced(range, text)
-        .copyWith(
-          selection: TextSelection.collapsed(offset: range.start + text.length),
-          composing: TextRange.empty,
-        );
-  }
-
-  void _referenceFile(String path) {
-    final before = widget.controller.value;
-    if (isComposingText(before)) return;
-    final offset = before.selection.isValid
-        ? before.selection.start
-        : before.text.length;
-    _insertDraft(
-      before,
-      TextSelection.collapsed(offset: offset),
-      '[针对文件 $path]\n',
-    );
+    if (text != null && text.isNotEmpty) {
+      // Preserve EditableText's undo history and replace even a reversed selection
+      // in one update, without a transient empty value or clipboard write.
+      controller.value = before
+          .replaced(range, text)
+          .copyWith(
+            selection: TextSelection.collapsed(
+              offset: range.start + text.length,
+            ),
+            composing: TextRange.empty,
+          );
+    }
     widget.focusNode.requestFocus();
   }
 
@@ -498,50 +485,46 @@ class _FlintComposerState extends State<FlintComposer> {
           alignment: Alignment.centerLeft,
           child: ConstrainedBox(
             constraints: BoxConstraints(
-              maxWidth:
-                  FlintButtonSize.standard.maxWidth +
-                  2 * FlintCorners.menuInset,
+              maxWidth: FlintButtonSize.standard.maxWidth + 12,
             ),
-            child: Padding(
-              padding: const EdgeInsets.only(bottom: 4),
-              child: FlintHairline.menu(
-                palette: p,
-                child: Padding(
-                  padding: const EdgeInsets.all(FlintCorners.menuInset),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      for (final (i, template) in options.indexed)
-                        FlintButton(
-                          key: ValueKey(
-                            template == null
-                                ? 'slash-compact'
-                                : 'slash-tpl-${template.name}',
-                          ),
-                          label: template != null
-                              ? '/${template.name}'
-                              : widget.useCli || widget.session?.command == null
-                              ? '/compact  请先打开模型会话'
-                              : '/compact  压缩上下文',
-                          selected:
-                              !composing && i == _slashIndex % options.length,
-                          expand: true,
-                          alignment: Alignment.centerLeft,
-                          disabledTooltip: composing
-                              ? '请先完成文字输入'
-                              : template == null
-                              ? _compactReason
-                              : null,
-                          showLockBadge: template == null && _running,
-                          onPressed:
-                              composing || (template == null && _compactBlocked)
-                              ? null
-                              : () => _selectSlash(template),
-                        ),
-                    ],
-                  ),
-                ),
+            child: Container(
+              margin: const EdgeInsets.only(bottom: 4),
+              padding: const EdgeInsets.all(6),
+              decoration: BoxDecoration(
+                color: p.popover,
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (final (i, template) in options.indexed)
+                    FlintButton(
+                      key: ValueKey(
+                        template == null
+                            ? 'slash-compact'
+                            : 'slash-tpl-${template.name}',
+                      ),
+                      label: template != null
+                          ? '/${template.name}'
+                          : widget.useCli || widget.session?.command == null
+                          ? '/compact  请先打开模型会话'
+                          : '/compact  压缩上下文',
+                      selected: !composing && i == _slashIndex % options.length,
+                      expand: true,
+                      alignment: Alignment.centerLeft,
+                      disabledTooltip: composing
+                          ? '请先完成文字输入'
+                          : template == null
+                          ? _compactReason
+                          : null,
+                      showLockBadge: template == null && _running,
+                      onPressed:
+                          composing || (template == null && _compactBlocked)
+                          ? null
+                          : () => _selectSlash(template),
+                    ),
+                ],
               ),
             ),
           ),
@@ -591,14 +574,11 @@ class _FlintComposerState extends State<FlintComposer> {
               : FlintMotion.fast,
           child: alert == null
               ? const SizedBox.shrink()
-              : Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: FlintBudgetBanner(
-                    alert: alert,
-                    onDismiss: session.dismissBudgetAlert,
-                    onCompact: _compactBlocked ? null : session.compactContext,
-                    compactDisabledTooltip: _compactReason,
-                  ),
+              : FlintBudgetBanner(
+                  alert: alert,
+                  onDismiss: session.dismissBudgetAlert,
+                  onCompact: _compactBlocked ? null : session.compactContext,
+                  compactDisabledTooltip: _compactReason,
                 ),
         );
       },
@@ -622,212 +602,6 @@ class _FlintComposerState extends State<FlintComposer> {
     );
     final executor = widget.selectedModel ?? widget.settings.routing.executor;
     final currentConfig = widget.settings.resolveModel(executor);
-    final usage = FlintUsageButton(
-      key: ObjectKey(widget.session),
-      returnFocus: widget.focusNode,
-      compression: widget.settings.compression,
-      session: widget.session,
-      compactBlocked: _locked,
-      compactDisabledTooltip: _compactReason,
-      useCli: widget.useCli,
-      role: widget.orchestrating ? ModelRole.planner : ModelRole.executor,
-      primaryLabel: widget.useCli
-          ? '只读 CLI'
-          : widget.orchestrating
-          ? activePlanner?.displayName
-          : currentConfig?.displayName,
-      model: widget.orchestrating ? widget.settings.routing.planner : executor,
-      configuredLimit: widget.orchestrating
-          ? activePlanner?.contextLimit
-          : currentConfig?.contextLimit,
-      secondaryModel: widget.orchestrating ? executor : null,
-      secondaryLabel: widget.orchestrating ? currentConfig?.displayName : null,
-      secondaryConfiguredLimit: widget.orchestrating
-          ? currentConfig?.contextLimit
-          : null,
-    );
-
-    final showWorkspaceStrip =
-        widget.onSelectWorkspace != null ||
-        widget.directWorkspace ||
-        widget.activeFile?.trim().isNotEmpty == true;
-    return Align(
-      alignment: Alignment.bottomCenter,
-      heightFactor: 1,
-      child: ConstrainedBox(
-        constraints: FlintColumn.frame,
-        child: RepaintBoundary(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              FlintColumn.gutter,
-              0,
-              FlintColumn.gutter,
-              8,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (showWorkspaceStrip) _buildWorkspaceStrip(p),
-                if (widget.session case final session? when !widget.useCli)
-                  _budgetSlot(session, usage),
-                if (_draftBudgetAlert case final alert?)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: FlintBudgetBanner(
-                      alert: alert,
-                      onDismiss: () =>
-                          setState(() => _draftBudgetDismissed = true),
-                    ),
-                  ),
-                _slashMenu(p),
-                FlintHairline(
-                  radius: FlintCorners.composer,
-                  child: Container(
-                    key: const ValueKey('composer-card'),
-                    decoration: BoxDecoration(
-                      color: _focused ? p.elevated : p.surface,
-                      borderRadius: BorderRadius.circular(
-                        FlintCorners.composer,
-                      ),
-                    ),
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        _attachments(context),
-                        _editor(context, p),
-                        _toolbar(
-                          models: models,
-                          planner: activePlanner,
-                          executor: executor,
-                          currentConfig: currentConfig,
-                          usage: usage,
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _toolbar({
-    required List<ModelConfig> models,
-    required ModelConfig? planner,
-    required ModelRef? executor,
-    required ModelConfig? currentConfig,
-    required FlintUsageButton usage,
-  }) {
-    final showExecutor =
-        widget.orchestrating && !widget.useCli && planner != null;
-    final executorLabel = currentConfig?.displayName ?? '未选执行模型';
-    final showEffort =
-        !widget.useCli &&
-        widget.selectedModel != null &&
-        currentConfig?.supportsReasoning != false;
-    // Keep the route together when the inspector opens. At smaller widths
-    // the second group moves below it, with Send aligned to the last line.
-    Widget group(List<Widget> controls) => Wrap(
-      spacing: FlintButtonSize.toolbarGap,
-      runSpacing: FlintButtonSize.toolbarGap,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: controls,
-    );
-
-    final route = group([
-      if (!widget.useCli && widget.onAddImage != null)
-        FlintButton(
-          size: FlintButtonSize.toolbar,
-          key: const ValueKey('composer-add-image'),
-          icon: FlintGlyph.image,
-          tooltip: '添加图片',
-          disabledTooltip:
-              _lockReason('添加图片') ?? '每轮最多添加 $kMaxVisionImagesPerTurn 张图片',
-          onPressed:
-              _locked || widget.attachedImages.length >= kMaxVisionImagesPerTurn
-              ? null
-              : widget.onAddImage,
-        ),
-      _modelPicker(models, planner, currentConfig, showEffort),
-      if (showExecutor) _executorPicker(models, executor, executorLabel),
-    ]);
-    final tools = group([
-      if (showEffort)
-        FlintFadeIn(
-          offsetY: 0,
-          child: EffortPicker(
-            model: widget.selectedModel!,
-            above: true,
-            returnFocus: widget.focusNode,
-            disabledTooltip: _lockReason('调整思考强度'),
-            onChanged: _locked
-                ? null
-                : widget.onSelectEffort ?? widget.onSelectModel,
-          ),
-        ),
-      if (!widget.useCli &&
-          widget.selectedWorkspace != null &&
-          widget.onSelectApprovalMode != null)
-        _approvalPicker(),
-      FlintButton(
-        key: const ValueKey('composer-snippets'),
-        size: FlintButtonSize.toolbar,
-        icon: FlintGlyph.quote,
-        tooltip: '插入提示模板',
-        onPressed: _insertSnippet,
-      ),
-      usage,
-    ]);
-    return DecoratedBox(
-      decoration: BoxDecoration(
-        color: FlintPalette.of(context).surface,
-        borderRadius: const BorderRadius.vertical(
-          bottom: Radius.circular(FlintCorners.composer),
-        ),
-      ),
-      child: Padding(
-        // The 32px controls are centered on the 36px send button.
-        padding: const EdgeInsets.fromLTRB(
-          FlintCorners.toolbarInset,
-          6,
-          FlintCorners.cardInset,
-          FlintCorners.cardInset,
-        ),
-        child: Row(
-          spacing: FlintButtonSize.actionGap,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: group([route, tools]),
-              ),
-            ),
-            _primaryAction(),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _modelPicker(
-    List<ModelConfig> models,
-    ModelConfig? activePlanner,
-    ModelConfig? currentConfig,
-    bool showEffort,
-  ) {
-    if (widget.onResync != null && !widget.syncing) {
-      return FlintButton(
-        size: FlintButtonSize.toolbar,
-        label: '重新同步引擎',
-        onPressed: widget.onResync,
-      );
-    }
     final executorLabel = currentConfig?.displayName ?? '未选执行模型';
     final hasPlannerOption = activePlanner != null || models.isNotEmpty;
 
@@ -883,131 +657,414 @@ class _FlintComposerState extends State<FlintComposer> {
         : models.isEmpty
         ? '配置模型'
         : '选择模型';
-    if (options.isEmpty) {
-      return FlintButton(
-        size: FlintButtonSize.toolbar,
-        label: '配置模型',
-        icon: FlintGlyph.spark,
-        disabledTooltip: _lockReason('配置模型'),
-        showLockBadge: _running,
-        onPressed: _locked ? null : widget.onOpenSettings,
-      );
-    }
-    return LayoutBuilder(
-      builder: (context, bounds) {
-        // Allow for the executor badge and the usage meter
-        // before wrapping onto a second toolbar row.
-        final cap = switch ((showExecutor, showEffort)) {
-          (true, _) => 124.0,
-          (false, true) when bounds.maxWidth < 610 => 146.0,
-          _ => 184.0,
-        };
-        return ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: cap),
-          child: FlintPopoverMenu(
-            key: const ValueKey('composer-model'),
-            label: modelLabel,
-            sectionLabels: {
-              if (models.isNotEmpty) 1: '单独模型',
-              if (widget.canUseCli && models.isNotEmpty)
-                options.length - 1: '其他',
-            },
-            subtitles: {
-              if (hasPlannerOption)
-                0: activePlanner == null
-                    ? '前往设置选择规划模型'
-                    : '${activePlanner.displayName} → $executorLabel',
-            },
-            disabledTooltip: _lockReason('切换模型'),
-            showLockBadge: _running,
-            icon: widget.useCli ? FlintGlyph.terminal : null,
-            options: options,
-            index: selectedIdx,
-            above: true,
-            returnFocus: widget.focusNode,
-            compact: true,
-            footer: (
-              label: '管理模型与厂商…',
-              icon: FlintGlyph.settings,
-              action: widget.onOpenSettings,
-            ),
-            onSelected: _locked
-                ? null
-                : (i) {
-                    if (i >= 0 && i < actions.length) {
-                      actions[i]();
-                    }
-                  },
-          ),
-        );
-      },
-    );
-  }
 
-  Widget _approvalPicker() {
-    const options = ApprovalModeLabel.options;
-    final canChangeMode = !_locked && options.containsKey(widget.approvalMode);
-    return KeyedSubtree(
-      key: ValueKey(widget.session?.feed.cursor.sessionId),
-      child: FlintPopoverMenu(
-        key: const ValueKey('approval-mode-picker'),
-        label: widget.approvalMode.label,
-        disabledTooltip: _lockReason('切换协作模式') ?? '当前会话不支持切换协作模式',
-        icon: widget.approvalMode == AgentMode.fullAuto
-            ? FlintGlyph.bolt
-            : FlintGlyph.shield,
-        options: options.values.toList(growable: false),
-        index: options.keys.toList().indexOf(widget.approvalMode),
-        above: true,
-        returnFocus: widget.focusNode,
-        compact: true,
-        onSelected: !canChangeMode
-            ? null
-            : (i) => widget.onSelectApprovalMode!(options.keys.elementAt(i)),
-      ),
-    );
-  }
+    final showEffort =
+        !widget.useCli &&
+        widget.selectedModel != null &&
+        currentConfig?.supportsReasoning != false;
 
-  Widget _attachments(BuildContext context) {
-    final images = widget.useCli
-        ? const <PendingImage>[]
-        : widget.attachedImages;
-    final visible = widget.attachedQuotes.isNotEmpty || images.isNotEmpty;
-    return FlintAccordion(
-      expanded: visible,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          FlintCorners.menuInset,
-          FlintCorners.menuInset,
-          FlintCorners.menuInset,
-          0,
-        ),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 120),
-          child: SingleChildScrollView(
-            primary: false,
-            child: Wrap(
+    final usage = FlintUsageButton(
+      key: ObjectKey(widget.session),
+      compression: widget.settings.compression,
+      session: widget.session,
+      compactBlocked: _locked,
+      compactDisabledTooltip: _compactReason,
+      useCli: widget.useCli,
+      role: widget.orchestrating ? ModelRole.planner : ModelRole.executor,
+      primaryLabel: widget.useCli
+          ? '只读 CLI'
+          : widget.orchestrating
+          ? activePlanner?.displayName
+          : currentConfig?.displayName,
+      model: widget.orchestrating ? widget.settings.routing.planner : executor,
+      configuredLimit: widget.orchestrating
+          ? activePlanner?.contextLimit
+          : currentConfig?.contextLimit,
+      secondaryModel: widget.orchestrating ? executor : null,
+      secondaryLabel: widget.orchestrating ? currentConfig?.displayName : null,
+      secondaryConfiguredLimit: widget.orchestrating
+          ? currentConfig?.contextLimit
+          : null,
+    );
+
+    final showWorkspaceStrip =
+        widget.onSelectWorkspace != null || widget.selectedWorkspace != null;
+    final approvalLabel = switch (widget.approvalMode) {
+      AgentMode.ask => '只读问答',
+      AgentMode.plan => '计划审批',
+      AgentMode.sandboxAuto => '受控审批',
+      AgentMode.fullAuto => '自主执行',
+    };
+    final canChangeMode =
+        !_locked &&
+        (widget.approvalMode == AgentMode.sandboxAuto ||
+            widget.approvalMode == AgentMode.fullAuto);
+
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 780),
+        child: RepaintBoundary(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                for (final q in visible ? widget.attachedQuotes : _lastQuotes)
-                  _QuotePillChip(
-                    key: ValueKey('quote-chip-${q.id}'),
-                    quote: q,
-                    onRemove: widget.onRemoveQuote == null
-                        ? null
-                        : () => widget.onRemoveQuote!(q.id),
+                if (showWorkspaceStrip) _buildWorkspaceStrip(p),
+                if (widget.session case final session? when !widget.useCli)
+                  _budgetSlot(session, usage),
+                if (_draftBudgetAlert case final alert?)
+                  FlintBudgetBanner(
+                    alert: alert,
+                    onDismiss: () =>
+                        setState(() => _draftBudgetDismissed = true),
                   ),
-                for (final img in visible ? images : _lastImages)
-                  _ImageThumbChip(
-                    key: ValueKey('img-thumb-${img.id}'),
-                    image: img,
-                    onPreview: () => _showImagePreview(context, img),
-                    onRemove: widget.onRemoveImage == null
-                        ? null
-                        : () => widget.onRemoveImage!(img.id),
+                _slashMenu(p),
+                Container(
+                  key: const ValueKey('composer-card'),
+                  decoration: BoxDecoration(
+                    color: _focused ? p.elevated : p.surface,
+                    borderRadius: BorderRadius.circular(
+                      FlintButtonSize.radius + 12,
+                    ),
                   ),
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      FlintAccordion(
+                        expanded: widget.attachedQuotes.isNotEmpty,
+                        child: Padding(
+                          padding: const EdgeInsets.only(bottom: 8),
+                          child: Wrap(
+                            spacing: 6,
+                            runSpacing: 6,
+                            children: [
+                              for (final q
+                                  in widget.attachedQuotes.isNotEmpty
+                                      ? widget.attachedQuotes
+                                      : _lastQuotes)
+                                _QuotePillChip(
+                                  key: ValueKey('quote-chip-${q.id}'),
+                                  quote: q,
+                                  onRemove: widget.onRemoveQuote == null
+                                      ? null
+                                      : () => widget.onRemoveQuote!(q.id),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      FlintAccordion(
+                        expanded:
+                            !widget.useCli && widget.attachedImages.isNotEmpty,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(0, 6, 6, 8),
+                          child: Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              for (final img
+                                  in (!widget.useCli &&
+                                          widget.attachedImages.isNotEmpty)
+                                      ? widget.attachedImages
+                                      : _lastImages)
+                                _ImageThumbChip(
+                                  key: ValueKey('img-thumb-${img.id}'),
+                                  image: img,
+                                  onPreview: () =>
+                                      _showImagePreview(context, img),
+                                  onRemove: widget.onRemoveImage == null
+                                      ? null
+                                      : () => widget.onRemoveImage!(img.id),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      Focus(
+                        canRequestFocus: false,
+                        onKeyEvent: _handleKey,
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 220),
+                          child: Actions(
+                            actions: {PasteTextIntent: _pasteAction},
+                            child: TextField(
+                              controller: widget.controller,
+                              focusNode: widget.focusNode,
+                              contextMenuBuilder: _contextMenu,
+                              minLines: 1,
+                              maxLines: 8,
+                              cursorWidth: 1.6,
+                              cursorRadius: const Radius.circular(1),
+                              cursorColor: p.fg,
+                              style: FlintText.body.copyWith(
+                                color: p.fg,
+                                fontSize: 15,
+                                height: 1.55,
+                              ),
+                              decoration: InputDecoration(
+                                isDense: true,
+                                border: InputBorder.none,
+                                hintText: _running
+                                    ? '正在执行中… 点击右侧停止，或等待本轮完成'
+                                    : '描述任务或提出问题',
+                                hintStyle: FlintText.body.copyWith(
+                                  color: p.muted.withValues(alpha: 0.72),
+                                  fontSize: 15,
+                                  height: 1.55,
+                                ),
+                                contentPadding: const EdgeInsets.fromLTRB(
+                                  6,
+                                  2,
+                                  6,
+                                  4,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      Row(
+                        spacing: FlintButtonSize.actionGap,
+                        crossAxisAlignment: CrossAxisAlignment.end,
+                        children: [
+                          Expanded(
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Wrap(
+                                spacing: FlintButtonSize.toolbarGap,
+                                runSpacing: FlintButtonSize.toolbarGap,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  if (!widget.useCli &&
+                                      widget.onAddImage != null)
+                                    FlintButton(
+                                      size: FlintButtonSize.toolbar,
+                                      key: const ValueKey('composer-add-image'),
+                                      icon: FlintGlyph.image,
+                                      tooltip: '添加图片',
+                                      disabledTooltip:
+                                          _lockReason('添加图片') ??
+                                          '每轮最多添加 $kMaxVisionImagesPerTurn 张图片',
+                                      onPressed:
+                                          _locked ||
+                                              widget.attachedImages.length >=
+                                                  kMaxVisionImagesPerTurn
+                                          ? null
+                                          : widget.onAddImage,
+                                    ),
+                                  if (widget.onResync != null &&
+                                      !widget.syncing)
+                                    FlintButton(
+                                      size: FlintButtonSize.toolbar,
+                                      label: '重新同步引擎',
+                                      onPressed: widget.onResync,
+                                    )
+                                  else if (options.isEmpty)
+                                    FlintButton(
+                                      size: FlintButtonSize.toolbar,
+                                      label: '配置模型',
+                                      icon: FlintGlyph.spark,
+                                      disabledTooltip: _lockReason('配置模型'),
+                                      showLockBadge: _running,
+                                      onPressed: _locked
+                                          ? null
+                                          : widget.onOpenSettings,
+                                    )
+                                  else
+                                    LayoutBuilder(
+                                      builder: (context, bounds) {
+                                        // Allow for the executor badge and the usage meter
+                                        // before wrapping onto a second toolbar row.
+                                        final cap = switch ((
+                                          showExecutor,
+                                          showEffort,
+                                        )) {
+                                          (true, _) => 136.0,
+                                          (false, true)
+                                              when bounds.maxWidth < 610 =>
+                                            146.0,
+                                          _ => 184.0,
+                                        };
+                                        return ConstrainedBox(
+                                          constraints: BoxConstraints(
+                                            maxWidth: cap,
+                                          ),
+                                          child: FlintPopoverMenu(
+                                            key: const ValueKey(
+                                              'composer-model',
+                                            ),
+                                            label: modelLabel,
+                                            sectionLabels: {
+                                              if (models.isNotEmpty) 1: '单独模型',
+                                              if (widget.canUseCli &&
+                                                  models.isNotEmpty)
+                                                options.length - 1: '其他',
+                                            },
+                                            subtitles: {
+                                              if (hasPlannerOption)
+                                                0: activePlanner == null
+                                                    ? '前往设置选择规划模型'
+                                                    : '${activePlanner.displayName} → $executorLabel',
+                                            },
+                                            disabledTooltip: _lockReason(
+                                              '切换模型',
+                                            ),
+                                            showLockBadge: _running,
+                                            icon: widget.orchestrating
+                                                ? FlintGlyph.spark
+                                                : widget.useCli
+                                                ? FlintGlyph.terminal
+                                                : null,
+                                            options: options,
+                                            index: selectedIdx,
+                                            above: true,
+                                            compact: true,
+                                            footer: (
+                                              label: '管理模型与厂商…',
+                                              icon: FlintGlyph.settings,
+                                              action: widget.onOpenSettings,
+                                            ),
+                                            onSelected: _locked
+                                                ? null
+                                                : (i) {
+                                                    if (i >= 0 &&
+                                                        i < actions.length) {
+                                                      actions[i]();
+                                                    }
+                                                  },
+                                          ),
+                                        );
+                                      },
+                                    ),
+                                  if (showExecutor)
+                                    ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 124,
+                                      ),
+                                      child: FlintButton(
+                                        size: FlintButtonSize.toolbar,
+                                        key: const ValueKey(
+                                          'orchestrator-executor-badge',
+                                        ),
+                                        label: '→ $executorLabel',
+                                        tooltip:
+                                            '规划模型「${activePlanner.displayName}」分配任务，执行模型「$executorLabel」负责执行。点击调整路由',
+                                        disabledTooltip: _lockReason('调整模型路由'),
+                                        onPressed: _locked
+                                            ? null
+                                            : widget.onOpenRouting ??
+                                                  widget.onOpenSettings,
+                                      ),
+                                    ),
+                                  if (showEffort)
+                                    FlintFadeIn(
+                                      offsetY: 0,
+                                      child: EffortPicker(
+                                        model: widget.selectedModel!,
+                                        above: true,
+                                        disabledTooltip: _lockReason('调整思考强度'),
+                                        onChanged: _locked
+                                            ? null
+                                            : widget.onSelectEffort ??
+                                                  widget.onSelectModel,
+                                      ),
+                                    ),
+                                  if (!widget.useCli &&
+                                      widget.selectedWorkspace != null &&
+                                      widget.onSelectApprovalMode != null)
+                                    KeyedSubtree(
+                                      key: ValueKey(
+                                        widget.session?.feed.cursor.sessionId,
+                                      ),
+                                      child: FlintPopoverMenu(
+                                        key: const ValueKey(
+                                          'approval-mode-picker',
+                                        ),
+                                        label: approvalLabel,
+                                        disabledTooltip:
+                                            _lockReason('切换协作模式') ??
+                                            '当前会话不支持切换协作模式',
+                                        icon:
+                                            widget.approvalMode ==
+                                                AgentMode.fullAuto
+                                            ? FlintGlyph.bolt
+                                            : FlintGlyph.shield,
+                                        options: const [
+                                          '受控审批 · 敏感操作需确认',
+                                          '自主执行 · 工作区内自动运行',
+                                        ],
+                                        index:
+                                            widget.approvalMode ==
+                                                AgentMode.fullAuto
+                                            ? 1
+                                            : 0,
+                                        above: true,
+                                        compact: true,
+                                        onSelected: !canChangeMode
+                                            ? null
+                                            : (i) =>
+                                                  widget.onSelectApprovalMode!(
+                                                    i == 1
+                                                        ? AgentMode.fullAuto
+                                                        : AgentMode.sandboxAuto,
+                                                  ),
+                                      ),
+                                    ),
+                                  FlintButton(
+                                    key: const ValueKey('composer-snippets'),
+                                    size: FlintButtonSize.toolbar,
+                                    icon: FlintGlyph.quote,
+                                    tooltip: '插入提示模板',
+                                    onPressed: _insertSnippet,
+                                  ),
+                                  usage,
+                                ],
+                              ),
+                            ),
+                          ),
+
+                          ListenableBuilder(
+                            listenable: Listenable.merge([
+                              widget.controller,
+                              widget.session?.compactionFeedback,
+                            ]),
+                            builder: (context, _) {
+                              final value = widget.controller.value;
+                              final canSend =
+                                  !_blocked &&
+                                  widget.session?.compacting != true &&
+                                  !isComposingText(value) &&
+                                  value.text.trim().isNotEmpty;
+                              final running = _running;
+                              return FlintButton(
+                                key: const ValueKey('composer-send'),
+                                icon: running
+                                    ? FlintGlyph.stop
+                                    : FlintGlyph.arrowUp,
+                                tooltip: running ? '停止任务' : '发送 (Enter)',
+                                disabledTooltip: running
+                                    ? null
+                                    : _lockReason('发送消息'),
+                                primary: running || canSend,
+                                tonal: !running && !canSend,
+                                circular: true,
+                                size: FlintButtonSize.standard,
+                                onPressed: running
+                                    ? widget.onStop
+                                    : (canSend ? _send : null),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
+                ),
               ],
             ),
           ),
@@ -1015,130 +1072,6 @@ class _FlintComposerState extends State<FlintComposer> {
       ),
     );
   }
-
-  Widget _editor(BuildContext context, FlintPalette p) => Padding(
-    padding: const EdgeInsets.fromLTRB(12, 12, 12, 10),
-    child: AnimatedSize(
-      duration: FlintMotion.resolve(context, FlintMotion.fast),
-      curve: FlintMotion.easeOut,
-      alignment: Alignment.bottomCenter,
-      child: Focus(
-        canRequestFocus: false,
-        onKeyEvent: _handleKey,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxHeight: 220),
-          child: Actions(
-            actions: {PasteTextIntent: _pasteAction},
-            child: TextField(
-              controller: widget.controller,
-              focusNode: widget.focusNode,
-              contextMenuBuilder: _contextMenu,
-              minLines: 2,
-              maxLines: 8,
-              cursorWidth: 1.6,
-              cursorRadius: const Radius.circular(1),
-              cursorColor: p.fg,
-              style: FlintText.body.copyWith(
-                color: p.fg,
-                fontSize: 15,
-                height: 1.55,
-              ),
-              decoration: InputDecoration(
-                isDense: true,
-                border: InputBorder.none,
-                hintText: _running ? '正在执行中… 点击右侧停止，或等待本轮完成' : '描述任务或提出问题',
-                hintStyle: FlintText.body.copyWith(
-                  color: p.muted.withValues(alpha: 0.72),
-                  fontSize: 15,
-                  height: 1.55,
-                ),
-                contentPadding: const EdgeInsets.fromLTRB(4, 2, 4, 4),
-              ),
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-
-  Widget _executorPicker(
-    List<ModelConfig> models,
-    ModelRef? executor,
-    String label,
-  ) {
-    // The shell's effort callback selects a full executor ModelRef while
-    // preserving the planner. The main model picker exits orchestration.
-    final selectExecutor = widget.onSelectEffort;
-    final manage = widget.onOpenRouting ?? widget.onOpenSettings;
-    const key = ValueKey('orchestrator-executor-badge');
-    return ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 112),
-      child: selectExecutor == null || models.isEmpty
-          ? FlintButton(
-              key: key,
-              size: FlintButtonSize.toolbar,
-              label: '→ $label',
-              tooltip: '调整模型路由',
-              disabledTooltip: _lockReason('调整模型路由'),
-              onPressed: _locked ? null : manage,
-            )
-          : FlintPopoverMenu(
-              key: key,
-              label: '→ $label',
-              above: true,
-              returnFocus: widget.focusNode,
-              compact: true,
-              sectionLabels: const {0: '切换执行模型 · 保持编排'},
-              options: models.map(widget.settings.displayModel).toList(),
-              index: models.indexWhere((m) => m.matchesRef(executor)),
-              disabledTooltip: _lockReason('调整模型路由'),
-              onSelected: _locked
-                  ? null
-                  : (index) {
-                      final next = models[index];
-                      if (!_locked && !next.matchesRef(executor)) {
-                        selectExecutor(next.modelRef);
-                      }
-                    },
-              footer: (
-                label: '管理默认路由…',
-                icon: FlintGlyph.settings,
-                action: manage,
-              ),
-            ),
-    );
-  }
-
-  Widget _primaryAction() => ValueListenableBuilder<TextEditingValue>(
-    valueListenable: widget.controller,
-    builder: (context, value, _) {
-      final running = _running;
-      final text = value.text.trim();
-      final reason =
-          _lockReason('发送消息') ??
-          (isComposingText(value)
-              ? '请先完成文字输入'
-              : text.isEmpty
-              ? '输入任务后即可发送'
-              : text == '/compact' && _compactBlocked
-              ? _compactReason ?? '暂时无法压缩上下文'
-              : null);
-      return FlintButton(
-        key: const ValueKey('composer-send'),
-        radius: FlintCorners.composer - FlintCorners.cardInset,
-        icon: running ? FlintGlyph.stop : FlintGlyph.arrowUp,
-        tooltip: running ? '停止任务' : '发送 (Enter)',
-        disabledTooltip: running ? '正在等待任务响应' : reason,
-        primary: true,
-        size: FlintButtonSize.standard,
-        onPressed: running
-            ? widget.onStop
-            : reason == null
-            ? _send
-            : null,
-      );
-    },
-  );
 
   Widget _buildWorkspaceStrip(FlintPalette p) {
     final ws = widget.selectedWorkspace;
@@ -1153,7 +1086,7 @@ class _FlintComposerState extends State<FlintComposer> {
               1;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
+      padding: const EdgeInsets.symmetric(horizontal: 6),
       child: Row(
         spacing: 8,
         children: [
@@ -1167,7 +1100,6 @@ class _FlintComposerState extends State<FlintComposer> {
                   options: labels,
                   index: currentIdx,
                   above: true,
-                  returnFocus: widget.focusNode,
                   compact: true,
                   disabledTooltip: _lockReason('切换工作区'),
                   footer: widget.onAddWorkspace == null
@@ -1188,8 +1120,51 @@ class _FlintComposerState extends State<FlintComposer> {
                         },
                 ),
               ),
+            )
+          else if (ws != null)
+            Flexible(
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  FlintIcon(FlintGlyph.folder, size: 13, color: p.muted),
+                  Flexible(
+                    child: Text(
+                      ws.displayName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
+                  ),
+                ],
+              ),
             ),
-          if (widget.directWorkspace)
+          if (widget.branch case final b? when b.isNotEmpty)
+            Flexible(
+              child: Tooltip(
+                message: b,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 4,
+                  children: [
+                    FlintIcon(FlintGlyph.branch, size: 12, color: p.muted),
+                    Flexible(
+                      child: Text(
+                        b,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 12,
+                          color: p.muted,
+                          monospace: true,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            )
+          else if (widget.directWorkspace)
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
               decoration: BoxDecoration(
@@ -1200,13 +1175,6 @@ class _FlintComposerState extends State<FlintComposer> {
                 '未隔离 · 直接修改',
                 style: FlintText.style(size: 11, color: p.muted),
               ),
-            ),
-          if (widget.activeFile case final file? when file.trim().isNotEmpty)
-            FlintButton(
-              key: const ValueKey('composer-reference-file'),
-              icon: FlintGlyph.fileCode,
-              tooltip: '引用当前文件 · $file',
-              onPressed: () => _referenceFile(file),
             ),
         ],
       ),
@@ -1219,7 +1187,6 @@ class FlintUsageButton extends StatefulWidget {
   const FlintUsageButton({
     super.key,
     required this.session,
-    this.returnFocus,
     this.compactBlocked = false,
     this.compactDisabledTooltip,
     this.compression = const CompressionConfig(),
@@ -1235,7 +1202,6 @@ class FlintUsageButton extends StatefulWidget {
   });
 
   final SessionController? session;
-  final FocusNode? returnFocus;
   final bool compactBlocked;
   final String? compactDisabledTooltip;
   final CompressionConfig compression;
@@ -1353,7 +1319,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
       });
     } else if (restoreFocus) {
       _popoverFocus.unfocus();
-      (widget.returnFocus ?? _trigger).requestFocus();
+      _trigger.requestFocus();
     } else {
       _popoverFocus.unfocus();
       _trigger.unfocus();
@@ -1431,29 +1397,22 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
                 child: FadeTransition(
                   opacity: _opacity,
                   child: RepaintBoundary(
-                    child: FlintHairline(
-                      radius: FlintCorners.card,
-                      child: DecoratedBox(
-                        key: const ValueKey('context-popover'),
-                        decoration: BoxDecoration(
-                          color: p.popover,
-                          borderRadius: BorderRadius.circular(
-                            FlintCorners.card,
-                          ),
-                        ),
-                        child: FocusScope(
-                          node: _popoverFocus,
-                          onKeyEvent: _onKey,
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(maxHeight: maxHeight),
-                            child: SingleChildScrollView(
-                              primary: false,
-                              padding: const EdgeInsets.all(
-                                FlintCorners.cardInset,
-                              ),
-                              child: _listenPopover(
-                                (context) => _buildPopoverContent(context, p),
-                              ),
+                    child: DecoratedBox(
+                      key: const ValueKey('context-popover'),
+                      decoration: BoxDecoration(
+                        color: p.popover,
+                        borderRadius: BorderRadius.circular(14),
+                      ),
+                      child: FocusScope(
+                        node: _popoverFocus,
+                        onKeyEvent: _onKey,
+                        child: ConstrainedBox(
+                          constraints: BoxConstraints(maxHeight: maxHeight),
+                          child: SingleChildScrollView(
+                            primary: false,
+                            padding: const EdgeInsets.all(14),
+                            child: _listenPopover(
+                              (context) => _buildPopoverContent(context, p),
                             ),
                           ),
                         ),
@@ -1605,6 +1564,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
         ),
         _CompactUsageRow(label: '上下文水位', value: meter.exact),
         if (_secondaryMeter case final sec?) ...[
+          ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
           Row(
             spacing: 8,
             children: [
@@ -1653,10 +1613,11 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
           _CompactUsageRow(label: '执行水位', value: sec.exact),
         ],
         if (!widget.useCli) ...[
+          ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
           DecoratedBox(
             decoration: BoxDecoration(
               color: p.surface,
-              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+              borderRadius: BorderRadius.circular(10),
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
@@ -1668,14 +1629,20 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
                       value: ttftLabel,
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  ColoredBox(
+                    color: p.divider,
+                    child: const SizedBox(width: 1, height: 26),
+                  ),
                   Expanded(
                     child: _TelemetryMetricCell(
                       label: '生成速度',
                       value: speedLabel,
                     ),
                   ),
-                  const SizedBox(width: 6),
+                  ColoredBox(
+                    color: p.divider,
+                    child: const SizedBox(width: 1, height: 26),
+                  ),
                   Expanded(
                     child: _TelemetryMetricCell(
                       label: '本轮耗时',
@@ -1694,7 +1661,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             '供应商尚未报告上下文用量',
             style: FlintText.style(size: 12, color: p.muted),
           ),
-
+        ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
         if (!widget.useCli)
           _CompactUsageRow(label: '输入 / 输出', value: inOutLabel),
         if (!widget.useCli && reasoningTokens != null && reasoningTokens > 0)
@@ -1792,7 +1759,6 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
                 focusNode: _trigger,
                 onPressed: () => _toggle(!_open, restoreFocus: false),
                 style: ButtonStyle(
-                  animationDuration: FlintMotion.instant,
                   padding: const WidgetStatePropertyAll(
                     EdgeInsets.symmetric(horizontal: 10),
                   ),
@@ -2014,7 +1980,7 @@ class _QuotePillChip extends StatelessWidget {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: p.hover,
-          borderRadius: BorderRadius.circular(FlintCorners.tight),
+          borderRadius: BorderRadius.circular(8),
         ),
         child: Padding(
           padding: const EdgeInsets.fromLTRB(8, 4, 4, 4),
@@ -2041,11 +2007,22 @@ class _QuotePillChip extends StatelessWidget {
                 ),
               ),
               if (onRemove != null)
-                FlintButton(
-                  icon: FlintGlyph.close,
-                  size: FlintButtonSize.compact,
-                  tooltip: '移除引用',
-                  onPressed: onRemove,
+                GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onRemove,
+                  child: MouseRegion(
+                    cursor: SystemMouseCursors.click,
+                    child: SizedBox.square(
+                      dimension: FlintButtonSize.compact.height,
+                      child: Center(
+                        child: FlintIcon(
+                          FlintGlyph.close,
+                          size: 14,
+                          color: p.muted,
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
             ],
           ),
@@ -2072,7 +2049,7 @@ class _ImageThumbChip extends StatelessWidget {
     final p = FlintPalette.of(context);
     return Tooltip(
       message:
-          '${image.name} (${(image.bytes.length / 1000).ceil()} KB) · 点击预览',
+          '${image.name} (${(image.bytes.length / 1024).ceil()} KiB) · 点击预览',
       waitDuration: const Duration(milliseconds: 500),
       child: SizedBox(
         width: 56,
@@ -2085,19 +2062,26 @@ class _ImageThumbChip extends StatelessWidget {
                 onTap: onPreview,
                 child: MouseRegion(
                   cursor: SystemMouseCursors.click,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(FlintCorners.tight),
-                    child: ColoredBox(
-                      color: p.hover,
-                      child: Image.memory(
-                        image.bytes,
-                        fit: BoxFit.cover,
-                        cacheWidth: 112,
-                        errorBuilder: (_, _, _) => Center(
-                          child: FlintIcon(
-                            FlintGlyph.image,
-                            size: 20,
-                            color: p.muted,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: p.fg.withValues(alpha: 0.1)),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: ColoredBox(
+                        color: p.hover,
+                        child: Image.memory(
+                          image.bytes,
+                          fit: BoxFit.cover,
+                          cacheWidth: 112,
+                          errorBuilder: (_, _, _) => Center(
+                            child: FlintIcon(
+                              FlintGlyph.image,
+                              size: 20,
+                              color: p.muted,
+                            ),
                           ),
                         ),
                       ),
@@ -2124,6 +2108,7 @@ class _ImageThumbChip extends StatelessWidget {
                           decoration: BoxDecoration(
                             color: p.fg,
                             shape: BoxShape.circle,
+                            border: Border.all(color: p.surface, width: 1.5),
                           ),
                           alignment: Alignment.center,
                           child: FlintIcon(
@@ -2155,7 +2140,10 @@ void _showImagePreview(BuildContext context, PendingImage image) {
         backgroundColor: p.bg,
         elevation: 0,
         insetPadding: const EdgeInsets.all(32),
-        shape: p.dialogShape,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 880, maxHeight: 680),
           child: Column(
@@ -2163,13 +2151,13 @@ void _showImagePreview(BuildContext context, PendingImage image) {
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
               Padding(
-                padding: const EdgeInsets.all(FlintCorners.dialogInset),
+                padding: const EdgeInsets.fromLTRB(18, 12, 12, 12),
                 child: Row(
                   spacing: 12,
                   children: [
                     Expanded(
                       child: Text(
-                        '${image.name} · ${(image.bytes.length / 1000).ceil()} KB',
+                        '${image.name} · ${(image.bytes.length / 1024).ceil()} KiB',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: FlintText.style(
@@ -2184,12 +2172,13 @@ void _showImagePreview(BuildContext context, PendingImage image) {
                       size: FlintButtonSize.toolbar,
                       icon: FlintGlyph.close,
                       tooltip: '关闭预览 (Esc)',
+                      circular: true,
                       onPressed: () => Navigator.of(dialogContext).pop(),
                     ),
                   ],
                 ),
               ),
-
+              ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
               Flexible(
                 child: Padding(
                   padding: const EdgeInsets.all(16),

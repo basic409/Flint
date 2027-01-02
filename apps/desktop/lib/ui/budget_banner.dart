@@ -43,9 +43,10 @@ class FlintBudgetBanner extends StatelessWidget {
       offsetY: 2,
       duration: FlintMotion.fast,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         decoration: BoxDecoration(
           color: p.popover,
+          border: Border.all(color: p.active),
           borderRadius: BorderRadius.circular(12),
         ),
         child: LayoutBuilder(
@@ -62,7 +63,7 @@ class FlintBudgetBanner extends StatelessWidget {
                         ? '预算使用率'
                         : '上下文占用',
                     color: p.fg,
-                    backgroundColor: p.elevated,
+                    backgroundColor: p.active,
                     strokeWidth: 2.5,
                   ),
                 ),
@@ -70,12 +71,11 @@ class FlintBudgetBanner extends StatelessWidget {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 4,
+                    spacing: 3,
                     children: [
                       Text(
                         alert.title,
                         style: FlintText.style(
-                          monospace: !alert.shouldConfirmNextTurn,
                           size: 13,
                           weight: FontWeight.w600,
                           color: p.fg,
@@ -84,7 +84,6 @@ class FlintBudgetBanner extends StatelessWidget {
                       Text(
                         alert.subtitle,
                         style: FlintText.style(
-                          monospace: alert.shouldConfirmNextTurn,
                           size: 12,
                           height: 1.4,
                           color: p.muted,
@@ -142,10 +141,9 @@ class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
       constraints: const BoxConstraints(maxWidth: 380),
-      insetPadding: const EdgeInsets.all(16),
-      shape: p.dialogShape,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(FlintCorners.dialogInset),
+        padding: const EdgeInsets.all(20),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 12,
@@ -175,12 +173,10 @@ class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
                 if (widget.limit != null)
                   FlintButton(
                     label: '关闭提醒',
-                    danger: true,
                     onPressed: () => Navigator.pop(context, 0.0),
                   ),
                 FlintButton(
                   label: '取消',
-                  tonal: true,
                   onPressed: () => Navigator.pop(context),
                 ),
                 ValueListenableBuilder(
@@ -240,11 +236,14 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
       elevation: 0,
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
-      shape: p.dialogShape,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: p.active),
+      ),
       constraints: const BoxConstraints(maxWidth: 380),
-      insetPadding: const EdgeInsets.all(16),
+      insetPadding: const EdgeInsets.all(20),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(FlintCorners.dialogInset),
+        padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -258,25 +257,11 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
               ),
             ),
             const SizedBox(height: 8),
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(8),
-              ),
-              child: Text(
-                alert.subtitle,
-                style: FlintText.style(
-                  size: 13,
-                  height: 1.5,
-                  monospace: true,
-                  color: p.fg,
-                ),
-              ),
+            Text(
+              '${alert.subtitle}继续发送这条消息吗？',
+              style: FlintText.style(size: 13.5, height: 1.55, color: p.muted),
             ),
-            const SizedBox(height: 12),
-            Text('继续发送这条消息吗？', style: FlintText.style(size: 14, color: p.fg)),
-            const SizedBox(height: 16),
+            const SizedBox(height: 20),
             Wrap(
               alignment: WrapAlignment.end,
               spacing: 8,

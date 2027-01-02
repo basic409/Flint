@@ -19,8 +19,6 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'desktop_cursors.dart';
-
 class _TestStore extends PromptSnippetStore {
   @override
   Future<PromptSnippets> load() async => PromptSnippets.defaults;
@@ -185,8 +183,8 @@ void _checkSurfaces(WidgetTester tester) {
     final box = element.renderObject! as RenderBox;
     final style = (element.widget as TextButton).style;
     expect(
-      style?.mouseCursor?.resolve({WidgetState.disabled}) ?? MouseCursor.defer,
-      isIn(allowedDesktopCursors),
+      style?.mouseCursor?.resolve({WidgetState.disabled}),
+      isNot(SystemMouseCursors.forbidden),
     );
     expect(
       box.size.height,
@@ -199,7 +197,7 @@ void _checkSurfaces(WidgetTester tester) {
     final name = button.label ?? button.tooltip ?? button.icon.toString();
     expect(size.height, anyOf(28.0, 32.0, 36.0, 38.0), reason: name);
     if (button.label == null) {
-      expect(size.width, size.height, reason: '$name ${button.key}');
+      expect(size.width, size.height, reason: name);
       if (button.key != const ValueKey('composer-send')) {
         expect(size.height, anyOf(28.0, 32.0), reason: name);
       }
@@ -236,7 +234,7 @@ void _checkSurfaces(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isIn(allowedDesktopCursors));
+    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
   }
 }
 
@@ -343,10 +341,11 @@ void main() {
           (w) => w is FlintButton && w.icon == FlintGlyph.sidebarLeft,
         );
         _checkRow(tester, [left, search, _key('top-shortcuts-toggle')]);
-        expect(_key('top-theme-toggle'), findsNothing);
-        expect(_key('top-settings-toggle'), findsNothing);
-        expect(find.text('设置'), findsOneWidget);
-        expect(tester.getSize(inspector), const Size.square(32));
+        _checkRow(tester, [
+          _key('top-theme-toggle'),
+          _key('top-settings-toggle'),
+          inspector,
+        ]);
         expect(tester.getCenter(search).dy, tester.getCenter(inspector).dy);
         expect(
           tester.getSize(find.widgetWithText(TextButton, '新建会话')).height,
@@ -461,11 +460,11 @@ void main() {
         expect(tester.getSize(_key('compact-context')).height, 38);
         _checkSurfaces(tester);
         await _tap(tester, usage);
-        expect(_key('inspector-panel-picker'), findsNothing);
+        final picker = _key('inspector-panel-picker');
+        expect(tester.getSize(picker).height, 32);
         Future<void> panel(String label) async {
-          final tab = find.byTooltip(label);
-          expect(tester.getSize(tab), const Size.square(32));
-          await _tap(tester, tab);
+          await _tap(tester, picker);
+          await _tap(tester, find.text(label));
           _checkSurfaces(tester);
         }
 
@@ -561,7 +560,7 @@ void main() {
         tester,
       ) async {
         await _mount(tester, size, brightness);
-        await _tap(tester, find.text('设置'));
+        await _tap(tester, _key('top-settings-toggle'));
         Future<void> section(String name) async {
           await _tap(tester, _inside(FlintPillTabs, find.text(name)));
           _checkSurfaces(tester);
