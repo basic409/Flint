@@ -1,15 +1,11 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:flint/generated/protocol.dart';
-import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/context_menu.dart';
 import 'package:flint/ui/primitives.dart';
-import 'package:flint/ui/prompt_snippets.dart';
 import 'package:flint/ui/search_palette.dart';
 import 'package:flint/ui/settings.dart';
-import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/shortcuts_overlay.dart';
 import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/status_bar.dart';
@@ -18,6 +14,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'desktop_fixture.dart';
 
 Finder _key(String name) => find.byKey(ValueKey(name));
 Finder _within(Type parent, Finder child) =>
@@ -49,144 +47,6 @@ Future<void> _keyPress(
   await tester.sendKeyEvent(key);
   if (ctrl) await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
   await tester.pumpAndSettle();
-}
-
-class _Snippets extends PromptSnippetStore {
-  @override
-  Future<PromptSnippets> load() async => PromptSnippets.defaults;
-}
-
-const _workspace = Workspace(
-  workspaceId: 7,
-  name: 'Flint',
-  alias: '工作台',
-  rootPath: 'project',
-);
-const _model = ModelRef(providerId: 'local', modelId: 'one');
-
-class _Desktop {
-  final commands = <DesktopCommand>[];
-  String branch = 'feature/desktop';
-  bool offline = false;
-  bool ledgerUnavailable = false;
-  Completer<DesktopReply>? pendingModel;
-
-  Future<DesktopReply> command(DesktopCommand cmd) async {
-    commands.add(cmd);
-    if (offline) throw StateError('offline');
-    if (cmd is DesktopCommandSessions) {
-      return DesktopReplySessions(
-        workspaces: const [_workspace],
-        sessions: [
-          for (final id in ['a', 'b'])
-            ChatSession(
-              sessionId: id,
-              label: '会话 $id',
-              workspaceId: 7,
-              model: _model,
-              after: WireU64('0'),
-            ),
-        ],
-        settings: DesktopSettings(
-          providers: const [
-            ProviderConfig(
-              id: 'local',
-              name: '本地',
-              enabled: true,
-              format: ByokFormat.openAiCompatible,
-              baseUrl: '',
-            ),
-          ],
-          models: [
-            for (final id in ['one', 'two'])
-              ModelConfig(
-                providerId: 'local',
-                modelId: id,
-                displayName: id,
-                enabled: true,
-                contextLimit: 64000,
-                multiplier: '1',
-              ),
-          ],
-          routing: const RoleRouting(executor: _model),
-          leftWidth: 244,
-          rightWidth: 344,
-        ),
-      );
-    }
-    if (cmd is DesktopCommandWorkspaceStatus) {
-      return DesktopReplyWorkspaceStatus(branch: branch);
-    }
-    if (cmd is DesktopCommandSelectModel && pendingModel != null) {
-      return pendingModel!.future;
-    }
-    if (cmd is DesktopCommandReadUsageTotals) {
-      if (ledgerUnavailable) throw StateError('no ledger');
-      final costs = UsageAmounts(
-        unknownRequests: WireU64('0'),
-        subtotals: [
-          UsageAmount(
-            currency: 'USD',
-            amount: '0.037',
-            confidence: Confidence.reported,
-            requestCount: WireU64('2'),
-          ),
-        ],
-      );
-      return DesktopReplyUsageTotals(
-        sessionId: cmd.sessionId,
-        totals: SessionUsageTotals(
-          requestCount: WireU64('2'),
-          original: costs,
-          display: costs,
-        ),
-      );
-    }
-    if (cmd is DesktopCommandExportSession) {
-      return DesktopReplyExported(
-        through: 1,
-        content: jsonEncode({
-          'session_id': cmd.sessionId,
-          'title': '会话',
-          'turns': [
-            {'turn_no': 1, 'user': '问题', 'assistant': '回答'},
-          ],
-        }),
-      );
-    }
-    return const DesktopReplyAccepted();
-  }
-
-  Future<void> mount(
-    WidgetTester tester, {
-    Brightness brightness = Brightness.light,
-  }) async {
-    await tester.binding.setSurfaceSize(const Size(1360, 820));
-    addTearDown(() => tester.binding.setSurfaceSize(null));
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildFlintTheme(brightness),
-        home: FlintShell(
-          dark: brightness == Brightness.dark,
-          onToggleTheme: () {},
-          snippetStore: _Snippets(),
-          command: command,
-          feedFactory: (meta) {
-            final feed = SessionFeed(
-              '',
-              SessionCursor(sessionId: meta.sessionId),
-            );
-            unawaited(feed.close());
-            return feed;
-          },
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
-  }
-
-  Future<void> select(WidgetTester tester, String id) =>
-      _tap(tester, _within(FlintSidebar, find.text('会话 $id')));
 }
 
 void _checkSurface(WidgetTester tester, Finder surface) {
@@ -410,7 +270,7 @@ void main() {
     testWidgets(
       'status stays anchored and switches only unlocked modes $brightness',
       (tester) async {
-        final desktop = _Desktop();
+        final desktop = DesktopFixture();
         await desktop.mount(tester, brightness: brightness);
         final bar = find.byType(FlintStatusBar);
         expect(tester.getRect(bar), const Rect.fromLTWH(0, 794, 1360, 26));
@@ -544,7 +404,7 @@ void main() {
   testWidgets(
     'session ledger and context follow the active session without leaking older samples',
     (tester) async {
-      final desktop = _Desktop();
+      final desktop = DesktopFixture();
       await desktop.mount(tester);
       await desktop.select(tester, 'a');
       final session = _composer(tester).session!;
@@ -616,7 +476,7 @@ void main() {
   testWidgets('offline startup has an explicit neutral daemon state', (
     tester,
   ) async {
-    await (_Desktop()..offline = true).mount(tester);
+    await (DesktopFixture()..offline = true).mount(tester);
     expect(_within(FlintStatusBar, find.text('Daemon 离线')), findsOneWidget);
     expect(tester.widget<InkWell>(_key('status-mode')).onTap, isNull);
   });
@@ -624,7 +484,7 @@ void main() {
   testWidgets(
     'header actions use the current workspace and preserve title editing',
     (tester) async {
-      final desktop = _Desktop();
+      final desktop = DesktopFixture();
       await desktop.mount(tester);
       await desktop.select(tester, 'a');
       final header = _key('top-bar-menu');
@@ -645,7 +505,7 @@ void main() {
       await _tap(tester, find.text('重命名会话'));
       final editor = _key('top-title-editor');
       expect(tester.widget<TextField>(editor).focusNode!.hasFocus, isTrue);
-      _composer(tester).onSelectModel(_model);
+      _composer(tester).onSelectModel(fixtureModel);
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(editor).focusNode!.hasFocus, isTrue);
       await _keyPress(tester, LogicalKeyboardKey.escape);
@@ -659,7 +519,7 @@ void main() {
   testWidgets(
     'switches, model menu and closing overlays return focus to the draft',
     (tester) async {
-      final desktop = _Desktop();
+      final desktop = DesktopFixture();
       await desktop.mount(tester);
       void expectDraft() =>
           expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
@@ -692,7 +552,7 @@ void main() {
   testWidgets('a mode selection cannot cross sessions while its menu is open', (
     tester,
   ) async {
-    final desktop = _Desktop();
+    final desktop = DesktopFixture();
     await desktop.mount(tester);
     await desktop.select(tester, 'a');
     await _tap(tester, _key('status-mode'));
@@ -708,7 +568,7 @@ void main() {
   testWidgets('session shortcuts leave an active sidebar editor alone', (
     tester,
   ) async {
-    final desktop = _Desktop();
+    final desktop = DesktopFixture();
     await desktop.mount(tester);
     final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
     sidebar.searchFocus.requestFocus();
@@ -722,7 +582,7 @@ void main() {
   testWidgets('an explicitly focused field wins over a late model reply', (
     tester,
   ) async {
-    final desktop = _Desktop();
+    final desktop = DesktopFixture();
     await desktop.mount(tester);
     await desktop.select(tester, 'a');
     desktop.pendingModel = Completer<DesktopReply>();
@@ -744,7 +604,7 @@ void main() {
   testWidgets(
     'a compressed pane tracks deltas without losing the opposite preference',
     (tester) async {
-      final desktop = _Desktop();
+      final desktop = DesktopFixture();
       await desktop.mount(tester);
       await _tap(tester, _key('inspector-toggle'));
       await tester.binding.setSurfaceSize(const Size(1024, 760));
@@ -775,7 +635,7 @@ void main() {
   testWidgets(
     'both gutters track the first pixel and persist drag and double click once',
     (tester) async {
-      final desktop = _Desktop();
+      final desktop = DesktopFixture();
       await desktop.mount(tester);
       await _tap(tester, _key('inspector-toggle'));
       final writes = desktop.commands.whereType<DesktopCommandSetWidths>();

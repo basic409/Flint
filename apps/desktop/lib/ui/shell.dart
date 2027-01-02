@@ -196,6 +196,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   AiChoicePrompt? _cachedChoice;
 
   final Map<int, String?> _branches = {};
+  final _branchRequests = <int, Object>{};
   final Map<int, bool> _directWorkspaces = {};
   final _renamingWorkspaces = <int>{};
   List<PromptTemplate> _promptTemplates = const [];
@@ -307,6 +308,16 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     _watchUtcDay();
     _measureComposer();
     unawaited(_bootstrap());
+  }
+
+  bool _covered = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final covered = ModalRoute.isCurrentOf(context) == false;
+    if (_covered && !covered) _restoreComposerFocus();
+    _covered = covered;
   }
 
   void _measureComposer() {
@@ -611,11 +622,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _refreshBranch(int workspaceId) async {
+    // A slow read started before checkout must not replace a newer branch.
+    final request = _branchRequests[workspaceId] = Object();
     try {
       final reply = await _exec(
         DesktopCommandWorkspaceStatus(workspaceId: workspaceId),
       );
-      if (!mounted) return;
+      if (!mounted || _branchRequests[workspaceId] != request) return;
       if (reply is DesktopReplyWorkspaceStatus) {
         setState(() {
           _branches[workspaceId] = reply.branch;
@@ -623,7 +636,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         });
       }
     } on Object {
-      // Branch status is optional decoration.
+      if (mounted && _branchRequests[workspaceId] == request) {
+        setState(() => _branches.remove(workspaceId));
+      }
+    } finally {
+      if (_branchRequests[workspaceId] == request) {
+        _branchRequests.remove(workspaceId);
+      }
     }
   }
 
@@ -804,9 +823,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _draftModel ??= _defaultModelFor(_settings);
     });
     if (targetWs != null) {
-      if (!_branches.containsKey(targetWs.workspaceId)) {
-        unawaited(_refreshBranch(targetWs.workspaceId));
-      }
+      unawaited(_refreshBranch(targetWs.workspaceId));
       unawaited(_refreshPromptTemplates(targetWs.workspaceId));
     }
   }
@@ -823,7 +840,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _showSession(s);
     });
     if (s.workspaceId case final wsId?) {
-      if (!_branches.containsKey(wsId)) unawaited(_refreshBranch(wsId));
+      unawaited(_refreshBranch(wsId));
     }
     unawaited(_refreshPromptTemplates(s.workspaceId));
   }
@@ -1101,6 +1118,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       );
       if (!mounted) return;
       _branches.remove(target.workspaceId);
+      _branchRequests.remove(target.workspaceId);
       _directWorkspaces.remove(target.workspaceId);
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
       _showNotice('已解绑工作区「${target.displayName}」（本地目录已保留）');
@@ -1128,6 +1146,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   void _commitTopTitleRename(ChatSession meta) {
     final next = _topTitleCtrl.text.trim();
     setState(() => _renamingTopTitle = false);
+    _restoreComposerFocus();
     if (next.isEmpty || next == meta.label) return;
     unawaited(_renameSession(meta, next));
   }
@@ -1173,6 +1192,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (_activeCli || _activeWorkspace == null || _selectionBlocked) {
       return;
     }
+    _restoreComposerFocus();
     final meta = _activeMeta;
     if (meta == null) {
       setState(() => _draftApprovalMode = mode);
@@ -1272,6 +1292,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           _settings = reply.settings;
           _replaceSessionMeta(meta);
           _needsSync.remove(id);
+          if (id == _selectedSessionId && meta.workspaceId != null) {
+            unawaited(_refreshBranch(meta.workspaceId!));
+          }
           _selectionNotice(id, null);
           return;
         }
@@ -1792,6 +1815,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       }
       if (_renamingTopTitle) {
         setState(() => _renamingTopTitle = false);
+        _restoreComposerFocus();
         return KeyEventResult.handled;
       }
       if (_confirmingQuit) {
@@ -1976,7 +2000,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.stretch,
                         children: [
-                          _buildTopBar(p, activeCtrl, activeWs),
+                          KeyedSubtree(
+                            key: ValueKey((activeCtrl, activeWs?.workspaceId)),
+                            child: _buildTopBar(p, activeCtrl, activeWs),
+                          ),
                           FlintAccordion(
                             expanded:
                                 !_connected &&
@@ -2222,6 +2249,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   List<FlintContextMenuItem> _topBarItems(
     ChatSession? meta,
     Workspace? workspace,
+    SessionController? session,
   ) => [
     if (meta != null) ...[
       if (meta.archived != true)
@@ -2231,6 +2259,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         ),
       FlintContextMenuItem(
         label: '导出会话',
+        icon: FlintGlyph.download,
+        availability: session == null
+            ? null
+            : (
+                changes: Listenable.merge([
+                  session.reviewRevision,
+                  session.compactionFeedback,
+                ]),
+                reason: () => sessionActionBlock(
+                  '导出会话',
+                  running: session.generating.value != null,
+                  pending: session.pendingCount > 0,
+                  processing:
+                      session.compacting || _sending.contains(meta.sessionId),
+                ),
+              ),
         onSelected: () => _exportSession(meta),
       ),
     ],
@@ -2281,7 +2325,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
     return FlintContextMenu(
       key: const ValueKey('top-bar-menu'),
-      items: _renamingTopTitle ? const [] : _topBarItems(activeMeta, activeWs),
+      items: _renamingTopTitle
+          ? const []
+          : _topBarItems(activeMeta, activeWs, activeCtrl),
       child: SizedBox(
         height: 48,
         child: Padding(
@@ -2311,7 +2357,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                   key: const ValueKey('top-shortcuts-toggle'),
                   size: FlintButtonSize.toolbar,
                   icon: FlintGlyph.keyboard,
-                  tooltip: '快捷键速查 (Ctrl+/)',
+                  tooltip: '快捷键速查 ($shortcutHelpLabel)',
                   onPressed: _showShortcuts,
                 ),
               ],

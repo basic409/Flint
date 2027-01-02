@@ -22,6 +22,33 @@ bool get editorIsComposing {
   return editor != null && isComposingText(editor.widget.controller.value);
 }
 
+extension ApprovalModeLabel on AgentMode {
+  String get label => switch (this) {
+    AgentMode.ask => '只读问答',
+    AgentMode.plan => '计划审批',
+    AgentMode.sandboxAuto => '受控审批',
+    AgentMode.fullAuto => '自主执行',
+  };
+
+  static const options = {
+    AgentMode.sandboxAuto: '受控审批 · 敏感操作需确认',
+    AgentMode.fullAuto: '自主执行 · 工作区内自动运行',
+  };
+}
+
+String approvalRiskLabel(String raw) {
+  final text = raw.trim();
+  final prefix = RegExp(r'^L([1-3])(?=\s|[：:·]|$)[\s：:·]*').firstMatch(text);
+  if (prefix == null) return text;
+  final detail = text.substring(prefix.end);
+  if (detail.isNotEmpty) return detail;
+  return switch (prefix[1]) {
+    '1' => '低风险',
+    '2' => '中风险',
+    _ => '高风险',
+  };
+}
+
 extension WorkspaceLabel on Workspace {
   String get displayName => alias ?? name;
 
@@ -665,6 +692,18 @@ class _FlintIconPainter extends CustomPainter {
 }
 
 String runningHint(String action) => '本轮正在执行，停止或等待本轮完成后可$action';
+
+String? sessionActionBlock(
+  String action, {
+  required bool running,
+  required bool pending,
+  required bool processing,
+}) {
+  if (running) return runningHint(action);
+  if (pending) return '请先处理待审批的请求，再$action';
+  if (processing) return '会话正在处理中，完成后可$action';
+  return null;
+}
 
 // Flutter's traditional highlight mode includes mouse clicks on desktop.
 // Observe navigation before traversal and clear it even on a click elsewhere.
@@ -1918,7 +1957,6 @@ class FlintPopoverMenu extends StatefulWidget {
 
 class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     with SingleTickerProviderStateMixin {
-  static const _rowHeight = 38.0;
   static const _inset = 6.0;
 
   final _overlay = OverlayPortalController();
@@ -2039,11 +2077,21 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final triggerSize = info.childSize;
     final bottom = origin.dy + triggerSize.height;
     final footer = widget.footer;
-    final footerH = footer == null ? 0.0 : _rowHeight + 6;
-    const sectionHeight = 28.0;
-    const subtitleHeight = 20.0;
+    // Reserve both scaled lines before positioning the menu. The sliver's
+    // extents and the actual rows must use the same text metrics.
+    final scaler = MediaQuery.textScalerOf(context);
+    final rowHeight = math.max(
+      38.0,
+      (scaler.scale(13) * _MenuRow.lineHeight).ceilToDouble() + 10,
+    );
+    final subtitleHeight = math.max(
+      20.0,
+      (scaler.scale(12) * _MenuRow.lineHeight).ceilToDouble(),
+    );
+    final sectionHeight = subtitleHeight + 8;
+    final footerH = footer == null ? 0.0 : rowHeight + 6;
     final contentH =
-        widget.options.length * _rowHeight +
+        widget.options.length * rowHeight +
         widget.sectionLabels.length * sectionHeight +
         widget.subtitles.length * subtitleHeight;
     final desiredH = math.min(288.0, contentH + _inset * 2 + footerH);
@@ -2055,11 +2103,10 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final height = math
         .min(
           desiredH,
-          math.max(_rowHeight + _inset * 2, showAbove ? aboveRoom : belowRoom),
+          math.max(rowHeight + _inset * 2, showAbove ? aboveRoom : belowRoom),
         )
         .ceilToDouble();
 
-    final scaler = MediaQuery.textScalerOf(context);
     final widthKey = Object.hashAll([
       ...widget.options,
       ...widget.sectionLabels.values,
@@ -2105,7 +2152,8 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final left = origin.dx.clamp(8.0, math.max(8.0, size.width - width - 8));
     final top = showAbove ? origin.dy - height - 6 : bottom + 6;
     final checkedIdx = _pendingIndex ?? widget.index;
-    final showFooter = footer != null && height >= footerH + _rowHeight;
+    final showFooter =
+        footer != null && height >= footerH + rowHeight + _inset * 2;
 
     return Stack(
       children: [
@@ -2146,7 +2194,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                                   padding: EdgeInsets.zero,
                                   primary: false,
                                   itemExtentBuilder: (i, _) =>
-                                      _rowHeight +
+                                      rowHeight +
                                       (widget.sectionLabels.containsKey(i)
                                           ? sectionHeight
                                           : 0) +
@@ -2187,8 +2235,11 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                                           ),
                                           child: Text(
                                             heading,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
                                             style: FlintText.style(
                                               size: 12,
+                                              height: _MenuRow.lineHeight,
                                               color: p.muted,
                                               weight: FontWeight.w600,
                                             ),
@@ -2203,7 +2254,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                               if (showFooter) ...[
                                 const SizedBox(height: 6),
                                 SizedBox(
-                                  height: _rowHeight,
+                                  height: rowHeight,
                                   child: _MenuRow(
                                     label: footer.label,
                                     icon: footer.icon,
@@ -2272,6 +2323,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 }
 
 class _MenuRow extends StatefulWidget {
+  static const lineHeight = 1.4;
   const _MenuRow({
     required this.label,
     this.subtitle,
@@ -2376,6 +2428,7 @@ class _MenuRowState extends State<_MenuRow>
                       overflow: TextOverflow.ellipsis,
                       style: FlintText.style(
                         size: 13,
+                        height: _MenuRow.lineHeight,
                         weight: widget.checked
                             ? FontWeight.w600
                             : FontWeight.w500,
@@ -2389,7 +2442,11 @@ class _MenuRowState extends State<_MenuRow>
                           detail,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(size: 12, color: p.muted),
+                          style: FlintText.style(
+                            size: 12,
+                            height: _MenuRow.lineHeight,
+                            color: p.muted,
+                          ),
                         ),
                       ),
                   ],

@@ -421,7 +421,12 @@ class _RepositoryViewState extends State<_RepositoryView> {
               icon: FlintGlyph.refresh,
               tooltip: '刷新 Git 状态',
               disabledTooltip: '正在更新 Git 状态，请稍候',
-              onPressed: _loading || _busy ? null : () => unawaited(_refresh()),
+              onPressed: _loading || _busy
+                  ? null
+                  : () {
+                      panel.onBranchChanged?.call();
+                      unawaited(_refresh());
+                    },
             ),
           ],
         ),

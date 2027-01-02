@@ -161,7 +161,8 @@ class _FlintInspectorState extends State<FlintInspector> {
             ),
           ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            // Seven square targets and six 4px gaps fit the 260px pane.
+            padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
             child: Row(
               spacing: 4,
               children: [

@@ -933,34 +933,24 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 
   Widget _approvalPicker() {
-    final approvalLabel = switch (widget.approvalMode) {
-      AgentMode.ask => '只读问答',
-      AgentMode.plan => '计划审批',
-      AgentMode.sandboxAuto => '受控审批',
-      AgentMode.fullAuto => '自主执行',
-    };
-    final canChangeMode =
-        !_locked &&
-        (widget.approvalMode == AgentMode.sandboxAuto ||
-            widget.approvalMode == AgentMode.fullAuto);
+    const options = ApprovalModeLabel.options;
+    final canChangeMode = !_locked && options.containsKey(widget.approvalMode);
     return KeyedSubtree(
       key: ValueKey(widget.session?.feed.cursor.sessionId),
       child: FlintPopoverMenu(
         key: const ValueKey('approval-mode-picker'),
-        label: approvalLabel,
+        label: widget.approvalMode.label,
         disabledTooltip: _lockReason('切换协作模式') ?? '当前会话不支持切换协作模式',
         icon: widget.approvalMode == AgentMode.fullAuto
             ? FlintGlyph.bolt
             : FlintGlyph.shield,
-        options: const ['受控审批 · 敏感操作需确认', '自主执行 · 工作区内自动运行'],
-        index: widget.approvalMode == AgentMode.fullAuto ? 1 : 0,
+        options: options.values.toList(growable: false),
+        index: options.keys.toList().indexOf(widget.approvalMode),
         above: true,
         compact: true,
         onSelected: !canChangeMode
             ? null
-            : (i) => widget.onSelectApprovalMode!(
-                i == 1 ? AgentMode.fullAuto : AgentMode.sandboxAuto,
-              ),
+            : (i) => widget.onSelectApprovalMode!(options.keys.elementAt(i)),
       ),
     );
   }

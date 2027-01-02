@@ -4,6 +4,7 @@ import '../generated/protocol.dart';
 import '../session_controller.dart';
 import '../usage_summary.dart';
 import 'context_menu.dart';
+import 'desktop_shortcuts.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 
@@ -48,13 +49,7 @@ class FlintStatusBar extends StatelessWidget {
     if (useCli) return 'CLI · 只读';
     final engine = orchestrating ? '编排' : '执行';
     if (workspace == null) return '$engine · 对话';
-    final label = switch (mode) {
-      AgentMode.ask => '只读问答',
-      AgentMode.plan => '计划审批',
-      AgentMode.sandboxAuto => '受控审批',
-      AgentMode.fullAuto => '自主执行',
-    };
-    return '$engine · $label';
+    return '$engine · ${mode.label}';
   }
 
   void _showModes(BuildContext context) {
@@ -62,10 +57,8 @@ class FlintStatusBar extends StatelessWidget {
     FlintContextMenu.show(
       context,
       items: [
-        for (final (value, label) in const [
-          (AgentMode.sandboxAuto, '受控审批 · 敏感操作需确认'),
-          (AgentMode.fullAuto, '自主执行 · 工作区内自动运行'),
-        ])
+        for (final MapEntry(key: value, value: label)
+            in ApprovalModeLabel.options.entries)
           FlintContextMenuItem(
             label: label,
             shortcut: mode == value ? '当前' : null,
@@ -81,19 +74,22 @@ class FlintStatusBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final status = session?.status;
-    final reconnecting = status == SessionStatus.reconnecting;
     final online =
         connected &&
         !connecting &&
-        !reconnecting &&
-        status != SessionStatus.failed;
+        (status == null || status == SessionStatus.online);
     final daemon = connecting
         ? '连接中'
-        : reconnecting
-        ? '重连中'
-        : online
-        ? '在线'
-        : '离线';
+        : !connected
+        ? '离线'
+        : switch (status) {
+            null || SessionStatus.online => '在线',
+            SessionStatus.connecting => '连接中',
+            SessionStatus.reconnecting => '重连中',
+            SessionStatus.rejected => '连接被拒绝',
+            SessionStatus.invalid => '数据异常',
+            SessionStatus.failed => '离线',
+          };
     final project = workspace?.displayName ?? '未绑定工作区';
     final location = branch == null || branch!.isEmpty
         ? project
@@ -102,7 +98,7 @@ class FlintStatusBar extends StatelessWidget {
         !useCli &&
         workspace != null &&
         onSelectMode != null &&
-        (mode == AgentMode.sandboxAuto || mode == AgentMode.fullAuto);
+        ApprovalModeLabel.options.containsKey(mode);
     return SizedBox(
       height: height,
       child: Material(
@@ -202,11 +198,11 @@ class FlintStatusBar extends StatelessWidget {
                           onSearch,
                         ),
                       ),
-                    if (width >= 760)
+                    if (width >= 680)
                       _action(
                         p,
                         'status-shortcuts',
-                        'Ctrl+/',
+                        shortcutHelpLabel,
                         '快捷键速查',
                         onShortcuts,
                       ),

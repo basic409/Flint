@@ -3,13 +3,22 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'primitives.dart';
 import 'tokens.dart';
+
+/// The same action can become locked while the menu is already open.
+typedef FlintMenuAvailability = ({
+  Listenable changes,
+  String? Function() reason,
+});
 
 @immutable
 class FlintContextMenuItem {
   const FlintContextMenuItem({
     required this.label,
     required this.onSelected,
+    this.icon,
+    this.availability,
     this.shortcut,
     this.startsGroup = false,
     this.danger = false,
@@ -17,9 +26,22 @@ class FlintContextMenuItem {
 
   final String label;
   final VoidCallback? onSelected;
+  final FlintGlyph? icon;
+  final FlintMenuAvailability? availability;
+  bool get enabled => onSelected != null && availability?.reason() == null;
   final String? shortcut;
   final bool startsGroup;
   final bool danger;
+}
+
+/// Leave secondary clicks to SelectionArea while the document has a selection.
+/// Keep the gesture subtree mounted so the ongoing selection is preserved.
+class FlintMenuSelectionScope extends InheritedNotifier<ValueNotifier<bool>> {
+  const FlintMenuSelectionScope({
+    super.key,
+    required super.notifier,
+    required super.child,
+  });
 }
 
 /// Secondary click for a region, or [show] for an existing keyboard trigger.
@@ -34,6 +56,7 @@ class FlintContextMenu extends StatelessWidget {
     BuildContext context, {
     required List<FlintContextMenuItem> items,
     Offset? globalPosition,
+    bool focusFirst = false,
   }) async {
     if (items.isEmpty) return;
     final overlay =
@@ -61,22 +84,31 @@ class FlintContextMenu extends StatelessWidget {
           ),
           CustomSingleChildLayout(
             delegate: _MenuPosition(anchor),
-            child: _MenuBody(items: items),
+            child: _MenuBody(items: items, focusFirst: focusFirst),
           ),
         ],
       ),
     );
-    if (context.mounted) selected?.onSelected?.call();
+    if (context.mounted && selected != null && selected.enabled) {
+      selected.onSelected!();
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) return child;
+    final selecting =
+        context
+            .dependOnInheritedWidgetOfExactType<FlintMenuSelectionScope>()
+            ?.notifier
+            ?.value ??
+        false;
     return Focus(
       canRequestFocus: false,
       includeSemantics: false,
       onKeyEvent: (_, event) {
-        if (event is! KeyDownEvent ||
+        if (selecting ||
+            event is! KeyDownEvent ||
             !(event.logicalKey == LogicalKeyboardKey.contextMenu ||
                 const SingleActivator(
                   LogicalKeyboardKey.f10,
@@ -89,8 +121,13 @@ class FlintContextMenu extends StatelessWidget {
       },
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onSecondaryTapUp: (details) =>
-            show(context, items: items, globalPosition: details.globalPosition),
+        onSecondaryTapUp: selecting
+            ? null
+            : (details) => show(
+                context,
+                items: items,
+                globalPosition: details.globalPosition,
+              ),
         child: child,
       ),
     );
@@ -134,9 +171,10 @@ class _MenuPosition extends SingleChildLayoutDelegate {
 }
 
 class _MenuBody extends StatefulWidget {
-  const _MenuBody({required this.items});
+  const _MenuBody({required this.items, required this.focusFirst});
 
   final List<FlintContextMenuItem> items;
+  final bool focusFirst;
 
   @override
   State<_MenuBody> createState() => _MenuBodyState();
@@ -144,7 +182,9 @@ class _MenuBody extends StatefulWidget {
 
 class _MenuBodyState extends State<_MenuBody> {
   late final _nodes = [for (final _ in widget.items) FocusNode()];
-  int _index = -1;
+  late int _index = widget.focusFirst
+      ? widget.items.indexWhere((item) => item.enabled)
+      : -1;
 
   @override
   void dispose() {
@@ -159,10 +199,12 @@ class _MenuBodyState extends State<_MenuBody> {
     var i = _index < 0 && step < 0 ? 0 : _index;
     for (var n = 0; n < length; n++) {
       i = (i + step) % length;
-      if (widget.items[i].onSelected == null) continue;
+      if (!widget.items[i].enabled) continue;
       _index = i;
       _nodes[i].requestFocus();
-      Scrollable.ensureVisible(_nodes[i].context!, alignment: 0.5);
+      if (_nodes[i].context case final row?) {
+        Scrollable.ensureVisible(row, alignment: 0.5);
+      }
       break;
     }
   }
@@ -185,7 +227,9 @@ class _MenuBodyState extends State<_MenuBody> {
     } else if (key == LogicalKeyboardKey.enter ||
         key == LogicalKeyboardKey.numpadEnter) {
       if (_index < 0) _move(1);
-      if (_index >= 0) Navigator.of(context).pop(widget.items[_index]);
+      if (_index >= 0 && widget.items[_index].enabled) {
+        Navigator.of(context).pop(widget.items[_index]);
+      }
     } else {
       return KeyEventResult.ignored;
     }
@@ -200,7 +244,7 @@ class _MenuBodyState extends State<_MenuBody> {
       color: p.popover,
       borderRadius: BorderRadius.circular(8),
       child: Focus(
-        autofocus: true,
+        autofocus: _index < 0,
         onKeyEvent: _onKey,
         child: SingleChildScrollView(
           primary: false,
@@ -221,7 +265,28 @@ class _MenuBodyState extends State<_MenuBody> {
   }
 
   Widget _row(int i, FlintContextMenuItem item, FlintPalette p) {
-    final enabled = item.onSelected != null;
+    final availability = item.availability;
+    if (availability == null) return _button(i, item, p);
+    return ListenableBuilder(
+      listenable: availability.changes,
+      builder: (context, _) {
+        final reason = availability.reason();
+        if (reason == null) return _button(i, item, p);
+        return FlintButton(
+          size: FlintButtonSize.toolbar,
+          label: item.label,
+          icon: item.icon,
+          alignment: Alignment.centerLeft,
+          showLockBadge: true,
+          disabledTooltip: reason,
+          onPressed: null,
+        );
+      },
+    );
+  }
+
+  Widget _button(int i, FlintContextMenuItem item, FlintPalette p) {
+    final enabled = item.enabled;
     final color = !enabled
         ? p.muted
         : item.danger
@@ -236,59 +301,68 @@ class _MenuBodyState extends State<_MenuBody> {
               }
             }
           : null,
-      child: TextButton(
+      child: FlintFocusRing(
         focusNode: _nodes[i],
-        onPressed: enabled ? () => Navigator.of(context).pop(item) : null,
-        style: ButtonStyle(
-          animationDuration: Duration.zero,
-          minimumSize: const WidgetStatePropertyAll(Size(0, 30)),
-          padding: const WidgetStatePropertyAll(
-            EdgeInsets.symmetric(horizontal: 10),
-          ),
-          shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+        radius: FlintButtonSize.radius,
+        child: TextButton(
+          autofocus: widget.focusFirst && i == _index,
+          focusNode: _nodes[i],
+          onPressed: enabled ? () => Navigator.of(context).pop(item) : null,
+          style: ButtonStyle(
+            animationDuration: Duration.zero,
+            minimumSize: const WidgetStatePropertyAll(Size(0, 32)),
+            padding: const WidgetStatePropertyAll(
+              EdgeInsets.symmetric(horizontal: 10),
+            ),
+            shape: WidgetStatePropertyAll(
+              RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+              ),
+            ),
+            mouseCursor: WidgetStatePropertyAll(
+              enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+            ),
+            overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+            backgroundColor: WidgetStateProperty.resolveWith(
+              (states) => states.contains(WidgetState.pressed)
+                  ? p.popoverActive
+                  : states.contains(WidgetState.focused)
+                  ? p.popoverHover
+                  : Colors.transparent,
             ),
           ),
-          mouseCursor: WidgetStatePropertyAll(
-            enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-          ),
-          overlayColor: const WidgetStatePropertyAll(Colors.transparent),
-          backgroundColor: WidgetStateProperty.resolveWith(
-            (states) => states.contains(WidgetState.pressed)
-                ? p.popoverActive
-                : states.contains(WidgetState.focused)
-                ? p.popoverHover
-                : Colors.transparent,
-          ),
-        ),
-        child: LayoutBuilder(
-          builder: (context, bounds) => Row(
-            spacing: 8,
-            children: [
-              Expanded(
-                child: Text(
-                  item.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FlintText.style(
-                    size: 13,
-                    color: color,
-                    weight: item.danger ? FontWeight.w600 : FontWeight.w500,
-                  ),
-                ),
-              ),
-              if (item.shortcut case final shortcut?)
-                ConstrainedBox(
-                  constraints: BoxConstraints(maxWidth: bounds.maxWidth * 0.42),
+          child: LayoutBuilder(
+            builder: (context, bounds) => Row(
+              spacing: 8,
+              children: [
+                if (item.icon case final icon?)
+                  FlintIcon(icon, size: 14, color: color),
+                Expanded(
                   child: Text(
-                    shortcut,
+                    item.label,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: FlintText.style(size: 12, color: p.muted),
+                    style: FlintText.style(
+                      size: 13,
+                      color: color,
+                      weight: item.danger ? FontWeight.w600 : FontWeight.w500,
+                    ),
                   ),
                 ),
-            ],
+                if (item.shortcut case final shortcut?)
+                  ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: bounds.maxWidth * 0.42,
+                    ),
+                    child: Text(
+                      shortcut,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),

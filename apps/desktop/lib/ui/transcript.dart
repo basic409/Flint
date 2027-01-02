@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart' hide StepState;
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
+import 'context_menu.dart';
 import 'markdown.dart';
 import 'primitives.dart';
 import 'syntax.dart';
@@ -133,6 +134,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   bool _returning = false;
   int _navigationId = 0;
   String _selectedText = '';
+  final _hasSelection = ValueNotifier(false);
   int? _lastHead;
   final Map<int, GlobalKey> _turnKeys = {};
 
@@ -192,6 +194,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       _turnKeys.clear();
       _receivedAt.clear();
       _selectedText = '';
+      _hasSelection.value = false;
       _jump.value = _JumpState.hidden;
       _watchSession();
     }
@@ -203,6 +206,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     widget.session.streamRevision.removeListener(_onStream);
     widget.session.compactionFeedback.removeListener(_onCompaction);
     _jump.dispose();
+    _hasSelection.dispose();
     _scroll.dispose();
     super.dispose();
   }
@@ -387,8 +391,16 @@ class _FlintTranscriptState extends State<FlintTranscript> {
         _receivedAt[next] = DateTime.now();
       }
       if (_follow) {
+        // The first page may arrive after an empty connecting state. Restore
+        // the tail immediately instead of animating through the whole history.
+        final firstPage = _lastHead == null;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && _follow) unawaited(_returnToBottom());
+          if (!mounted || !_follow || widget.session != session) return;
+          if (firstPage) {
+            _followBottom();
+          } else {
+            unawaited(_returnToBottom());
+          }
         });
       } else {
         _onStream();
@@ -505,8 +517,13 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    return _document ??= ListenableBuilder(
+  Widget build(BuildContext context) => FlintMenuSelectionScope(
+    notifier: _hasSelection,
+    child: _document ??= _buildDocument(),
+  );
+
+  Widget _buildDocument() {
+    return ListenableBuilder(
       listenable: widget.session.compactionFeedback,
       builder: (context, _) {
         final p = FlintPalette.of(context);
@@ -537,6 +554,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                 SelectionArea(
                   onSelectionChanged: (content) {
                     _selectedText = content?.plainText ?? '';
+                    _hasSelection.value = _selectedText.isNotEmpty;
                   },
                   contextMenuBuilder: (context, regionState) {
                     final palette = FlintPalette.of(context);
@@ -608,6 +626,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                     );
                   },
                   child: FlintCodeScope(
+                    onQuote: widget.onQuoteSelection == null
+                        ? null
+                        : (text) => widget.onQuoteSelection?.call(text),
                     onOpen: widget.onOpenFilePreview == null
                         ? null
                         : (code, language, path) => widget.onOpenFilePreview!(
@@ -1273,41 +1294,6 @@ class _UserPromptState extends State<_UserPrompt> {
       (icon: FlintGlyph.refresh, label: '重试', run: _retry),
   ];
 
-  Future<void> _menu(TapUpDetails details) async {
-    final overlay =
-        Overlay.of(context).context.findRenderObject()! as RenderBox;
-    final point = overlay.globalToLocal(details.globalPosition);
-    final p = FlintPalette.of(context);
-    final action = await showMenu<VoidCallback>(
-      context: context,
-      position: RelativeRect.fromRect(
-        point & Size.zero,
-        Offset.zero & overlay.size,
-      ),
-      color: p.popover,
-      elevation: 0,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
-      items: [
-        for (final action in _actions)
-          PopupMenuItem(
-            value: action.run,
-            height: 34,
-            child: Row(
-              spacing: 10,
-              children: [
-                FlintIcon(action.icon, size: 14, color: p.muted),
-                Text(
-                  action.label,
-                  style: FlintText.style(size: 13, color: p.fg),
-                ),
-              ],
-            ),
-          ),
-      ],
-    );
-    if (mounted) action?.call();
-  }
-
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
@@ -1324,9 +1310,15 @@ class _UserPromptState extends State<_UserPrompt> {
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onSecondaryTapUp: _menu,
+      child: FlintContextMenu(
+        items: [
+          for (final action in _actions)
+            FlintContextMenuItem(
+              label: action.label,
+              icon: action.icon,
+              onSelected: action.run,
+            ),
+        ],
         child: Container(
           key: ValueKey('prompt-${widget.number}'),
           padding: const EdgeInsets.fromLTRB(16, 11, 12, 8),
@@ -1405,6 +1397,40 @@ class _UserPromptState extends State<_UserPrompt> {
   }
 }
 
+class _AssistantReply extends StatelessWidget {
+  const _AssistantReply({
+    super.key,
+    required this.text,
+    this.streaming = false,
+  });
+
+  final String text;
+  final bool streaming;
+
+  @override
+  Widget build(BuildContext context) {
+    final quote = context
+        .dependOnInheritedWidgetOfExactType<FlintCodeScope>()
+        ?.onQuote;
+    return FlintContextMenu(
+      items: [
+        FlintContextMenuItem(
+          label: '复制回复',
+          icon: FlintGlyph.copy,
+          onSelected: () => Clipboard.setData(ClipboardData(text: text)),
+        ),
+        if (quote != null)
+          FlintContextMenuItem(
+            label: '引用回复',
+            icon: FlintGlyph.quote,
+            onSelected: () => quote(text),
+          ),
+      ],
+      child: FlintMarkdown(text: text, streaming: streaming),
+    );
+  }
+}
+
 class _HistoryTurnBody extends StatelessWidget {
   final bool isHead;
 
@@ -1446,7 +1472,7 @@ class _HistoryTurnBody extends StatelessWidget {
             onOpenFilePreview: onOpenFilePreview,
           ),
         if (turn.assistantText.isNotEmpty)
-          FlintMarkdown(text: turn.assistantText),
+          _AssistantReply(text: turn.assistantText),
         if (changes.files.isNotEmpty)
           _TurnChangesCard(
             changes: changes,
@@ -1653,7 +1679,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
                 )
               else if (segments[i].textStage case final textStage?)
                 if (renderInterleavedText)
-                  FlintMarkdown(
+                  _AssistantReply(
                     key: ValueKey('text-$i'),
                     text: textStage.text.toString(),
                     streaming:
@@ -1664,7 +1690,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
             // thinking stages) transitions from streaming timeline to snapshot.
             if (publishedText.isNotEmpty &&
                 (!hasTimelineText || !renderInterleavedText))
-              FlintMarkdown(text: publishedText),
+              _AssistantReply(text: publishedText),
             if (changes.extraTools.isNotEmpty)
               _HistoryArtifactsGroup(
                 session: session,
@@ -4082,7 +4108,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                 ),
                 _ApprovalField(
                   label: '风险',
-                  value: _localizeApprovalText(req.risk),
+                  value: _localizeApprovalText(approvalRiskLabel(req.risk)),
                   color: highRisk ? p.dangerFg : null,
                 ),
               ],
@@ -4526,7 +4552,7 @@ class _CommandDisclosure extends StatelessWidget {
         ? '仅查询指定文件，结果可能包含本机路径。'
         : request.risk == 'high-risk system operation' || request.risk.isEmpty
         ? '可能执行项目代码、修改文件或访问网络。仅在信任此项目时允许。'
-        : request.risk;
+        : approvalRiskLabel(request.risk);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 10,

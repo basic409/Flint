@@ -372,64 +372,72 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
         button: true,
         child: Tooltip(
           message: '${row.relativePath}\n${_time(row)} · $status',
-          child: Material(
-            color: active ? p.active : p.bg,
-            borderRadius: BorderRadius.circular(8),
-            child: InkWell(
-              key: ValueKey('snapshot-${row.snapshotId}'),
-              onTap: _restoring ? null : () => unawaited(_select(row)),
+          child: FlintFocusRing(
+            radius: 8,
+            child: Material(
+              color: active ? p.elevated : p.surface,
               borderRadius: BorderRadius.circular(8),
-              hoverColor: p.hover,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  spacing: 4,
-                  children: [
-                    Text(
-                      row.relativePath,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: FlintText.style(
-                        size: 13,
-                        weight: FontWeight.w600,
-                        color: p.fg,
+              child: InkWell(
+                key: ValueKey('snapshot-${row.snapshotId}'),
+                onTap: _restoring ? null : () => unawaited(_select(row)),
+                borderRadius: BorderRadius.circular(8),
+                hoverColor: p.hover,
+                focusColor: p.active,
+                highlightColor: p.pressed,
+                mouseCursor: _restoring
+                    ? SystemMouseCursors.basic
+                    : SystemMouseCursors.click,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 8,
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    spacing: 4,
+                    children: [
+                      Text(
+                        row.relativePath,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 13,
+                          weight: FontWeight.w600,
+                          color: p.fg,
+                        ),
                       ),
-                    ),
-                    Row(
-                      spacing: 8,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            label,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(
-                              size: 11.5,
-                              color: p.fg,
-                              weight: FontWeight.w500,
+                      Row(
+                        spacing: 8,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 11.5,
+                                color: p.fg,
+                                weight: FontWeight.w500,
+                              ),
                             ),
                           ),
-                        ),
-                        Expanded(
-                          flex: 3,
-                          child: Text(
-                            _time(row),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(
-                              size: 11.5,
-                              color: p.muted,
-                              monospace: true,
+                          Expanded(
+                            flex: 3,
+                            child: Text(
+                              _time(row),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 11.5,
+                                color: p.muted,
+                                monospace: true,
+                              ),
                             ),
                           ),
-                        ),
-                      ],
-                    ),
-                  ],
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),

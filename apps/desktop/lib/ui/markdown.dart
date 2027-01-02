@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../markdown_blocks.dart';
+import 'context_menu.dart';
 import 'primitives.dart';
 import 'syntax.dart';
 import 'tokens.dart';
@@ -66,13 +67,19 @@ final _hunkHeaderPattern = RegExp(
 /// Provides the host's preview action to fences, including those nested in
 /// expanded reasoning and plan notes. Standalone Markdown needs no inspector.
 class FlintCodeScope extends InheritedWidget {
-  const FlintCodeScope({super.key, required this.onOpen, required super.child});
+  const FlintCodeScope({
+    super.key,
+    required this.onOpen,
+    this.onQuote,
+    required super.child,
+  });
 
   final void Function(String code, String language, String? path)? onOpen;
+  final ValueChanged<String>? onQuote;
 
   @override
   bool updateShouldNotify(FlintCodeScope oldWidget) =>
-      onOpen != oldWidget.onOpen;
+      onOpen != oldWidget.onOpen || onQuote != oldWidget.onQuote;
 }
 
 class FlintMarkdown extends StatefulWidget {
@@ -226,121 +233,142 @@ class _CodeBlock extends StatelessWidget {
             MediaQuery.textScalerOf(context).scale(fontSize) +
         12;
     final info = parseFenceInfo(language);
-    final open = context
-        .dependOnInheritedWidgetOfExactType<FlintCodeScope>()
-        ?.onOpen;
+    final scope = context.dependOnInheritedWidgetOfExactType<FlintCodeScope>();
+    final open = scope?.onOpen;
 
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(10),
-      child: ColoredBox(
-        key: const ValueKey('code-body'),
-        color: p.surface,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            SelectionContainer.disabled(
-              child: ColoredBox(
-                key: const ValueKey('code-toolbar'),
-                color: p.elevated,
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
-                  child: Row(
-                    spacing: 8,
-                    children: [
-                      Flexible(
-                        flex: 2,
-                        child: Text(
-                          info.language,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+    return FlintContextMenu(
+      items: [
+        FlintContextMenuItem(
+          label: '复制代码',
+          icon: FlintGlyph.copy,
+          onSelected: () => Clipboard.setData(ClipboardData(text: cleanCode)),
+        ),
+        if (scope?.onQuote case final quote?)
+          FlintContextMenuItem(
+            label: '引用代码',
+            icon: FlintGlyph.quote,
+            onSelected: () => quote(cleanCode),
+          ),
+        if (open != null)
+          FlintContextMenuItem(
+            label: '在检查器中打开',
+            icon: FlintGlyph.sidebarRight,
+            onSelected: () => open(cleanCode, info.language, info.path),
+          ),
+      ],
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(10),
+        child: ColoredBox(
+          key: const ValueKey('code-body'),
+          color: p.surface,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              SelectionContainer.disabled(
+                child: ColoredBox(
+                  key: const ValueKey('code-toolbar'),
+                  color: p.elevated,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+                    child: Row(
+                      spacing: 8,
+                      children: [
+                        Flexible(
+                          flex: 2,
+                          child: Text(
+                            info.language,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FlintText.style(
+                              size: 12,
+                              weight: FontWeight.w600,
+                              color: p.fg,
+                              monospace: true,
+                            ),
+                          ),
+                        ),
+                        if (info.path case final path?)
+                          Expanded(
+                            flex: 5,
+                            child: Tooltip(
+                              message: path,
+                              child: Text(
+                                path,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 12,
+                                  color: p.fg,
+                                  monospace: true,
+                                ),
+                              ),
+                            ),
+                          )
+                        else
+                          const Spacer(flex: 5),
+                        Text(
+                          '$lineCount 行',
                           style: FlintText.style(
-                            size: 12,
-                            weight: FontWeight.w600,
-                            color: p.fg,
+                            size: 11.5,
+                            color: p.muted,
                             monospace: true,
                           ),
                         ),
-                      ),
-                      if (info.path case final path?)
-                        Expanded(
-                          flex: 5,
-                          child: Tooltip(
-                            message: path,
-                            child: Text(
-                              path,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FlintText.style(
-                                size: 12,
-                                color: p.fg,
-                                monospace: true,
-                              ),
-                            ),
+                        _CopyChip(text: cleanCode),
+                        if (open != null)
+                          FlintButton(
+                            size: FlintButtonSize.compact,
+                            icon: FlintGlyph.sidebarRight,
+                            tooltip: '在检查器中打开',
+                            onPressed: () =>
+                                open(cleanCode, info.language, info.path),
                           ),
-                        )
-                      else
-                        const Spacer(flex: 5),
-                      Text(
-                        '$lineCount 行',
-                        style: FlintText.style(
-                          size: 11.5,
-                          color: p.muted,
-                          monospace: true,
-                        ),
-                      ),
-                      _CopyChip(text: cleanCode),
-                      if (open != null)
-                        FlintButton(
-                          size: FlintButtonSize.compact,
-                          icon: FlintGlyph.sidebarRight,
-                          tooltip: '在检查器中打开',
-                          onPressed: () =>
-                              open(cleanCode, info.language, info.path),
-                        ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SelectionContainer.disabled(
-                    child: Container(
-                      width: gutterWidth,
-                      padding: const EdgeInsets.only(right: 10),
-                      child: Text(
-                        [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
-                        textAlign: TextAlign.right,
-                        strutStyle: strut,
-                        style: style.copyWith(color: p.muted),
-                      ),
-                    ),
-                  ),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      child: Text.rich(
-                        buildHighlightedCodeSpan(
-                          cleanCode,
-                          language: info.language,
-                          dark: dark,
-                          palette: p,
-                          fontSize: fontSize,
-                          height: 1.6,
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SelectionContainer.disabled(
+                      child: Container(
+                        width: gutterWidth,
+                        padding: const EdgeInsets.only(right: 10),
+                        child: Text(
+                          [for (var i = 1; i <= lineCount; i++) '$i']
+                              .join('\n'),
+                          textAlign: TextAlign.right,
+                          strutStyle: strut,
+                          style: style.copyWith(color: p.muted),
                         ),
-                        strutStyle: strut,
-                        softWrap: false,
                       ),
                     ),
-                  ),
-                ],
+                    Expanded(
+                      child: SingleChildScrollView(
+                        scrollDirection: Axis.horizontal,
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        child: Text.rich(
+                          buildHighlightedCodeSpan(
+                            cleanCode,
+                            language: info.language,
+                            dark: dark,
+                            palette: p,
+                            fontSize: fontSize,
+                            height: 1.6,
+                          ),
+                          strutStyle: strut,
+                          softWrap: false,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -676,6 +704,8 @@ List<InlineSpan> _parseInline(
       final end = text.indexOf('`', i + 1);
       if (end > i + 1) {
         flush();
+        // Text selection is painted behind the span, so this inline marker
+        // must leave the selection visible on both themes.
         final dark = Theme.of(context).brightness == Brightness.dark;
         // Narrow no-break spaces keep left/right padding symmetric even before
         // CJK punctuation or line wraps, while keeping selection seamless.
@@ -924,8 +954,9 @@ class _FlintDiffViewState extends State<FlintDiffView> {
   void didUpdateWidget(FlintDiffView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.text != widget.text ||
-        oldWidget.includeHeaders != widget.includeHeaders)
+        oldWidget.includeHeaders != widget.includeHeaders) {
       _parse();
+    }
   }
 
   void _parse() {

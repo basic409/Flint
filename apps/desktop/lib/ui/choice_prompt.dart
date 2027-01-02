@@ -253,7 +253,7 @@ class _FlintDecisionCardState extends State<FlintDecisionCard> {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     // Older daemons may prefix the human-readable warning with a policy code.
-    final risk = widget.risk.replaceFirst(RegExp(r'^\s*L[1-3]\s+'), '');
+    final risk = approvalRiskLabel(widget.risk);
     final code = FlintText.style(
       size: 12.5,
       monospace: true,
