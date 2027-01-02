@@ -80,7 +80,24 @@ class _FlintState extends State<Flint> {
   @override
   void initState() {
     super.initState();
+    // A history-only window owns no daemon or tasks. AppKit still routes
+    // application-wide Quit through the same channel as a desktop window.
+    if (!widget.desktop) {
+      _windowChannel.setMethodCallHandler((call) async {
+        if (call.method == 'requestQuit') {
+          await _windowChannel.invokeMethod<void>('confirmQuit', {
+            'stopDaemon': false,
+          });
+        }
+      });
+    }
     _syncWindowChrome(_mode);
+  }
+
+  @override
+  void dispose() {
+    if (!widget.desktop) _windowChannel.setMethodCallHandler(null);
+    super.dispose();
   }
 
   void _syncWindowChrome(ThemeMode next) {
