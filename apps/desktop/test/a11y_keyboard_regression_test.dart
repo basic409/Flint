@@ -84,6 +84,17 @@ void _checkPalette(Brightness brightness, FlintPalette p) {
   }
   _contrast('diff addition', p.diffAddFg, p.diffAddBg, 4.5);
   _contrast('diff deletion', p.diffDelFg, p.diffDelBg, 4.5);
+  if (light) {
+    expect(p.accentSurface, const Color(0xFFE2E2E9));
+    for (final (name, background) in [
+      ('background', p.bg),
+      ('sidebar', p.sidebar),
+      ('selected session', p.accentSurface),
+    ]) {
+      _contrast('diff addition on $name', p.diffAddFg, background, 4.5);
+      _contrast('diff deletion on $name', p.diffDelFg, background, 4.5);
+    }
+  }
 }
 
 void _checkSources() {
