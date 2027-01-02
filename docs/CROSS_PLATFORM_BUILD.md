@@ -19,7 +19,7 @@ For an arm64 build, replace `x64` with `arm64`. Keep `flint`, `flint-daemon`, `l
 
 ## macOS
 
-Use macOS 12 or later with Xcode, its command-line tools and Swift Package Manager. Run Flutter from a shell where Xcode's build phases can find Cargo. The Runner build phase installs the host daemon in `Contents/MacOS` and signs it when code signing is enabled. This local build runs outside App Sandbox so that the app and CLI can access the same per-user service. Only Debug and Profile enable JIT. Distribution signing and notarization are separate steps.
+Use macOS 12 or later with Xcode, its command-line tools and Swift Package Manager. Run Flutter from a shell where Xcode's build phases can find Cargo. The Runner build phase installs the host daemon in `Contents/MacOS` and signs it when code signing is enabled. This local build runs outside App Sandbox so that the app and CLI can access the same per-user service. Only Debug requests JIT. Profile and Release use the empty release entitlements. Distribution signing and notarization are separate steps.
 
 ```sh
 cd apps/desktop
@@ -35,6 +35,7 @@ Run these checks from `apps/desktop`. Windows can check the project files and ch
 
 ```sh
 flutter pub get --offline
+python -B tool/test_macos_runner.py
 dart format --output=none --set-exit-if-changed lib test
 flutter analyze --no-pub
 flutter test --no-pub -r compact
@@ -48,7 +49,7 @@ flutter test --no-pub --dart-define=FLINT_TEST_DAEMON=true test/unix_ipc_test.da
 
 For a manual check, cancel the workspace picker, then open it again and select a local folder. Resize the window to the 960 × 640 minimum. Close it during a running task or pending approval. On macOS also try Command-Q. Closing again should leave the confirmation visible. Cancel once and verify that the task remains available, then confirm exit. If the service times out during the check, the window asks for confirmation before interrupting the child process. Closing a history-only window leaves the service running.
 
-The tray setting and Windows image clipboard integration are unavailable on these runners.
+The tray setting is only visible on Windows. On macOS, test Command-V in the composer with a screenshot, a Finder selection of more than four images and plain text. The runner accepts single-frame PNG or TIFF image data, with a 10 MiB PNG limit, and returns up to four local image paths from Finder. Linux does not support clipboard images.
 
 ## Desktop package checks
 
