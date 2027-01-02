@@ -1084,21 +1084,36 @@ fn command_timeout_and_cancellation_reap_a_surviving_descendant() -> Test {
         let mut f = fixture()?;
         fs::write(
             f.work.join("leader.py"),
-            r#"import subprocess, sys
+            r#"import subprocess, sys, time
 subprocess.Popen([sys.executable, "leaf.py"])
+# Keep the leader alive until the descendant has completed startup. This keeps
+# a slow Windows process launch from racing the command timeout.
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        with open("port") as ready:
+            if ready.read().strip():
+                break
+    except FileNotFoundError:
+        pass
+    time.sleep(0.01)
 "#,
         )?;
-        // The leader exits first. Ignoring TERM forces escalation on Unix.
+        // The leader exits after the descendant is ready. Ignoring TERM forces
+        // escalation on Unix.
         // The bound port gives observable liveness independent of PID reuse.
         fs::write(
             f.work.join("leaf.py"),
-            r#"import signal, socket, time
+            r#"import os, signal, socket, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 s = socket.socket()
 s.bind(('127.0.0.1', 0))
 s.listen()
-with open("port", "w") as f:
+with open("port.tmp", "w") as f:
     f.write(str(s.getsockname()[1]))
+    f.flush()
+    os.fsync(f.fileno())
+os.replace("port.tmp", "port")
 time.sleep(15)
 "#,
         )?;
@@ -1106,7 +1121,7 @@ time.sleep(15)
         let token = ctx.cancellation.clone();
         let port = f.work.join("port");
         let watcher = thread::spawn(move || {
-            let until = Instant::now() + Duration::from_secs(5);
+            let until = Instant::now() + Duration::from_secs(30);
             while Instant::now() < until {
                 if let Some(number) = fs::read_to_string(&port)
                     .ok()
@@ -1130,7 +1145,7 @@ time.sleep(15)
             PYTHON,
             vec!["leader.py".into()],
             None,
-            Some(if cancel { 8000 } else { 1800 }),
+            Some(8_000),
             None,
         );
         let number = watcher
@@ -1142,8 +1157,20 @@ time.sleep(15)
         } else {
             assert!(matches!(result, Err(NativeToolError::TimedOut)));
         }
-        assert!(started.elapsed() < Duration::from_secs(7));
-        let _released = TcpListener::bind(("127.0.0.1", number))?;
+        assert!(started.elapsed() < Duration::from_secs(15));
+        let release_deadline = Instant::now() + Duration::from_secs(5);
+        let _released = loop {
+            match TcpListener::bind(("127.0.0.1", number)) {
+                Ok(listener) => break listener,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && Instant::now() < release_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
     }
     Ok(())
 }

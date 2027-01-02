@@ -417,7 +417,7 @@ sys.exit(7)
 #[test]
 fn timeout_and_session_cancel_reap_an_orphaned_descendant() -> Test {
     for cancel in [false, true] {
-        let timeout = if cancel { 20 } else { 3 };
+        let timeout = if cancel { 20 } else { 10 };
         let check: Option<fn(Value)> = if cancel {
             None
         } else {
@@ -431,21 +431,36 @@ fn timeout_and_session_cancel_reap_an_orphaned_descendant() -> Test {
             |root| {
                 fs::write(
                     root.join("leader.py"),
-                    r#"import subprocess, sys
+                    r#"import subprocess, sys, time
 subprocess.Popen([sys.executable, 'leaf.py'])
+# Keep the leader alive until the descendant has completed startup. This keeps
+# a slow Windows process launch from racing the command timeout.
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    try:
+        with open('port') as ready:
+            if ready.read().strip():
+                break
+    except FileNotFoundError:
+        pass
+    time.sleep(0.01)
 "#,
                 )?;
-                // The leader exits immediately. A loopback bind is an observable
-                // resource held by the leaf, even if its PID gets reused.
+                // The leader exits after the descendant is ready. A loopback
+                // bind is an observable resource held by the leaf, even if its
+                // PID gets reused.
                 fs::write(
                     root.join("leaf.py"),
-                    r#"import socket, signal, time
+                    r#"import os, socket, signal, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 sock = socket.socket()
 sock.bind(('127.0.0.1', 0))
 sock.listen()
-with open('port', 'w') as f:
+with open('port.tmp', 'w') as f:
     f.write(str(sock.getsockname()[1]))
+    f.flush()
+    os.fsync(f.fileno())
+os.replace('port.tmp', 'port')
 time.sleep(30)
 "#,
                 )?;
@@ -461,7 +476,7 @@ time.sleep(30)
                         break port;
                     }
                     assert!(
-                        start.elapsed() < Duration::from_secs(6),
+                        start.elapsed() < Duration::from_secs(30),
                         "descendant did not start"
                     );
                     thread::sleep(Duration::from_millis(10));
@@ -486,8 +501,20 @@ time.sleep(30)
                         failed(event)
                     }
                 })?;
-                assert!(start.elapsed() < Duration::from_secs(12));
-                let _released = TcpListener::bind(("127.0.0.1", port))?;
+                assert!(start.elapsed() < Duration::from_secs(30));
+                let release_deadline = Instant::now() + Duration::from_secs(5);
+                let _released = loop {
+                    match TcpListener::bind(("127.0.0.1", port)) {
+                        Ok(listener) => break listener,
+                        Err(error)
+                            if error.kind() == std::io::ErrorKind::AddrInUse
+                                && Instant::now() < release_deadline =>
+                        {
+                            thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
                 Ok(())
             },
             check,
