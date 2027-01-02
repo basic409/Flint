@@ -19,4 +19,9 @@ class Flint < Formula
   def install
     bin.install "bin/flint", "bin/flint-daemon"
   end
+
+  test do
+    assert_predicate bin/"flint", :executable?
+    assert_predicate bin/"flint-daemon", :executable?
+  end
 end

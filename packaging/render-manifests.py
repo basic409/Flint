@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,7 @@ VERSION_PATTERN = re.compile(
 )
 SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_ENTRY = re.compile(rf"({SHA256_PATTERN.pattern}) [ *](.*)")
+DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", re.IGNORECASE)
 
 
 class ManifestError(ValueError):
@@ -62,10 +64,49 @@ def parse_digest(value: str) -> str:
     return value.lower()
 
 
+def is_link(path: Path) -> bool:
+    # Path.is_symlink() alone misses Windows directory junctions on Python 3.10.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def local_path(value: str) -> Path:
+    parts = re.split(r"[\\/]", value)
+    if (
+        not value.strip() or not value.isprintable() or re.match(r"[\\/]{2}", value)
+        or any(part != "." and part.endswith((" ", ".")) for part in parts)
+        or any(DEVICE_NAME.fullmatch(part.partition(".")[0].rstrip()) for part in parts)
+        or ":" in re.sub(r"^[a-zA-Z]:(?=[\\/])", "", value)
+    ):
+        raise argparse.ArgumentTypeError("expected a local path without traversal or controls")
+    path = Path(value)
+    try:
+        if any(is_link(parent) for parent in (*reversed(path.parents), path)):
+            raise argparse.ArgumentTypeError("linked path component")
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"inaccessible path: {exc}") from exc
+    return path
+
+
+def release_names(version: str) -> dict[str, str]:
+    return {key: f"Flint-v{version}-{suffix}" for key, suffix in ASSETS.items()}
+
+
 def parse_checksums(path: Path) -> dict[str, str]:
+    if is_link(path) or not path.is_file() or path.stat().st_nlink != 1:
+        raise ManifestError(f"expected a regular, unlinked checksum file: {path}")
     result: dict[str, str] = {}
+    seen = set()
     # Accept LF or CRLF only. splitlines() also treats control characters as new lines.
-    text = path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+    data = path.read_bytes()
+    # Windows PowerShell 5.1 redirects formatted lines as UTF-16LE with a BOM.
+    encoding = "utf-16" if data.startswith(b"\xff\xfe") else "utf-8-sig"
+    text = data.decode(encoding).replace("\r\n", "\n")
     for number, line in enumerate(text.split("\n"), 1):
         if not line:
             continue
@@ -73,10 +114,14 @@ def parse_checksums(path: Path) -> dict[str, str]:
         if not entry:
             raise ManifestError(f"invalid SHA256 entry in {path} line {number}")
         name = entry[2].removeprefix("./")
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) or name.endswith("."):
+        if (
+            not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) or name.endswith(".")
+            or DEVICE_NAME.fullmatch(name.partition(".")[0])
+        ):
             raise ManifestError(f"invalid filename in {path} line {number}: {name!r}")
-        if name in result:
+        if name.lower() in seen:
             raise ManifestError(f"duplicate checksum filename: {name}")
+        seen.add(name.lower())
         result[name] = entry[1].lower()
     return result
 
@@ -126,7 +171,7 @@ def render(version: str, digests: dict[str, str], root: Path = ROOT) -> dict[Pat
         "windows_installer": "{{SHA256}}", "windows_zip": "{{SHA256}}",
         "macos_cli": "{{MACOS_CLI_SHA256}}", "linux_cli": "{{LINUX_CLI_SHA256}}",
     }
-    names = {key: "Flint-v{{VERSION}}-" + suffix for key, suffix in ASSETS.items()}
+    names = release_names("{{VERSION}}")
     verify(templates, "{{VERSION}}", names, tokens)
     files = {}
     for path, fields in replacements.items():
@@ -220,12 +265,12 @@ def verify_winget(text: str, version: str, url: str, digest: str) -> None:
         WINGET, locale, PackageLocale="en-US", PackageName="Flint", Publisher="basic409",
         PublisherUrl="https://github.com/basic409", PublisherSupportUrl=f"{PROJECT}/issues",
         Author="basic409", PackageUrl=PROJECT, License="MIT", LicenseUrl=f"{PROJECT}/blob/main/LICENSE",
-        Moniker="flint",
+        Moniker="flint", ReleaseNotesUrl=f"{PROJECT}/releases/tag/v{version}",
     )
     require_keys(
         WINGET, locale, *common, "PackageLocale", "PackageName", "Publisher", "PublisherUrl",
         "PublisherSupportUrl", "Author", "PackageUrl", "License", "LicenseUrl", "Moniker",
-        "ShortDescription", "Description", "Tags",
+        "ShortDescription", "Description", "Tags", "ReleaseNotesUrl",
     )
     for key in ("ShortDescription", "Description"):
         require_description(WINGET, locale, key)
@@ -279,7 +324,7 @@ def verify_scoop(text: str, version: str, url: str, digest: str) -> None:
     )
     require_fields(
         SCOOP, update.get("hash"), url=f"{DOWNLOAD}/v$version/SHA256SUMS.txt",
-        regex=r"(?i)$sha256\s+Flint-v$version-windows-x64\.zip",
+        regex=r"(?im)^$sha256 [ *](?:\./)?$basename\r?$",
     )
     require_keys(SCOOP, update, "url", "extract_dir", "hash")
     require_keys(SCOOP, update["hash"], "url", "regex")
@@ -311,7 +356,11 @@ def verify_homebrew(
             f'sha256 "{digests[key]}"',
             "end",
         ])
-    expected.extend(['def install', 'bin.install "bin/flint", "bin/flint-daemon"', "end", "end"])
+    expected.extend([
+        'def install', 'bin.install "bin/flint", "bin/flint-daemon"', "end",
+        "test do", 'assert_predicate bin/"flint", :executable?',
+        'assert_predicate bin/"flint-daemon", :executable?', "end", "end",
+    ])
     if lines[2:] != expected:
         raise ManifestError(
             f"invalid Ruby syntax or inconsistent version, URL or SHA256 in {HOMEBREW}"
@@ -327,23 +376,36 @@ def verify(
     verify_homebrew(files[HOMEBREW], version, urls, digests)
 
 
+def split_winget(files: dict[Path, str]) -> None:
+    documents = files.pop(WINGET).split("\n---\n")
+    if len(documents) != 3:
+        raise ManifestError("expected three Winget documents separated by ---")
+    for suffix, document in zip(("", ".locale.en-US", ".installer"), documents):
+        files[WINGET.with_name(f"{WINGET.stem}{suffix}.yaml")] = document.rstrip("\n") + "\n"
+
+
 def check_destinations(output: Path, files: dict[Path, str], verify_output: bool) -> None:
     # The workflow archives these three subdirectories in full.
+    if is_link(output) or (output.exists() and not output.is_dir()):
+        raise ManifestError("unsafe output directory")
     root = output.resolve()
-    if output.is_symlink() or root == ROOT:
-        raise ManifestError("refusing to write to a link or the template directory")
+    if root == ROOT:
+        raise ManifestError("refusing to write to the template directory")
     for path in files:
         target = root / path
         if (
-            target.parent.is_symlink() or target.is_symlink() or target.resolve() != target
+            is_link(target.parent) or is_link(target) or target.resolve() != target
             or (target.parent.exists() and not target.parent.is_dir())
             or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1))
         ):
             raise ManifestError(f"unsafe output path: {path}")
-        if verify_output and target.parent.is_dir():
-            for child in target.parent.iterdir():
-                if child.name != target.name:
-                    raise ManifestError(f"unexpected file in output: {child.name!r}")
+    if verify_output:
+        for directory in {path.parent for path in files}:
+            if (root / directory).is_dir():
+                names = {path.name for path in files if path.parent == directory}
+                for child in (root / directory).iterdir():
+                    if child.name not in names:
+                        raise ManifestError(f"unexpected file in output: {child.name!r}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -352,13 +414,16 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--check-version", action="store_true", help="check only the version before building",
     )
-    parser.add_argument("--checksums-file", "--checksums", type=Path, help="release SHA256SUMS.txt")
+    parser.add_argument("--checksums-file", "--checksums", type=local_path, help="release SHA256SUMS.txt")
     for key, suffix in ASSETS.items():
         parser.add_argument(
             "--" + key.replace("_", "-") + "-sha256", dest=key, type=parse_digest,
             help=f"override the SHA256 for {suffix}",
         )
-    parser.add_argument("--output-dir", type=Path, help="directory for rendered manifests")
+    parser.add_argument("--output-dir", type=local_path, help="directory for rendered manifests")
+    parser.add_argument(
+        "--split-winget", action="store_true", help="write separate version, locale and installer YAML files",
+    )
     parser.add_argument("--dry-run", action="store_true", help="validate in memory without writing")
     parser.add_argument(
         "--verify-output", action="store_true",
@@ -373,28 +438,36 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {key: value for key in ASSETS if (value := getattr(args, key))}
     if args.check_version:
         if not args.version or any((
-            args.dry_run, args.verify_output, args.checksums_file, args.output_dir, overrides,
+            args.dry_run, args.verify_output, args.split_winget, args.checksums_file, args.output_dir, overrides,
         )):
             parser.error("--check-version requires --version alone")
         return 0
     if not args.version and (not args.dry_run or args.checksums_file or overrides):
         parser.error("--version is required except for a template-only --dry-run")
     version = args.version or "0.0.0"
-    names = {key: f"Flint-v{version}-{suffix}" for key, suffix in ASSETS.items()}
+    names = release_names(version)
     try:
         digests = resolve_digests(names, args.checksums_file, overrides, args.dry_run)
         files = render(version, digests)
         verify(files, version, names, digests)
+        if args.split_winget:
+            split_winget(files)
         if args.dry_run:
             print(f"Dry run OK: validated {len(files)} manifest templates.")
             return 0
 
         output = args.output_dir or Path(tempfile.mkdtemp(prefix="flint-manifests-"))
         check_destinations(output, files, args.verify_output)
+        if not output.exists():
+            output.mkdir(parents=True)
+            output.chmod(0o755)
         for path, text in files.items():
             destination = output / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.parent.exists():
+                destination.parent.mkdir()
+                destination.parent.chmod(0o755)
             destination.write_text(text, encoding="utf-8", newline="\n")
+            destination.chmod(0o644)
         if args.verify_output:
             for path, text in files.items():
                 if (output / path).read_bytes() != text.encode("utf-8"):

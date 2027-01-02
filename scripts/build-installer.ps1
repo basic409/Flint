@@ -97,7 +97,8 @@ try {
         throw 'NSIS did not create a non-empty installer'
     }
     $digest = (Get-FileHash -LiteralPath $pending -Algorithm SHA256).Hash.ToLowerInvariant()
-    $lines = @([IO.File]::ReadLines($sums) | Where-Object { !$_.EndsWith("  $setupName") })
+    $oldSetup = '\A[a-fA-F0-9]{64} [ *](?:\./)?' + [regex]::Escape($setupName) + '\z'
+    $lines = @([IO.File]::ReadLines($sums) | Where-Object { $_ -and $_ -cnotmatch $oldSetup })
     $lines += "$digest  $setupName"
     [IO.File]::WriteAllLines($pendingSums, [string[]]$lines, [Text.UTF8Encoding]::new($false))
     [IO.File]::Move($pending, $output, $true)

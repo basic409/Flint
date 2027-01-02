@@ -10,6 +10,8 @@
 #   ./install.sh --uninstall
 
 set -euo pipefail
+unset CDPATH
+umask 022
 
 PREFIX="${FLINT_INSTALL_PREFIX:-$HOME/.local}"
 UNINSTALL=0
@@ -35,12 +37,27 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -z "$PREFIX" ]; then
-  echo "Install prefix must not be empty." >&2
+if [[ -z "$PREFIX" || "$PREFIX" == -* || "/$PREFIX/" == */../* || "$PREFIX" =~ [[:cntrl:]] ]]; then
+  echo "Expected an install prefix without options, traversal or control characters." >&2
   exit 2
 fi
 
 BIN_DIR="$PREFIX/bin"
+path="$BIN_DIR"
+while [[ -n "$path" ]]; do
+  if [[ -L "$path" ]]; then
+    echo "Refusing a linked install path: $path" >&2
+    exit 1
+  fi
+  [[ "$path" == */* ]] || break
+  path="${path%/*}"
+done
+for path in "$BIN_DIR/flint" "$BIN_DIR/flint-daemon"; do
+  if [[ -L "$path" || ( -e "$path" && ! -f "$path" ) ]]; then
+    echo "Expected a regular install file: $path" >&2
+    exit 1
+  fi
+done
 
 if [ "$UNINSTALL" -eq 1 ]; then
   if [ -x "$BIN_DIR/flint" ]; then
@@ -84,9 +101,9 @@ case ":${PATH:-}:" in
   *)
     echo ""
     echo "Add the following line to your shell profile (~/.bashrc or ~/.zshrc):"
-    echo "  export PATH=\"$BIN_DIR:\$PATH\""
+    printf '  export PATH=%q:"$PATH"\n' "$BIN_DIR"
     ;;
 esac
 
 echo ""
-echo "Verify installation with: $BIN_DIR/flint status"
+printf 'Verify installation with: %q status\n' "$BIN_DIR/flint"
