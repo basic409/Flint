@@ -142,18 +142,25 @@ fn http_date(value: &str, now: u64) -> Option<u64> {
         let y = year - 1;
         365 * y + y / 4 - y / 100 + y / 400
     }
+    fn month_lengths(year: u64) -> [u64; 12] {
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let feb = 28 + u64::from(leap);
+        [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    }
     let mut fields = value.split(' ');
     let weekday = fields.next()?;
     let first = fields.next()?;
-    let (day, month, year, time, long_name) = if weekday.ends_with(',') {
+    let (day, month, mut year, time, rfc850) = if weekday.ends_with(',') {
         let parts = if let Some((day, rest)) = first.split_once('-') {
             let (month, year) = rest.split_once('-')?;
-            let mut year = 2000 + number(year, 2)?;
-            // RFC 850 maps years more than 50 years ahead into the past.
-            if days_before(year - 50) > days_before(1970) + now / 86400 {
-                year -= 100;
-            }
-            (number(day, 2)?, month, year, fields.next()?, true)
+            (
+                number(day, 2)?,
+                month,
+                number(year, 2)?,
+                fields.next()?,
+                true,
+            )
         } else {
             (
                 number(first, 2)?,
@@ -169,19 +176,18 @@ fn http_date(value: &str, now: u64) -> Option<u64> {
         parts
     } else {
         let day = fields.next()?;
-        // asctime pads a single-digit day with a space.
-        let day = if day.is_empty() { fields.next()? } else { day };
+        // The asctime day occupies exactly two columns.
+        let day = if day.is_empty() {
+            number(fields.next()?, 1)?
+        } else {
+            number(day, 2)?
+        };
         let time = fields.next()?;
-        (
-            number(day, day.len().clamp(1, 2))?,
-            first,
-            number(fields.next()?, 4)?,
-            time,
-            false,
-        )
+        (day, first, number(fields.next()?, 4)?, time, false)
     };
     if fields.next().is_some()
-        || year == 0
+        || (!rfc850 && year == 0)
+        || day == 0
         || time.len() != 8
         || &time[2..3] != ":"
         || &time[5..6] != ":"
@@ -198,15 +204,36 @@ fn http_date(value: &str, now: u64) -> Option<u64> {
     ]
     .iter()
     .position(|&name| name == month)?;
-    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
-    let feb = 28 + u64::from(leap);
-    let lengths = [31, feb, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    if day == 0 || day > lengths[month] || h >= 24 || m >= 60 || s >= 60 {
+    if h >= 24 || m >= 60 || s >= 60 {
+        return None;
+    }
+    let seconds = h * 3600 + m * 60 + s;
+    let date = |y| days_before(y) + month_lengths(y)[..month].iter().sum::<u64>() + day - 1;
+    if rfc850 {
+        // Pick the latest matching year no more than 50 years ahead.
+        // Compare the full UTC anniversary, including the time of day.
+        let today = (days_before(1970) + now / 86400, now % 86400);
+        let anniversary = |y| {
+            // In a non-leap year date(y) maps Feb 29 to Mar 1. All times
+            // on the leap day enter the window together at midnight.
+            let time = if day > month_lengths(y)[month] {
+                0
+            } else {
+                seconds
+            };
+            (date(y), time)
+        };
+        year += 1900;
+        while year < 9900 && anniversary(year + 50) <= today {
+            year += 100;
+        }
+    }
+    if day > month_lengths(year)[month] {
         return None;
     }
     // 0001-01-01 was Monday. Validate even pre-epoch dates before clipping
     // their timestamps to zero, so an expired hint never wraps into the future.
-    let days = days_before(year) + lengths[..month].iter().sum::<u64>() + day - 1;
+    let days = date(year);
     let expected = [
         "Monday",
         "Tuesday",
@@ -216,9 +243,9 @@ fn http_date(value: &str, now: u64) -> Option<u64> {
         "Saturday",
         "Sunday",
     ][(days % 7) as usize];
-    let expected = if long_name { expected } else { &expected[..3] };
+    let expected = if rfc850 { expected } else { &expected[..3] };
     if weekday.strip_suffix(',').unwrap_or(weekday) != expected {
         return None;
     }
-    Some((days * 86400 + h * 3600 + m * 60 + s).saturating_sub(days_before(1970) * 86400))
+    Some((days * 86400 + seconds).saturating_sub(days_before(1970) * 86400))
 }

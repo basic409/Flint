@@ -115,6 +115,9 @@ fn retry_after_parses_utc_dates_and_clips_before_duration_arithmetic() {
         ("0", 0),
         (" \t003 ", 3),
         ("86400", 10),
+        ("18446744073709552", 10), // milliseconds would overflow u64
+        ("18446744073709551615", 10),
+        ("18446744073709551616", 10),
         ("Wed, 31 Dec 1969 23:59:59 GMT", 0),
         ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
         ("Thu, 31 Dec 2099 00:00:00 GMT", 10),
@@ -144,11 +147,39 @@ fn retry_after_parses_utc_dates_and_clips_before_duration_arithmetic() {
         "Sat, 06 Nov 1994 08:49:37 GMT",
         "Sun, 06 Nov 1994 08:49:60 GMT",
         "Sun, 06 Nov 1994 24:00:00 GMT",
+        "Sun Nov 6 08:49:37 1994",
+        "Sun Nov  06 08:49:37 1994",
+        "Wed Nov  16 08:49:37 1994",
+        "Wed, 31 Apr 2024 00:00:00 GMT",
+        "Mon, 29 Feb 2100 00:00:00 GMT",
         "Wed, 29 Feb 2023 00:00:00 GMT",
         "Sun, 00 Jan 0000 00:00:00 GMT",
         "Sun, 06 Nov 1994 08:49:37 GMT extra",
     ] {
         assert_eq!(retry::retry_after(invalid, now), None, "{invalid}");
+    }
+}
+
+#[test]
+fn retry_dates_cross_month_ends_and_resolve_the_full_fifty_year_boundary() {
+    for (now, date, delay) in [
+        (951_782_399, "Tue, 29 Feb 2000 00:00:00 GMT", 1),
+        (1_709_251_199, "Fri, 01 Mar 2024 00:00:00 GMT", 1),
+        (4_107_542_399, "Mon, 01 Mar 2100 00:00:00 GMT", 1),
+        // At 2025-07-01 12:00 UTC, 2075 at noon is exactly 50 years
+        // away. One second later the same two digits must mean 1975.
+        (1_751_371_200, "Monday, 01-Jul-75 12:00:00 GMT", 10),
+        (1_751_371_200, "Tuesday, 01-Jul-75 12:00:01 GMT", 0),
+        // Midnight on 2026-03-01 brings all of 2076-02-29 within reach.
+        (1_772_323_199, "Sunday, 29-Feb-76 23:59:59 GMT", 0),
+        (1_772_323_200, "Saturday, 29-Feb-76 23:59:59 GMT", 10),
+        (4_102_444_800, "Friday, 01-Jan-00 00:00:01 GMT", 1),
+    ] {
+        assert_eq!(
+            retry::retry_after(date, UNIX_EPOCH + Duration::from_secs(now)),
+            Some(Duration::from_secs(delay)),
+            "{date}"
+        );
     }
 }
 

@@ -195,7 +195,7 @@ async fn malformed_and_oversize_frames_fail_closed() {
         ),
     ] {
         let result = exchange(&[Reply::Sse(body)]).await;
-        assert!(result.events.is_empty());
+        assert!(result.started && result.events.is_empty());
         assert_eq!(result.error, Some(ByokError::Sse(expected)));
     }
     for body in [
@@ -210,27 +210,68 @@ async fn malformed_and_oversize_frames_fail_closed() {
 
 #[tokio::test]
 async fn error_fields_cannot_echo_request_secrets_or_hide_tool_output() {
-    let private = test_credential();
-    for (code, expected, can_retry) in [
-        (private.as_str(), "provider_error", false),
-        ("authentication_error", "authentication_error", false),
-        ("overloaded_error", "overloaded_error", true),
+    let private = super::expected_header(ProviderFormat::OpenAiCompatible);
+    for (raw, expected, can_retry, diagnostic) in [
+        (
+            private,
+            "provider_error",
+            false,
+            "模型服务返回错误，请检查模型和协议配置。",
+        ),
+        (
+            "authentication_error",
+            "authentication_error",
+            false,
+            "鉴权失败，请检查 API 密钥是否有效。",
+        ),
+        (
+            "permission_error",
+            "permission_error",
+            false,
+            "访问被拒绝，请检查账户和模型访问权限。",
+        ),
+        (
+            "rate_limit_error",
+            "rate_limit_error",
+            true,
+            "请求触发速率限制，请降低请求频率后重试。",
+        ),
+        (
+            "bad_gateway",
+            "bad_gateway",
+            true,
+            "上游网关响应异常或超时，请稍后重试。",
+        ),
+        (
+            "overloaded_error",
+            "overloaded_error",
+            true,
+            "模型服务过载，请稍后重试。",
+        ),
     ] {
-        let frame = json!({"error":{"code":code,"message":private,"retryable":true},"tool_calls":[{"index":0}]});
+        let frame = json!({"error":{"code":raw,"message":private,"retryable":true},"tool_calls":[{"index":0}]});
         let body = format!("data: {frame}\n\n");
         let result = exchange(&[Reply::Sse(body.as_bytes())]).await;
         assert!(result.started);
-        assert!(!format!("{:?}", result.events).contains(&private));
+        assert!(!format!("{:?}", result.events).contains(&test_credential()));
         let [
             ProviderEvent::Error {
-                code, retryable, ..
+                code,
+                retryable,
+                message,
             },
         ] = result.events.as_slice()
         else {
             panic!("expected error");
         };
         assert_eq!(code, expected);
+        assert_eq!(message, diagnostic);
         assert_eq!(*retryable, can_retry);
+        let error = ByokError::ProviderError {
+            code: raw.into(),
+            retryable: *retryable,
+        };
+        assert_eq!(error.to_string(), diagnostic);
         assert_eq!(
             retry::transient(&ByokError::ProviderError {
                 code: code.clone(),

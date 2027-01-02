@@ -91,9 +91,12 @@ fn start_server(
                 .write_all(b"0\r\n\r\n")
                 .expect("finish chunked response");
         } else {
+            // A gateway may reflect private request data anywhere in the response.
+            let echo = expected_header(ProviderFormat::OpenAiCompatible);
             write!(
                 stream,
-                "HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 {status} {echo}\r\n{echo}\r\nRetry-After: {echo}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{echo}",
+                echo.len()
             )
             .expect("write error response");
         }
@@ -204,17 +207,16 @@ async fn http_stream_decodes_fragmented_openai_and_anthropic_events()
 #[tokio::test]
 async fn http_statuses_keep_their_retry_classification() -> Result<(), Box<dyn std::error::Error>> {
     let client = ByokClient::new()?;
-    let credential = test_credential();
     for (status, retryable, diagnostic) in [
-        (429, true, "速率限制"),
-        (500, true, "稍后重试"),
-        (502, true, "网关"),
-        (504, true, "网关"),
-        (503, true, "过载"),
-        (529, true, "过载"),
-        (401, false, "鉴权"),
-        (403, false, "权限"),
-        (400, false, "请求配置"),
+        (429, true, "请求触发速率限制，请降低请求频率后重试。"),
+        (500, true, "模型服务暂时异常，请稍后重试。"),
+        (502, true, "上游网关响应异常或超时，请稍后重试。"),
+        (504, true, "上游网关响应异常或超时，请稍后重试。"),
+        (503, true, "模型服务过载，请稍后重试。"),
+        (529, true, "模型服务过载，请稍后重试。"),
+        (401, false, "鉴权失败，请检查 API 密钥是否有效。"),
+        (403, false, "访问被拒绝，请检查账户和模型访问权限。"),
+        (400, false, "模型请求失败，请检查服务地址和请求配置。"),
     ] {
         let (endpoint, headers_receiver, server) = start_server(status, Vec::new(), false);
         let result = client
@@ -234,10 +236,11 @@ async fn http_statuses_keep_their_retry_classification() -> Result<(), Box<dyn s
                 retryable: actual_retryable
             } if *actual == status && *actual_retryable == retryable
         ));
-        assert!(!format!("{error:?}").contains(&credential));
-        let message = error.to_string();
-        assert!(message.contains(&format!("HTTP {status}")) && message.contains(diagnostic));
-        assert!(!message.contains(&credential));
+        assert_eq!(error.to_string(), format!("HTTP {status}，{diagnostic}"));
+        assert_eq!(
+            format!("{error:?}"),
+            format!("HttpStatus {{ status: {status}, retryable: {retryable} }}")
+        );
         let _headers = headers_receiver.recv_timeout(Duration::from_secs(2))?;
         assert!(server.join().is_ok());
     }
