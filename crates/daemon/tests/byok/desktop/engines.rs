@@ -90,9 +90,9 @@ fn isolated_probe(tmp: &Path, bin: &Path) -> Test {
 #[cfg(windows)]
 mod windows {
     use super::*;
-    use std::path::PathBuf;
+    use std::{os::windows::fs::OpenOptionsExt, path::PathBuf};
 
-    fn save(path: &Path, kind: Kind) -> Command {
+    fn save(path: &Path, kind: Kind, detected_version: Option<String>) -> Command {
         Command::SaveCliEngineProfile {
             profile: CliEngineProfile {
                 id: "codex".into(),
@@ -100,14 +100,15 @@ mod windows {
                 kind,
                 program: path.to_string_lossy().into_owned(),
                 args: vec![],
-                detected_version: Some("1.2.3".into()),
+                detected_version,
                 verified_digest_short: None,
                 enabled: true,
             },
         }
     }
 
-    fn check_codex(client: &mut LocalHistoryClient, expected: Option<&Path>) -> Test {
+    fn check_codex(client: &mut LocalHistoryClient, expected: Option<(&Path, &str)>) -> Test {
+        let (expected, version) = expected.unzip();
         let Reply::DetectedCliEngines { engines } = client.command(&Command::ProbeCliEngines {})?
         else {
             panic!("probe")
@@ -122,15 +123,18 @@ mod windows {
             "{:?}",
             codex.program_path
         );
-        assert_eq!(codex.version_hint.as_deref(), expected.map(|_| "1.2.3"));
+        assert_eq!(codex.version_hint.as_deref(), version);
         let expected = expected.map(Path::canonicalize).transpose()?;
         let detected = codex.program_path.as_deref().map(Path::new);
         assert_eq!(detected, expected.as_deref().map(dunce::simplified));
         if let Some(path) = detected {
-            let Reply::Settings { settings } = client.command(&save(path, Kind::Codex))? else {
+            let Reply::Settings { settings } =
+                client.command(&save(path, Kind::Codex, codex.version_hint.clone()))?
+            else {
                 panic!("save")
             };
             let profile = settings.cli_engines.first().ok_or("saved CLI")?;
+            assert_eq!(profile.detected_version.as_deref(), version);
             assert_eq!(Some(&profile.program), codex.program_path.as_ref());
             let digest = blake3::hash(&fs::read(path)?).to_hex();
             assert_eq!(
@@ -138,6 +142,25 @@ mod windows {
                 Some(&digest[..12])
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cancel_probe_during_image_check() -> Test {
+        let tmp = tempfile::tempdir()?;
+        let store = tmp.path().join("store");
+        fs::create_dir(&store)?;
+        let path = tmp.path().join("codex.exe");
+        ENGINE_FIXTURE.install(&path)?;
+        // Let admission start, then cancel before the image is fully hashed.
+        let started = std::cell::Cell::new(false);
+        let result = flint_core::PinnedCli::probe_profile(
+            &store.canonicalize()?,
+            &path.canonicalize()?,
+            Instant::now() + std::time::Duration::from_secs(4),
+            || started.replace(true),
+        );
+        assert_eq!(result, Err("verification admission stopped"));
         Ok(())
     }
 
@@ -154,7 +177,7 @@ mod windows {
                 r#"fn main() {
                     assert!(std::env::args().skip(1).eq(["--version"]));
                     std::thread::sleep(std::time::Duration::from_millis(1100));
-                    println!("fixture 1.2.3");
+                    println!("fixture 1.2.3-alpha.4");
                 }"#,
             )?;
             Fixture::compile(source.to_str().ok_or("fixture path")?)
@@ -190,21 +213,21 @@ mod windows {
         })?;
         for path in [untrusted, package.join("linked/codex.exe")] {
             assert!(path.is_file());
-            assert!(client.command(&save(&path, Kind::Codex)).is_err());
+            assert!(client.command(&save(&path, Kind::Codex, None)).is_err());
         }
         for script in ["codex.cmd", "codex.bat", "codex.exe"] {
             let path = npm.join(script);
             fs::write(&path, "@echo fixture 9.9.9")?;
-            assert!(client.command(&save(&path, Kind::Codex)).is_err());
+            assert!(client.command(&save(&path, Kind::Codex, None)).is_err());
         }
         for interpreter in ["cmd.exe", "node.exe", "powershell.exe"] {
             let path = npm.join(interpreter);
             fs::copy(&image, &path)?;
-            assert!(client.command(&save(&path, Kind::Custom)).is_err());
+            assert!(client.command(&save(&path, Kind::Custom, None)).is_err());
         }
         let link = package.join("codex.exe");
         match std::os::windows::fs::symlink_file(&image, &link) {
-            Ok(()) => assert!(client.command(&save(&link, Kind::Codex)).is_err()),
+            Ok(()) => assert!(client.command(&save(&link, Kind::Codex, None)).is_err()),
             Err(e) if e.raw_os_error() == Some(1314) => {} // Missing symlink privilege.
             Err(e) => return Err(e.into()),
         }
@@ -215,22 +238,49 @@ mod windows {
         };
         install(&scope.join(format!("codex-{other}/bin")))?;
         install(&package.join("a/b/c/d/e"))?; // Six levels below the scope.
+        let nested = package.join(format!("node_modules/@openai/codex-{platform}"));
+        let target = format!("vendor/{arch}-pc-windows-msvc");
+        let native = nested.join(&target).join("bin");
+        // A fixed lookup must still reject junctions and other architectures.
+        fs::create_dir_all(nested.join(&target))?;
+        fs::rename(package.join("linked"), &native)?;
+        assert!(native.join("codex.exe").is_file());
+        install(&package.join(format!("node_modules/@openai/codex-{other}/{target}/bin")))?;
         check_codex(&mut client, None)?;
+        fs::rename(&native, package.join("linked"))?;
         fs::remove_file(npm.join("codex.exe"))?;
 
         // The native platform package wins over an unqualified fallback.
         let fallback = install(&package.join("bin"))?;
-        let vendor = format!("vendor/{arch}-pc-windows-msvc/codex");
+        let vendor = format!("{target}/codex");
         for dir in [
             package.join(&vendor),
             scope.join(format!("codex-{platform}")).join(&vendor),
-            package.join(format!("node_modules/@openai/codex-{platform}/bin")),
+            nested.join("bin"),
+            nested.join(&vendor),
+            native.clone(),
         ] {
             let exe = install(&dir)?;
-            check_codex(&mut client, Some(&exe))?;
+            check_codex(&mut client, Some((&exe, "1.2.3")))?;
             fs::remove_file(exe)?;
         }
-        check_codex(&mut client, Some(&fallback))?;
+        // An inaccessible platform directory must not hide the fallback.
+        let locked = install(&native)?;
+        let guard = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(&native)?;
+        check_codex(&mut client, Some((&fallback, "1.2.3")))?;
+        drop(guard);
+        fs::remove_file(locked)?;
+        for invalid in ["1.2.3-alpha.x", "1.2.3-alpha.1.extra", "1.2.3-other.1"] {
+            assert!(
+                client
+                    .command(&save(&fallback, Kind::Codex, Some(invalid.into())))
+                    .is_err()
+            );
+        }
         for bin in [
             "roaming/npm",
             "local/Programs/codex",
@@ -240,7 +290,7 @@ mod windows {
             "home/scoop/apps/codex/current",
         ] {
             let direct = install(&tmp.join(bin))?;
-            check_codex(&mut client, Some(&direct))?;
+            check_codex(&mut client, Some((&direct, "1.2.3")))?;
             fs::remove_file(direct)?;
         }
         fs::remove_file(fallback)?;
@@ -269,11 +319,11 @@ mod windows {
 
         // Four hits used to give Codex just 750 ms. Simulate a cold launch
         // while the last provider stalls for 45 seconds on --version.
-        let slow = package.join(&vendor).join("codex.exe");
+        let slow = native.join("codex.exe");
         fs::copy(tmp.join("slow.exe"), &slow)?;
         let stalled = npm.join("antigravity.exe");
         fs::copy(&image, &stalled)?;
-        check_codex(&mut client, Some(&slow))?;
+        check_codex(&mut client, Some((&slow, "1.2.3-alpha.4")))?;
         fs::remove_file(slow)?;
         fs::remove_file(stalled)?;
 

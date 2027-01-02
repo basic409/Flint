@@ -91,6 +91,20 @@ mod windows {
         dirs
     }
 
+    // npm can nest the native dependency inside @openai/codex. Construct
+    // its vendor path directly so the directory walk stays at five levels.
+    fn nested_codex_vendor(scope: &Path) -> Option<PathBuf> {
+        let (platform, target) = match env::consts::ARCH {
+            "x86_64" => ("x64", "x86_64"),
+            "aarch64" => ("arm64", "aarch64"),
+            "x86" => ("ia32", "i686"),
+            _ => return None,
+        };
+        Some(scope.join("codex/node_modules/@openai").join(format!(
+            "codex-win32-{platform}/vendor/{target}-pc-windows-msvc"
+        )))
+    }
+
     pub(super) fn npm(
         dirs: &[PathBuf],
         stem: &str,
@@ -119,6 +133,19 @@ mod windows {
                     continue;
                 };
                 *remaining -= 1;
+                if depth == 0
+                    && stem == "codex"
+                    && let Some(vendor) = nested_codex_vendor(&dir)
+                {
+                    for bin in ["bin", "codex"] {
+                        if stopped() {
+                            return fallback;
+                        }
+                        if let Some(path) = resolve(&vendor.join(bin).join(&exe)) {
+                            return Some(path);
+                        }
+                    }
+                }
                 let Ok(entries) = fs::read_dir(&dir) else {
                     continue;
                 };
@@ -226,8 +253,9 @@ pub(super) fn probe(owner: &ExecutionWorker, cancelled: impl Fn() -> bool) -> Re
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let start = Instant::now();
-    let budget = Duration::from_secs(8);
-    let deadline = start + budget;
+    // Leave time to reap children before the five-second history IPC timeout.
+    // Discovery and pinning must respect the same wall-clock deadline.
+    let deadline = start + Duration::from_secs(4);
     let stopped = || cancelled() || Instant::now() >= deadline;
     let workspaces = owner.history.workspaces().map_err(unavailable)?;
     let store = &owner.store;
@@ -267,12 +295,12 @@ pub(super) fn probe(owner: &ExecutionWorker, cancelled: impl Fn() -> bool) -> Re
         program_path: None,
         version_hint: None,
     });
-    // Split the eight seconds of work only among installed programs. Run
-    // their version checks concurrently so even stalled providers fit the
-    // five-second history IPC timeout, including time to reap their children.
+    // Charge discovery once, then split the remaining eight-second work
+    // budget among concurrent version checks for installed programs only.
     let count = candidates.iter().flatten().count() as u32;
     let now = Instant::now();
-    let until = (now + budget / count.max(1)).min(start + Duration::from_secs(4));
+    let remaining = Duration::from_secs(8).saturating_sub(now - start);
+    let until = (now + remaining / count.max(1)).min(deadline);
     if count != 0 && !stopped() && now < until {
         let stop = AtomicBool::new(false);
         let abort = || stop.load(Ordering::Relaxed) || Instant::now() >= until;
@@ -391,7 +419,7 @@ pub(super) fn save(owner: &ExecutionWorker, mut profile: CliEngineProfile) -> Re
         || profile
             .detected_version
             .as_ref()
-            .is_some_and(|s| !safe(s, 32) || !s.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+            .is_some_and(|s| !safe(s, 32) || !PinnedCli::valid_version_hint(s))
         || (previous.is_none()
             && db
                 .desktop_settings()
