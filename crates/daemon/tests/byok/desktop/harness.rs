@@ -24,6 +24,9 @@ mod compression;
 #[path = "memory.rs"]
 mod memory;
 
+#[path = "resilience.rs"]
+mod resilience;
+
 #[path = "worktree.rs"]
 mod worktree;
 
@@ -327,7 +330,7 @@ fn opening_retries_are_bounded_and_http_failures_replay_without_bodies() -> Test
 }
 
 #[test]
-fn recovers_from_mid_stream_drop_empty_final_text_and_length_truncation() -> Test {
+fn recovers_from_early_eof_empty_final_text_and_length_truncation() -> Test {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("project");
     fs::create_dir(&root)?;
@@ -346,20 +349,17 @@ fn recovers_from_mid_stream_drop_empty_final_text_and_length_truncation() -> Tes
         );
         respond(&listener, stop_tool.as_bytes());
 
-        // Step 1 attempt 1: SSE stream drops mid-thinking before [DONE] -> retried automatically.
+        // A heartbeat before EOF has no model output, so this attempt may replay.
         let (mut dropped, _) = listener.accept().expect("drop request");
-        let _ = read_request(&mut dropped);
-        reply_sse(
-            &mut dropped,
-            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking...\"}}]}\n\n",
-        );
+        let original: Value = serde_json::from_slice(&read_request(&mut dropped)).expect("body");
+        reply_sse(&mut dropped, b": keepalive\n\n");
 
         // Step 1 attempt 2: thinking only + empty visible text -> triggers 1 nudge instead of failing.
         let empty_after_tools = format!(
             "data: {}\n\ndata: [DONE]\n\n",
             json!({"choices":[{"delta":{"reasoning_content":"done thinking"},"finish_reason":"stop"}]})
         );
-        respond(&listener, empty_after_tools.as_bytes());
+        assert_eq!(respond(&listener, empty_after_tools.as_bytes()), original);
 
         // Step 2: reply hits finish_reason="length" -> continues instead of killing the turn.
         let truncated = format!(
@@ -386,6 +386,7 @@ fn recovers_from_mid_stream_drop_empty_final_text_and_length_truncation() -> Tes
     drop(client);
     server.shutdown()?;
     let history = flint_storage::History::read_only(&store)?;
+    assert_eq!(history.turn_thinking(&session, 1)?, "done thinking");
     let events = history.events_after(&session, 0, 100)?;
     let text: String = events
         .iter()
