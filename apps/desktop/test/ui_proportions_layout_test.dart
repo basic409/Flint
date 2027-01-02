@@ -16,8 +16,11 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
 import 'package:flint/usage_summary.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'visual_matchers.dart';
 
 class _TestStore extends PromptSnippetStore {
   @override
@@ -184,7 +187,7 @@ void _checkSurfaces(WidgetTester tester) {
     final style = (element.widget as TextButton).style;
     expect(
       style?.mouseCursor?.resolve({WidgetState.disabled}),
-      isNot(SystemMouseCursors.forbidden),
+      anyOf(isNull, SystemMouseCursors.basic, SystemMouseCursors.click),
     );
     expect(
       box.size.height,
@@ -220,8 +223,7 @@ void _checkSurfaces(WidgetTester tester) {
       expect(decoration.boxShadow, anyOf(isNull, isEmpty));
       expect(decoration.gradient, isNull);
       if (decoration.color case final color?) {
-        expect(color.r, color.g);
-        expect(color.g, color.b);
+        expect(color, isFlintSurface);
       }
     } else if (decoration is ShapeDecoration) {
       expect(decoration.shadows, anyOf(isNull, isEmpty));
@@ -234,7 +236,7 @@ void _checkSurfaces(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isDesktopCursor);
   }
 }
 
@@ -257,6 +259,86 @@ void _checkRow(
 }
 
 void main() {
+  testWidgets(
+    'Session switches and transient panels hand focus back to the editor',
+    (tester) async {
+      await _mount(tester, const Size(1440, 900), Brightness.light);
+      final editor = _inside(FlintComposer, find.byType(TextField));
+      final input = tester.widget<TextField>(editor);
+      final node = input.focusNode!;
+      await tester.enterText(editor, '保留草稿');
+      await _tap(tester, find.text('示例会话'));
+      expect(node.hasPrimaryFocus, isTrue);
+      expect(input.controller!.text, isEmpty);
+      for (final trigger in [
+        _key('composer-model'),
+        find.byTooltip('本轮用量与费用'),
+        _key('global-search-toggle'),
+        _key('top-shortcuts-toggle'),
+      ]) {
+        await _tap(tester, trigger);
+        expect(node.hasFocus, isFalse);
+        await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+        await tester.pumpAndSettle();
+        expect(node.hasPrimaryFocus, isTrue, reason: trigger.toString());
+      }
+      await _tap(tester, find.text('新建会话'));
+      expect(node.hasPrimaryFocus, isTrue);
+      expect(input.controller!.text, '保留草稿');
+    },
+  );
+
+  testWidgets(
+    'Prompt, response and composer align and retry preserves unsent work',
+    (tester) async {
+      await _mount(tester, const Size(1440, 900), Brightness.dark);
+      await _tap(tester, find.text('示例会话'));
+      FlintComposer composer() =>
+          tester.widget<FlintComposer>(find.byType(FlintComposer));
+      const prompt = '修改入口';
+      composer().session!.synchronize(
+        const HistoryPage(
+          sessionId: 'a',
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: prompt,
+              assistantText: '已完成',
+              askState: AskState.answered,
+              artifacts: [],
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      final card = _key('composer-card');
+      final bounds = tester.getRect(card);
+      final decoration =
+          tester.widget<AnimatedContainer>(card).decoration! as BoxDecoration;
+      expect(decoration.border, FlintPalette.dark.hairline);
+      expect(decoration.borderRadius, BorderRadius.circular(14));
+      expect(bounds.width, 780);
+      expect(tester.getTopLeft(find.text(prompt)).dx, bounds.left + 16);
+      expect(
+        tester.getTopLeft(find.text('已完成', findRichText: true)).dx,
+        bounds.left,
+      );
+      expect(tester.getRect(find.byTooltip('重试本轮')).right, bounds.right - 10);
+      expect(find.byTooltip('复制提示词'), findsOneWidget);
+      await _tap(tester, find.byTooltip('引用提示词'));
+      expect(composer().attachedQuotes.single.text, prompt);
+      expect(composer().focusNode.hasPrimaryFocus, isTrue);
+      await tester.enterText(
+        _inside(FlintComposer, find.byType(TextField)),
+        '继续检查',
+      );
+      await _tap(tester, find.byTooltip('重试本轮'));
+      expect(composer().controller.text, '继续检查');
+      expect(composer().attachedQuotes.single.text, prompt);
+      expect(find.textContaining('请先处理输入框'), findsOneWidget);
+    },
+  );
+
   for (final brightness in Brightness.values) {
     testWidgets(
       'Control scale, expanded primary, and budget actions in $brightness',
@@ -341,11 +423,16 @@ void main() {
           (w) => w is FlintButton && w.icon == FlintGlyph.sidebarLeft,
         );
         _checkRow(tester, [left, search, _key('top-shortcuts-toggle')]);
+        expect(_key('top-theme-toggle'), findsNothing);
+        expect(_key('top-settings-toggle'), findsNothing);
+        expect(find.text('设置'), findsOneWidget);
+        await _tap(tester, left);
         _checkRow(tester, [
           _key('top-theme-toggle'),
           _key('top-settings-toggle'),
           inspector,
         ]);
+        await _tap(tester, left);
         expect(tester.getCenter(search).dy, tester.getCenter(inspector).dy);
         expect(
           tester.getSize(find.widgetWithText(TextButton, '新建会话')).height,
@@ -367,14 +454,17 @@ void main() {
           TextOverflow.ellipsis,
         );
         _checkRow(tester, [
-          _key('composer-add-image'),
           model,
           find.byType(EffortPicker),
           _key('approval-mode-picker'),
-          _key('composer-snippets'),
-          find.byTooltip('本轮用量与费用'),
         ]);
         final usage = find.byTooltip('本轮用量与费用');
+        _checkRow(tester, [
+          _key('composer-add-image'),
+          _key('composer-snippets'),
+          usage,
+        ]);
+        expect(tester.getCenter(model).dy, tester.getCenter(usage).dy);
         expect(
           tester.getCenter(_key('composer-send')).dy,
           closeTo(tester.getCenter(usage).dy, 0.5),
@@ -448,7 +538,12 @@ void main() {
           greaterThanOrEqualTo(408),
         );
         final executor = _key('orchestrator-executor-badge');
-        _checkRow(tester, [_key('composer-add-image'), model, executor]);
+        _checkRow(tester, [model, executor]);
+        _checkRow(tester, [
+          _key('composer-add-image'),
+          _key('composer-snippets'),
+          usage,
+        ]);
         final rowOffset =
             tester.getCenter(usage).dy - tester.getCenter(model).dy;
         expect(rowOffset, closeTo(size.width == 960 ? 38 : 0, 0.5));
@@ -560,7 +655,7 @@ void main() {
         tester,
       ) async {
         await _mount(tester, size, brightness);
-        await _tap(tester, _key('top-settings-toggle'));
+        await _tap(tester, find.text('设置'));
         Future<void> section(String name) async {
           await _tap(tester, _inside(FlintPillTabs, find.text(name)));
           _checkSurfaces(tester);

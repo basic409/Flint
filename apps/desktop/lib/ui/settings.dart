@@ -1028,7 +1028,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ),
               ),
             ),
-            ColoredBox(color: p.divider, child: const SizedBox(width: 1)),
             Expanded(
               child: Align(
                 alignment: Alignment.topCenter,
@@ -1186,7 +1185,6 @@ class _FlintSettingsState extends State<FlintSettings> {
               decoration: BoxDecoration(
                 color: p.elevated,
                 shape: BoxShape.circle,
-                border: Border.all(color: p.divider),
               ),
               child: Padding(
                 padding: const EdgeInsets.all(11),
@@ -1355,7 +1353,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                 decoration: BoxDecoration(
                   color: p.surface,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: p.divider),
                 ),
                 child: SelectionArea(child: FlintMarkdown(text: notes)),
               ),
@@ -1497,7 +1494,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                     size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.trash,
                     tooltip: '删除厂商',
-                    danger: true,
                     onPressed: _busy
                         ? null
                         : () => unawaited(
@@ -1868,7 +1864,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                     size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.trash,
                     tooltip: '删除模型',
-                    danger: true,
                     onPressed: _busy
                         ? null
                         : () => unawaited(
@@ -2583,9 +2578,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           elevation: 0,
           backgroundColor: p.popover,
           surfaceTintColor: Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
+          shape: p.popoverShape(16),
           constraints: const BoxConstraints(maxWidth: 520),
           insetPadding: const EdgeInsets.all(20),
           child: SingleChildScrollView(
@@ -2879,9 +2872,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
                     color: p.dangerBg,
-                    borderRadius: BorderRadius.circular(
-                      FlintButtonSize.radius + 16,
-                    ),
+                    border: p.hairline,
+                    borderRadius: BorderRadius.circular(14),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3102,7 +3094,7 @@ class _FlintSettingsState extends State<FlintSettings> {
               style: FlintText.style(
                 size: 13,
                 weight: FontWeight.w600,
-                color: p.dangerFg,
+                color: p.fg,
               ),
             ),
           ),

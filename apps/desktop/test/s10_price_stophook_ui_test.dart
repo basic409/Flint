@@ -5,6 +5,8 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 const _rust = StopHookPresetInfo(
   id: 'rust-test',
   stack: 'rust',
@@ -126,8 +128,7 @@ void _expectFlat(WidgetTester tester) {
     expect(box.boxShadow, isNull);
     expect(box.gradient, isNull);
     if (box.color case final color?) {
-      expect(color.r, color.g);
-      expect(color.g, color.b);
+      expect(color, isCoolNeutral);
     }
   }
   for (final button in tester.widgetList<FlintButton>(
