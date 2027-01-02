@@ -30,13 +30,12 @@ class FlintBudgetBanner extends StatelessWidget {
         alert.suggestCompact &&
             (onCompact != null || compactDisabledTooltip != null)
         ? FlintButton(
+            size: FlintButtonSize.compact,
             label: '立即压缩',
             onPressed: onCompact,
             disabledTooltip: compactDisabledTooltip,
             showLockBadge: true,
             tonal: true,
-            height: 30,
-            fontSize: 13,
           )
         : null;
 
@@ -54,7 +53,7 @@ class FlintBudgetBanner extends StatelessWidget {
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 380;
             return Row(
-              spacing: 10,
+              spacing: 8,
               children: [
                 SizedBox.square(
                   dimension: 20,
@@ -97,11 +96,10 @@ class FlintBudgetBanner extends StatelessWidget {
                 if (!narrow && compact != null) compact,
                 if (onDismiss != null)
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     icon: FlintGlyph.close,
                     tooltip: '本轮不再提醒',
                     onPressed: onDismiss,
-                    height: 28,
-                    iconSize: 14,
                   ),
               ],
             );
@@ -170,6 +168,7 @@ class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
             Wrap(
               alignment: WrapAlignment.end,
               spacing: 8,
+              runSpacing: 8,
               children: [
                 if (widget.limit != null)
                   FlintButton(
@@ -271,13 +270,11 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
                 FlintButton(
                   label: '取消',
                   tonal: true,
-                  fontSize: 13,
                   onPressed: () => Navigator.of(context).pop(false),
                 ),
                 FlintButton(
                   label: '继续发送',
                   primary: true,
-                  fontSize: 13,
                   onPressed: () => Navigator.of(context).pop(true),
                 ),
               ],

@@ -82,7 +82,12 @@ class DesktopShortcuts {
           .firstOrNull;
       if (action == null) continue;
       final activator = parseDesktopChord(item.chord);
+      // The help panel has a fixed route ahead of editable shortcuts.
       if (activator == null) continue;
+      if (_sameChord(activator, shortcutHelpKey)) {
+        _reservedOverrides[action] = item.chord;
+        continue;
+      }
 
       // The daemon rejects duplicate saved chords, but a partial CLI override
       // can claim a default. Give its owner the binding this action vacates.
@@ -104,7 +109,14 @@ class DesktopShortcuts {
       ),
   };
 
+  final _reservedOverrides = <FlintShortcut, String>{};
+
   String operator [](FlintShortcut action) => _bindings[action]!.label;
+
+  // Keep an old, now-reserved override visible in the editor so users can
+  // resolve the conflict explicitly without losing the original setting.
+  String editableChord(FlintShortcut action) =>
+      _reservedOverrides[action] ?? this[action];
 
   FlintShortcut? match(KeyEvent event) {
     if (event is! KeyDownEvent || event.synthesized) return null;
@@ -114,4 +126,70 @@ class DesktopShortcuts {
     }
     return null;
   }
+}
+
+const shortcutHelpKey = SingleActivator(
+  LogicalKeyboardKey.slash,
+  control: true,
+  includeRepeats: false,
+);
+
+const _navigationChords = [('快捷键速查', 'Ctrl+/'), ('侧栏操作菜单', 'Shift+F10')];
+const navigationKeys = [..._navigationChords, ('关闭弹窗或设置', 'Esc')];
+const chatKeys = [
+  ('快速切换会话', 'Ctrl+1 … 9'),
+  ('侧栏上一条 / 下一条会话', 'Alt+↑ / ↓'),
+  ('发送消息 / 换行', 'Enter / Shift+Enter'),
+  ('选择命令 / 补全', '↑ ↓ / Tab'),
+];
+const editorKeys = [
+  ('粘贴文本或图片', 'Ctrl+V'),
+  ('撤销编辑', 'Ctrl+Z'),
+  ('全选', 'Ctrl+A'),
+  ('复制', 'Ctrl+C'),
+  ('剪切', 'Ctrl+X'),
+];
+
+final _reservedChords = [
+  ..._navigationChords,
+  for (var i = 1; i <= 9; i++) ('快速切换会话', 'Ctrl+$i'),
+  ('侧栏上一条会话', 'Alt+Up'),
+  ('侧栏下一条会话', 'Alt+Down'),
+  ...editorKeys,
+].map((item) => (item.$1, parseDesktopChord(item.$2)!)).toList(growable: false);
+
+/// Compare activators, not display strings. In particular Alt+ctrl+B and
+/// Ctrl+Alt+b address the same key. Fixed actions run before saved chords.
+Map<FlintShortcut, String> shortcutIssues(
+  Map<FlintShortcut, String> draft, {
+  Iterable<ShortcutBinding> otherBindings = const [],
+}) {
+  final errors = <FlintShortcut, String>{};
+  final parsed = <FlintShortcut, SingleActivator>{};
+  final occupied = [
+    ..._reservedChords,
+    for (final item in otherBindings)
+      if (parseDesktopChord(item.chord) case final chord?) (item.action, chord),
+  ];
+  for (final entry in draft.entries) {
+    final key = parseDesktopChord(entry.value.trim());
+    if (key == null) {
+      errors[entry.key] = '无效组合键，请使用 Ctrl+K 或 F8 等格式';
+      continue;
+    }
+    for (final (label, chord) in occupied) {
+      if (_sameChord(key, chord)) {
+        errors[entry.key] = '与「$label」冲突';
+        break;
+      }
+    }
+    for (final other in parsed.entries) {
+      if (_sameChord(key, other.value)) {
+        errors[entry.key] = '与「${other.key.label}」冲突';
+        errors[other.key] = '与「${entry.key.label}」冲突';
+      }
+    }
+    parsed[entry.key] = key;
+  }
+  return errors;
 }

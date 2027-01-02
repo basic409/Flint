@@ -12,6 +12,7 @@ import 'desktop_shortcuts.dart';
 import 'markdown.dart';
 import 'mcp_templates.dart';
 import 'primitives.dart';
+import 'prompt_snippets.dart';
 import 'runtime_env_panel.dart';
 import 'tokens.dart';
 import 'updates.dart';
@@ -38,6 +39,8 @@ class FlintSettings extends StatefulWidget {
     this.updates,
     this.showUpdates = false,
     this.showRouting = false,
+    this.shortcutRequest = 0,
+    this.snippetStore = const PromptSnippetStore(),
     required this.onCommand,
     required this.onSettingsUpdated,
     required this.onClose,
@@ -48,6 +51,8 @@ class FlintSettings extends StatefulWidget {
   final FlintUpdates? updates;
   final bool showUpdates;
   final bool showRouting;
+  final int shortcutRequest;
+  final PromptSnippetStore snippetStore;
   final bool dark;
   final VoidCallback onToggleTheme;
   final bool hideToTray;
@@ -115,6 +120,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       icon: FlintGlyph.shield,
       keywords: 'stop hook 验证 预设 测试 rust node.js python flutter go',
     ),
+    (
+      label: '常用提示模板',
+      icon: FlintGlyph.quote,
+      keywords: 'prompt snippet template 片段 提示词 变量 分类 模板 导入 导出 json',
+    ),
   ];
 
   final _scope = FocusScopeNode();
@@ -140,7 +150,6 @@ class _FlintSettingsState extends State<FlintSettings> {
   late bool _confirmBudget;
   BudgetSummary? _today;
   int _dailyRequest = 0;
-  late DesktopShortcuts _bindings;
 
   // Provider form
   FlintConfigTemplate? _pendingTemplate;
@@ -233,6 +242,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   void initState() {
     super.initState();
     if (widget.showRouting) _section = 2;
+    if (widget.shortcutRequest > 0) _showShortcutEditor();
     if (widget.showUpdates && widget.updates != null) {
       _section = _updatesSection;
     }
@@ -250,6 +260,10 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void didUpdateWidget(FlintSettings oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.shortcutRequest > 0 &&
+        widget.shortcutRequest != oldWidget.shortcutRequest) {
+      _showShortcutEditor();
+    }
     if (oldWidget.settings.providers != widget.settings.providers) {
       _discardStaleQuote();
     }
@@ -271,10 +285,23 @@ class _FlintSettingsState extends State<FlintSettings> {
     }
   }
 
+  void _showShortcutEditor() {
+    _searchCtrl.clear();
+    _section = 4;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _section != 4) return;
+      final first = _shortcutFoci[FlintShortcut.newSession.action]!;
+      first.requestFocus();
+      if (first.context case final field?) {
+        unawaited(Scrollable.ensureVisible(field, alignment: 0.3));
+      }
+    });
+  }
+
   void _syncShortcutControllers(List<ShortcutBinding>? saved) {
-    _bindings = DesktopShortcuts(saved);
+    final bindings = DesktopShortcuts(saved);
     for (final s in _shortcutActions) {
-      _shortcutCtrls[s.action]!.text = _bindings[s];
+      _shortcutCtrls[s.action]!.text = bindings.editableChord(s);
     }
   }
 
@@ -467,6 +494,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       child: Wrap(
         crossAxisAlignment: WrapCrossAlignment.center,
         spacing: 8,
+        runSpacing: 8,
         children: [
           if (error != null)
             Text(error, style: FlintText.style(size: 13, color: p.muted))
@@ -480,12 +508,10 @@ class _FlintSettingsState extends State<FlintSettings> {
             FlintButton(
               label: '模板已就绪，点击继续导入模型与路由',
               tonal: true,
-              fontSize: 13,
               onPressed: _busy ? null : () => _importTemplate(preview!),
             ),
           FlintButton(
             label: '取消',
-            fontSize: 13,
             onPressed: _busy
                 ? null
                 : () => setState(() => _pendingTemplate = null),
@@ -767,7 +793,7 @@ class _FlintSettingsState extends State<FlintSettings> {
             FlintButton(
               label: '填入参考价',
               tooltip: '按每百万个词元的美元价格填入，未收录的单价保留原值。保存模型后生效。',
-              height: 30,
+              size: FlintButtonSize.toolbar,
               tonal: true,
               onPressed: () {
                 _filledQuote = quote;
@@ -905,26 +931,17 @@ class _FlintSettingsState extends State<FlintSettings> {
                         label: '返回应用',
                         expand: true,
                         alignment: Alignment.centerLeft,
-                        height: 38,
-                        fontSize: 14,
-                        iconSize: 16,
                         onPressed: widget.onClose,
                       ),
                     ),
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
                       child: FlintField(
                         controller: _searchCtrl,
                         focusNode: _searchFocus,
                         hint: '搜索设置',
                         prefix: FlintGlyph.search,
                         onRail: true,
-                        fontSize: 14,
-                        radius: 10,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 10,
-                          vertical: 9,
-                        ),
                       ),
                     ),
                     const SizedBox(height: 16),
@@ -959,8 +976,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 for (final i in visible) _sections[i].icon,
                               ],
                               index: activePos,
-                              // Seven rows plus gaps and padding fit in 219 px.
-                              itemHeight: 27,
+                              itemHeight: FlintButtonSize.compact.height,
                               fontSize: 14,
                               onChanged: (pos) {
                                 final next = visible[pos];
@@ -999,7 +1015,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                               selected: _section == _updatesSection,
                               tonal: updates.hint != null,
                               expand: true,
-                              height: 38,
                               alignment: Alignment.centerLeft,
                               onPressed: () => setState(() {
                                 _sectionDir = 1;
@@ -1051,10 +1066,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                                     ),
                                   ),
                                   FlintButton(
+                                    size: FlintButtonSize.toolbar,
                                     icon: FlintGlyph.close,
                                     tooltip: '关闭提示',
-                                    height: 30,
-                                    iconSize: 14,
                                     onPressed: () =>
                                         setState(() => _banner = null),
                                   ),
@@ -1086,6 +1100,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 workspaces: widget.workspaces,
                                 activeWorkspaceId: widget.activeWorkspaceId,
                                 onCommand: widget.onCommand,
+                              ),
+                              9 => PromptSnippetSettings(
+                                store: widget.snippetStore,
                               ),
                               _ => _buildGeneralSection(p),
                             },
@@ -1155,7 +1172,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                     ? '重新下载'
                     : '下载更新',
                 primary: true,
-                height: 36,
                 onPressed: !updates.canAct
                     ? null
                     : ready
@@ -1249,6 +1265,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                   ? 'Flint 桌面端'
                   : '当前版本  ${state.currentVersion}',
               trailing: FlintButton(
+                size: FlintButtonSize.toolbar,
                 icon: FlintGlyph.refresh,
                 label: '检查更新',
                 tonal: true,
@@ -1365,11 +1382,13 @@ class _FlintSettingsState extends State<FlintSettings> {
             runSpacing: 6,
             children: [
               FlintButton(
+                size: FlintButtonSize.toolbar,
                 label: '导入 / 导出模板',
                 tonal: true,
                 onPressed: _busy ? null : _openTemplate,
               ),
               FlintButton(
+                size: FlintButtonSize.toolbar,
                 icon: FlintGlyph.plus,
                 label: '添加厂商',
                 primary: true,
@@ -1394,7 +1413,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           for (final prov in providers) ...[
             _SettingsCard(
               child: Row(
-                spacing: 12,
+                spacing: 8,
                 children: [
                   Expanded(
                     child: Column(
@@ -1404,12 +1423,16 @@ class _FlintSettingsState extends State<FlintSettings> {
                         Row(
                           spacing: 8,
                           children: [
-                            Text(
-                              prov.name,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: FontWeight.w500,
-                                color: p.fg,
+                            Flexible(
+                              child: Text(
+                                prov.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 14,
+                                  weight: FontWeight.w500,
+                                  color: p.fg,
+                                ),
                               ),
                             ),
                             Text(
@@ -1450,20 +1473,18 @@ class _FlintSettingsState extends State<FlintSettings> {
                           ),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     label: '测试',
                     tonal: true,
-                    height: 32,
-                    fontSize: 13,
                     onPressed: _busy
                         ? null
                         : () => unawaited(_testProvider(prov)),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     label: _editingInline(prov) ? '收起' : '编辑',
                     tonal: true,
                     selected: _editingInline(prov),
-                    height: 32,
-                    fontSize: 13,
                     onPressed: () {
                       if (_editingInline(prov)) {
                         setState(() => _editingProvider = false);
@@ -1473,10 +1494,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                     },
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.trash,
                     tooltip: '删除厂商',
-                    height: 32,
-                    iconSize: 15,
+                    danger: true,
                     onPressed: _busy
                         ? null
                         : () => unawaited(
@@ -1498,13 +1519,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
-  Widget _buildProviderForm(FlintPalette p) => Container(
-    margin: const EdgeInsets.only(bottom: 16),
-    padding: const EdgeInsets.all(16),
-    decoration: BoxDecoration(
-      color: p.surface,
-      borderRadius: BorderRadius.circular(14),
-    ),
+  Widget _buildProviderForm(FlintPalette p) => _SettingsCard(
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 12,
@@ -1607,6 +1622,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           title: '模型与费率',
           subtitle: '默认自动匹配内置价目表与上下文容量。开启自定义定价后可调整单价和倍率。',
           trailing: FlintButton(
+            size: FlintButtonSize.toolbar,
             icon: FlintGlyph.plus,
             label: '添加模型',
             primary: true,
@@ -1642,14 +1658,16 @@ class _FlintSettingsState extends State<FlintSettings> {
                         ],
                       ),
                     ),
-                    FlintPopoverMenu(
-                      label: selectedFetchIdx >= 0
-                          ? providers[selectedFetchIdx].name
-                          : providers.first.name,
-                      options: [for (final pr in providers) pr.name],
-                      index: selectedFetchIdx >= 0 ? selectedFetchIdx : 0,
-                      onSelected: (i) =>
-                          setState(() => _fetchProviderId = providers[i].id),
+                    Flexible(
+                      child: FlintPopoverMenu(
+                        label: selectedFetchIdx >= 0
+                            ? providers[selectedFetchIdx].name
+                            : providers.first.name,
+                        options: [for (final pr in providers) pr.name],
+                        index: selectedFetchIdx >= 0 ? selectedFetchIdx : 0,
+                        onSelected: (i) =>
+                            setState(() => _fetchProviderId = providers[i].id),
+                      ),
                     ),
                     FlintButton(
                       icon: FlintGlyph.download,
@@ -1666,13 +1684,12 @@ class _FlintSettingsState extends State<FlintSettings> {
                   child: Align(
                     alignment: Alignment.centerLeft,
                     child: FlintButton(
+                      size: FlintButtonSize.toolbar,
                       icon: _remoteExpanded
                           ? FlintGlyph.chevronDown
                           : FlintGlyph.chevronRight,
                       label:
                           '${_remoteExpanded ? '收起' : '展开'}远端模型列表（${_remoteModels.length}）',
-                      height: 32,
-                      fontSize: 13,
                       onPressed: () =>
                           setState(() => _remoteExpanded = !_remoteExpanded),
                     ),
@@ -1693,47 +1710,33 @@ class _FlintSettingsState extends State<FlintSettings> {
                               m.modelId == rm.modelId,
                         );
                         return Padding(
-                          padding: const EdgeInsets.only(bottom: 6),
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 10,
-                              vertical: 6,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.bg,
-                              borderRadius: BorderRadius.circular(8),
-                            ),
-                            child: Row(
-                              spacing: 8,
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    rm.displayName == rm.modelId
-                                        ? rm.modelId
-                                        : '${rm.displayName} (${rm.modelId})',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: FlintText.style(
-                                      size: 12,
-                                      color: p.fg,
-                                      monospace: true,
-                                    ),
+                          padding: const EdgeInsets.symmetric(vertical: 5),
+                          child: Row(
+                            spacing: 8,
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  rm.displayName == rm.modelId
+                                      ? rm.modelId
+                                      : '${rm.displayName} (${rm.modelId})',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 12,
+                                    color: p.fg,
+                                    monospace: true,
                                   ),
                                 ),
-                                FlintButton(
-                                  label: exists ? '已添加' : '添加',
-                                  tonal: !exists,
-                                  height: 30,
-                                  fontSize: 13,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                  ),
-                                  onPressed: exists
-                                      ? null
-                                      : () => _openModelEditor(fromRemote: rm),
-                                ),
-                              ],
-                            ),
+                              ),
+                              FlintButton(
+                                size: FlintButtonSize.toolbar,
+                                label: exists ? '已添加' : '添加',
+                                tonal: !exists,
+                                onPressed: exists
+                                    ? null
+                                    : () => _openModelEditor(fromRemote: rm),
+                              ),
+                            ],
                           ),
                         );
                       },
@@ -1758,7 +1761,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           for (final m in models) ...[
             _SettingsCard(
               child: Row(
-                spacing: 12,
+                spacing: 8,
                 children: [
                   Expanded(
                     child: Column(
@@ -1768,17 +1771,29 @@ class _FlintSettingsState extends State<FlintSettings> {
                         Row(
                           spacing: 8,
                           children: [
-                            Text(
-                              m.displayName,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: FontWeight.w500,
-                                color: p.fg,
+                            Flexible(
+                              flex: 2,
+                              child: Text(
+                                m.displayName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 14,
+                                  weight: FontWeight.w500,
+                                  color: p.fg,
+                                ),
                               ),
                             ),
-                            Text(
-                              providerNames[m.providerId] ?? m.providerId,
-                              style: FlintText.style(size: 11, color: p.muted),
+                            Flexible(
+                              child: Text(
+                                providerNames[m.providerId] ?? m.providerId,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 11,
+                                  color: p.muted,
+                                ),
+                              ),
                             ),
                           ],
                         ),
@@ -1830,6 +1845,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           ),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     label:
                         _editingModel &&
                             _editingModelKey == '${m.providerId}:${m.modelId}'
@@ -1839,8 +1855,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                     selected:
                         _editingModel &&
                         _editingModelKey == '${m.providerId}:${m.modelId}',
-                    height: 32,
-                    fontSize: 13,
                     onPressed: () {
                       final key = '${m.providerId}:${m.modelId}';
                       if (_editingModel && _editingModelKey == key) {
@@ -1851,10 +1865,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                     },
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.trash,
                     tooltip: '删除模型',
-                    height: 32,
-                    iconSize: 15,
+                    danger: true,
                     onPressed: _busy
                         ? null
                         : () => unawaited(
@@ -1880,13 +1894,7 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   Widget _buildModelForm(FlintPalette p, List<ProviderConfig> providers) {
     final provIdx = providers.indexWhere((pr) => pr.id == _modelProviderId);
-    return Container(
-      margin: const EdgeInsets.only(bottom: 16),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(14),
-      ),
+    return _SettingsCard(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 12,
@@ -2028,7 +2036,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                     child: Padding(
                       padding: const EdgeInsets.only(top: 4),
                       child: Column(
-                        spacing: 8,
+                        spacing: 10,
                         children: [
                           FlintField(
                             controller: _tierStart,
@@ -2037,7 +2045,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                             onRail: true,
                           ),
                           Row(
-                            spacing: 8,
+                            spacing: 10,
                             children: [
                               Expanded(
                                 child: FlintField(
@@ -2058,7 +2066,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                             ],
                           ),
                           Row(
-                            spacing: 8,
+                            spacing: 10,
                             children: [
                               Expanded(
                                 child: FlintField(
@@ -2181,7 +2189,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           key: const ValueKey('budget-card'),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 14,
+            spacing: 12,
             children: [
               Row(
                 children: [
@@ -2211,6 +2219,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                     ),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.refresh,
                     tooltip: '刷新今日费用',
                     onPressed: () => unawaited(_loadDaily()),
@@ -2387,7 +2396,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                             FlintButton(
                               label: '保存阈值',
                               tonal: true,
-                              fontSize: 13,
                               onPressed: _busy || !config.autoEnabled
                                   ? null
                                   : () => _chooseThreshold(_threshold.text),
@@ -2458,20 +2466,22 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ],
               ),
             ),
-            FlintPopoverMenu(
-              label: label,
-              options: opts,
-              index: idx,
-              onSelected: _busy
-                  ? null
-                  : (i) {
-                      if (optional && i == 0) {
-                        onChanged(null);
-                      } else {
-                        final m = models[optional ? i - 1 : i];
-                        onChanged(m.modelRef);
-                      }
-                    },
+            Flexible(
+              child: FlintPopoverMenu(
+                label: label,
+                options: opts,
+                index: idx,
+                onSelected: _busy
+                    ? null
+                    : (i) {
+                        if (optional && i == 0) {
+                          onChanged(null);
+                        } else {
+                          final m = models[optional ? i - 1 : i];
+                          onChanged(m.modelRef);
+                        }
+                      },
+              ),
             ),
             if (current != null && currentCfg?.supportsReasoning != false)
               EffortPicker(model: current, onChanged: _busy ? null : onChanged),
@@ -2597,6 +2607,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                       ),
                     ),
                     FlintButton(
+                      size: FlintButtonSize.toolbar,
                       icon: FlintGlyph.close,
                       tooltip: '关闭模板',
                       onPressed: () => Navigator.pop(context),
@@ -2762,8 +2773,21 @@ class _FlintSettingsState extends State<FlintSettings> {
     if (reply != null) unawaited(_loadMcpServers());
   }
 
+  // Preserve bindings added by other desktop clients or newer daemons.
+  Iterable<ShortcutBinding> get _otherBindings =>
+      (widget.settings.shortcuts ?? const <ShortcutBinding>[]).where(
+        (item) => !_shortcutCtrls.containsKey(item.action.toLowerCase()),
+      );
+
+  Map<FlintShortcut, String> get _shortcutIssues => shortcutIssues({
+    for (final action in _shortcutActions)
+      action: _shortcutCtrls[action.action]!.text,
+  }, otherBindings: _otherBindings);
+
   Future<void> _saveShortcuts() async {
+    if (_shortcutIssues.isNotEmpty) return;
     final bindings = [
+      ..._otherBindings,
       for (final s in _shortcutActions)
         ShortcutBinding(
           action: s.action,
@@ -2817,6 +2841,7 @@ class _FlintSettingsState extends State<FlintSettings> {
             spacing: 8,
             children: [
               FlintButton(
+                size: FlintButtonSize.toolbar,
                 icon: FlintGlyph.refresh,
                 tooltip: '刷新 MCP 列表',
                 tonal: true,
@@ -2826,12 +2851,14 @@ class _FlintSettingsState extends State<FlintSettings> {
                     : () => unawaited(_loadMcpServers()),
               ),
               FlintButton(
+                size: FlintButtonSize.toolbar,
                 label: '预设模板',
                 tonal: true,
                 disabledTooltip: disabledReason,
                 onPressed: listLocked ? null : _openMcpTemplates,
               ),
               FlintButton(
+                size: FlintButtonSize.toolbar,
                 icon: FlintGlyph.plus,
                 label: '添加服务',
                 primary: true,
@@ -2851,12 +2878,14 @@ class _FlintSettingsState extends State<FlintSettings> {
                   margin: const EdgeInsets.only(bottom: 14),
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: p.elevated,
-                    borderRadius: BorderRadius.circular(14),
+                    color: p.dangerBg,
+                    borderRadius: BorderRadius.circular(
+                      FlintButtonSize.radius + 16,
+                    ),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 6,
+                    spacing: 10,
                     children: [
                       Text(
                         '待确认登记 · ${_pendingMcpApproval!.server.id}',
@@ -2901,7 +2930,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           weight: FontWeight.w600,
                         ),
                       ),
-                      const SizedBox(height: 6),
+
                       Row(
                         mainAxisAlignment: MainAxisAlignment.end,
                         spacing: 8,
@@ -2927,13 +2956,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         ),
         FlintAccordion(
           expanded: _addingMcp,
-          child: Container(
-            margin: const EdgeInsets.only(bottom: 16),
-            padding: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              color: p.surface,
-              borderRadius: BorderRadius.circular(14),
-            ),
+          child: _SettingsCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: 12,
@@ -3038,7 +3061,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
         ),
         if (_loadingMcp && !_mcpLoaded)
-          _EmptySettingsCard(title: '正在加载 MCP 服务…', subtitle: '正在从本地服务读取已登记列表。')
+          _EmptySettingsCard(title: '正在加载 MCP 服务…', subtitle: '正在读取已登记的本地服务。')
         else if (_mcpServers.isEmpty)
           _EmptySettingsCard(
             title: '尚未登记任何 MCP 服务',
@@ -3061,11 +3084,44 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildGeneralSection(FlintPalette p) {
-    const fixedShortcuts = [
-      ('快速切换会话', 'Ctrl + 1 .. 9'),
-      ('发送消息 / 换行', 'Enter / Shift + Enter'),
-      ('关闭弹窗或设置', 'Esc'),
-    ];
+    const fixedShortcuts = [...navigationKeys, ...chatKeys, ...editorKeys];
+    final divider = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14),
+      child: ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
+    );
+    Widget shortcutField(FlintShortcut action, String? error) => Wrap(
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 12,
+      runSpacing: 4,
+      children: [
+        if (error != null)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              error,
+              style: FlintText.style(
+                size: 13,
+                weight: FontWeight.w600,
+                color: p.dangerFg,
+              ),
+            ),
+          ),
+        SizedBox(
+          width: 180,
+          child: Semantics(
+            label: action.label,
+            child: FlintField(
+              key: ValueKey('shortcut-${action.action}'),
+              controller: _shortcutCtrls[action.action]!,
+              focusNode: _shortcutFoci[action.action]!,
+              hint: action.fallback,
+              onRail: true,
+              fontSize: 13,
+            ),
+          ),
+        ),
+      ],
+    );
     Widget shortcutRow(String label, Widget control) => SizedBox(
       width: double.infinity,
       child: Wrap(
@@ -3092,111 +3148,105 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         const _SectionHeader(title: '常规与快捷键', subtitle: '调整外观、窗口行为和快捷键。'),
         _SettingsCard(
-          child: _ToggleRow(
-            title: '暗色外观',
-            subtitle: '切换主题立即生效并同步 Windows 标题栏。',
-            value: widget.dark,
-            onChanged: widget.onToggleTheme,
-          ),
-        ),
-        if (widget.onToggleHideToTray != null)
-          _SettingsCard(
-            child: _ToggleRow(
-              title: '关闭窗口时最小化到系统托盘',
-              subtitle: '点击右上角关闭按钮后保持后台运行，可从右下角托盘图标瞬间恢复或右键完全退出。',
-              value: widget.hideToTray,
-              onChanged: widget.onToggleHideToTray!,
-            ),
-          ),
-        const SizedBox(height: 8),
-        shortcutRow(
-          '快捷键',
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            children: [
-              FlintButton(
-                label: '恢复默认',
-                tonal: true,
-                height: 32,
-                fontSize: 13,
-                onPressed: _busy ? null : () => unawaited(_resetShortcuts()),
-              ),
-              FlintButton(
-                label: '保存快捷键',
-                primary: true,
-                height: 32,
-                fontSize: 13,
-                onPressed: _busy ? null : () => unawaited(_saveShortcuts()),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 8),
-        DecoratedBox(
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(14),
-          ),
           child: Column(
+            spacing: 12,
             children: [
-              for (var i = 0; i < _shortcutActions.length; i++) ...[
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 10,
-                  ),
-                  child: shortcutRow(
-                    _shortcutActions[i].label,
-                    SizedBox(
-                      width: 150,
-                      child: FlintField(
-                        controller: _shortcutCtrls[_shortcutActions[i].action]!,
-                        focusNode: _shortcutFoci[_shortcutActions[i].action]!,
-                        hint: _shortcutActions[i].fallback,
-                        onRail: true,
-                        fontSize: 13,
-                      ),
-                    ),
-                  ),
+              _ToggleRow(
+                title: '暗色外观',
+                subtitle: '切换主题立即生效并同步 Windows 标题栏。',
+                value: widget.dark,
+                onChanged: widget.onToggleTheme,
+              ),
+              if (widget.onToggleHideToTray != null)
+                _ToggleRow(
+                  title: '关闭窗口时最小化到系统托盘',
+                  subtitle: '点击右上角关闭按钮后保持后台运行，可从右下角托盘图标瞬间恢复或右键完全退出。',
+                  value: widget.hideToTray,
+                  onChanged: widget.onToggleHideToTray!,
                 ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  child: ColoredBox(
-                    color: p.divider,
-                    child: const SizedBox(height: 1),
-                  ),
-                ),
-              ],
-              for (var i = 0; i < fixedShortcuts.length; i++) ...[
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 13,
-                  ),
-                  child: shortcutRow(
-                    fixedShortcuts[i].$1,
-                    Text(
-                      fixedShortcuts[i].$2,
-                      style: FlintText.style(
-                        size: 13,
-                        color: p.muted,
-                        monospace: true,
-                      ),
-                    ),
-                  ),
-                ),
-                if (i + 1 < fixedShortcuts.length)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 14),
-                    child: ColoredBox(
-                      color: p.divider,
-                      child: const SizedBox(height: 1),
-                    ),
-                  ),
-              ],
             ],
           ),
+        ),
+        const SizedBox(height: 12),
+        ListenableBuilder(
+          listenable: Listenable.merge(_shortcutCtrls.values.toList()),
+          builder: (context, _) {
+            final errors = _shortcutIssues;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                shortcutRow(
+                  '自定义快捷键',
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 6,
+                    children: [
+                      FlintButton(
+                        label: '恢复默认',
+                        tonal: true,
+                        onPressed: _busy
+                            ? null
+                            : () => unawaited(_resetShortcuts()),
+                      ),
+                      FlintButton(
+                        label: '保存快捷键',
+                        primary: true,
+                        onPressed: _busy || errors.isNotEmpty
+                            ? null
+                            : () => unawaited(_saveShortcuts()),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 10),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: p.surface,
+                    borderRadius: BorderRadius.circular(
+                      FlintButtonSize.radius + 10,
+                    ),
+                  ),
+                  child: Column(
+                    children: [
+                      for (final action in _shortcutActions) ...[
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 18,
+                            vertical: 10,
+                          ),
+                          child: shortcutRow(
+                            action.label,
+                            shortcutField(action, errors[action]),
+                          ),
+                        ),
+                        divider,
+                      ],
+                      for (var i = 0; i < fixedShortcuts.length; i++) ...[
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 18,
+                            vertical: 13,
+                          ),
+                          child: shortcutRow(
+                            fixedShortcuts[i].$1,
+                            Text(
+                              fixedShortcuts[i].$2,
+                              style: FlintText.style(
+                                size: 13,
+                                color: p.muted,
+                                monospace: true,
+                              ),
+                            ),
+                          ),
+                        ),
+                        if (i + 1 < fixedShortcuts.length) divider,
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            );
+          },
         ),
       ],
     );
@@ -3252,11 +3302,11 @@ class _SectionHeader extends StatelessWidget {
       ],
     );
     return Padding(
-      padding: const EdgeInsets.only(bottom: 22),
+      padding: const EdgeInsets.only(bottom: 12),
       child: LayoutBuilder(
         builder: (context, constraints) {
           if (trailing == null) return description;
-          if (constraints.maxWidth < 440) {
+          if (constraints.maxWidth < 540) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               spacing: 12,
@@ -3285,12 +3335,12 @@ class _SettingsCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.only(bottom: 12),
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+        padding: const EdgeInsets.all(16),
         decoration: BoxDecoration(
           color: p.surface,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(FlintButtonSize.radius + 16),
         ),
         child: child,
       ),
@@ -3356,7 +3406,7 @@ class _FormRow extends StatelessWidget {
             ),
           ),
         ),
-        Expanded(child: child),
+        Flexible(child: child),
       ],
     );
   }
