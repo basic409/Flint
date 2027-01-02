@@ -266,11 +266,10 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
             },
             child: Container(
               key: ValueKey('palette-row-$index'),
-              margin: const EdgeInsets.symmetric(vertical: 1),
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
               decoration: BoxDecoration(
                 color: selected ? p.popoverActive : null,
-                borderRadius: BorderRadius.circular(7),
+                borderRadius: BorderRadius.circular(FlintButtonSize.radius),
               ),
               child: child,
             ),
@@ -306,10 +305,8 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                   maxWidth: 640,
                   maxHeight: 460,
                 ),
-                child: Material(
-                  color: p.popover,
-                  borderRadius: BorderRadius.circular(12),
-                  clipBehavior: Clip.antiAlias,
+                child: FlintHairline.menu(
+                  palette: p,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -317,7 +314,12 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                       ColoredBox(
                         color: p.surface,
                         child: Padding(
-                          padding: const EdgeInsets.fromLTRB(18, 12, 12, 12),
+                          padding: const EdgeInsets.fromLTRB(
+                            18,
+                            FlintCorners.menuInset,
+                            FlintCorners.menuInset,
+                            FlintCorners.menuInset,
+                          ),
                           child: Row(
                             spacing: 10,
                             children: [
@@ -385,7 +387,12 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                         // snippets mounted so wrapping selection can jump instantly.
                         child: SingleChildScrollView(
                           controller: _scroll,
-                          padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
+                          padding: const EdgeInsets.fromLTRB(
+                            FlintCorners.menuInset,
+                            2,
+                            FlintCorners.menuInset,
+                            FlintCorners.menuInset,
+                          ),
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [

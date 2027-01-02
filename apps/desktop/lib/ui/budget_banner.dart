@@ -143,9 +143,9 @@ class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
       surfaceTintColor: Colors.transparent,
       constraints: const BoxConstraints(maxWidth: 380),
       insetPadding: const EdgeInsets.all(16),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      shape: p.dialogShape,
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(FlintCorners.dialogInset),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 12,
@@ -240,11 +240,11 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
       elevation: 0,
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      shape: p.dialogShape,
       constraints: const BoxConstraints(maxWidth: 380),
       insetPadding: const EdgeInsets.all(16),
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(FlintCorners.dialogInset),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,

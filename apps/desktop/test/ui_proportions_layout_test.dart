@@ -343,11 +343,10 @@ void main() {
           (w) => w is FlintButton && w.icon == FlintGlyph.sidebarLeft,
         );
         _checkRow(tester, [left, search, _key('top-shortcuts-toggle')]);
-        _checkRow(tester, [
-          _key('top-theme-toggle'),
-          _key('top-settings-toggle'),
-          inspector,
-        ]);
+        expect(_key('top-theme-toggle'), findsNothing);
+        expect(_key('top-settings-toggle'), findsNothing);
+        expect(find.text('设置'), findsOneWidget);
+        expect(tester.getSize(inspector), const Size.square(32));
         expect(tester.getCenter(search).dy, tester.getCenter(inspector).dy);
         expect(
           tester.getSize(find.widgetWithText(TextButton, '新建会话')).height,
@@ -462,11 +461,11 @@ void main() {
         expect(tester.getSize(_key('compact-context')).height, 38);
         _checkSurfaces(tester);
         await _tap(tester, usage);
-        final picker = _key('inspector-panel-picker');
-        expect(tester.getSize(picker).height, 32);
+        expect(_key('inspector-panel-picker'), findsNothing);
         Future<void> panel(String label) async {
-          await _tap(tester, picker);
-          await _tap(tester, find.text(label));
+          final tab = find.byTooltip(label);
+          expect(tester.getSize(tab), const Size.square(32));
+          await _tap(tester, tab);
           _checkSurfaces(tester);
         }
 
@@ -562,7 +561,7 @@ void main() {
         tester,
       ) async {
         await _mount(tester, size, brightness);
-        await _tap(tester, _key('top-settings-toggle'));
+        await _tap(tester, find.text('设置'));
         Future<void> section(String name) async {
           await _tap(tester, _inside(FlintPillTabs, find.text(name)));
           _checkSurfaces(tester);

@@ -108,7 +108,12 @@ void _flat(WidgetTester tester, Finder root) {
     _inside(root, find.byType(DecoratedBox)),
   )) {
     if (box.decoration case final BoxDecoration decoration) {
-      expect(decoration.border, isNull);
+      if (decoration.border case final border?) {
+        expect(box.position, DecorationPosition.foreground);
+        final p = FlintPalette.of(tester.element(root));
+        expect(border.top.color, isIn([p.hairline, p.hairlineFocused]));
+        expect(border.top.width, 1);
+      }
       expect(decoration.boxShadow, isNull);
       expect(decoration.gradient, isNull);
     }
@@ -448,7 +453,9 @@ void main() {
     await tester.pumpAndSettle();
     await _tap(tester, _row('task'));
     FlintComposer composer() => tester.widget(find.byType(FlintComposer));
-    await _tap(tester, _key('composer-orchestration'));
+    expect(_key('composer-orchestration'), findsNothing);
+    await _tap(tester, _key('composer-model'));
+    await _tap(tester, find.text('双模型编排'));
     expect(composer().orchestrating, isTrue);
     await _tap(tester, _key('orchestrator-executor-badge'));
     expect(find.text('管理默认路由…'), findsOneWidget);
@@ -478,7 +485,8 @@ void main() {
       commands.whereType<DesktopCommandSelectMode>().single.mode,
       AgentMode.fullAuto,
     );
-    await _tap(tester, _key('composer-orchestration'));
+    await _tap(tester, _key('composer-model'));
+    await _tap(tester, find.text('本机 · 模型乙'));
     expect(composer().orchestrating, isFalse);
     expect(composer().selectedModel?.modelId, 'other');
     expect(_key('orchestrator-executor-badge'), findsNothing);
@@ -499,7 +507,6 @@ void main() {
           settings: _settings,
           workspaces: const [_ws],
           selectedWorkspace: _ws,
-          branch: 'topic',
           selectedModel: _worker,
           useCli: false,
           orchestrating: false,
@@ -544,7 +551,10 @@ void main() {
     final field = _inside(card, find.byType(TextField));
     final start = tester.getRect(card);
     final button = tester.getRect(send);
-    expect(_decoration(tester, card).borderRadius, BorderRadius.circular(10));
+    expect(_decoration(tester, card).borderRadius, BorderRadius.circular(16));
+    expect(tester.widget<FlintButton>(send).radius, 8);
+    expect(start.right - button.right, 8);
+    expect(start.bottom - button.bottom, 8);
     _flat(tester, card);
     expect(tester.widget<FlintButton>(send).onPressed, isNull);
     expect(find.byTooltip('输入任务后即可发送'), findsOneWidget);
@@ -581,7 +591,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.widget<FlintButton>(send).icon, FlintGlyph.stop);
     expect(
-      tester.widget<FlintButton>(_key('composer-orchestration')).onPressed,
+      tester.widget<FlintPopoverMenu>(_key('composer-model')).onSelected,
       isNull,
     );
     await _tap(tester, find.byTooltip('停止任务'));

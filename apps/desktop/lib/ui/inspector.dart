@@ -35,7 +35,7 @@ class FlintInspector extends StatefulWidget {
     required this.tab,
     required this.visible,
     required this.onTabChanged,
-    required this.onClose,
+    this.onClose,
     this.toggleShortcut = 'Ctrl+Alt+B',
   });
 
@@ -54,7 +54,10 @@ class FlintInspector extends StatefulWidget {
   final int tab;
   final bool visible;
   final ValueChanged<int> onTabChanged;
-  final VoidCallback onClose;
+
+  /// Standalone inspectors supply a close action. The workbench already
+  /// provides a persistent toggle alongside the transcript.
+  final VoidCallback? onClose;
   final String toggleShortcut;
 
   @override
@@ -90,101 +93,78 @@ class _FlintInspectorState extends State<FlintInspector> {
     final session = widget.session;
     final safeTab = widget.tab.clamp(0, kInspectorPanels.length - 1);
     final meta = kInspectorPanels[safeTab];
-    final menuOptions = [
-      for (final item in kInspectorPanels)
-        '${item.label} · ${item.description}',
-    ];
-
     return ColoredBox(
-      color: p.bg,
+      color: p.sidebar,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+            padding: const EdgeInsets.symmetric(vertical: 8),
             child: Row(
-              spacing: 8,
               children: [
-                FlintPopoverMenu(
-                  key: const ValueKey('inspector-panel-picker'),
-                  label: meta.label,
-                  icon: meta.icon,
-                  options: menuOptions,
-                  index: safeTab,
-                  compact: true,
-                  onSelected: widget.onTabChanged,
-                ),
                 Expanded(
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: session == null
-                        ? Text(
-                            '检查器',
-                            style: FlintText.style(
-                              size: 12,
-                              weight: FontWeight.w500,
-                              color: p.muted,
-                            ),
-                          )
-                        : ListenableBuilder(
-                            listenable: session.reviewRevision,
-                            builder: (context, _) {
-                              final count = session.pendingCount;
-
-                              if (count == 0) {
-                                return Text(
-                                  '检查器',
-                                  style: FlintText.style(
-                                    size: 12,
-                                    weight: FontWeight.w500,
-                                    color: p.muted,
-                                  ),
-                                );
-                              }
-                              return FlintButton(
-                                size: FlintButtonSize.toolbar,
-                                label: '$count 待审批',
-                                danger: true,
-                                onPressed: () => widget.onTabChanged(2),
-                              );
-                            },
+                  child: LayoutBuilder(
+                    builder: (context, bounds) {
+                      // Seven 32px targets, six 4px gaps and two 6px insets.
+                      if (bounds.maxWidth < 260) {
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 6),
+                          child: FlintPopoverMenu(
+                            key: const ValueKey('inspector-panel-picker'),
+                            label: meta.label,
+                            icon: meta.icon,
+                            options: [
+                              for (final item in kInspectorPanels)
+                                '${item.label} · ${item.description}',
+                            ],
+                            index: safeTab,
+                            compact: true,
+                            onSelected: widget.onTabChanged,
                           ),
+                        );
+                      }
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 6),
+                        child: Row(
+                          spacing: 4,
+                          children: [
+                            for (final (i, item) in kInspectorPanels.indexed)
+                              Expanded(
+                                child: Center(
+                                  child: Semantics(
+                                    selected: i == safeTab,
+                                    child: DecoratedBox(
+                                      key: ValueKey('inspector-tab-$i'),
+                                      decoration: BoxDecoration(
+                                        color: i == safeTab ? p.elevated : null,
+                                        borderRadius: BorderRadius.circular(
+                                          FlintButtonSize.radius,
+                                        ),
+                                      ),
+                                      child: FlintButton(
+                                        icon: item.icon,
+                                        tooltip:
+                                            '${item.label} · ${item.description}',
+                                        size: FlintButtonSize.toolbar,
+                                        onPressed: () => widget.onTabChanged(i),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
                 ),
-                FlintButton(
-                  size: FlintButtonSize.toolbar,
-                  icon: FlintGlyph.close,
-                  tooltip: '关闭检查器 (${widget.toggleShortcut})',
-                  onPressed: widget.onClose,
-                ),
-              ],
-            ),
-          ),
-          Padding(
-            // Seven square targets and six 4px gaps fit the 260px pane.
-            padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
-            child: Row(
-              spacing: 4,
-              children: [
-                for (final (i, item) in kInspectorPanels.indexed)
-                  Expanded(
-                    child: Center(
-                      child: Semantics(
-                        selected: i == safeTab,
-                        child: DecoratedBox(
-                          key: ValueKey('inspector-tab-$i'),
-                          decoration: BoxDecoration(
-                            color: i == safeTab ? p.elevated : p.bg,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: FlintButton(
-                            icon: item.icon,
-                            tooltip: item.description,
-                            size: FlintButtonSize.toolbar,
-                            onPressed: () => widget.onTabChanged(i),
-                          ),
-                        ),
-                      ),
+                if (widget.onClose != null)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 12),
+                    child: FlintButton(
+                      icon: FlintGlyph.close,
+                      tooltip: '关闭检查器 (${widget.toggleShortcut})',
+                      onPressed: widget.onClose,
                     ),
                   ),
               ],

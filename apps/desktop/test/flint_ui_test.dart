@@ -2815,11 +2815,11 @@ void main() {
       expect(toggle, findsOneWidget);
       await tester.tap(toggle);
       await tester.pumpAndSettle();
-      expect(find.text('检查器'), findsOneWidget);
+      expect(find.byType(FlintInspector), findsOneWidget);
 
       await tester.tap(toggle);
       await tester.pumpAndSettle();
-      expect(find.text('检查器'), findsNothing);
+      expect(find.byType(FlintInspector), findsNothing);
 
       // Select existing session so composer + usage button are active.
       await tester.tap(find.text('重构工作台'));
@@ -3037,7 +3037,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.textContaining('delete_file'), findsOneWidget);
+      expect(find.text('允许删除文件吗？'), findsOneWidget);
       expect(find.text(r'C:\work\flint\legacy.txt'), findsOneWidget);
       expect(find.text('高风险：不可逆删除'), findsOneWidget);
 
@@ -4158,12 +4158,10 @@ void main() {
         };
       });
 
-      // Open right inspector and switch to Git via the clean panel dropdown.
+      // Open right inspector and switch to Git via its tab.
       await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('inspector-panel-picker')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Git · 分支与远端推送'));
+      await tester.tap(find.byKey(const ValueKey('inspector-tab-4')));
       await tester.pumpAndSettle();
 
       expect(find.text('main'), findsOneWidget);
@@ -4175,7 +4173,7 @@ void main() {
       await tester.tap(find.text('发起推送审批'));
       await tester.pumpAndSettle();
 
-      expect(find.text('待审批 · git_push'), findsOneWidget);
+      expect(find.text('待审批 · 推送分支'), findsOneWidget);
       expect(find.text('风险提示 · 远端写入：将更新远端分支'), findsOneWidget);
       expect(find.textContaining('feat: desktop polish'), findsOneWidget);
 
@@ -4383,12 +4381,10 @@ void main() {
         isTrue,
       );
 
-      // 3. Non-Git workspace shows calm empty state in Git panel via picker.
+      // 3. Non-Git workspace shows calm empty state in the Git tab.
       await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('inspector-panel-picker')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Git · 分支与远端推送'));
+      await tester.tap(find.byKey(const ValueKey('inspector-tab-4')));
       await tester.pumpAndSettle();
       expect(find.text('当前工作区未初始化 Git'), findsOneWidget);
 

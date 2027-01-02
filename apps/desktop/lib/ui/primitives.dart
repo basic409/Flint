@@ -752,6 +752,53 @@ class _NavigationMode extends ValueNotifier<bool> {
   }
 }
 
+/// A single edge across adjacent fills (e.g. code header and body). Listen
+/// here so moving focus between the surface and the page never rebuilds the
+/// editor or the document, and never adds a tab stop.
+class FlintHairline extends StatelessWidget {
+  const FlintHairline({super.key, required this.radius, required this.child});
+
+  FlintHairline.menu({
+    Key? key,
+    Key? surfaceKey,
+    required FlintPalette palette,
+    required Widget child,
+  }) : this(
+         key: key,
+         radius: FlintCorners.menu,
+         child: Material(
+           key: surfaceKey,
+           color: palette.popover,
+           borderRadius: BorderRadius.circular(FlintCorners.menu),
+           clipBehavior: Clip.antiAlias,
+           child: child,
+         ),
+       );
+
+  final double radius;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => Focus(
+    canRequestFocus: false,
+    includeSemantics: false,
+    child: Builder(
+      builder: (context) {
+        final p = FlintPalette.of(context);
+        final focused = Focus.of(context).hasFocus;
+        return DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(radius),
+            border: Border.all(color: focused ? p.hairlineFocused : p.hairline),
+          ),
+          child: child,
+        );
+      },
+    ),
+  );
+}
+
 /// Paint over the control without changing its size or adding a tab stop.
 class FlintFocusRing extends StatelessWidget {
   const FlintFocusRing({
@@ -820,6 +867,7 @@ class FlintButton extends StatelessWidget {
     this.selected = false,
     this.danger = false,
     this.circular = false,
+    this.radius = FlintButtonSize.radius,
     FlintButtonSize? size,
     this._height,
     this.padding,
@@ -845,6 +893,7 @@ class FlintButton extends StatelessWidget {
   final bool selected;
   final bool danger;
   final bool circular;
+  final double radius;
   final FlintButtonSize size;
   final double? _height;
   final double? _fontSize;
@@ -879,9 +928,7 @@ class FlintButton extends StatelessWidget {
     final iconOnly = label == null && icon != null;
     final OutlinedBorder shape = circular
         ? const CircleBorder()
-        : RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(FlintButtonSize.radius),
-          );
+        : RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
 
     Color bg(Set<WidgetState> states) {
       if (danger) {
@@ -1005,6 +1052,7 @@ class FlintButton extends StatelessWidget {
     button = FlintFocusRing(
       focusNode: focusNode,
       circular: circular,
+      radius: radius,
       inverse: primary && !danger,
       child: button,
     );
@@ -1794,7 +1842,6 @@ class FlintField extends StatelessWidget {
     this.minLines,
     this.fontSize = 13,
     this.toolbar = false,
-    this.radius = FlintButtonSize.radius,
     this.onRail = false,
     this.padding,
   });
@@ -1810,7 +1857,12 @@ class FlintField extends StatelessWidget {
   final int? minLines;
   final double fontSize;
   final bool toolbar;
-  final double radius;
+  // Keep the clear button centered with the same inset at the right edge.
+  double get _clearInset =>
+      ((toolbar ? FlintButtonSize.toolbar : FlintButtonSize.standard).height -
+          FlintButtonSize.compact.height) /
+      2;
+  double get radius => FlintButtonSize.radius + (clearable ? _clearInset : 0);
   final bool onRail;
   final EdgeInsetsGeometry? padding;
 
@@ -1885,7 +1937,7 @@ class FlintField extends StatelessWidget {
                   : const BoxConstraints(minWidth: 30),
               suffixIcon: showClear
                   ? Padding(
-                      padding: const EdgeInsets.only(right: 4),
+                      padding: EdgeInsets.only(right: _clearInset),
                       child: FlintButton(
                         tooltip: '清空搜索',
                         icon: FlintGlyph.close,
@@ -1915,7 +1967,7 @@ class FlintField extends StatelessWidget {
   }
 }
 
-/// Content-fitted, borderless trigger-anchored popover menu with animated
+/// Content-fitted, trigger-anchored popover menu with animated
 /// stroke-drawing checkmark and zero sticky mouse focus.
 class FlintPopoverMenu extends StatefulWidget {
   const FlintPopoverMenu({
@@ -1926,6 +1978,7 @@ class FlintPopoverMenu extends StatefulWidget {
     this.index = -1,
     this.icon,
     this.above = false,
+    this.returnFocus,
     this.footer,
     this.sectionLabels = const {},
     this.subtitles = const {},
@@ -1941,6 +1994,7 @@ class FlintPopoverMenu extends StatefulWidget {
   final ValueChanged<int>? onSelected;
   final FlintGlyph? icon;
   final bool above;
+  final FocusNode? returnFocus;
   final ({String label, FlintGlyph icon, VoidCallback action})? footer;
 
   /// Decorations belong to their option and never consume a keyboard index.
@@ -1957,7 +2011,7 @@ class FlintPopoverMenu extends StatefulWidget {
 
 class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     with SingleTickerProviderStateMixin {
-  static const _inset = 6.0;
+  static const _inset = FlintCorners.menuInset;
 
   final _overlay = OverlayPortalController();
   final _trigger = FocusNode();
@@ -2017,7 +2071,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       });
     } else if (restoreFocus) {
       _menu.unfocus();
-      _trigger.requestFocus();
+      (widget.returnFocus ?? _trigger).requestFocus();
     } else {
       _menu.unfocus();
       _trigger.unfocus();
@@ -2169,13 +2223,8 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
               child: FadeTransition(
                 opacity: _motion,
                 child: RepaintBoundary(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: p.popover,
-                      borderRadius: BorderRadius.circular(
-                        FlintButtonSize.radius + 2,
-                      ),
-                    ),
+                  child: FlintHairline.menu(
+                    palette: p,
                     child: Padding(
                       padding: const EdgeInsets.all(_inset),
                       child: MouseRegion(
@@ -2400,7 +2449,6 @@ class _MenuRowState extends State<_MenuRow>
         onTapCancel: () => setState(() => _pressed = false),
         onTap: widget.onTap,
         child: Container(
-          margin: const EdgeInsets.symmetric(vertical: 2),
           padding: const EdgeInsets.symmetric(horizontal: 10),
           decoration: BoxDecoration(
             // Strictly single highlight pill: only the hovered/focused row
@@ -2490,12 +2538,14 @@ class EffortPicker extends StatelessWidget {
     required this.onChanged,
     this.disabledTooltip,
     this.above = false,
+    this.returnFocus,
   });
 
   final ModelRef model;
   final ValueChanged<ModelRef>? onChanged;
   final String? disabledTooltip;
   final bool above;
+  final FocusNode? returnFocus;
 
   static const _labels = ['关闭', '低', '中', '高', '极高'];
 
@@ -2508,6 +2558,7 @@ class EffortPicker extends StatelessWidget {
       disabledTooltip: disabledTooltip,
       index: effort.index,
       above: above,
+      returnFocus: returnFocus,
       compact: above,
       onSelected: onChanged == null
           ? null
@@ -2516,8 +2567,7 @@ class EffortPicker extends StatelessWidget {
   }
 }
 
-/// Clean, borderless centered desktop confirmation modal (Esc cancels,
-/// pixel-snapped fade/glide with zero fractional scaling jitter).
+/// Centered desktop confirmation dialog. Escape cancels.
 Future<bool> showFlintConfirmDialog({
   required BuildContext context,
   required String title,
@@ -2548,12 +2598,12 @@ Future<bool> showFlintConfirmDialog({
           },
           child: Material(
             color: p.popover,
-            borderRadius: BorderRadius.circular(10),
+            shape: p.dialogShape,
             clipBehavior: Clip.antiAlias,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 380, minWidth: 320),
               child: Padding(
-                padding: const EdgeInsets.fromLTRB(22, 20, 22, 18),
+                padding: const EdgeInsets.all(FlintCorners.dialogInset),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2652,11 +2702,11 @@ Future<T?> showFlintPanel<T>(
           padding: const EdgeInsets.all(24),
           child: Material(
             color: p.popover,
-            borderRadius: BorderRadius.circular(10),
+            shape: p.dialogShape,
             child: SizedBox(
               width: 560,
               child: Padding(
-                padding: const EdgeInsets.all(20),
+                padding: const EdgeInsets.all(FlintCorners.dialogInset),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   crossAxisAlignment: CrossAxisAlignment.stretch,

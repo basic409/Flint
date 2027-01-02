@@ -239,16 +239,15 @@ class _MenuBodyState extends State<_MenuBody> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return Material(
-      key: const ValueKey('flint-context-menu'),
-      color: p.popover,
-      borderRadius: BorderRadius.circular(8),
+    return FlintHairline.menu(
+      surfaceKey: const ValueKey('flint-context-menu'),
+      palette: p,
       child: Focus(
         autofocus: _index < 0,
         onKeyEvent: _onKey,
         child: SingleChildScrollView(
           primary: false,
-          padding: const EdgeInsets.all(5),
+          padding: const EdgeInsets.all(FlintCorners.menuInset),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
