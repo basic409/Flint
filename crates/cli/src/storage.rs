@@ -1,8 +1,15 @@
 //! Local history maintenance never starts or connects to a daemon.
-use super::{LocalHistoryEndpoint, Result, failure, line, positive};
-use flint_storage::{DEFAULT_BLOB_GRACE_PERIOD, History, HistoryError};
+use super::{Result, failure, line, positive};
+use flint_daemon::storage::{BlobPruneReport, DEFAULT_BLOB_GRACE_PERIOD, History, HistoryError};
+#[cfg(unix)]
+use flint_daemon::unix_fs;
 use serde_json::json;
-use std::{io::Write, time::Duration};
+use std::{
+    fs,
+    io::Write,
+    path::{Component, Path},
+    time::Duration,
+};
 
 pub(super) enum Options {
     Check {
@@ -44,33 +51,59 @@ pub(super) fn parse(args: &[&str]) -> Option<Options> {
     })
 }
 
-pub(super) fn run(
-    options: Options,
-    endpoint: &LocalHistoryEndpoint,
-    out: &mut dyn Write,
-) -> Result<()> {
-    let root = endpoint
-        .store_directory()
+pub(super) fn run(options: Options, root: Option<&Path>, out: &mut dyn Write) -> Result<()> {
+    let root = root
+        .filter(|root| !root.components().any(|c| c == Component::ParentDir))
         .ok_or_else(|| failure(1, "无法定位本地历史目录"))?;
+    let blobs = root.join("blobs");
     #[cfg(windows)]
-    let _guard = flint_daemon::lock_directories(root)
+    let _guard = flint_daemon::lock_directories(&blobs)
         .map_err(|_| failure(1, "无法验证本地历史目录，请检查路径与权限"))?;
+    #[cfg(unix)]
+    let guard =
+        unix_fs::pin(&blobs).map_err(|_| failure(1, "无法验证本地历史目录，请检查路径与权限"))?;
 
-    // Even on apply, validate the existing store before a writable open can
-    // create a new database. Only report_reader avoids creating WAL sidecars.
-    let reader = History::report_reader(root).map_err(storage_error)?;
+    let reader = || History::report_reader(root).map_err(storage_error);
     match options {
-        Options::Check { json } => check(&reader, json, out),
-        Options::Gc { apply, grace, json } => {
-            let history = if apply {
-                drop(reader);
-                History::open(root).map_err(storage_error)?
-            } else {
-                reader
-            };
-            gc(&history, apply, grace, json, out)
+        Options::Check { json } => check(&reader()?, json, out),
+        Options::Gc {
+            apply: false,
+            grace,
+            json,
+        } => {
+            let report = reader()?
+                .prune_orphan_blobs_with_grace(true, grace)
+                .map_err(storage_error)?;
+            gc(report, true, grace, json, out)
+        }
+        Options::Gc {
+            apply: true,
+            grace,
+            json,
+        } => {
+            #[cfg(unix)]
+            let unlink = |path: &Path, meta: &fs::Metadata| unlink_blob(&guard, path, meta);
+            #[cfg(windows)]
+            let unlink = |path: &Path, _: &fs::Metadata| fs::remove_file(path);
+            let (report, checkpoint) =
+                History::apply_blob_gc(root, grace, unlink).map_err(storage_error)?;
+            gc(report, checkpoint.is_ok(), grace, json, out)
         }
     }
+}
+
+// Use the pinned directory even if an ancestor is renamed during the scan.
+#[cfg(unix)]
+fn unlink_blob(dir: &fs::File, path: &Path, expected: &fs::Metadata) -> std::io::Result<()> {
+    use std::{io, os::unix::fs::MetadataExt};
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let actual = unix_fs::open_file(dir, name, false)?.metadata()?;
+    if (actual.dev(), actual.ino(), actual.modified()?)
+        != (expected.dev(), expected.ino(), expected.modified()?)
+    {
+        return Err(io::Error::other("Blob changed during GC"));
+    }
+    unix_fs::remove(dir, name)
 }
 
 fn check(history: &History, json: bool, out: &mut dyn Write) -> Result<()> {
@@ -113,18 +146,14 @@ fn check(history: &History, json: bool, out: &mut dyn Write) -> Result<()> {
 }
 
 fn gc(
-    history: &History,
-    apply: bool,
+    report: BlobPruneReport,
+    ok: bool,
     grace: Duration,
     json: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let report = history
-        .prune_orphan_blobs_with_grace(!apply, grace)
-        .map_err(storage_error)?;
     // A busy checkpoint does not undo successful unlinks.
-    let ok = !apply || history.checkpoint_wal().is_ok();
-    let checkpoint = if !apply {
+    let checkpoint = if report.dry_run {
         "skipped"
     } else if ok {
         "ok"
@@ -146,7 +175,7 @@ fn gc(
                 "wal_checkpoint": checkpoint,
             }),
         )?;
-    } else if apply {
+    } else if !report.dry_run {
         writeln!(
             out,
             "宽限期 {minutes} 分钟，已回收孤儿 Blob {} 个，释放 {} 字节，WAL checkpoint {checkpoint}",
@@ -174,6 +203,7 @@ fn storage_error(error: HistoryError) -> Box<dyn std::error::Error> {
     failure(
         1,
         match error {
+            _ if error.is_busy() => "本地存储正被占用，请等待写入完成或停止后台服务后重试",
             HistoryError::Invalid("SQLite quick_check failed") => {
                 "数据库完整性检查 quick_check 失败"
             }

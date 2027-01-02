@@ -55,14 +55,14 @@ flint usage --days 7 --json
 
 `check` 报告 `database_bytes`、`wal_bytes`、`session_count`、`event_count`、`referenced_blobs` 和 `orphan_blobs`。统计孤儿 Blob 时不考虑文件的修改时间，跳过正在发布的文件，不重新计算 Blob 内容哈希。检查失败时返回 1，诊断信息写入标准错误。仅发现孤儿 Blob 不会导致检查失败。
 
-`gc` 默认保护最近 10 分钟内修改的文件。可用正整数指定宽限期，单位为分钟。只读预演不会改动 WAL，报告包含 `dry_run: true`、`eligible_files` 和 `eligible_bytes`。以下两条命令使用相同的 30 分钟宽限期，请先查看预演结果，再单独执行第二条。
+`gc` 默认保护最近 10 分钟内修改的文件。`--grace-minutes` 接受不小于 1 的整数，单位为分钟。只读预演不会改动 WAL，报告包含 `dry_run: true`、`grace_minutes`、`eligible_files` 和 `eligible_bytes`。以下两条命令使用相同的 30 分钟宽限期，请先查看预演结果，再单独执行第二条。
 
 ```sh
 flint storage gc --grace-minutes 30 --json
 flint storage gc --grace-minutes 30 --apply --json
 ```
 
-**`--apply` 会直接删除符合条件的文件，不再询问。** 建议先退出桌面端并停止后台服务，避免 WAL 被占用。Flint 会重新检查回收条件，跳过已引用和正在发布的 Blob，报告实际删除数 `removed_files` 和文件长度之和 `bytes_freed`。`wal_checkpoint` 单独报告 WAL 截断结果。若其值为 `failed`，命令返回 1，已完成的删除仍然生效。
+**`--apply` 会直接删除符合条件的文件，不再询问。** 建议先退出桌面端并停止后台服务。若无法取得写锁或 Blob 发布锁，命令返回 1，不删除任何文件。Flint 会跳过已引用或带有待发布标记的 Blob，报告实际删除数 `removed_files` 和文件长度之和 `bytes_freed`。若 `wal_checkpoint` 为 `failed`，命令返回 1，已完成的删除仍然生效。
 
 ### 工作区与会话
 

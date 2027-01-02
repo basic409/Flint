@@ -55,14 +55,14 @@ These commands operate on the existing local history store without a daemon conn
 
 `check` reports `database_bytes`, `wal_bytes`, `session_count`, `event_count`, `referenced_blobs` and `orphan_blobs`. It counts orphans of all ages, skips pending publications and does not rehash Blob contents. A failed check returns 1 with a diagnostic on stderr. A nonzero orphan count alone is normal.
 
-`gc` protects files modified within the last 10 minutes by default. Use a positive whole number of minutes to change the grace period. The read-only preview leaves the WAL untouched. It reports `dry_run: true`, `eligible_files` and `eligible_bytes`. Run the preview first and review its output before applying the same 30-minute grace period.
+`gc` protects files modified within the last 10 minutes by default. Set `--grace-minutes` to a whole number of at least 1. The read-only preview leaves the WAL untouched and reports `dry_run: true`, `grace_minutes`, `eligible_files` and `eligible_bytes`. Review the preview before applying the same 30-minute grace period.
 
 ```sh
 flint storage gc --grace-minutes 30 --json
 flint storage gc --grace-minutes 30 --apply --json
 ```
 
-**`--apply` deletes eligible files without a prompt.** Close the desktop app and stop the daemon first to avoid a busy WAL. Flint rechecks eligibility, skips referenced and pending Blobs, and reports `removed_files` and `bytes_freed` using deleted file lengths. WAL truncation is separate. If `wal_checkpoint` is `failed`, the command returns 1 and the reported deletions still stand.
+**`--apply` deletes eligible files without a prompt.** Close the desktop app and stop the daemon first. If Flint cannot acquire the write or Blob publication lock, it exits with code 1 before deleting any files. Flint skips referenced Blobs and files marked as pending, and reports `removed_files` and `bytes_freed` using deleted file lengths. If `wal_checkpoint` is `failed`, the command returns 1 and the reported deletions still stand.
 
 ### Workspaces and sessions
 

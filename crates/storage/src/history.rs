@@ -65,6 +65,17 @@ pub enum HistoryError {
 }
 type Result<T> = std::result::Result<T, HistoryError>;
 
+impl HistoryError {
+    pub fn is_busy(&self) -> bool {
+        use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+        match self {
+            Self::Sqlite(e) => matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked)),
+            Self::Io(e) => e.kind() == io::ErrorKind::WouldBlock,
+            _ => false,
+        }
+    }
+}
+
 pub use flint_protocol::ArtifactKind;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -343,7 +354,7 @@ impl History {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         search::register(&db)?;
-        Self::from_reader(root, db)
+        Self::from_existing(root, db, false)
     }
 
     /// A regular SQLite read-only open can create -wal and -shm for a
@@ -353,13 +364,13 @@ impl History {
         let file = root.join("history.sqlite3");
         if !root.is_absolute()
             || !root.symlink_metadata()?.is_dir()
-            || !file.symlink_metadata()?.is_file()
+            || !crate::blob::regular_file(&file.symlink_metadata()?)
         {
             return Err(HistoryError::Invalid("invalid report store"));
         }
         let present = |name: &str| -> Result<bool> {
             match root.join(name).symlink_metadata() {
-                Ok(meta) if meta.is_file() => Ok(true),
+                Ok(meta) if crate::blob::regular_file(&meta) => Ok(true),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 _ => Err(HistoryError::Invalid("invalid journal")),
             }
@@ -378,7 +389,7 @@ impl History {
         db.execute_batch(
             "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;",
         )?;
-        Self::from_reader(root, db)
+        Self::from_existing(root, db, false)
     }
 
     fn immutable_reader(file: &Path) -> Result<Connection> {
@@ -401,12 +412,12 @@ impl History {
         Ok(db)
     }
 
-    fn from_reader(root: &Path, db: Connection) -> Result<Self> {
+    fn from_existing(root: &Path, db: Connection, writable: bool) -> Result<Self> {
         let version = checked_version(&db)?;
         if !(1..=12).contains(&version) {
             return Err(HistoryError::Version(version));
         }
-        let blobs = BlobStore::existing(root.join("blobs"), false)?;
+        let blobs = BlobStore::existing(root.join("blobs"), writable)?;
         Ok(Self {
             db,
             blobs,

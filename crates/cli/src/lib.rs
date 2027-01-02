@@ -838,7 +838,7 @@ fn run_with_err(
             }
         }
         Action::Plugins(options) => plugins::run(options, endpoint, out)?,
-        Action::Storage(options) => storage::run(options, endpoint, out)?,
+        Action::Storage(options) => storage::run(options, endpoint.store_directory(), out)?,
         Action::Project(options) => {
             let mut client = connect(endpoint)?;
             project::run(|request| client.command(request), options, out, err)?;
@@ -1273,6 +1273,16 @@ pub fn run_cli(
     err: &mut dyn Write,
 ) -> ExitCode {
     dispatch(args, out, err, |action, out, err| {
+        if endpoint.is_none()
+            && let Action::Storage(options) = action
+        {
+            storage::run(
+                options,
+                LocalHistoryEndpoint::default_store_directory().as_deref(),
+                out,
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let default = if endpoint.is_none() {
             LocalHistoryEndpoint::default_desktop().ok()
         } else {
