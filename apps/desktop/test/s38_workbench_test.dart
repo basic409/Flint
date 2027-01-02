@@ -15,7 +15,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'control_matchers.dart';
+import 'visual_matchers.dart';
 
 final _field = find.descendant(
   of: find.byType(FlintComposer),
@@ -173,14 +173,17 @@ class _Workbench {
     }
   }
 
-  Future<void> mount(WidgetTester tester) async {
+  Future<void> mount(
+    WidgetTester tester, {
+    Brightness brightness = Brightness.light,
+  }) async {
     await tester.binding.setSurfaceSize(const Size(1280, 820));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
       MaterialApp(
-        theme: buildFlintTheme(Brightness.light),
+        theme: buildFlintTheme(brightness),
         home: FlintShell(
-          dark: false,
+          dark: brightness == Brightness.dark,
           onToggleTheme: () {},
           snippetStore: snippets,
           command: command,
@@ -216,11 +219,17 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
-  final ring = keyboardHighlight(FlintPalette.light.fg);
-  for (final size in [const Size(960, 640), const Size(1440, 900)]) {
-    testWidgets('工作台 $size 实测按钮尺寸、键盘焦点与无溢出', (tester) async {
+  for (final (size, brightness) in [
+    for (final size in const [Size(960, 640), Size(1440, 900)])
+      for (final brightness in Brightness.values) (size, brightness),
+  ]) {
+    testWidgets('工作台 $size $brightness 实测按钮尺寸、键盘焦点与无溢出', (tester) async {
+      final palette = brightness == Brightness.light
+          ? FlintPalette.light
+          : FlintPalette.dark;
+      final ring = keyboardHighlight(palette.fg);
       final app = _Workbench();
-      await app.mount(tester);
+      await app.mount(tester, brightness: brightness);
       await tester.binding.setSurfaceSize(size);
       await tester.pumpAndSettle();
       void height(String key, double expected) {
@@ -239,12 +248,12 @@ void main() {
         for (final region in tester.widgetList<MouseRegion>(
           find.byType(MouseRegion),
         )) {
-          expect(region.cursor, isIn(desktopCursors));
+          expect(region.cursor, isDesktopCursor);
         }
         expect(tester.takeException(), isNull);
       }
 
-      void surface(Finder child, Color color) {
+      void surface(Finder child, Color color, {Border? border}) {
         final boxes = tester.widgetList<Container>(
           find.ancestor(of: child, matching: find.byType(Container)),
         );
@@ -252,14 +261,18 @@ void main() {
             .map((box) => box.decoration)
             .whereType<BoxDecoration>()
             .firstWhere((decoration) => decoration.color == color);
-        expect(decoration.border, isNull);
+        expect(decoration.border, border);
         expect(decoration.boxShadow, isNull);
       }
 
       await _type(tester, '@src');
       await _press(tester, LogicalKeyboardKey.arrowDown);
       height('mention-src/app.dart', 28);
-      surface(_key('mention-src/app.dart'), FlintPalette.light.popover);
+      surface(
+        _key('mention-src/app.dart'),
+        palette.popover,
+        border: palette.hairline,
+      );
       expect(
         find.ancestor(of: _key('mention-src/app.dart'), matching: ring),
         findsOneWidget,
@@ -270,20 +283,7 @@ void main() {
       await _type(tester, '/');
       await _press(tester, LogicalKeyboardKey.arrowDown);
       height('slash-goal', 28);
-      surface(_key('slash-goal'), FlintPalette.light.popover);
-      final rim = tester
-          .widgetList<Container>(
-            find.ancestor(
-              of: _key('slash-goal'),
-              matching: find.byType(Container),
-            ),
-          )
-          .map((c) => c.foregroundDecoration)
-          .whereType<ShapeDecoration>()
-          .single;
-      final edge = (rim.shape as RoundedRectangleBorder).side;
-      expect(edge.width, lessThanOrEqualTo(1));
-      expect(edge.color.a, inExclusiveRange(0, .1));
+      surface(_key('slash-goal'), palette.popover, border: palette.hairline);
       flat();
       expect(
         find.ancestor(of: _key('slash-goal'), matching: ring),
@@ -295,7 +295,7 @@ void main() {
         findsOneWidget,
       );
       height('goal-save', 36);
-      surface(_key('goal-save'), FlintPalette.light.surface);
+      surface(_key('goal-save'), palette.surface);
       await tester.enterText(_key('goal-title'), '发布工作台');
       await _tap(tester, find.text('添加验收项'));
       expect(tester.getSize(find.byTooltip('移除验收项')).height, 28);

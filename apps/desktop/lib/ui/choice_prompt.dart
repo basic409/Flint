@@ -232,6 +232,7 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
         key: const ValueKey('ai-choice-popup'),
         decoration: BoxDecoration(
           color: p.popover,
+          border: p.hairline,
           borderRadius: BorderRadius.circular(16),
         ),
         child: Column(

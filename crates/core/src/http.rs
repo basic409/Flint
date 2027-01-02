@@ -632,7 +632,8 @@ impl ByokClient {
                     model: request.model.clone(),
                     role: request.role.clone(),
                 },
-            ),
+            )
+            .with_reasoning_effort(request.reasoning_effort),
             cancellation,
             pending: VecDeque::new(),
             eof: false,

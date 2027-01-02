@@ -182,10 +182,11 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
         "CREATE TABLE IF NOT EXISTS desktop_sequence (
              singleton INTEGER PRIMARY KEY CHECK(singleton=1),chat INTEGER NOT NULL,
              workspace INTEGER NOT NULL,tick INTEGER NOT NULL) STRICT;
-         INSERT OR IGNORE INTO desktop_sequence VALUES(1,
+         INSERT INTO desktop_sequence SELECT 1,
              (SELECT coalesce(max(id),0) FROM desktop_sessions),
              (SELECT coalesce(max(id),0) FROM desktop_workspaces),
-             (SELECT coalesce(max(updated_at),0) FROM desktop_sessions));
+             (SELECT coalesce(max(updated_at),0) FROM desktop_sessions)
+             WHERE NOT EXISTS(SELECT 1 FROM desktop_sequence WHERE singleton=1);
          CREATE TRIGGER IF NOT EXISTS desktop_project_insert AFTER INSERT ON desktop_workspaces BEGIN
              UPDATE desktop_sequence SET workspace=max(workspace,NEW.id);
          END;

@@ -148,7 +148,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                               return FlintButton(
                                 size: FlintButtonSize.toolbar,
                                 label: '$count 待审批',
-                                danger: true,
+                                tonal: true,
                                 onPressed: () => widget.onTabChanged(2),
                               );
                             },
@@ -517,7 +517,7 @@ class _ChangesTabState extends State<_ChangesTab> {
             padding: const EdgeInsets.only(bottom: 8),
             child: Text(
               _checkNotice ?? _lastCheckNotice,
-              style: FlintText.style(size: 12, color: p.dangerFg),
+              style: FlintText.style(size: 12, color: p.fg),
             ),
           ),
         ),
@@ -824,7 +824,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                         matchStatus ? '一致' : '有差异',
                         style: FlintText.style(
                           size: 11,
-                          color: matchStatus ? p.diffAddFg : p.dangerFg,
+                          color: matchStatus ? p.muted : p.fg,
                         ),
                       ),
                     if (delta != null)
@@ -1598,9 +1598,7 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                   decoration: BoxDecoration(
                     color: dark ? p.bg : p.popover,
                     borderRadius: BorderRadius.circular(12),
-                    border: widget.preview.isDiff
-                        ? null
-                        : Border.all(color: p.divider),
+                    border: widget.preview.isDiff ? null : p.hairline,
                   ),
                   child: widget.preview.isDiff
                       ? FlintDiffView(text: text, maxHeight: double.infinity)
@@ -1627,7 +1625,7 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                     Expanded(
                       child: Text(
                         _loadError!,
-                        style: FlintText.style(size: 12, color: p.dangerFg),
+                        style: FlintText.style(size: 12, color: p.fg),
                       ),
                     )
                   else

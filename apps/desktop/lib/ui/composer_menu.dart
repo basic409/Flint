@@ -670,7 +670,6 @@ class _ComposerMenuState extends State<_ComposerMenu> {
     final notice = _browseTemplates && _pending == 0
         ? '请在设置的「常用提示模板」中添加模板。'
         : _notice;
-    final radius = BorderRadius.circular(12);
     const groupWidth = 78.0;
     return FlintAccordion(
       expanded: items.isNotEmpty || notice != null,
@@ -680,18 +679,13 @@ class _ComposerMenuState extends State<_ComposerMenu> {
           child: Container(
             width:
                 FlintButtonSize.compact.maxWidth +
-                8 +
+                10 +
                 (starts.isEmpty ? 0 : groupWidth + _gap),
             padding: const EdgeInsets.all(4),
-            decoration: BoxDecoration(color: p.popover, borderRadius: radius),
-            foregroundDecoration: ShapeDecoration(
-              shape: RoundedRectangleBorder(
-                borderRadius: radius,
-                side: BorderSide(
-                  color: p.fg.withValues(alpha: .065),
-                  width: .6,
-                ),
-              ),
+            decoration: BoxDecoration(
+              color: p.popover,
+              border: p.hairline,
+              borderRadius: BorderRadius.circular(14),
             ),
             child: items.isEmpty
                 ? Padding(

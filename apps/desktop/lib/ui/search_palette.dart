@@ -219,7 +219,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                 ),
                 child: Material(
                   color: p.popover,
-                  borderRadius: BorderRadius.circular(16),
+                  shape: p.popoverShape(16),
                   clipBehavior: Clip.antiAlias,
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
@@ -297,10 +297,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                                 padding: const EdgeInsets.all(12),
                                 child: Text(
                                   _error!,
-                                  style: FlintText.style(
-                                    size: 13,
-                                    color: p.dangerFg,
-                                  ),
+                                  style: FlintText.style(size: 13, color: p.fg),
                                 ),
                               )
                             else if (_loading)

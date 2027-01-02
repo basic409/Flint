@@ -177,14 +177,7 @@ impl History {
     ) -> Result<(Vec<ChangeRow>, Option<u32>)> {
         let has_redo_table = self.db.table_exists(None, "desktop_redo")?;
         let sql = if has_redo_table {
-            "SELECT r.stream_turn,c.turn_no,c.path,c.diff_id,COALESCE(u.completed,0),
-            EXISTS(SELECT 1 FROM desktop_redo rd WHERE rd.session_id=c.session_id AND rd.turn_no=c.turn_no),
-            a.byte_len,a.inline_text,a.blob_hash,a.preview,w.repository,w.checkout,w.branch,w.base_commit
-            FROM desktop_changes c
-            JOIN ask_requests r USING(session_id,turn_no) LEFT JOIN desktop_undo u USING(session_id,turn_no)
-            LEFT JOIN desktop_worktrees w USING(session_id,turn_no)
-            JOIN artifacts a ON a.session_id=c.session_id AND a.turn_no=c.turn_no AND a.call_id=c.diff_id AND a.kind='diff'
-            WHERE c.session_id=?1 AND c.turn_no<?2 ORDER BY c.turn_no DESC,c.path LIMIT 97"
+            include_str!("changes.sql")
         } else {
             "SELECT r.stream_turn,c.turn_no,c.path,c.diff_id,COALESCE(u.completed,0),0,
             a.byte_len,a.inline_text,a.blob_hash,a.preview,w.repository,w.checkout,w.branch,w.base_commit
@@ -564,13 +557,13 @@ fn unified_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, limit: 
     if removed + added == 0 {
         return diff;
     }
-    writeln!(
+    // Formatting integers into a String is infallible.
+    let _ = writeln!(
         &mut diff,
         "@@ -{},{removed} +{},{added} @@",
         offset + usize::from(removed != 0),
         offset + usize::from(added != 0)
-    )
-    .expect("writing to String");
+    );
     let mut preview_lines = 0;
     for (prefix, body) in [('-', left), ('+', right)] {
         for line in body.split_inclusive('\n') {
