@@ -50,6 +50,18 @@ extension ModelCatalogExt on DesktopSettings {
       ? null
       : availableModels.where((m) => m.matchesRef(ref)).firstOrNull;
 
+  CliEngineProfile? resolveCli(String? id) => cliEngines
+      .where((profile) => profile.enabled && profile.id == id)
+      .firstOrNull;
+
+  String? get plannerName =>
+      resolveCli(routing.plannerCli)?.name ??
+      resolveModel(routing.planner)?.displayName;
+
+  String? get executorName =>
+      resolveCli(routing.executorCli)?.name ??
+      resolveModel(routing.executor)?.displayName;
+
   String displayModel(ModelConfig model) {
     final provider = providers.firstWhere((p) => p.id == model.providerId);
     return '${provider.name} · ${model.displayName}';

@@ -435,7 +435,9 @@ impl History {
         // A dedicated summary route retains its legacy byte/row policy.
         // For the new primary-model fallback, charge an extra model request
         // only at the token waterline, never just because a page filled up.
-        if settings.routing.summarizer.is_none() && config.threshold(capacity).is_none() {
+        if settings.routing.target(ModelRole::Summarizer) == (None, None)
+            && config.threshold(capacity).is_none()
+        {
             config.threshold_percent = Some(75);
         }
         let trigger = if config.threshold(capacity).is_some() {

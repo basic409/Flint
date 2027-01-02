@@ -2,7 +2,7 @@
 //! Tokio. SQLite, the event sink and final publication all run outside Tokio.
 mod host;
 pub use host::{AskConfig, AskPricing, SessionBackend as ByokAskBackend};
-pub(crate) use host::{Engine, SessionBackend, TurnRoutes, cli_capabilities};
+pub(crate) use host::{Engine, Profile, Route, SessionBackend, TurnRoutes, cli_capabilities};
 
 use crate::{ExecutionError, Result};
 use flint_core::{
@@ -83,12 +83,29 @@ fn failure_outcome(error: &ExecutionError) -> AskOutcome<'static> {
     let ExecutionError::Byok(error) = error else {
         return AskOutcome::Failed;
     };
+    let mut diagnostic = "ask_failed";
     let (message, retryable) = match error {
         ByokError::HttpStatus { status, retryable } => {
             (format!("模型服务返回 HTTP {status}。"), *retryable)
         }
         ByokError::ProviderError { code, retryable } => {
             let msg = match code.as_str() {
+                "cli_approval_denied" => {
+                    diagnostic = "cli_approval_denied";
+                    "未批准启动本地 CLI，本轮已停止。"
+                }
+                "cli_engine_failed" => {
+                    diagnostic = "cli_engine_failed";
+                    "本地 CLI 未获批准、程序核验失败或运行异常。请检查配置和本机登录状态。"
+                }
+                "cli_context_limit" => {
+                    diagnostic = "cli_context_limit";
+                    "本地 CLI 输入过长，请裁剪工具输出或缩短任务。"
+                }
+                "cli_invalid_reply" => {
+                    diagnostic = "cli_invalid_reply";
+                    "本地 CLI 返回了无效或未授权的工具请求，已停止本轮。"
+                }
                 "rate_limit_exceeded" => "模型服务触发限流，请稍后重试。",
                 "overloaded_error" | "server_error" => "模型服务暂时繁忙或异常，请稍后重试。",
                 "context_length_exceeded" => "上下文超过模型窗口上限，请裁剪工具输出或新开对话。",
@@ -110,7 +127,11 @@ fn failure_outcome(error: &ExecutionError) -> AskOutcome<'static> {
         ByokError::Cancelled => return AskOutcome::Cancelled,
         ByokError::BudgetExceeded => return AskOutcome::BudgetExceeded,
     };
-    AskOutcome::FailedWith { message, retryable }
+    AskOutcome::FailedWith {
+        code: diagnostic,
+        message,
+        retryable,
+    }
 }
 
 impl ByokAskRunner {
@@ -213,8 +234,12 @@ impl ByokAskRunner {
             AskState::Streaming | AskState::Interrupted => return Err(ExecutionError::State),
         };
         let mut diagnostic = match &outcome {
-            AskOutcome::FailedWith { message, retryable } => Some(Payload::Error {
-                code: "ask_failed".into(),
+            AskOutcome::FailedWith {
+                code,
+                message,
+                retryable,
+            } => Some(Payload::Error {
+                code: (*code).into(),
                 message: message.clone(),
                 retryable: *retryable,
             }),

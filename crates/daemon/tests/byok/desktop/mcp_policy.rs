@@ -30,24 +30,6 @@ fn discovery(listener: &TcpListener) -> std::io::Result<TcpStream> {
     )
 }
 
-fn assert_closed(mut stream: TcpStream) -> std::io::Result<()> {
-    use std::io::ErrorKind;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    match stream.read(&mut [0]) {
-        Ok(0) => Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-            ) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(e),
-        Ok(_) => panic!("unexpected data after discovery"),
-    }
-}
-
 fn probe(client: &mut LocalHistoryClient, listener: &TcpListener, enabled: bool) -> Test {
     let health = thread::scope(|scope| {
         let service = scope.spawn(|| discovery(listener));
@@ -260,6 +242,90 @@ fn reenable_restores_visibility_without_restoring_a_pending_approval() -> Test {
     drop(client);
     server.shutdown()?;
     temp.close()?;
+    Ok(())
+}
+
+#[test]
+fn cli_planner_delegation_obeys_live_tool_policy_after_workspace_restart() -> Test {
+    use super::super::matrix;
+
+    let temp = tempfile::tempdir()?;
+    let store = temp.path().join("store");
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    let model = TcpListener::bind(("127.0.0.1", 0))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}/sse", listener.local_addr()?);
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let session = workspace(&mut client, &root, &model)?;
+    matrix::register(&mut client, &temp.path().join("bin"))?;
+    let grant = approve(propose_sse(&mut client, &url, false)?);
+    client.command(&grant)?;
+    client.command(&policy(&["reset"]))?;
+    let docker = WorkspaceRuntimeEnv::Docker {
+        image: "ubuntu:24.04".into(),
+        network_disabled: true,
+        read_only_rootfs: true,
+    };
+    client.command(&Command::SetWorkspaceRuntimeEnv {
+        workspace_id: 1,
+        env: docker.clone(),
+    })?;
+    client.command(&matrix::matrix("planner", "api"))?;
+    drop(client);
+    server.shutdown()?;
+
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    probe(&mut client, &listener, false)?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let task = "delegate";
+    client.command(&orchestrate(&session, task, "inspect"))?;
+    let _stream = discovery(&listener)?;
+    for _ in 0..2 {
+        matrix::approve(&mut client, &mut cursor, task, "planner")?;
+    }
+    let request = model_reply(&model, &calls(&[(ECHO, json!({}))]))?;
+    assert!(has_tool(&request, ECHO) && !has_tool(&request, RESET));
+    let ticket = pending_approval(&mut client, &mut cursor, ECHO)?;
+    client.command(&policy(&["reset", "echo"]))?;
+    client.command(&policy(&["reset"]))?;
+    client.command(&Command::Control {
+        session_id: session,
+        command: BackendControl::Reply {
+            task_id: task.into(),
+            request_id: ticket.clone(),
+            approved: true,
+        },
+    })?;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::ApprovalResolved {
+            request_id,
+            approved,
+        } = event
+        {
+            assert_eq!(request_id, ticket);
+            assert!(!approved);
+            return true;
+        }
+        false
+    })?;
+    let result = model_reply(&model, &full_body())?;
+    assert!(has_tool(&result, ECHO) && !has_tool(&result, RESET));
+    assert!(result["messages"].to_string().contains("MCP tool disabled"));
+    matrix::approve(&mut client, &mut cursor, task, "planner")?;
+    matrix::answer(&mut client, &mut cursor, "reviewed")?;
+    no_connection(&listener)?;
+    assert!(matches!(
+        client.command(&Command::GetWorkspaceRuntimeEnv { workspace_id: 1 })?,
+        Reply::WorkspaceRuntimeEnv { env, .. } if env == docker
+    ));
+    drop(client);
+    server.shutdown()?;
     Ok(())
 }
 

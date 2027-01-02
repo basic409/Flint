@@ -234,6 +234,7 @@ fn record(
             ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
             ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
             ("CompressionConfig", "auto_enabled") => Some("true"),
+            ("WorkspaceRuntimeEnvDocker", "network_disabled" | "read_only_rootfs") => None,
             _ if field.attrs.default().is_none() => None,
             _ => match &codec {
                 Codec::Optional(_) => None,

@@ -100,6 +100,7 @@ fn configure(client: &mut LocalHistoryClient, provider: &TcpListener) -> Test {
             executor: Some(model("worker")),
             planner: Some(model("unpriced")),
             summarizer: Some(model("memo")),
+            ..Default::default()
         },
     })?;
     assert_eq!(saved.providers.len(), 1);
