@@ -28,7 +28,7 @@ final class QuickPaletteCommand {
   final VoidCallback onRun;
 }
 
-/// Borderless, zero-shadow `Ctrl+K` global FTS5 search & quick-command palette.
+/// Global FTS5 search and quick-command palette.
 /// Parses `U+0002` / `U+0003` highlight markers as plain text spans.
 class FlintSearchPalette extends StatefulWidget {
   const FlintSearchPalette({
@@ -81,11 +81,14 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   bool _indexing = false;
   String? _error;
   List<SessionSearchHit> _hits = const [];
+  late List<_CommandMatch> _filteredCommands;
   int _selectedIndex = 0;
+  bool _selectionMoved = false;
 
   @override
   void initState() {
     super.initState();
+    _filteredCommands = _filterCommands();
     _ctrl.addListener(_onQueryChanged);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) _focus.requestFocus();
@@ -102,23 +105,21 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     super.dispose();
   }
 
-  List<QuickPaletteCommand> get _filteredCommands {
-    if (_composing) return const [];
-    final q = _query.toLowerCase();
-    if (q.isEmpty) return widget.commands;
-    return [
-      for (final c in widget.commands)
-        if (c.label.toLowerCase().contains(q) ||
-            c.keywords.toLowerCase().contains(q))
-          c,
-    ];
+  List<_CommandMatch> _filterCommands() {
+    if (_composing || _query.length > 256) return const [];
+    return [for (final c in widget.commands) ?_matchCommand(c, _query)];
   }
-
-  int get _totalItems => _hits.length + _filteredCommands.length;
 
   @override
   void didUpdateWidget(FlintSearchPalette oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.commands != widget.commands) {
+      _filteredCommands = _filterCommands();
+      if (_selectedIndex >= _hits.length + _filteredCommands.length) {
+        _selectedIndex = 0;
+        _selectionMoved = false;
+      }
+    }
     final previous = _tag;
     _tag = matchingSessionTag(widget.tags, previous);
     final lostTag = previous != null && _tag == null;
@@ -137,6 +138,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     if (q == _query && _composing == composing) return;
     _query = q;
     _composing = composing;
+    _filteredCommands = _filterCommands();
     _schedule();
   }
 
@@ -148,6 +150,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     final q = _query;
     setState(() {
       _selectedIndex = 0;
+      _selectionMoved = false;
       _error = null;
       _hits = const [];
       _indexing = false;
@@ -188,10 +191,11 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       }
       setState(() {
         // Keep the selected command when results arrive above it.
-        if (_selectedIndex > 0) _selectedIndex += hits.length;
+        if (_selectionMoved) _selectedIndex += hits.length;
         _hits = hits;
         _loading = false;
       });
+      if (_selectionMoved) _revealSelection(forward: true);
     } on BackendErrorRejected {
       if (!mounted || token != _seq) return;
       setState(() {
@@ -217,27 +221,40 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     _schedule(immediate: true);
   }
 
-  void _move(int delta) {
-    setState(() => _selectedIndex = (_selectedIndex + delta) % _totalItems);
+  void _select(int index, {bool hover = false}) {
+    _selectionMoved = true;
+    final forward = index > _selectedIndex;
+    if (_selectedIndex != index) setState(() => _selectedIndex = index);
+    if (!hover) _revealSelection(forward: forward);
+  }
+
+  void _revealSelection({required bool forward}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final context = _selectedKey.currentContext;
       if (mounted && context != null) {
-        unawaited(Scrollable.ensureVisible(context, alignment: 0.5));
+        unawaited(
+          Scrollable.ensureVisible(
+            context,
+            alignmentPolicy: forward
+                ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
+                : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+          ),
+        );
       }
     });
   }
 
-  void _activateCurrent() {
-    final cmds = _filteredCommands;
-    if (_selectedIndex < _hits.length) {
-      final hit = _hits[_selectedIndex];
+  void _activate(int index) {
+    if (index < _hits.length) {
+      final hit = _hits[index];
       widget.onClose();
       widget.onSelectHit(hit);
       return;
     }
-    final cmdIdx = _selectedIndex - _hits.length;
+    final cmds = _filteredCommands;
+    final cmdIdx = index - _hits.length;
     if (cmdIdx >= 0 && cmdIdx < cmds.length) {
-      final cmd = cmds[cmdIdx];
+      final cmd = cmds[cmdIdx].command;
       widget.onClose();
       cmd.onRun();
     }
@@ -254,22 +271,23 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       return KeyEventResult.handled;
     }
     if (!_focus.hasPrimaryFocus) return KeyEventResult.ignored;
-    final count = _totalItems;
-    if (key == LogicalKeyboardKey.arrowDown && count > 0) {
-      _move(1);
-      return KeyEventResult.handled;
+    final count = _hits.length + _filteredCommands.length;
+    if (count == 0) return KeyEventResult.ignored;
+    switch (key) {
+      case LogicalKeyboardKey.arrowDown:
+        _select((_selectedIndex + 1) % count);
+      case LogicalKeyboardKey.arrowUp:
+        _select((_selectedIndex - 1) % count);
+      case LogicalKeyboardKey.home:
+        _select(0);
+      case LogicalKeyboardKey.end:
+        _select(count - 1);
+      case LogicalKeyboardKey.enter || LogicalKeyboardKey.numpadEnter:
+        _activate(_selectedIndex);
+      default:
+        return KeyEventResult.ignored;
     }
-    if (key == LogicalKeyboardKey.arrowUp && count > 0) {
-      _move(-1);
-      return KeyEventResult.handled;
-    }
-    if ((key == LogicalKeyboardKey.enter ||
-            key == LogicalKeyboardKey.numpadEnter) &&
-        count > 0) {
-      _activateCurrent();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
+    return KeyEventResult.handled;
   }
 
   @override
@@ -277,6 +295,74 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     final p = FlintPalette.of(context);
     final cmds = _filteredCommands;
     final hasQuery = _query.isNotEmpty && !_composing;
+    final status =
+        _error ??
+        (_loading
+            ? (_indexing ? '正在准备历史索引…' : '正在检索…')
+            : hasQuery && _hits.isEmpty && cmds.isEmpty
+            ? '没有匹配的历史记录或命令'
+            : null);
+
+    Widget row(int index, Widget child) {
+      final selected = index == _selectedIndex;
+      return Semantics(
+        key: selected ? _selectedKey : null,
+        button: true,
+        selected: selected,
+        liveRegion: selected,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          // A stationary pointer must not steal selection during key scrolling.
+          onHover: (_) => _select(index, hover: true),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: () => _activate(index),
+            child: DecoratedBox(
+              // Switch immediately, so even mid-frame only one row is lit.
+              decoration: BoxDecoration(
+                color: selected ? p.popoverActive : Colors.transparent,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 8,
+                ),
+                child: child,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Widget heading(String text, {String? hint}) => Padding(
+      padding: const EdgeInsets.fromLTRB(10, 8, 10, 6),
+      child: Row(
+        spacing: 12,
+        children: [
+          Semantics(
+            header: true,
+            child: Text(
+              text,
+              style: FlintText.style(
+                size: 12,
+                color: p.muted,
+                weight: FontWeight.w600,
+              ),
+            ),
+          ),
+          if (hint != null)
+            Expanded(
+              child: Text(
+                hint,
+                textAlign: TextAlign.end,
+                style: FlintText.style(size: 12, color: p.muted),
+              ),
+            ),
+        ],
+      ),
+    );
 
     return FocusScope(
       node: _scope,
@@ -292,90 +378,30 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
         onFilter: _refilter,
         onClose: widget.onClose,
         child: SingleChildScrollView(
-          padding: const EdgeInsets.all(8),
+          padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (_error != null)
+              if (status != null)
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: Text(
-                    _error!,
-                    style: FlintText.style(size: 13, color: p.fg),
-                  ),
-                )
-              else if (_loading)
-                Padding(
-                  padding: const EdgeInsets.all(12),
-                  child: Text(
-                    _indexing ? '正在准备历史索引…' : '正在检索…',
-                    style: FlintText.style(size: 13, color: p.muted),
-                  ),
-                )
-              else if (hasQuery && _hits.isEmpty && cmds.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Text(
-                    '没有匹配的历史记录或命令',
-                    textAlign: TextAlign.center,
-                    style: FlintText.style(size: 13, color: p.muted),
+                    status,
+                    style: FlintText.style(
+                      size: 13,
+                      color: _error != null ? p.fg : p.muted,
+                    ),
                   ),
                 ),
               if (_hits.isNotEmpty) ...[
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(10, 4, 10, 6),
-                  child: Text(
-                    '历史对话匹配（${_hits.length}）',
-                    style: FlintText.style(
-                      size: 11,
-                      weight: FontWeight.w600,
-                      color: p.muted,
-                    ),
-                  ),
-                ),
+                heading('历史对话匹配（${_hits.length}）'),
                 for (var i = 0; i < _hits.length; i++)
-                  _SearchHitTile(
-                    key: _selectedIndex == i ? _selectedKey : null,
-                    hit: _hits[i],
-                    selected: _selectedIndex == i,
-                    onHover: () => setState(() => _selectedIndex = i),
-                    onTap: () {
-                      widget.onClose();
-                      widget.onSelectHit(_hits[i]);
-                    },
-                  ),
+                  row(i, _SearchHitTile(hit: _hits[i], query: _query)),
               ],
               if (cmds.isNotEmpty) ...[
-                Padding(
-                  padding: EdgeInsets.fromLTRB(
-                    10,
-                    _hits.isNotEmpty ? 10 : 4,
-                    10,
-                    6,
-                  ),
-                  child: Text(
-                    '快捷命令',
-                    style: FlintText.style(
-                      size: 11,
-                      weight: FontWeight.w600,
-                      color: p.muted,
-                    ),
-                  ),
-                ),
+                heading('快捷命令', hint: hasQuery ? null : '输入关键词，搜索会话标题与全文'),
                 for (var i = 0; i < cmds.length; i++)
-                  _CommandTile(
-                    key: _selectedIndex == _hits.length + i
-                        ? _selectedKey
-                        : null,
-                    cmd: cmds[i],
-                    selected: _selectedIndex == _hits.length + i,
-                    onHover: () =>
-                        setState(() => _selectedIndex = _hits.length + i),
-                    onTap: () {
-                      widget.onClose();
-                      cmds[i].onRun();
-                    },
-                  ),
+                  row(_hits.length + i, _CommandTile(match: cmds[i])),
               ],
             ],
           ),
@@ -386,190 +412,193 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
 }
 
 class _SearchHitTile extends StatelessWidget {
-  const _SearchHitTile({
-    super.key,
-    required this.hit,
-    required this.selected,
-    required this.onHover,
-    required this.onTap,
-  });
+  const _SearchHitTile({required this.hit, required this.query});
 
   final SessionSearchHit hit;
-  final bool selected;
-  final VoidCallback onHover;
-  final VoidCallback onTap;
+  final String query;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return Semantics(
-      button: true,
-      selected: selected,
-      liveRegion: selected,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => onHover(),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          child: AnimatedContainer(
-            duration: FlintMotion.resolve(context, FlintMotion.fast),
-            curve: FlintMotion.easeOut,
-            margin: const EdgeInsets.only(bottom: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            decoration: BoxDecoration(
-              color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 3,
-              children: [
-                Row(
-                  spacing: 8,
-                  children: [
-                    Expanded(
-                      child: Text(
-                        hit.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 13.5,
-                          weight: FontWeight.w600,
-                          color: p.fg,
-                        ),
-                      ),
-                    ),
-                    if (hit.archived)
-                      Text(
-                        '已归档',
-                        style: FlintText.style(size: 11, color: p.muted),
-                      ),
-                    Text(
-                      hit.turnNo == 0 ? '标题匹配' : '第 ${hit.turnNo} 轮',
-                      style: FlintText.style(size: 11, color: p.muted),
-                    ),
-                  ],
-                ),
-                if (hit.snippet.isNotEmpty)
-                  RichText(
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    text: TextSpan(
-                      style: FlintText.style(
-                        size: 12.5,
-                        color: p.muted,
-                        height: 1.45,
-                      ),
-                      children: _parseSnippetSpans(hit.snippet, p),
-                    ),
-                  ),
-              ],
-            ),
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 10,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 2),
+          child: FlintIcon(
+            hit.pinned ? FlintGlyph.pin : FlintGlyph.quote,
+            size: 15,
+            color: p.muted,
           ),
         ),
-      ),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 3,
+            children: [
+              Row(
+                spacing: 8,
+                children: [
+                  Expanded(
+                    child: Text.rich(
+                      _highlight(
+                        hit.title,
+                        _literalMatches(hit.title, query),
+                        p,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(
+                        size: 14,
+                        height: 1.4,
+                        color: p.fg,
+                      ),
+                    ),
+                  ),
+                  if (hit.archived)
+                    Text(
+                      '已归档',
+                      style: FlintText.style(size: 11, color: p.muted),
+                    ),
+                  Text(
+                    hit.turnNo == 0 ? '标题匹配' : '第 ${hit.turnNo} 轮',
+                    style: FlintText.style(size: 11.5, color: p.muted),
+                  ),
+                ],
+              ),
+              if (hit.snippet.isNotEmpty)
+                RichText(
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  text: _snippet(hit.snippet, p),
+                ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }
 
-List<InlineSpan> _parseSnippetSpans(String snippet, FlintPalette p) {
-  final spans = <InlineSpan>[];
+typedef _CommandMatch = ({QuickPaletteCommand command, List<TextRange> ranges});
+
+_CommandMatch? _matchCommand(QuickPaletteCommand cmd, String query) {
+  if (query.isEmpty) return (command: cmd, ranges: const []);
+  final ranges = _fuzzyMatches(cmd.label, query);
+  if (ranges.isEmpty &&
+      !cmd.keywords.toLowerCase().contains(query.toLowerCase()) &&
+      !cmd.keywords
+          .split(' ')
+          .any((word) => _fuzzyMatches(word, query).isNotEmpty)) {
+    return null;
+  }
+  return (command: cmd, ranges: ranges);
+}
+
+List<TextRange> _literalMatches(String text, String query) => [
+  for (final match in RegExp(
+    RegExp.escape(query),
+    caseSensitive: false,
+    unicode: true,
+  ).allMatches(text))
+    TextRange(start: match.start, end: match.end),
+];
+
+// Prefer whole phrases. For an abbreviation, match in order and keep each
+// grapheme intact, including combining marks and multi-code-unit characters.
+List<TextRange> _fuzzyMatches(String text, String query) {
+  final ranges = _literalMatches(text, query);
+  if (ranges.isNotEmpty) return ranges;
+  final needle = query.toLowerCase().characters.iterator;
+  if (!needle.moveNext()) return ranges;
+  var offset = 0;
+  for (final char in text.characters) {
+    final end = offset + char.length;
+    if (char.toLowerCase() == needle.current) {
+      ranges.add(TextRange(start: offset, end: end));
+      if (!needle.moveNext()) return ranges;
+    }
+    offset = end;
+  }
+  return const [];
+}
+
+TextSpan _snippet(String marked, FlintPalette p) {
+  final text = StringBuffer();
+  final ranges = <TextRange>[];
+  int? start;
+  for (final unit in marked.codeUnits) {
+    if (unit == 2) {
+      start = text.length;
+    } else if (unit == 3) {
+      if (start != null) ranges.add(TextRange(start: start, end: text.length));
+      start = null;
+    } else {
+      text.writeCharCode(unit);
+    }
+  }
+  return _highlight(
+    text.toString(),
+    ranges,
+    p,
+    style: FlintText.style(size: 13, height: 1.45, color: p.muted),
+  );
+}
+
+TextSpan _highlight(
+  String text,
+  List<TextRange> ranges,
+  FlintPalette p, {
+  TextStyle? style,
+}) {
+  if (ranges.isEmpty) return TextSpan(text: text, style: style);
+  final spans = <TextSpan>[];
   var cursor = 0;
-  while (cursor < snippet.length) {
-    final start = snippet.indexOf('\u0002', cursor);
-    if (start < 0) {
-      spans.add(TextSpan(text: snippet.substring(cursor)));
-      break;
-    }
-    if (start > cursor) {
-      spans.add(TextSpan(text: snippet.substring(cursor, start)));
-    }
-    final end = snippet.indexOf('\u0003', start + 1);
-    if (end < 0) {
-      spans.add(TextSpan(text: snippet.substring(start + 1)));
-      break;
+  for (final range in ranges) {
+    if (range.start > cursor) {
+      spans.add(TextSpan(text: text.substring(cursor, range.start)));
     }
     spans.add(
       TextSpan(
-        text: snippet.substring(start + 1, end),
-        style: FlintText.style(
-          size: 12.5,
-          weight: FontWeight.w600,
+        text: range.textInside(text),
+        style: TextStyle(
+          fontWeight: FontWeight.w700,
+          fontVariations: const [FontVariation.weight(700)],
           color: p.fg,
-        ).copyWith(backgroundColor: p.active),
+          backgroundColor: Colors.transparent,
+        ),
       ),
     );
-    cursor = end + 1;
+    cursor = range.end;
   }
-  return spans;
+  if (cursor < text.length) spans.add(TextSpan(text: text.substring(cursor)));
+  return TextSpan(style: style, children: spans);
 }
 
 class _CommandTile extends StatelessWidget {
-  const _CommandTile({
-    super.key,
-    required this.cmd,
-    required this.selected,
-    required this.onHover,
-    required this.onTap,
-  });
+  const _CommandTile({required this.match});
 
-  final QuickPaletteCommand cmd;
-  final bool selected;
-  final VoidCallback onHover;
-  final VoidCallback onTap;
+  final _CommandMatch match;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return Semantics(
-      button: true,
-      selected: selected,
-      liveRegion: selected,
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => onHover(),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: onTap,
-          child: AnimatedContainer(
-            duration: FlintMotion.resolve(context, FlintMotion.fast),
-            curve: FlintMotion.easeOut,
-            margin: const EdgeInsets.only(bottom: 4),
-            height: 36,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
-              borderRadius: BorderRadius.circular(9),
-            ),
-            child: Row(
-              spacing: 10,
-              children: [
-                FlintIcon(cmd.icon, size: 14, color: p.muted),
-                Expanded(
-                  child: Text(
-                    cmd.label,
-                    style: FlintText.style(
-                      size: 13.5,
-                      weight: FontWeight.w500,
-                      color: p.fg,
-                    ),
-                  ),
-                ),
-                if (cmd.shortcut.isNotEmpty)
-                  Text(
-                    cmd.shortcut,
-                    style: FlintText.style(
-                      size: 12,
-                      color: p.muted,
-                      monospace: true,
-                    ),
-                  ),
-              ],
-            ),
+    final cmd = match.command;
+    return Row(
+      spacing: 10,
+      children: [
+        FlintIcon(cmd.icon, size: 15, color: p.muted),
+        Expanded(
+          child: Text.rich(
+            _highlight(cmd.label, match.ranges, p),
+            style: FlintText.style(size: 14, height: 1.4, color: p.fg),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
           ),
         ),
-      ),
+        if (cmd.shortcut.isNotEmpty) FlintKeycap(cmd.shortcut),
+      ],
     );
   }
 }
