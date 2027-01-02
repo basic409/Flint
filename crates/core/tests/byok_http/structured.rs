@@ -156,6 +156,8 @@ async fn structured_streams_replay_signed_tools_and_meter_once_across_two_http_s
             check_auth(&captured, format);
             let body: Value =
                 serde_json::from_str(captured.split_once("\r\n\r\n").expect("request").1)?;
+            assert!(body.get("top_p").is_none());
+            assert!(body["generationConfig"].get("topP").is_none());
             assert!(
                 events
                     .iter()

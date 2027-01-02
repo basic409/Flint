@@ -74,6 +74,7 @@ impl ByokSseDecoder {
                     if !usage.is_object() {
                         return Err(invalid());
                     }
+                    self.health.usage_extension(usage);
                     self.usage.input_tokens = optional_u32(usage, "input_tokens")?;
                     self.usage.output_tokens = optional_u32(usage, "output_tokens")?;
                     self.usage.cache_read_tokens =

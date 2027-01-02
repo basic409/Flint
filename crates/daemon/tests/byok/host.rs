@@ -73,6 +73,80 @@ async fn collect(stream: EventStream) -> Vec<EventDelta> {
 }
 
 #[tokio::test]
+async fn passive_health_never_changes_dispatch_billing_or_replay() -> Test {
+    use flint_core::ByokSseDecoder;
+    use flint_protocol::ReasoningEffort;
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut route = config(format!("http://{}/stream", listener.local_addr()?));
+    route.model = "gpt-5".into();
+    route.reasoning_effort = Some(ReasoningEffort::High);
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("chat request");
+        let request: Value = serde_json::from_slice(&read_request(&mut socket)).expect("body");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request.get("top_p").is_none());
+        let body = concat!(
+            "data: {\"model\":\"gpt-5-mini-private-suffix\",\"top_p\":0.75,\"choices\":[{\"delta\":{\"content\":\"回答\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"completion_tokens\":500,\"completion_tokens_details\":{\"reasoning_tokens\":7}}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+            .expect("send stream");
+        listener
+    });
+    let mut signals = ByokSseDecoder::subscribe_health();
+    let host = ByokAskBackend::open(dir.path(), "对话", route).await?;
+    let events = collect(host.start(ask("health")).await.expect("start")).await;
+    let replay = host.subscribe(cursor(0)).await.expect("replay");
+    host.shutdown().await?;
+    let listener = worker.join().expect("fixture");
+    listener.set_nonblocking(true)?;
+    assert_eq!(
+        listener.accept().expect_err("extra request").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    assert_eq!(events, collect(replay).await);
+    assert_eq!(events.len(), 4);
+    assert!(matches!(&events[1].payload, Payload::TextDelta { text } if text == "回答"));
+    let Payload::UsageUpdated { usage } = &events[2].payload else {
+        panic!("missing usage")
+    };
+    assert_eq!(usage.model, "gpt-5");
+    assert_eq!(usage.output_tokens, Some(500));
+    assert_eq!(usage.reasoning_tokens, Some(7));
+    assert!(matches!(
+        events[3].payload,
+        Payload::TaskStateChanged {
+            state: TaskState::Completed
+        }
+    ));
+    let ledger =
+        History::read_only(dir.path())?.usage_page(UsageScope::Session("对话"), None, 5)?;
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].usage, **usage);
+    let chat = ProviderFormat::OpenAiCompatible;
+    assert_eq!(
+        signals.try_recv()?,
+        (chat, json!({"signal":"TopPMismatch","observed":0.75}))
+    );
+    assert_eq!(
+        signals.try_recv()?,
+        (
+            chat,
+            json!({
+                "signal":"ModelSubstituted","requested":"gpt-5","returned":"gpt-5-mini"
+            })
+        )
+    );
+    assert!(signals.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn restricted_host_rejects_other_modes_sessions_invalid_ids_and_excess_readers() -> Test {
     let dir = tempfile::tempdir()?;
     let unused = || config("http://127.0.0.1:1/unused".into());

@@ -1,8 +1,13 @@
 use crate::sse::{SseDecoder, SseError, SseFrame};
-use flint_protocol::{Confidence, ModelRole, Usage};
+use flint_protocol::{Confidence, ModelRole, ReasoningEffort, Usage};
 use serde_json::Value;
+use std::sync::OnceLock;
 use thiserror::Error;
+use tokio::sync::broadcast;
+mod health;
 mod streams;
+
+static HEALTH: OnceLock<broadcast::Sender<(ProviderFormat, Value)>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderFormat {
@@ -123,6 +128,7 @@ pub struct ByokSseDecoder {
     format: ProviderFormat,
     metadata: StreamMetadata,
     usage: UsageState,
+    health: health::PassiveHealthObserver,
     gemini_candidates: Option<u32>,
     calls: crate::conversation::Fragments,
     finish_reason: Option<String>,
@@ -138,6 +144,7 @@ impl ByokSseDecoder {
             format,
             metadata,
             usage: UsageState::default(),
+            health: Default::default(),
             gemini_candidates: None,
             calls: Default::default(),
             finish_reason: None,
@@ -145,6 +152,22 @@ impl ByokSseDecoder {
             cancelled: false,
             terminal: false,
         }
+    }
+
+    /// Supply the actual request setting, never an effort claimed by a response.
+    /// Without it the decoder makes no inference about reasoning depth.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.health.set_effort(effort);
+        self
+    }
+
+    /// Subscribe before decoding to receive anonymous, process-local diagnostics
+    /// for completed streams. Each contains a signal name and only the observed
+    /// number or allowlisted model families where applicable.
+    /// No history is retained for new subscribers. Slow consumers may lag and
+    /// lose signals without delaying SSE delivery or triggering a retry.
+    pub fn subscribe_health() -> broadcast::Receiver<(ProviderFormat, Value)> {
+        HEALTH.get_or_init(|| broadcast::channel(64).0).subscribe()
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<ProviderEvent>, ByokError> {
@@ -212,6 +235,11 @@ impl ByokSseDecoder {
         if let Some(round) = self.calls.finish(self.format, reason.as_deref())? {
             events.push(ProviderEvent::ToolRound(round));
         }
+        if let Some(channel) = HEALTH.get() {
+            for diagnostic in self.health.diagnostics(&self.usage) {
+                let _ = channel.send((self.format, diagnostic));
+            }
+        }
         events.push(ProviderEvent::Finished { reason });
         Ok(events)
     }
@@ -225,6 +253,10 @@ impl ByokSseDecoder {
         }
         let value: Value = serde_json::from_str(&frame.data)
             .map_err(|error| ByokError::Json(error.to_string()))?;
+        if HEALTH.get().is_some() {
+            self.health
+                .observe(self.format, &self.metadata.model, &value);
+        }
         let decoded = match self.format {
             ProviderFormat::OpenAiCompatible => self.decode_openai(frame.event.as_deref(), &value),
             ProviderFormat::OpenAiResponses => {
@@ -375,6 +407,7 @@ impl ByokSseDecoder {
     }
 
     fn apply_openai_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
+        self.health.usage_extension(usage);
         if let Some(input) = optional_u32(usage, "prompt_tokens")? {
             self.usage.input_tokens = Some(input);
         }
@@ -400,6 +433,7 @@ impl ByokSseDecoder {
     }
 
     fn apply_anthropic_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
+        self.health.usage_extension(usage);
         if let Some(value) = optional_u32(usage, "input_tokens")? {
             self.usage.uncached_tokens = Some(value);
         }
