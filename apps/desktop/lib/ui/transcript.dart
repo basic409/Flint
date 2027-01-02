@@ -91,6 +91,7 @@ final class InspectorFilePreview {
     this.languageHint,
     required this.text,
     this.isDiff = false,
+    this.isCommand = false,
     this.turn,
     this.artifact,
   });
@@ -100,6 +101,7 @@ final class InspectorFilePreview {
   final String? languageHint;
   final String text;
   final bool isDiff;
+  final bool isCommand;
   final HistoryTurn? turn;
   final HistoryArtifact? artifact;
 }
@@ -1472,6 +1474,13 @@ List<_TimelineSegment> _segmentTimeline(List<WorkflowStage> timeline) {
   return out;
 }
 
+String? _pendingCommandId(SessionController session, TurnActivity live) {
+  if (live != session.head) return null;
+  final id = session.approval?.callId;
+  if (id == null || !live.toolIsRunning(id)) return null;
+  return live.toolDisplayName(id) == 'run_workspace_command' ? id : null;
+}
+
 /// Master rounded collapsible workflow capsule that rolls up multi-step
 /// thinking + tool batches into one sleek rounded bar (expanded while running,
 /// cleanly collapsed when completed) and unfolds smoothly downward.
@@ -1507,8 +1516,14 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
   bool? _userExpanded;
   bool _hovered = false;
 
-  bool get _expanded =>
-      _userExpanded ?? (widget.running && !widget.turnTerminal);
+  bool get _expanded {
+    if (_userExpanded case final expanded?) return expanded;
+    if (widget.turnTerminal) return false;
+    if (widget.running) return true;
+    // Keep the pending command visible while the workflow spinner is stopped.
+    final id = _pendingCommandId(widget.session, widget.live);
+    return id != null && widget.stages.any((s) => s.callIds.contains(id));
+  }
 
   bool get _hasMultipleActors {
     (ModelRole?, String?)? first;
@@ -1952,9 +1967,15 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
 
   bool get _hasRunning => widget.stage.callIds.any(widget.live.toolIsRunning);
 
+  bool get _waitingForCommand {
+    final id = _pendingCommandId(widget.session, widget.live);
+    return id != null && widget.stage.callIds.contains(id);
+  }
+
   bool get _expanded =>
       widget.stage.expandedOverride ??
-      (_hasRunning && widget.isLatest && !widget.turnTerminal);
+      (_waitingForCommand ||
+          (_hasRunning && widget.isLatest && !widget.turnTerminal));
 
   void _toggle() {
     setState(() => widget.stage.expandedOverride = !_expanded);
@@ -1963,10 +1984,12 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
   String _summaryTitle() {
     final ids = widget.stage.callIds;
     if (ids.isEmpty) return '工具活动';
+    if (_waitingForCommand) return '有命令等待审批';
     var reads = 0;
     final edits = <String>{};
     var searches = 0;
     var commands = 0;
+    var skipped = 0;
     var others = 0;
     var running = 0;
     for (final id in ids) {
@@ -1989,7 +2012,12 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
         case _ToolCategory.search:
           searches++;
         case _ToolCategory.command:
-          commands++;
+          if (widget.live.toolDisplayName(id) == 'run_workspace_command' &&
+              _commandRefusal(widget.live.toolInlineOutput(id)) != null) {
+            skipped++;
+          } else {
+            commands++;
+          }
         case _ToolCategory.other:
           others++;
       }
@@ -2002,6 +2030,7 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
       if (searches > 0) '已搜索 $searches 次',
       if (edits.isNotEmpty) '已修改 ${edits.length} 个文件',
       if (commands > 0) '已运行 $commands 条命令',
+      if (skipped > 0) '$skipped 条命令未运行',
       if (others > 0) '已执行 $others 项工具',
     ];
     return parts.isEmpty ? '已执行 ${ids.length} 项工具' : parts.join(' · ');
@@ -2036,7 +2065,8 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
                   mainAxisSize: MainAxisSize.min,
                   spacing: 6,
                   children: [
-                    if (_hasRunning) _PulseDot(color: p.muted),
+                    if (_hasRunning && !_waitingForCommand)
+                      _PulseDot(color: p.muted),
                     Flexible(
                       child: Text(
                         _summaryTitle(),
@@ -2096,6 +2126,61 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
         ),
       ],
     );
+  }
+}
+
+String? _commandRefusal(String? output) => switch (output) {
+  'Operation refused: ApprovalRejected' => '未获本次授权，命令未运行。',
+  'Operation refused: UnknownImpact' => '程序不可用或不符合执行策略，命令未运行。',
+  final String reason when reason.startsWith('Operation refused: ') =>
+    '当前权限不允许执行这条命令。',
+  'invalid workspace-relative path' ||
+  'use a workspace directory without links' ||
+  'File or directory not found.' => '请选择工作区内已有的目录，不能使用链接。',
+  'native read requires a regular non-link file' => '请指定工作区内的普通文件，不能使用链接。',
+  'Command requires an authorized executor.' => '当前任务未获执行权限。',
+  'Unknown tool or invalid tool arguments.' ||
+  'invalid command or execution limits' ||
+  'command arguments are too large' => '命令参数或运行时间不符合要求。',
+  _ => null,
+};
+
+/// Parse only the host's first line. Process output may itself contain
+/// status-like text, and the event duration includes human approval time.
+final class WorkspaceCommandOutput {
+  WorkspaceCommandOutput._(this.exitCode, this.elapsed, this.body);
+
+  final int exitCode;
+  final String elapsed;
+  final String body;
+  static final _header = RegExp(
+    r'^exit_code=(-?\d+) elapsed_ms=(\d+)\r?\nstdout:\r?\n',
+  );
+
+  static WorkspaceCommandOutput? parse(String? text) {
+    if (text == null) return null;
+    final match = _header.firstMatch(text);
+    if (match == null) return null;
+    final code = int.tryParse(match[1]!);
+    if (code == null) return null;
+    final body = text
+        .substring(match.end)
+        .replaceAll('\r\n', '\n')
+        .replaceAll('[redacted sensitive output]', '〔已隐藏敏感内容〕')
+        .replaceAll('[truncated]', '〔输出已截断〕');
+    return WorkspaceCommandOutput._(code, match[2]!, body);
+  }
+
+  String get status => '退出码 $exitCode · 耗时 $elapsed 毫秒';
+  String get streams => '标准输出\n${body.replaceFirst("\nstderr:\n", "\n错误输出\n")}';
+  String get details => '$status\n$streams';
+
+  String get summary {
+    final lines = const LineSplitter()
+        .convert(body)
+        .map((s) => s.trim())
+        .where((s) => s.isNotEmpty && s != 'stderr:');
+    return lines.isEmpty ? '无输出' : lines.take(3).join(' · ');
   }
 }
 
@@ -2188,24 +2273,44 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
     final inline = live.toolInlineOutput(widget.callId);
     final blob = live.toolBlob(widget.callId);
     final artifact = _matchingArtifact();
-    final duration = live.toolDurationMs(widget.callId);
-    final failed = completion != null && !completion.success;
+    final isCommand = name == 'run_workspace_command';
+    final refusal = isCommand ? _commandRefusal(inline) : null;
+    final timedOut = isCommand && inline == 'Tool timed out.';
+    final result = isCommand
+        ? WorkspaceCommandOutput.parse(
+            inline ??
+                blob?.preview.value ??
+                (artifact == null ? null : _previewText(artifact)),
+          )
+        : null;
+    final duration = isCommand ? null : live.toolDurationMs(widget.callId);
+    final failed =
+        completion != null && !completion.success ||
+        result != null && result.exitCode != 0;
     final patchFailure =
         failed && (name == 'apply_patch' || name == 'replace_in_file');
-    final failureColor = patchFailure ? p.fg : p.dangerFg;
+    final canShowDiff = !isCommand && !patchFailure;
+    final failureColor = isCommand || patchFailure ? p.fg : p.dangerFg;
 
     final cat = _classifyTool(name, path: raw);
-    final verb = name == 'delegate_task'
+    final awaitingApproval =
+        isCommand && _pendingCommandId(widget.session, live) == widget.callId;
+    final verb = awaitingApproval
+        ? '等待审批'
+        : refusal != null
+        ? '未运行'
+        : name == 'delegate_task'
         ? (running ? '正在委派' : '委派子任务')
         : _verbFor(cat, running);
     final delta =
         widget.change?.delta ??
-        (!patchFailure && inline != null ? countDiffLines(inline) : null);
+        (canShowDiff && inline != null ? countDiffLines(inline) : null);
     final hasDetails =
         (inline != null && inline.trim().isNotEmpty) ||
         blob != null ||
         artifact != null;
     final displayTarget = switch (name) {
+      'run_workspace_command' => detail ?? '工作区命令',
       'set_plan_outline' => '设置计划总纲',
       'summarize_context' => '整理上下文摘要',
       'delegate_task' when detail != null => summarizePlanStep(detail).title,
@@ -2239,13 +2344,13 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                 child: Row(
                   spacing: 8,
                   children: [
-                    if (running)
+                    if (running && !awaitingApproval)
                       FlintSpinner(size: 13, strokeWidth: 1.5, color: p.fg),
                     Text(
                       verb,
                       style: FlintText.style(
                         size: 12.5,
-                        color: failed ? failureColor : p.muted,
+                        color: failed && !isCommand ? failureColor : p.muted,
                       ),
                     ),
                     if (badge != null)
@@ -2272,7 +2377,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       FlintIcon(
                         rowIcon,
                         size: 13.5,
-                        color: failed ? failureColor : p.muted,
+                        color: failed && !isCommand ? failureColor : p.muted,
                       ),
                     Expanded(
                       child: Tooltip(
@@ -2296,16 +2401,16 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                         added: delta.added,
                         removed: delta.removed,
                       ),
-                    if (failed)
+                    if (failed && refusal == null)
                       Text(
-                        '失败',
+                        timedOut ? '已超时' : '失败',
                         style: FlintText.style(
                           size: 11.5,
                           weight: FontWeight.w500,
                           color: failureColor,
                         ),
                       ),
-                    if (blob != null)
+                    if (blob != null && !isCommand)
                       Text(
                         _formatBytes(blob.bytes.value),
                         style: FlintText.style(size: 11.5, color: p.muted),
@@ -2332,6 +2437,43 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
             ),
           ),
         ),
+        if (refusal != null && !_expanded)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+            child: Text(
+              refusal,
+              style: FlintText.style(size: 12, color: p.muted),
+            ),
+          ),
+        if (result != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 3,
+              children: [
+                Text(
+                  result.status,
+                  style: FlintText.style(
+                    size: 12,
+                    weight: FontWeight.w500,
+                    color: p.fg,
+                  ),
+                ),
+                if (!_expanded)
+                  Text(
+                    result.summary,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: FlintText.style(
+                      size: 12,
+                      color: p.muted,
+                      monospace: true,
+                    ),
+                  ),
+              ],
+            ),
+          ),
         if (hasDetails)
           FlintAccordion(
             expanded: _expanded,
@@ -2347,6 +2489,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       session: widget.session,
                       turn: widget.turn,
                       item: artifact,
+                      isCommand: isCommand,
                       languageHint: detail,
                       loading: _loading,
                       error: _loadError,
@@ -2367,11 +2510,14 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                               widget.onOpenFilePreview!(
                                 InspectorFilePreview(
                                   title: displayTarget,
-                                  path: detail,
+                                  path: isCommand ? null : detail,
+                                  isCommand: isCommand,
                                   languageHint: detail,
-                                  text: _cleanDisplayPath(text),
+                                  text: isCommand
+                                      ? text
+                                      : _cleanDisplayPath(text),
                                   isDiff:
-                                      !patchFailure &&
+                                      canShowDiff &&
                                       (artifact.kind == ArtifactKind.diff ||
                                           countDiffLines(text) != null),
                                   turn: widget.turn,
@@ -2381,7 +2527,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                             },
                     );
                   }
-                  if (!patchFailure && artifact?.kind == ArtifactKind.diff) {
+                  if (canShowDiff && artifact?.kind == ArtifactKind.diff) {
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       spacing: 6,
@@ -2426,10 +2572,13 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       cat == _ToolCategory.edit ||
                       cat == _ToolCategory.create ||
                       cat == _ToolCategory.delete;
-                  if (!patchFailure && countDiffLines(body) != null) {
+                  if (canShowDiff && countDiffLines(body) != null) {
                     return FlintDiffView(text: body, maxHeight: 260);
                   }
-                  final cleaned = _cleanDisplayPath(body);
+                  final cleaned =
+                      result?.streams ??
+                      refusal ??
+                      (timedOut ? '命令已超时，相关进程已终止。' : _cleanDisplayPath(body));
                   return _OutputBox(
                     text: cleaned,
                     patchFailure: patchFailure,
@@ -2439,10 +2588,11 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                         : () => widget.onOpenFilePreview!(
                             InspectorFilePreview(
                               title: displayTarget,
-                              path: path ?? detail,
+                              path: isCommand ? null : path ?? detail,
+                              isCommand: isCommand,
                               languageHint: path ?? detail,
-                              text: cleaned,
-                              isDiff: isEditTool && !patchFailure,
+                              text: result?.details ?? cleaned,
+                              isDiff: canShowDiff && isEditTool,
                               turn: widget.turn,
                               artifact: artifact,
                             ),
@@ -2853,6 +3003,7 @@ class _ExternalArtifactBody extends StatelessWidget {
     required this.session,
     required this.turn,
     required this.item,
+    this.isCommand = false,
     this.languageHint,
     required this.loading,
     required this.error,
@@ -2864,6 +3015,7 @@ class _ExternalArtifactBody extends StatelessWidget {
   final bool patchFailure;
   final HistoryTurn turn;
   final HistoryArtifact item;
+  final bool isCommand;
   final String? languageHint;
   final bool loading;
   final String? error;
@@ -2878,17 +3030,19 @@ class _ExternalArtifactBody extends StatelessWidget {
     final full = session.artifactCacheFull(turn, item);
     final blob = (item.body as HistoryBodyExternal).blob;
     final display = loaded ?? blob.preview.value;
+    final result = isCommand ? WorkspaceCommandOutput.parse(display) : null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 6,
       children: [
-        if (!patchFailure &&
+        if (!isCommand &&
+            !patchFailure &&
             (item.kind == ArtifactKind.diff || countDiffLines(display) != null))
           FlintDiffView(text: display, maxHeight: 240)
         else
           _OutputBox(
-            text: display,
+            text: result?.streams ?? display,
             patchFailure: patchFailure,
             languageHint: languageHint,
             onOpenInInspector: onOpenInInspector,
@@ -2898,7 +3052,13 @@ class _ExternalArtifactBody extends StatelessWidget {
             spacing: 10,
             children: [
               Text(
-                full
+                isCommand
+                    ? (full
+                          ? '已达预览上限'
+                          : complete
+                          ? '输出已全部加载'
+                          : '已显示部分输出')
+                    : full
                     ? '已达单次预览上限（512 KiB）'
                     : complete
                     ? '已加载全部（${_formatBytes(blob.bytes.value)}）'
@@ -3498,11 +3658,13 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
     final notice = widget.session.approvalNotice;
     final busy = notice != null || widget.session.approval != req;
     final cli = req.operation.startsWith('cli_');
+    final command = req.operation == 'run_workspace_command';
     final highRisk =
-        req.risk.toLowerCase().contains('high') ||
-        req.risk.contains('高') ||
-        req.operation.contains('delete') ||
-        req.operation.contains('remove');
+        !command &&
+        (req.risk.toLowerCase().contains('high') ||
+            req.risk.contains('高') ||
+            req.operation.contains('delete') ||
+            req.operation.contains('remove'));
 
     return SelectionContainer.disabled(
       child: DecoratedBox(
@@ -3527,6 +3689,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                   Expanded(
                     child: Text(
                       switch (req.operation) {
+                        'run_workspace_command' => '允许运行这条命令吗？',
                         'cli_ask' => '启动只读问答',
                         'cli_prepare' => '准备工作树 · 第一步',
                         'cli_review' => '启动工作树审阅 · 第二步',
@@ -3547,28 +3710,32 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                     ),
                 ],
               ),
-              _ApprovalField(
-                label: '目标',
-                value: _cleanDisplayPath(req.target),
-                mono: true,
-              ),
-              if (cli && req.arguments.isNotEmpty)
-                _CliArguments(request: req)
-              else if (req.arguments.isNotEmpty)
+              if (command)
+                _CommandDisclosure(request: req)
+              else ...[
                 _ApprovalField(
-                  label: '参数',
-                  value: req.arguments.join(' '),
+                  label: '目标',
+                  value: _cleanDisplayPath(req.target),
                   mono: true,
                 ),
-              _ApprovalField(
-                label: '影响',
-                value: _localizeApprovalText(req.impact),
-              ),
-              _ApprovalField(
-                label: '风险',
-                value: _localizeApprovalText(req.risk),
-                color: highRisk ? p.dangerFg : null,
-              ),
+                if (cli && req.arguments.isNotEmpty)
+                  _CliArguments(request: req)
+                else if (req.arguments.isNotEmpty)
+                  _ApprovalField(
+                    label: '参数',
+                    value: req.arguments.join(' '),
+                    mono: true,
+                  ),
+                _ApprovalField(
+                  label: '影响',
+                  value: _localizeApprovalText(req.impact),
+                ),
+                _ApprovalField(
+                  label: '风险',
+                  value: _localizeApprovalText(req.risk),
+                  color: highRisk ? p.dangerFg : null,
+                ),
+              ],
               if (!cli && widget.session.changesReady)
                 Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3642,7 +3809,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                         : () => unawaited(widget.session.respond(req, false)),
                   ),
                   FlintButton(
-                    label: '仅允许一次',
+                    label: command ? '允许本次' : '仅允许一次',
                     primary: true,
                     disabledTooltip: notice ?? '请先处理当前审批请求',
                     onPressed: busy
@@ -3969,6 +4136,118 @@ class _CliArgumentsState extends State<_CliArguments> {
   }
 }
 
+class _CommandDisclosure extends StatelessWidget {
+  const _CommandDisclosure({required this.request});
+  final PayloadApprovalRequested request;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    // The approval binds the resolved image, ordered argv and a fixed
+    // metadata suffix. Older records don't have the original program name.
+    final fields = request.arguments;
+    final image = fields.isEmpty ? '未提供程序路径' : _cleanDisplayPath(fields.first);
+    var end = fields.length;
+    String? program;
+    int? timeout;
+    int? maxBytes;
+    final hasProgram = end > 1 && fields.last.startsWith('program=');
+    final limitsEnd = hasProgram ? end - 1 : end;
+    // Only hide a complete, valid host suffix. Preserve every other argument.
+    if (limitsEnd >= 3 &&
+        fields[limitsEnd - 1].startsWith('max_output_bytes=') &&
+        fields[limitsEnd - 2].startsWith('timeout_ms=')) {
+      final ms = int.tryParse(
+        fields[limitsEnd - 2].substring('timeout_ms='.length),
+      );
+      final bytes = int.tryParse(
+        fields[limitsEnd - 1].substring('max_output_bytes='.length),
+      );
+      if (ms != null && ms > 0 && bytes != null && bytes > 0) {
+        timeout = ms;
+        maxBytes = bytes;
+        if (hasProgram) program = fields.last.substring('program='.length);
+        end = limitsEnd - 2;
+      }
+    }
+    final args = fields.take(end).skip(1);
+    final name = (program ?? image.split(RegExp(r'[/\\]')).last).toLowerCase();
+    final risk = name == 'where' || name == 'where.exe'
+        ? '仅查询指定文件，结果可能包含本机路径。'
+        : request.risk == 'high-risk system operation' || request.risk.isEmpty
+        ? '可能执行项目代码、修改文件或访问网络。仅在信任此项目时允许。'
+        : request.risk;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      spacing: 10,
+      children: [
+        _ApprovalField(
+          label: '命令程序',
+          value: program == null ? image : '$program\n$image',
+          mono: true,
+        ),
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: 10,
+          children: [
+            SizedBox(
+              width: 56,
+              child: Text(
+                '参数列表',
+                style: FlintText.style(size: 12, color: p.muted),
+              ),
+            ),
+            Expanded(
+              child: Wrap(
+                spacing: 5,
+                runSpacing: 5,
+                children: [
+                  if (args.isEmpty)
+                    Text('无', style: FlintText.style(size: 12, color: p.muted)),
+                  for (final arg in args)
+                    DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: p.active,
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        child: Text(
+                          arg,
+                          style: FlintText.style(
+                            size: 12,
+                            color: p.fg,
+                            monospace: true,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        _ApprovalField(
+          label: '工作目录',
+          value: _cleanDisplayPath(request.target),
+          mono: true,
+        ),
+        if (timeout != null)
+          _ApprovalField(
+            label: '最长运行',
+            value: timeout % 1000 == 0 ? '${timeout ~/ 1000} 秒' : '$timeout 毫秒',
+          ),
+        if (maxBytes != null)
+          _ApprovalField(label: '输出上限', value: '$maxBytes 字节'),
+        _ApprovalField(label: '风险说明', value: risk),
+      ],
+    );
+  }
+}
+
 class _ApprovalField extends StatelessWidget {
   const _ApprovalField({
     required this.label,
@@ -3990,7 +4269,7 @@ class _ApprovalField extends StatelessWidget {
       spacing: 10,
       children: [
         SizedBox(
-          width: 34,
+          width: label.length > 2 ? 56 : 34,
           child: Text(label, style: FlintText.style(size: 12, color: p.muted)),
         ),
         Expanded(
