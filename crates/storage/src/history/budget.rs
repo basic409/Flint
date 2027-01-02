@@ -11,10 +11,13 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
              UPDATE usage_snapshots AS u SET recorded_at_ms=(
                 SELECT started_at_ms FROM ask_requests a
                 WHERE a.session_id=u.session_id AND a.turn_no=u.turn_no
-             );
-             CREATE INDEX usage_by_recorded_at ON usage_snapshots(recorded_at_ms);",
+             );",
         )?;
     }
+    // An imported ledger may already have timestamps but lack the range index.
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS usage_by_recorded_at ON usage_snapshots(recorded_at_ms)",
+    )?;
     Ok(())
 }
 
@@ -105,10 +108,14 @@ impl History {
         let mut rows = query.query(params![session])?;
         let mut current = Spend::default();
         let mut today = Spend::default();
-        while let Some(row) = rows.next()? {
+        loop {
+            let row = rows.next()?;
             if cancelled() {
                 return Err(HistoryError::Invalid("cancelled budget query"));
             }
+            let Some(row) = row else {
+                break;
+            };
             if !row.get::<_, bool>(3)? {
                 return Err(HistoryError::Invalid("usage request id mismatch"));
             }
@@ -164,6 +171,7 @@ mod tests {
             session_has_unknown_cost: false,
         };
         assert_eq!(db.budget_summary(None, || false)?, empty);
+        assert!(db.budget_summary(None, || true).is_err());
         let batch = db.begin()?;
         batch.add_turn("free", 1, "q", "a")?;
         batch.upsert_usage("free", "t", 1, &priced("free", "0"))?;

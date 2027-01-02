@@ -145,8 +145,23 @@ fn read_plans() -> Test {
         "replay",
         include_str!("../src/history/replay.sql"),
         params![CHAT, 0, 32],
-        &["sequence>? AND sequence<?"],
+        &[
+            "SEARCH e USING PRIMARY KEY (session_id=? AND sequence>?)",
+            "SEARCH a",
+            "SEARCH c",
+            "SEARCH t",
+        ],
     )?;
+    // FullscanStep alone cannot detect an indexed walk of the entire tail.
+    // The two full pages have identical owners and payload shapes.
+    let replay_steps = |cursor: i64| -> rusqlite::Result<i32> {
+        let mut stmt = db.prepare(include_str!("../src/history/replay.sql"))?;
+        let mut rows = stmt.query(params![CHAT, cursor, 32])?;
+        while rows.next()?.is_some() {}
+        drop(rows);
+        Ok(stmt.get_status(rusqlite::StatementStatus::VmStep))
+    };
+    assert!(replay_steps(0)? <= 2 * replay_steps(468)?);
     assert_eq!(history.events_after(CHAT, 0, 32)?.len(), 32);
     assert_eq!(history.events_after(CHAT, 498, 32)?.len(), 2);
     assert_eq!(history.events_after(CHAT, 500, 32)?.capacity(), 0);

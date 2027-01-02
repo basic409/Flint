@@ -58,14 +58,12 @@ impl History {
         if self.schema_version < 11 {
             return Ok(Vec::new());
         }
-        let sql = if self.schema_version >= 12 {
-            // turn_owners is a UNION ALL. During the ordered merge an empty
-            // branch could otherwise walk the entire remaining journal. Bound
-            // both branches by the actual Nth key so gaps are still detected.
+        let (version, _snapshot) = self.turn_snapshot()?;
+        let sql = if version >= 12 {
             include_str!("replay.sql")
         } else {
             "SELECT e.sequence,e.timestamp_ms,a.stream_task,a.stream_turn,e.payload_json
-             FROM session_events e JOIN ask_requests a USING(session_id,turn_no)
+             FROM session_events e LEFT JOIN ask_requests a USING(session_id,turn_no)
              WHERE e.session_id=?1 AND e.sequence>?2 ORDER BY e.sequence LIMIT ?3"
         };
         let mut query = self.db.prepare_cached(sql)?;
@@ -94,7 +92,9 @@ impl History {
             result.push(EventDelta {
                 event_id: format!("{}:{session}:{sequence}", session.len()),
                 session_id: session.into(),
-                task_id: row.get(2)?,
+                task_id: row
+                    .get::<_, Option<String>>(2)?
+                    .ok_or(HistoryError::Invalid("invalid event owner"))?,
                 turn_id: row.get(3)?,
                 sequence: WireU64(sequence),
                 timestamp: WireU64(

@@ -557,13 +557,13 @@ fn unified_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, limit: 
     if removed + added == 0 {
         return diff;
     }
-    writeln!(
+    // Formatting integers into a String is infallible.
+    let _ = writeln!(
         &mut diff,
         "@@ -{},{removed} +{},{added} @@",
         offset + usize::from(removed != 0),
         offset + usize::from(added != 0)
-    )
-    .expect("writing to String");
+    );
     let mut preview_lines = 0;
     for (prefix, body) in [('-', left), ('+', right)] {
         for line in body.split_inclusive('\n') {

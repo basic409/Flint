@@ -9,6 +9,19 @@ use perf::{CHAT, Test, measure, seed};
 
 #[test]
 fn desktop_reads_notice_other_writers_and_keep_blobs_bounded() -> Test {
+    const CHILD: &str = "FLINT_TEST_BUDGET_WRITER";
+    if std::env::var_os(CHILD).is_some() {
+        let db = rusqlite::Connection::open_with_flags(
+            "history.sqlite3",
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        assert_eq!(db.execute(
+            "UPDATE usage_snapshots SET snapshot_json=json_set(snapshot_json,'$.cost.confidence','Unknown')
+             WHERE request_id='chat-1:500'",
+            [],
+        )?, 1);
+        return Ok(());
+    }
     let temp = tempfile::tempdir()?;
     let store = temp.path().join("private");
     let _private = private_fs::PrivateDir::ensure(&store)?;
@@ -23,17 +36,39 @@ fn desktop_reads_notice_other_writers_and_keep_blobs_bounded() -> Test {
         else {
             panic!("expected budget")
         };
-        summary.session_usd_micros.0
+        summary
     };
-    assert_eq!(read(), 125250);
-    assert_eq!(read(), 125250);
+    let first = read();
+    assert_eq!(first.session_usd_micros, WireU64(125250));
+    assert_eq!(read(), first);
+    let status = std::process::Command::new(std::env::current_exe()?)
+        .args(["--exact", std::thread::current().name().ok_or("test name")?])
+        .current_dir(&store)
+        .env(CHILD, "1")
+        .status()?;
+    assert!(status.success());
+    let partial = read();
+    assert_eq!(partial.session_usd_micros, WireU64(124750));
+    assert!(partial.session_has_unknown_cost);
+    assert!(!partial.daily_has_unknown_cost);
+    assert_eq!(read(), partial);
     let db = rusqlite::Connection::open(store.join("history.sqlite3"))?;
+    db.execute_batch(
+        "BEGIN;
+         UPDATE usage_snapshots SET snapshot_json='{}' WHERE request_id='chat-1:499'",
+    )?;
+    assert_eq!(read(), partial);
+    db.execute_batch("ROLLBACK")?;
+    assert_eq!(read(), partial);
     db.execute(
-        "UPDATE usage_snapshots SET snapshot_json=json_set(snapshot_json,'$.cost.display_cost','1')
+        "UPDATE usage_snapshots SET snapshot_json=json_set(snapshot_json,
+            '$.cost.display_cost','1','$.cost.confidence','Estimated')
         WHERE request_id='chat-1:500'",
         [],
     )?;
-    assert_eq!(read(), 1124750);
+    let restored = read();
+    assert_eq!(restored.session_usd_micros, WireU64(1124750));
+    assert!(!restored.session_has_unknown_cost);
     db.execute(
         "UPDATE usage_snapshots SET snapshot_json=json_set(snapshot_json,'$.request_id','wrong')
         WHERE request_id='chat-1:500'",
