@@ -877,6 +877,7 @@ void main() {
           settings: settings,
           workspaces: const [],
           selectedWorkspace: null,
+          branch: null,
           selectedModel: _model,
           useCli: false,
           orchestrating: planner,

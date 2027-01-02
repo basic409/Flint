@@ -65,6 +65,7 @@ FlintComposer _composer(SessionController session, VoidCallback send) {
     settings: _settings(),
     workspaces: const [],
     selectedWorkspace: null,
+    branch: null,
     selectedModel: null,
     useCli: false,
     orchestrating: false,

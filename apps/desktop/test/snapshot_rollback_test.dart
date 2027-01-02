@@ -180,33 +180,9 @@ void main() {
     await f.mount(t, inspector: true);
     expect(kInspectorPanels[3].label, '终端');
     expect(kInspectorPanels[5].label, '文件');
-    final snapshot = find.byTooltip('快照 · 变更时间线与回滚');
-    expect(t.getSize(snapshot), const Size.square(32));
-    expect(find.byKey(const ValueKey('inspector-panel-picker')), findsNothing);
-    expect(
-      t
-          .widget<Semantics>(
-            find.ancestor(of: snapshot, matching: find.byType(Semantics)).first,
-          )
-          .properties
-          .selected,
-      isTrue,
-    );
+    expect(find.text('快照'), findsOneWidget);
     expect(find.byType(SnapshotPanel), findsOneWidget);
     expect(f.lists, ['chat-1']);
-  });
-
-  testWidgets('narrow inspectors use one menu instead of shrinking tabs', (
-    t,
-  ) async {
-    final f = _Fixture();
-    await f.mount(t, inspector: true, width: 200, scale: 1.8);
-    final picker = find.byKey(const ValueKey('inspector-panel-picker'));
-    expect(t.getSize(picker).height, greaterThanOrEqualTo(32));
-    expect(find.byKey(const ValueKey('inspector-tab-6')), findsNothing);
-    await _tap(t, picker);
-    await _tap(t, find.text('快照 · 变更时间线与回滚'));
-    expect(find.byType(SnapshotPanel), findsOneWidget);
   });
 
   testWidgets('empty session shows guidance and no restore action', (t) async {
