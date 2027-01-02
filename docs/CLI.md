@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [简体中文](zh-CN/CLI.md)
 
-[Quick start](#quick-start) · [Service](#service) · [Workspaces](#workspaces-and-sessions) · [Worktrees and memory](#worktrees-and-project-memory) · [Plugins](#plugins) · [Sending](#sending-streaming-and-metering) · [Usage](#usage-reports) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
+[Quick start](#quick-start) · [Service](#service) · [Storage](#storage-maintenance) · [Workspaces](#workspaces-and-sessions) · [Worktrees and memory](#worktrees-and-project-memory) · [Plugins](#plugins) · [Sending](#sending-streaming-and-metering) · [Usage](#usage-reports) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
 
 `flint` connects to the local `flint-daemon` and shares sessions, workspaces, approvals, usage totals and running tasks with the desktop app. Use `--json` for diagnostics and aggregate usage reports in scripts.
 
@@ -43,6 +43,26 @@ Two read-only checks also provide top-level JSON summaries. An unavailable summa
 
 - `plugins` uses the same current-directory and global inventory as `flint plugins list`, including disabled packages. It reports package `count`, total `diagnostics` and the number of missing or malformed manifests in `invalid_manifests`. The `paths` array groups those failures by masked path pattern and count. Any diagnostic or a fallback to global plugins alone (`global_only: true`) triggers a warning.
 - When the running daemon version matches the CLI, `cli_engines` reads all configured profiles, including disabled ones, from the local history database in read-only mode. It reports `count`, `available` and `unavailable` without printing names, paths or arguments. Missing or unusable executable paths trigger a warning. The check inspects local files without launching engines, contacting providers or testing login status.
+
+### Storage maintenance
+
+These commands operate on the existing local history store without a daemon connection. Add `--json` for one JSON report on stdout.
+
+| Command | Effect |
+| --- | --- |
+| `flint storage check [--json]` | Run SQLite `quick_check` and `foreign_key_check` read-only. Report database and WAL sizes in bytes, session and event counts, distinct referenced Blobs and orphan Blobs. |
+| `flint storage gc [--apply] [--grace-minutes N] [--json]` | Preview eligible orphans and their total size. Only `--apply` deletes files and checkpoints the WAL. |
+
+`check` reports `database_bytes`, `wal_bytes`, `session_count`, `event_count`, `referenced_blobs` and `orphan_blobs`. It counts orphans of all ages, skips pending publications and does not rehash Blob contents. A failed check returns 1 with a diagnostic on stderr. A nonzero orphan count alone is normal.
+
+`gc` protects files modified within the last 10 minutes by default. Use a positive whole number of minutes to change the grace period. The read-only preview leaves the WAL untouched. It reports `dry_run: true`, `eligible_files` and `eligible_bytes`. Run the preview first and review its output before applying the same 30-minute grace period.
+
+```sh
+flint storage gc --grace-minutes 30 --json
+flint storage gc --grace-minutes 30 --apply --json
+```
+
+**`--apply` deletes eligible files without a prompt.** Close the desktop app and stop the daemon first to avoid a busy WAL. Flint rechecks eligibility, skips referenced and pending Blobs, and reports `removed_files` and `bytes_freed` using deleted file lengths. WAL truncation is separate. If `wal_checkpoint` is `failed`, the command returns 1 and the reported deletions still stand.
 
 ### Workspaces and sessions
 

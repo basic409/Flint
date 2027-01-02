@@ -11,9 +11,13 @@ path = "src/bin/flint.rs"
 [dependencies]
 flint-daemon = { path = "../daemon" }
 flint-protocol = { path = "../protocol" }
+flint-storage = { path = "../storage" }
 serde = "1"
 serde_json = "1"
 tempfile = "3"
+
+[dev-dependencies]
+blake3 = "1"
 
 [lints]
 workspace = true

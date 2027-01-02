@@ -7,7 +7,7 @@ const RULES: &[(&str, usize, &str)] = &[
     (
         "root",
         0,
-        "status server-info daemon-stop daemon workspaces add-workspace worktrees memory plugins sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
+        "status server-info daemon-stop daemon workspaces add-workspace worktrees memory plugins sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor storage events send cancel completions --help -h --version",
     ),
     ("daemon", 1, "stop"),
     ("daemon stop", 2, "--force"),
@@ -101,6 +101,9 @@ const RULES: &[(&str, usize, &str)] = &[
     ("usage", 1, "--days --json"),
     ("stats", 1, "--days --json"),
     ("doctor", 1, "--json --strict"),
+    ("storage", 1, "check gc"),
+    ("storage check", 2, "--json"),
+    ("storage gc", 2, "--apply --grace-minutes --json"),
     ("events", 2, "--after --follow"),
     (
         "send",
@@ -202,14 +205,14 @@ const SHARED: &str = r#"    local key="$first" word used=" "
         key=root
     elif (( n >= 2 )); then
         case "$first" in
-            sessions|git|mcp|shortcuts|daemon|worktrees|memory|plugins) key="$first $second" ;;
+            sessions|git|mcp|shortcuts|daemon|worktrees|memory|plugins|storage) key="$first $second" ;;
             usage) [[ $second == --* ]] || return 0 ;;
             completions) return 0 ;;
         esac
     fi
     case "$prev" in
         --mode|--format|--scope|--strategy) key="$key $prev" ;;
-        --base|--turn|--title|--content|--message|--arg|--days|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
+        --base|--turn|--title|--content|--message|--arg|--days|--grace-minutes|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
     esac
     if [[ $key == 'git commit' && $used == *' --message '* ]] ||
        [[ $key == 'git discard' && $used == *' --confirm '* ]]; then
@@ -242,7 +245,7 @@ const FISH: &str = r#"function __flint_candidates
     end
     if test $n -ge 2
         switch $key
-            case sessions git mcp shortcuts daemon worktrees memory plugins
+            case sessions git mcp shortcuts daemon worktrees memory plugins storage
                 set key "$key $words[2]"
             case usage
                 string match -q -- '--*' $words[2]; or return
@@ -263,7 +266,7 @@ const FISH: &str = r#"function __flint_candidates
                     __fish_complete_directories (commandline -ct)
                 end
                 return
-            case --base --turn --title --content --message --arg --days --before --after --limit --tag --add --remove --output --approve --deny --allow-once --follow
+            case --base --turn --title --content --message --arg --days --grace-minutes --before --after --limit --tag --add --remove --output --approve --deny --allow-once --follow
                 return
         end
     end
@@ -314,7 +317,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
     $key = 'root'
     if ($n -gt 0) { $key = $words[0] }
     if ($n -ge 2) {
-        if ($key -in 'sessions','git','mcp','shortcuts','daemon','worktrees','memory','plugins') { $key += ' ' + $words[1] }
+        if ($key -in 'sessions','git','mcp','shortcuts','daemon','worktrees','memory','plugins','storage') { $key += ' ' + $words[1] }
         elseif ($key -eq 'completions' -or ($key -eq 'usage' -and $words[1] -notlike '--*')) { return }
     }
     if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
@@ -325,7 +328,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
             return
         }
         if ($prev -in '--mode','--format','--scope','--strategy') { $key += ' ' + $prev }
-        elseif ($prev -in '--base','--turn','--title','--content','--message','--arg','--days','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
+        elseif ($prev -in '--base','--turn','--title','--content','--message','--arg','--days','--grace-minutes','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
     }
     if (($key -eq 'git commit' -and $words -contains '--message') -or
         ($key -eq 'git discard' -and $words -contains '--confirm')) { $key += ' reviewed' }

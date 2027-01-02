@@ -2,7 +2,7 @@
 
 [首页](../../README.zh-CN.md) · [English](../CLI.md) · **简体中文**
 
-[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [工作树与记忆](#工作树与项目记忆) · [插件](#插件) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
+[快速上手](#快速上手) · [服务](#服务管理) · [存储](#存储维护) · [工作区](#工作区与会话) · [工作树与记忆](#工作树与项目记忆) · [插件](#插件) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
 
 `flint` 连接本地后台服务 `flint-daemon`，与桌面端共享会话、工作区、审批、用量统计和运行中的任务。脚本可用 `--json` 读取诊断结果和用量汇总。
 
@@ -43,6 +43,26 @@ flint usage --days 7 --json
 
 - `plugins` 与 `flint plugins list` 一样，盘点当前目录和全局的插件，包括已停用的插件。摘要包含插件数量 `count`、问题总数 `diagnostics`、缺失或损坏的清单数量 `invalid_manifests`。`paths` 数组按脱敏路径模板汇总这些清单的数量。发现问题或只能检查全局插件（`global_only: true`）时会发出警告。
 - 当运行中的后台服务与 CLI 版本一致时，`cli_engines` 从本地历史库只读获取所有已配置的引擎，包括已停用的引擎。摘要包含总数 `count`、路径可用数 `available` 和不可用数 `unavailable`，不显示名称、路径或参数。可执行文件路径缺失或不可用时会发出警告。检查只查看本地文件，不启动引擎、不联系厂商，也不验证登录状态。
+
+### 存储维护
+
+这两个命令直接操作已有的本地历史库，无需连接后台服务。加上 `--json` 可向标准输出写入一份 JSON 报告。
+
+| 命令 | 作用 |
+| --- | --- |
+| `flint storage check [--json]` | 只读执行 SQLite 的 `quick_check` 和 `foreign_key_check`，报告数据库与 WAL 字节数、会话数、事件数、去重后的引用 Blob 数和孤儿 Blob 数。 |
+| `flint storage gc [--apply] [--grace-minutes N] [--json]` | 预演可回收的孤儿 Blob 数和预计释放字节数。只有 `--apply` 才会删除文件并收敛 WAL。 |
+
+`check` 报告 `database_bytes`、`wal_bytes`、`session_count`、`event_count`、`referenced_blobs` 和 `orphan_blobs`。统计孤儿 Blob 时不考虑文件的修改时间，跳过正在发布的文件，不重新计算 Blob 内容哈希。检查失败时返回 1，诊断信息写入标准错误。仅发现孤儿 Blob 不会导致检查失败。
+
+`gc` 默认保护最近 10 分钟内修改的文件。可用正整数指定宽限期，单位为分钟。只读预演不会改动 WAL，报告包含 `dry_run: true`、`eligible_files` 和 `eligible_bytes`。以下两条命令使用相同的 30 分钟宽限期，请先查看预演结果，再单独执行第二条。
+
+```sh
+flint storage gc --grace-minutes 30 --json
+flint storage gc --grace-minutes 30 --apply --json
+```
+
+**`--apply` 会直接删除符合条件的文件，不再询问。** 建议先退出桌面端并停止后台服务，避免 WAL 被占用。Flint 会重新检查回收条件，跳过已引用和正在发布的 Blob，报告实际删除数 `removed_files` 和文件长度之和 `bytes_freed`。`wal_checkpoint` 单独报告 WAL 截断结果。若其值为 `failed`，命令返回 1，已完成的删除仍然生效。
 
 ### 工作区与会话
 
