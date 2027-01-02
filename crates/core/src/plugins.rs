@@ -5,6 +5,7 @@ use crate::{
     hooks::trust::{CONFIG_LIMIT, local_path, open, overlaps, read},
     lock_directories,
 };
+pub(crate) use flint_protocol::valid_plugin_dir_name as identifier;
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
@@ -12,6 +13,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub mod diagnostics;
 mod preferences;
 use preferences::preferences;
 pub use preferences::{WriteLock, lock_writes, set_enabled};
@@ -76,13 +78,6 @@ pub struct Diagnostic {
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
-}
-
-pub(crate) fn identifier(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn object(path: &Path) -> io::Result<Option<Value>> {
