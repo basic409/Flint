@@ -751,6 +751,14 @@ impl Desktop {
         })
     }
 
+    pub(crate) fn start_search_check(&self) -> crate::Result<tokio::sync::watch::Receiver<bool>> {
+        let (signal, ready) = tokio::sync::watch::channel(false);
+        self.owner.history.start_search_check(move || {
+            signal.send_replace(true);
+        })?;
+        Ok(ready)
+    }
+
     pub(crate) fn shutdown(mut self) -> crate::Result<()> {
         self.drain()
     }
@@ -1502,14 +1510,15 @@ impl Desktop {
                 workspace_id,
                 limit,
             } => {
-                let results =
-                    db.search_history(&query, workspace_id, limit)
-                        .map_err(|e| match e {
-                            flint_storage::HistoryError::Invalid(_) => rejected(
-                                "请输入有效搜索词，最多 256 字节，每次返回 1 至 100 条结果",
-                            ),
-                            other => unavailable(other),
-                        })?;
+                let clean = export::redactor(db)?;
+                let results = db
+                    .search_history_guarded(&query, workspace_id, limit, |text| clean(text) != text)
+                    .map_err(|e| match e {
+                        flint_storage::HistoryError::Invalid(_) => {
+                            rejected("请输入有效搜索词，最多 256 字节，每次返回 1 至 100 条结果")
+                        }
+                        other => unavailable(other),
+                    })?;
                 Ok(DesktopReply::SearchResults { results })
             }
             DesktopCommand::ForkSession {
@@ -1530,6 +1539,53 @@ impl Desktop {
                         _ => unavailable(error),
                     })?;
                 Ok(DesktopReply::Created { session })
+            }
+            DesktopCommand::SearchSessions {
+                query,
+                workspace_id,
+                tag,
+                pinned_only,
+                limit,
+            } => {
+                let clean = export::redactor(db)?;
+                let results = db
+                    .search_sessions_guarded(
+                        &query,
+                        workspace_id,
+                        tag.as_deref(),
+                        pinned_only,
+                        limit,
+                        |text| clean(text) != text,
+                    )
+                    .map_err(|e| match e {
+                        flint_storage::HistoryError::Invalid(_) => rejected(
+                            "请输入有效搜索词或标签，最多 256 字节，每次返回 1 至 100 条结果",
+                        ),
+                        other => unavailable(other),
+                    })?;
+                Ok(DesktopReply::SessionSearchResults { results })
+            }
+            DesktopCommand::SetSessionTags { session_id, tags } => {
+                self.chat_id(&session_id)?;
+                let clean = (!tags.is_empty())
+                    .then(|| export::redactor(db))
+                    .transpose()?;
+                db.set_session_tags_guarded(&session_id, &tags, |tag| {
+                    clean.as_ref().is_some_and(|clean| clean(tag) != tag)
+                })
+                .map_err(|e| match e {
+                    flint_storage::HistoryError::Invalid(_) => rejected(
+                        "标签不能为空或包含敏感内容和控制字符，最多 8 个，每个最多 24 个字符",
+                    ),
+                    other => unavailable(other),
+                })?;
+                Ok(DesktopReply::Accepted {})
+            }
+            DesktopCommand::ListSessionTags { workspace_id } => {
+                let clean = export::redactor(db)?;
+                let mut tags = db.list_all_tags(workspace_id).map_err(unavailable)?;
+                tags.retain(|tag| clean(tag) == *tag);
+                Ok(DesktopReply::SessionTags { tags })
             }
             DesktopCommand::RenameSession { session_id, title } => {
                 db.rename_session(self.chat_id(&session_id)?, &title)
@@ -1599,9 +1655,20 @@ impl Desktop {
                 through,
             } => self.export_session(session_id, format, Some((after, through)), false, cancelled),
             DesktopCommand::Sessions { before, archived } => {
-                let (sessions, next_before) = db
+                let (mut sessions, next_before) = db
                     .chat_sessions_in(before, archived.unwrap_or(false))
                     .map_err(unavailable)?;
+                if sessions
+                    .iter()
+                    .any(|s| s.tags.as_ref().is_some_and(|tags| !tags.is_empty()))
+                {
+                    // An unavailable provider key must not lock the user out
+                    // of the catalog or expose unchecked tag text.
+                    let clean = export::redactor(db).ok();
+                    for tags in sessions.iter_mut().filter_map(|s| s.tags.as_mut()) {
+                        tags.retain(|tag| clean.as_ref().is_some_and(|clean| clean(tag) == *tag));
+                    }
+                }
                 let workspaces = db
                     .desktop_workspaces(cli_capabilities)
                     .map_err(unavailable)?;

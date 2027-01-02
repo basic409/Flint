@@ -87,7 +87,11 @@ fn read_plans() -> Test {
             "sessions",
             flint_storage::History::CHAT_SESSIONS_SQL,
             params![false, 2, i64::MAX, i64::MAX],
-            &["desktop_catalog", "desktop_turn_events"],
+            &[
+                "desktop_catalog",
+                "desktop_turn_events",
+                "SEARCH session_tags",
+            ],
         )
     };
     catalog()?;

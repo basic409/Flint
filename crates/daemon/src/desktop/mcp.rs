@@ -11,8 +11,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-const RISK: &str = "只登记已审查、不会访问或修改项目及敏感资源的本地服务。程序以当前用户身份启动，进程组不隔离文件或网络。每轮自动发现工具，工具定义和调用结果可能发给模型。只读授权仅适用于无副作用、封闭且明确标注只读的工具，其余调用逐次审批。";
-const SSE_RISK: &str = "仅登记可信的本机回环服务。摘要只绑定地址，端口可能由其他进程接管。每轮自动连接并发现工具，调用参数会发给该服务，定义和结果可能发给模型。只读授权仅适用于无副作用、封闭且明确标注只读的工具，其余调用逐次审批。";
+const RISK: &str = "只登记已审查、不会访问或修改项目及敏感资源的本地服务。程序以当前用户身份启动，进程组不隔离文件或网络。对话时可能自动启动服务并发现工具。服务会收到调用参数，工具定义和结果可能发给模型。只读声明可减少部分调用的确认提示。「自主执行」可能直接允许其他调用。";
+const SSE_RISK: &str = "仅登记可信的本机回环服务。摘要只绑定地址，端口可能由其他进程接管。对话时可能自动连接并发现工具。服务会收到调用参数，工具定义和结果可能发给模型。只读声明可减少部分调用的确认提示。「自主执行」可能直接允许其他调用。";
 const SESSION: &str = "mcp-settings";
 const REVIEW_TTL: Duration = Duration::from_secs(120);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -178,16 +178,18 @@ impl Desktop {
         let dir = path.parent().ok_or_else(stale)?;
         if overlap(dir, &self.owner.store) || crate::worktree::overlaps_pool(&self.owner.store, dir)
         {
-            return Err(stale());
+            return Err(rejected(
+                "MCP 程序目录不能与 Flint 数据目录或工作树目录重叠",
+            ));
         }
         for workspace in db.workspaces().map_err(unavailable)? {
             if overlap(dir, &workspace::root(db, workspace.workspace_id)?) {
-                return Err(stale());
+                return Err(rejected("MCP 程序目录不能与项目目录重叠"));
             }
         }
         let end = Instant::now() + Duration::from_secs(3);
         Ok(Image::pin(path, &|| cancelled() || Instant::now() >= end)
-            .map_err(|_| stale())?
+            .map_err(|_| rejected("无法校验 MCP 程序，请检查文件是否可执行、可读取且未使用链接"))?
             .digest)
     }
 
@@ -236,13 +238,16 @@ impl Desktop {
         } else {
             let path = Path::new(&server.program);
             if !path.is_absolute() || !workspace::local(path) {
-                return Err(stale());
+                return Err(rejected("请填写本地 MCP 可执行程序的绝对路径"));
             }
-            let canonical = fs::canonicalize(path).map_err(|_| stale())?;
+            let canonical = fs::canonicalize(path)
+                .map_err(|_| rejected("无法访问 MCP 程序，请核对文件名、绝对路径和访问权限"))?;
             if !workspace::local(&canonical)
                 || dunce::simplified(&canonical) != dunce::simplified(path)
             {
-                return Err(stale());
+                return Err(rejected(
+                    "请直接填写本地 MCP 程序的实际路径，不要使用链接或上级目录",
+                ));
             }
             server.program = canonical.to_str().ok_or_else(stale)?.to_owned();
             RISK
@@ -495,6 +500,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_stdio_program_has_actionable_error_and_no_review() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        let connection = Arc::new(());
+        let server = McpServer {
+            id: "git-search".into(),
+            workspace_id: None,
+            program: temp
+                .path()
+                .join("missing.exe")
+                .to_string_lossy()
+                .into_owned(),
+            arguments: vec!["--transport".into(), "stdio".into()],
+            endpoint: None,
+            read_only: true,
+        };
+        assert!(matches!(
+            desktop.propose_mcp(server, Arc::downgrade(&connection), &|| false),
+            Err(BackendError::Rejected { reason }) if reason.contains("绝对路径")
+        ));
+        assert!(desktop.mcp.is_empty());
+        assert!(desktop.owner.history.mcp_servers()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn sse_review_pins_canonical_target_and_expires_on_both_clocks() -> crate::Result<()> {
         let temp = tempfile::tempdir()?;
         let mut desktop = Desktop::open(temp.path())?;
@@ -524,6 +555,7 @@ mod tests {
         assert_eq!(record.target, "http://[::1]:80/sse");
         assert_eq!(record.target, server.target());
         assert_eq!(record.risk, risk);
+        assert!(risk.contains("自主执行"));
         assert_eq!(expires_at_ms.0, record.created_at_ms + 120_000);
         assert_eq!(record.expires_at_ms, expires_at_ms.0);
         assert!(!db.reply_permission_request(

@@ -74,6 +74,7 @@ fn workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
 
 impl History {
     pub fn init_desktop(&self) -> Result<()> {
+        self.stop_search_check();
         let tx = self.db.unchecked_transaction()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS desktop_workspaces (
@@ -217,6 +218,7 @@ impl History {
         super::images::migrate(&tx)?;
         super::memory::migrate(&tx)?;
         tx.commit()?;
+        self.search_index.replace(super::search::Index::Unchecked);
         self.collect_session_blobs()?;
         Ok(())
     }
@@ -1004,6 +1006,7 @@ impl History {
             label: "新对话".into(),
             after: WireU64(0),
             model: None,
+            tags: None,
         })
     }
 
@@ -1050,23 +1053,35 @@ impl History {
         // A read-only catalog report can precede the desktop owner's migration.
         // Keep the indexed query unchanged on current stores.
         let mut query = match self.db.prepare_cached(Self::CHAT_SESSIONS_SQL) {
-            Err(_)
+            Err(error) => {
+                let mut legacy = Vec::new();
                 if !self
                     .db
                     .column_exists(None, "desktop_sessions", "parent_session_id")?
                     || !self
                         .db
-                        .column_exists(None, "desktop_sessions", "forked_from_turn")? =>
-            {
+                        .column_exists(None, "desktop_sessions", "forked_from_turn")?
+                {
+                    legacy.push(
+                        "desktop_sessions AS (
+                           SELECT *, NULL AS parent_session_id, NULL AS forked_from_turn
+                           FROM main.desktop_sessions
+                         )",
+                    );
+                }
+                if !self.db.table_exists(None, "session_tags")? {
+                    legacy.push("session_tags(session_id,tag) AS (SELECT NULL,NULL WHERE 0)");
+                }
+                if legacy.is_empty() {
+                    return Err(error.into());
+                }
                 self.db.prepare_cached(&format!(
-                    "WITH desktop_sessions AS (
-                       SELECT *, NULL AS parent_session_id, NULL AS forked_from_turn
-                       FROM main.desktop_sessions
-                     ) {}",
+                    "WITH {} {}",
+                    legacy.join(", "),
                     Self::CHAT_SESSIONS_SQL
                 ))?
             }
-            result => result?,
+            Ok(query) => query,
         };
         let mut rows = query.query(params![archived, pin, updated, id])?;
         let mut sessions = Vec::new();
@@ -1090,6 +1105,7 @@ impl History {
         Ok(ChatSession {
             parent_session_id: row.get(12)?,
             forked_from_turn: row.get(13)?,
+            tags: Some(super::search::decode_tags(&row.get::<_, String>(14)?)),
             pinned: Some(row.get(9)?),
             archived: Some(archived),
             cli_engine_id: row.get(11)?,
@@ -1204,14 +1220,19 @@ mod tests {
         db.save_cli_engine(&profile, [2; 32])?;
         assert!(db.desktop_settings()?.cli_engines == std::slice::from_ref(&profile));
         db.select_chat_cli_engine(2, Some("reader"))?;
+        let tags = ["review".to_owned()];
+        db.set_session_tags("chat-2", &tags)?;
         let (sessions, _) = db.chat_sessions(None)?;
         assert_eq!(sessions.len(), 2);
         for session in sessions {
             assert_eq!(session.cli, Some(true));
+            let is_reader = session.session_id == "chat-2";
             assert_eq!(
                 session.cli_engine_id.as_deref(),
-                (session.session_id == "chat-2").then_some("reader")
+                is_reader.then_some("reader")
             );
+            let expected = if is_reader { tags.as_slice() } else { &[] };
+            assert_eq!(session.tags.as_deref(), Some(expected));
         }
         db.select_chat_cli_engine(2, None)?;
         assert!(!db.chat_uses_cli(2)?);

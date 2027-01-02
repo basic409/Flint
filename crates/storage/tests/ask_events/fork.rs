@@ -267,6 +267,48 @@ fn fork_migrates_legacy_catalog_twice_and_rolls_back_late_failure() -> Test {
 }
 
 #[test]
+fn fork_catalog_survives_the_tag_migration() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut db = History::open(root.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    db.start_streamed_ask("chat-1", "a", "a", "prefix", &initial("a"), 1)?
+        .finish(AskOutcome::Answered("done"), 2)?;
+    let child = db.fork_session(1, Some(1), Some("branch"))?;
+    drop(db);
+    let sql = Connection::open(root.path().join("history.sqlite3"))?;
+    sql.execute_batch("DROP TRIGGER desktop_session_tags_delete; DROP TABLE session_tags;")?;
+    let reader = History::read_only(root.path())?;
+    let read_child = || -> Result<_, Box<dyn std::error::Error>> {
+        reader
+            .chat_sessions(None)?
+            .0
+            .into_iter()
+            .find(|s| s.session_id == child.session_id)
+            .ok_or_else(|| "fork missing from catalog".into())
+    };
+    let legacy = read_child()?;
+    assert_eq!(legacy.parent_session_id.as_deref(), Some("chat-1"));
+    assert_eq!(legacy.forked_from_turn, Some(1));
+    assert_eq!(legacy.tags, Some(vec![]));
+    assert!(!sql.table_exists(None, "session_tags")?);
+
+    let db = History::open(root.path())?;
+    db.init_desktop()?;
+    let tags = vec!["review".to_owned()];
+    db.set_session_tags(&child.session_id, &tags)?;
+    let tagged = read_child()?;
+    assert_eq!(tagged.parent_session_id, legacy.parent_session_id);
+    assert_eq!(tagged.forked_from_turn, legacy.forked_from_turn);
+    assert_eq!(tagged.tags, Some(tags));
+    let hits = db.search_sessions("prefix", None, Some("review"), false, 10)?;
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].session_id, tagged.session_id);
+    assert_eq!(hits[0].turn_no, 1);
+    Ok(())
+}
+
+#[test]
 fn fork_preserves_read_only_legacy_reports_and_archived_source() -> Test {
     let root = tempfile::tempdir()?;
     let mut db = History::open(root.path())?;

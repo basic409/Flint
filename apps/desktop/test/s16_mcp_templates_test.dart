@@ -20,7 +20,7 @@ Widget _host(
 );
 
 void main() {
-  test('catalogue covers all four categories with immutable, named drafts', () {
+  test('all seven categories have immutable, named drafts', () {
     final ids = <String>{};
     final categories = <String>{};
     for (final t in kFlintMcpTemplates) {
@@ -38,7 +38,18 @@ void main() {
       }
       expect(() => t.args.add('extra'), throwsUnsupportedError);
     }
-    expect(categories, unorderedEquals(['办公文档', '数据分析', '科研仿真', '多媒体']));
+    expect(
+      categories,
+      unorderedEquals([
+        '办公文档',
+        '数据分析',
+        '科研仿真',
+        '多媒体',
+        'Git 仓库',
+        'SQLite',
+        '前端调试',
+      ]),
+    );
     expect(() => kFlintMcpTemplates.clear(), throwsUnsupportedError);
     expect(
       kFlintMcpTemplates
@@ -62,7 +73,7 @@ void main() {
           expect(t.endpoint, 'http://127.0.0.1:$port/sse');
         } else {
           expect(t.endpoint, isEmpty);
-          expect(t.program, matches(RegExp(r'^[A-Z]:\\.+\.exe$')));
+          expect(t.program, matches(RegExp(r'^<MCP>/[a-z-]+\.exe$')));
           expect(t.args, everyElement(matches(RegExp(r'^[a-zA-Z0-9_.-]+$'))));
           if (t.args.isNotEmpty) {
             expect(t.args.join(' ').split(RegExp(r'\s+')), t.args);
@@ -144,7 +155,7 @@ void main() {
         for (final t in kFlintMcpTemplates) {
           await tester.tap(find.text(t.category));
           await tester.pumpAndSettle();
-          expect(find.text('模板仅预填草稿，仍需确认程序信息并逐次人工审阅。'), findsOneWidget);
+          expect(find.textContaining('填充只会生成草稿，不会启动或连接服务'), findsOneWidget);
           expect(
             find.textContaining(
               RegExp(r'L[1-3]|4\s*KiB', caseSensitive: false),
