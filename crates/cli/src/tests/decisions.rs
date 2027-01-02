@@ -77,7 +77,7 @@ fn push_preview_sends_one_decision_and_only_explicit_approval_accepts_a_result()
     Ok(())
 }
 
-struct FailedDisclosure;
+pub(super) struct FailedDisclosure;
 
 impl Write for FailedDisclosure {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
