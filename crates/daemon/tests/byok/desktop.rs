@@ -61,6 +61,7 @@ fn route(planner: Option<ModelRef>) -> Command {
             executor: Some(reference("p", "local")),
             planner,
             summarizer: None,
+            ..RoleRouting::default()
         },
     }
 }

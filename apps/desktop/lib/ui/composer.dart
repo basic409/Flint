@@ -110,6 +110,8 @@ class FlintComposer extends StatefulWidget {
     required this.onSelectModel,
     this.onSelectEffort,
     required this.onSelectCli,
+    this.cliEngineId,
+    this.onSelectEngine,
     required this.onToggleOrchestration,
     required this.onOpenSettings,
     this.onOpenRouting,
@@ -150,6 +152,8 @@ class FlintComposer extends StatefulWidget {
   final ValueChanged<ModelRef> onSelectModel;
   final ValueChanged<ModelRef>? onSelectEffort;
   final VoidCallback onSelectCli;
+  final String? cliEngineId;
+  final ValueChanged<String>? onSelectEngine;
   final ValueChanged<bool> onToggleOrchestration;
   final VoidCallback onOpenSettings;
   final VoidCallback? onOpenRouting;
@@ -230,7 +234,7 @@ class _FlintComposerState extends State<FlintComposer> {
     if (widget.attachedQuotes.isNotEmpty) {
       _lastQuotes = widget.attachedQuotes;
     }
-    if (!widget.useCli && widget.attachedImages.isNotEmpty) {
+    if (widget.attachedImages.isNotEmpty) {
       _lastImages = widget.attachedImages;
     }
   }
@@ -598,29 +602,49 @@ class _FlintComposerState extends State<FlintComposer> {
   Widget _buildComposer(BuildContext context) {
     final p = FlintPalette.of(context);
     final models = widget.settings.availableModels.toList();
-    final activePlanner = widget.settings.resolveModel(
-      widget.settings.routing.planner,
-    );
-    final executor = widget.selectedModel ?? widget.settings.routing.executor;
+    final routing = widget.settings.routing;
+    final activePlanner = widget.settings.resolveModel(routing.planner);
+    final plannerName = widget.settings.plannerName;
+    final executor = widget.selectedModel ?? routing.executor;
     final currentConfig = widget.settings.resolveModel(executor);
-    final executorLabel = currentConfig?.displayName ?? '未选执行模型';
-    final hasPlannerOption = activePlanner != null || models.isNotEmpty;
+    final localExecutor = widget.settings.resolveCli(routing.executorCli);
+    final executorName = localExecutor?.name ?? currentConfig?.displayName;
+    final executorLabel = executorName ?? '未选执行模型';
+    final crossEngine = routing.plannerCli != null || localExecutor != null;
+    final hasPlannerOption = plannerName != null || models.isNotEmpty;
 
+    final profiles = widget.settings.cliEngines.where((p) => p.enabled);
+    final activeEngine = profiles
+        .where((p) => p.id == widget.cliEngineId)
+        .firstOrNull;
+    final headings = <int, String>{};
     final options = <String>[];
     final actions = <VoidCallback>[];
     var selectedIdx = -1;
 
+    final canDelegate =
+        widget.selectedWorkspace != null &&
+        widget.approvalMode != AgentMode.ask;
     if (hasPlannerOption) {
       final idx = options.length;
-      options.add('双模型编排');
+      options.add(
+        crossEngine && plannerName != null
+            ? (canDelegate || executorName != null)
+                  ? '编排 · $plannerName → $executorLabel'
+                  : '编排 · $plannerName'
+            : '双模型编排',
+      );
       actions.add(
-        activePlanner == null
+        plannerName == null
             ? widget.onOpenRouting ?? widget.onOpenSettings
             : () => widget.onToggleOrchestration(true),
       );
       if (widget.orchestrating && !widget.useCli) selectedIdx = idx;
     }
 
+    if (models.isNotEmpty) {
+      headings[options.length] = profiles.isEmpty ? '单独模型' : 'API 模型';
+    }
     for (final m in models) {
       final idx = options.length;
       options.add(widget.settings.displayModel(m));
@@ -638,29 +662,46 @@ class _FlintComposerState extends State<FlintComposer> {
       }
     }
 
+    if (profiles.isNotEmpty && widget.onSelectEngine != null) {
+      if (hasPlannerOption) headings[0] = '编排';
+      headings[options.length] = '本地订阅 CLI';
+      for (final profile in profiles) {
+        if (widget.useCli && profile.id == widget.cliEngineId) {
+          selectedIdx = options.length;
+        }
+        options.add(profile.name);
+        actions.add(() => widget.onSelectEngine!(profile.id));
+      }
+    }
     if (widget.canUseCli) {
+      headings[options.length] = profiles.isNotEmpty ? '工作区程序' : '其他';
       final idx = options.length;
       options.add('只读 CLI · 每轮审批');
       actions.add(widget.onSelectCli);
-      if (widget.useCli) selectedIdx = idx;
+      if (widget.useCli && widget.cliEngineId == null) selectedIdx = idx;
     }
 
-    final showExecutor =
-        widget.orchestrating && !widget.useCli && activePlanner != null;
+    final showPlanner =
+        widget.orchestrating && !widget.useCli && plannerName != null;
+    final showExecutor = showPlanner && (canDelegate || executorName != null);
     final modelLabel = widget.syncing
         ? '正在确认引擎…'
         : widget.useCli
-        ? '只读 CLI'
-        : showExecutor
-        ? '编排 · ${activePlanner.displayName}'
+        ? activeEngine?.name ??
+              (widget.cliEngineId == null ? '只读 CLI' : '引擎不可用')
+        : showPlanner
+        ? '编排 · $plannerName'
         : currentConfig != null
         ? currentConfig.displayName
         : models.isEmpty
-        ? '配置模型'
+        ? profiles.isEmpty
+              ? '配置模型'
+              : '选择引擎'
         : '选择模型';
 
     final showEffort =
         !widget.useCli &&
+        !(widget.orchestrating && localExecutor != null) &&
         widget.selectedModel != null &&
         currentConfig?.supportsReasoning != false;
 
@@ -671,19 +712,22 @@ class _FlintComposerState extends State<FlintComposer> {
       compactBlocked: _locked,
       compactDisabledTooltip: _compactReason,
       useCli: widget.useCli,
+      cliEngineId: widget.cliEngineId,
       role: widget.orchestrating ? ModelRole.planner : ModelRole.executor,
       primaryLabel: widget.useCli
-          ? '只读 CLI'
+          ? modelLabel
           : widget.orchestrating
-          ? activePlanner?.displayName
+          ? plannerName
           : currentConfig?.displayName,
-      model: widget.orchestrating ? widget.settings.routing.planner : executor,
+      model: widget.orchestrating ? routing.planner : executor,
       configuredLimit: widget.orchestrating
           ? activePlanner?.contextLimit
           : currentConfig?.contextLimit,
-      secondaryModel: widget.orchestrating ? executor : null,
-      secondaryLabel: widget.orchestrating ? currentConfig?.displayName : null,
-      secondaryConfiguredLimit: widget.orchestrating
+      secondaryModel: widget.orchestrating && localExecutor == null
+          ? executor
+          : null,
+      secondaryLabel: widget.orchestrating ? executorName : null,
+      secondaryConfiguredLimit: widget.orchestrating && localExecutor == null
           ? currentConfig?.contextLimit
           : null,
     );
@@ -765,8 +809,7 @@ class _FlintComposerState extends State<FlintComposer> {
                         ),
                       ),
                       FlintAccordion(
-                        expanded:
-                            !widget.useCli && widget.attachedImages.isNotEmpty,
+                        expanded: widget.attachedImages.isNotEmpty,
                         child: Padding(
                           padding: const EdgeInsets.fromLTRB(0, 6, 6, 8),
                           child: Wrap(
@@ -774,8 +817,7 @@ class _FlintComposerState extends State<FlintComposer> {
                             runSpacing: 8,
                             children: [
                               for (final img
-                                  in (!widget.useCli &&
-                                          widget.attachedImages.isNotEmpty)
+                                  in widget.attachedImages.isNotEmpty
                                       ? widget.attachedImages
                                       : _lastImages)
                                 _ImageThumbChip(
@@ -896,16 +938,13 @@ class _FlintComposerState extends State<FlintComposer> {
                                   child: FlintPopoverMenu(
                                     key: const ValueKey('composer-model'),
                                     label: modelLabel,
-                                    sectionLabels: {
-                                      if (models.isNotEmpty) 1: '单独模型',
-                                      if (widget.canUseCli && models.isNotEmpty)
-                                        options.length - 1: '其他',
-                                    },
+                                    sectionLabels: headings,
                                     subtitles: {
-                                      if (hasPlannerOption)
-                                        0: activePlanner == null
+                                      if (hasPlannerOption &&
+                                          (!crossEngine || plannerName == null))
+                                        0: plannerName == null
                                             ? '前往设置选择规划模型'
-                                            : '${activePlanner.displayName} → $executorLabel',
+                                            : '$plannerName → $executorLabel',
                                     },
                                     disabledTooltip: _lockReason('切换模型'),
                                     showLockBadge: _running,
@@ -934,6 +973,11 @@ class _FlintComposerState extends State<FlintComposer> {
                                 );
                               },
                             ),
+                          if (widget.useCli && activeEngine != null)
+                            Text(
+                              '本地 CLI · 每次审批',
+                              style: FlintText.style(size: 12, color: p.muted),
+                            ),
                           if (showExecutor)
                             ConstrainedBox(
                               constraints: const BoxConstraints(maxWidth: 124),
@@ -943,8 +987,9 @@ class _FlintComposerState extends State<FlintComposer> {
                                   'orchestrator-executor-badge',
                                 ),
                                 label: '→ $executorLabel',
-                                tooltip:
-                                    '规划模型「${activePlanner.displayName}」分配任务，执行模型「$executorLabel」负责执行。点击调整路由',
+                                tooltip: canDelegate
+                                    ? '规划：$plannerName → 执行：$executorLabel（点击调整路由）'
+                                    : '当前仅由 $plannerName 回答。绑定工作区并退出只读问答后可派发子任务。',
                                 disabledTooltip: _lockReason('调整模型路由'),
                                 onPressed: _locked
                                     ? null
@@ -1215,6 +1260,7 @@ class FlintUsageButton extends StatefulWidget {
     this.compactDisabledTooltip,
     this.compression = const CompressionConfig(),
     this.useCli = false,
+    this.cliEngineId,
     this.model,
     this.role = ModelRole.executor,
     this.primaryLabel,
@@ -1230,6 +1276,7 @@ class FlintUsageButton extends StatefulWidget {
   final String? compactDisabledTooltip;
   final CompressionConfig compression;
   final bool useCli;
+  final String? cliEngineId;
   final ModelRef? model;
   final ModelRole role;
   final String? primaryLabel;
@@ -1240,7 +1287,9 @@ class FlintUsageButton extends StatefulWidget {
   final int? secondaryConfiguredLimit;
 
   ContextMeter get _meter {
-    if (useCli) return const ContextMeter();
+    if (useCli || (role == ModelRole.planner && model == null)) {
+      return const ContextMeter();
+    }
     final limit = configuredLimit;
     return session?.contextMeter(
           model: model,
@@ -1253,7 +1302,10 @@ class FlintUsageButton extends StatefulWidget {
   }
 
   ContextMeter? get _secondaryMeter {
-    if (useCli || secondaryModel == null) return null;
+    if (useCli) return null;
+    if (secondaryModel == null) {
+      return secondaryLabel == null ? null : const ContextMeter();
+    }
     final limit = secondaryConfiguredLimit;
     return session?.contextMeter(
           model: secondaryModel,
@@ -1477,7 +1529,16 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final meter = _meter;
     final ratio = meter.ratio;
     final summary = live?.summary;
-    final hitRate = widget.useCli ? '不可用' : summary?.hitRate ?? '不可用';
+    final latest = live?.latestUsage;
+    final reportedCli =
+        widget.useCli &&
+        widget.cliEngineId != null &&
+        latest?.provider == 'local-cli' &&
+        latest?.model == widget.cliEngineId &&
+        (latest?.inputTokens != null || latest?.outputTokens != null);
+    final hitRate = widget.useCli && !reportedCli
+        ? '不可用'
+        : summary?.hitRate ?? '不可用';
     final costLabel = widget.useCli ? '外部 CLI 未知' : (summary?.cost ?? '费用未知');
     final status = [
       if (widget.useCli)
@@ -1501,7 +1562,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final requestCount = summary?.requestCount ?? 0;
 
     final primaryTitle = widget.useCli
-        ? '只读 CLI'
+        ? widget.primaryLabel ?? '只读 CLI'
         : widget.role == ModelRole.planner
         ? (widget.primaryLabel != null
               ? '主力规划 · ${widget.primaryLabel}'
@@ -1683,7 +1744,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             style: FlintText.style(size: 12, color: p.muted),
           ),
         ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
-        if (!widget.useCli)
+        if (!widget.useCli || reportedCli)
           _CompactUsageRow(label: '输入 / 输出', value: inOutLabel),
         if (!widget.useCli && reasoningTokens != null && reasoningTokens > 0)
           _CompactUsageRow(

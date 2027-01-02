@@ -64,6 +64,24 @@ pub struct RoleRouting {
     pub planner: Option<ModelRef>,
     pub executor: Option<ModelRef>,
     pub summarizer: Option<ModelRef>,
+    /// Each role selects either its legacy model or an enabled CLI profile.
+    #[serde(default)]
+    pub planner_cli: Option<String>,
+    #[serde(default)]
+    pub executor_cli: Option<String>,
+    #[serde(default)]
+    pub summarizer_cli: Option<String>,
+}
+
+impl RoleRouting {
+    pub fn target(&self, role: ModelRole) -> (Option<&ModelRef>, Option<&str>) {
+        let (model, cli) = match role {
+            ModelRole::Planner => (&self.planner, &self.planner_cli),
+            ModelRole::Executor => (&self.executor, &self.executor_cli),
+            ModelRole::Summarizer => (&self.summarizer, &self.summarizer_cli),
+        };
+        (model.as_ref(), cli.as_deref())
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,6 +163,39 @@ impl McpServer {
     pub fn target(&self) -> &str {
         self.endpoint.as_deref().unwrap_or(&self.program)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CliEngineKind {
+    Codex,
+    ClaudeCode,
+    Antigravity,
+    Custom,
+}
+
+/// Display metadata and fixed argv only. Authentication belongs to the CLI.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CliEngineProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: CliEngineKind,
+    pub program: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    pub detected_version: Option<String>,
+    pub enabled: bool,
+    /// Display only. The host pins the full digest separately.
+    pub verified_digest_short: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DetectedCliEngine {
+    pub kind: CliEngineKind,
+    pub name: String,
+    pub program_path: Option<String>,
+    pub available: bool,
+    pub version_hint: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +339,8 @@ pub struct BudgetSummary {
 #[serde(deny_unknown_fields)]
 pub struct DesktopSettings {
     #[serde(default)]
+    pub cli_engines: Vec<CliEngineProfile>,
+    #[serde(default)]
     pub budget: BudgetConfig,
     #[serde(default)]
     pub compression: CompressionConfig,
@@ -302,6 +355,7 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            cli_engines: Vec::new(),
             budget: BudgetConfig::default(),
             compression: CompressionConfig::default(),
             shortcuts: None,
@@ -626,6 +680,17 @@ pub enum DesktopCommand {
         session_id: String,
         enabled: bool,
     },
+    ProbeCliEngines {},
+    SaveCliEngineProfile {
+        profile: CliEngineProfile,
+    },
+    RemoveCliEngineProfile {
+        id: String,
+    },
+    SelectSessionCliEngine {
+        session_id: String,
+        profile_id: Option<String>,
+    },
     SelectCli {
         session_id: String,
     },
@@ -757,6 +822,8 @@ pub struct ChatSession {
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
     pub cli: Option<bool>,
+    #[serde(default)]
+    pub cli_engine_id: Option<String>,
     #[serde(default)]
     pub planner: Option<bool>,
     pub mode: Option<AgentMode>,
@@ -976,6 +1043,9 @@ pub struct SessionUsageTotals {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DesktopReply {
+    DetectedCliEngines {
+        engines: Vec<DetectedCliEngine>,
+    },
     PriceCatalog {
         entries: Vec<PriceCatalogEntry>,
     },

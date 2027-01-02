@@ -78,19 +78,24 @@ impl Desktop {
                 state: CompactionState::Empty,
             });
         }
-        let role = if db
-            .desktop_settings()
-            .map_err(unavailable)?
-            .routing
-            .summarizer
-            .is_some()
-        {
+        let routing = db.desktop_settings().map_err(unavailable)?.routing;
+        if routing.summarizer_cli.is_some() {
+            return Err(rejected(
+                "CLI 摘要需要在对话轮次中批准，手动压缩请先选择 API 摘要模型",
+            ));
+        }
+        let role = if routing.summarizer.is_some() {
             ModelRole::Summarizer
         } else {
             ModelRole::Executor
         };
         let mut routes = routes(&self.owner, &self.mcp_permits, id, role, AgentMode::Ask)?;
-        if routes.mcp.keys.is_empty() {
+        if matches!(routes.primary, Route::Local { .. }) {
+            return Err(rejected("手动压缩请先选择 API 摘要模型"));
+        }
+        // Without an automatic or dedicated summarizer, routes only loaded
+        // the current executor's key. Manual summaries need every provider.
+        if routing.summarizer.is_none() && routes.summarizer.is_none() {
             routes.mcp.keys = mcp::keys(db)?;
         }
         let store = self.owner.store.clone();

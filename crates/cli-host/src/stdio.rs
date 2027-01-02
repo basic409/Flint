@@ -16,6 +16,81 @@ use std::{
 
 const MAX_LINE: u64 = 1024 * 1024;
 
+/// One request through EOF, followed by one bounded reply. The caller pins
+/// the image and supplies the cleared environment and approved arguments.
+pub fn run_hook(
+    mut command: Command,
+    input: Vec<u8>,
+    stopped: impl Fn() -> bool,
+) -> io::Result<Vec<u8>> {
+    const LIMIT: u64 = 64 * 1024;
+    if stopped() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut job = Job::spawn(command)?;
+    let stdin = job.take_stdin()?;
+    let stdout = job.take_stdout()?;
+    #[cfg(unix)]
+    let closing = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    let (stdin, stdout) = {
+        let stop = Arc::clone(&closing);
+        let closed = move || stop.load(Ordering::Relaxed);
+        (
+            crate::posix::Pipe::new(stdin, closed.clone())?,
+            crate::posix::Pipe::new(stdout, closed)?,
+        )
+    };
+    let worker = thread::Builder::new().name("flint-hook".into()).spawn(
+        move || -> io::Result<Vec<u8>> {
+            let mut stdin = stdin;
+            stdin.write_all(&input)?;
+            drop(stdin);
+            let mut output = Vec::new();
+            stdout.take(LIMIT + 1).read_to_end(&mut output)?;
+            if output.len() as u64 > LIMIT {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(output)
+        },
+    )?;
+    // Keep the leader waitable while a descendant can hold either pipe.
+    // An oversized or broken reply stops the tree even if the leader hangs.
+    while !worker.is_finished() {
+        if stopped() {
+            #[cfg(unix)]
+            closing.store(true, Ordering::Relaxed);
+            job.stop(Duration::from_secs(2))?;
+            drop(job);
+            let _ = worker.join();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    // Job owns cleanup on all early returns, including a failed pipe read.
+    let output = worker
+        .join()
+        .map_err(|_| io::Error::other("hook I/O failed"))??;
+    loop {
+        if stopped() {
+            job.stop(Duration::from_secs(2))?;
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if let Some(status) = job.try_wait()? {
+            return if status.success() {
+                Ok(output)
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            };
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 pub struct StdioPeer {
     #[cfg(unix)]
     closing: Arc<AtomicBool>,
@@ -126,12 +201,13 @@ impl StdioPeer {
     pub fn close(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         self.closing.store(true, Ordering::Relaxed);
-        self.send.take();
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
-        // Signal descendants even if the leader has already closed its pipe.
+        // Keep the idle worker (and stdin) alive through group termination.
+        // Otherwise EOF can race the first signal as the leader exits on Darwin.
         let stopped = job.stop(Duration::from_secs(2));
+        self.send.take();
         drop(job);
         if let Some(worker) = self.worker.take() {
             match worker

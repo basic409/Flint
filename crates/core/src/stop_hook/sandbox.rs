@@ -13,7 +13,7 @@ use flint_storage::{History, PermissionRequestRecord};
 use same_file::Handle;
 mod cli;
 mod codex;
-pub use cli::PinnedCli;
+pub use cli::{CliObserver, PinnedCli};
 use std::{
     fs::{self, File},
     io,

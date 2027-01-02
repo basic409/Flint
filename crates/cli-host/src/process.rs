@@ -241,6 +241,132 @@ pub(super) fn copy_chunks(
     }
 }
 
+// A worker can exit while a descendant still owns any of the three pipes.
+// Observe the leader independently of pipe EOF and the wrapper's group wait.
+#[cfg(windows)]
+fn poll_leader(job: &mut dyn ChildWrapper) -> io::Result<Option<ExitStatus>> {
+    // ConPty::own wraps the child in JobObject, then KillOnDrop. The
+    // JobObject wrapper itself waits for *all* descendants.
+    let status = job.inner_mut().inner_mut().try_wait()?;
+    if status.is_some() {
+        // The job handle still names the whole tree after the leader exits.
+        job.start_kill()?;
+    }
+    Ok(status)
+}
+
+/// Run one already verified headless command. Only the owner invokes the
+/// decoder, so SQLite writes and event ordering never depend on reader threads.
+pub fn stream(
+    mut command: Command,
+    input: &[u8],
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+    mut output: impl FnMut(bool, &[u8]) -> io::Result<()>,
+) -> io::Result<ExitStatus> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let mut job = Job::spawn(command)?;
+    let stdin = job.take_stdin()?;
+    let stdout = job.take_stdout()?;
+    let stderr = job.take_stderr()?;
+    #[cfg(unix)]
+    let closing = std::sync::atomic::AtomicBool::new(false);
+    #[cfg(unix)]
+    let (stdin, stdout, stderr) = {
+        let stopped =
+            || closing.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() >= deadline;
+        (
+            crate::posix::Pipe::new(stdin, stopped)?,
+            crate::posix::Pipe::new(stdout, stopped)?,
+            crate::posix::Pipe::new(stderr, stopped)?,
+        )
+    };
+    thread::scope(|scope| {
+        let (send, receive) = mpsc::sync_channel::<(bool, Vec<u8>)>(8);
+        let mut status = None;
+        let result = (|| {
+            let mut stdin = stdin;
+            let writer =
+                thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(input))?;
+            let mut readers = Vec::new();
+            for (error, mut pipe) in [
+                (false, Box::new(stdout) as Box<dyn Read + Send + '_>),
+                (true, Box::new(stderr)),
+            ] {
+                let sender = send.clone();
+                readers.push(thread::Builder::new().spawn_scoped(scope, move || {
+                    copy_chunks(&mut pipe, |bytes| {
+                        sender
+                            .send((error, bytes.to_vec()))
+                            .map_err(|_| io::ErrorKind::BrokenPipe.into())
+                    })
+                })?);
+            }
+            drop(send);
+            let mut drained = false;
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if cancelled() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                if remaining.is_zero() {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                if status.is_none() {
+                    // On Unix Job observes the leader without reaping it until
+                    // the final group signal. A descendant may still own a pipe.
+                    #[cfg(unix)]
+                    {
+                        status = job.try_wait()?;
+                    }
+                    #[cfg(windows)]
+                    {
+                        status = poll_leader(&mut *job.child)?;
+                    }
+                }
+                if drained {
+                    if let Some(code) = status
+                        && writer.is_finished()
+                    {
+                        let failed = |_| io::Error::other("CLI pipe failed");
+                        writer.join().map_err(failed)??;
+                        for reader in readers {
+                            reader.join().map_err(failed)??;
+                        }
+                        return Ok(code);
+                    }
+                    thread::sleep(POLL.min(remaining));
+                } else {
+                    match receive.recv_timeout(POLL.min(remaining)) {
+                        Ok((error, bytes)) => output(error, &bytes)?,
+                        Err(RecvTimeoutError::Timeout) => (),
+                        Err(RecvTimeoutError::Disconnected) => drained = true,
+                    }
+                }
+            }
+        })();
+        // Unblock both a full channel and a blocked OS pipe before joining.
+        drop(receive);
+        #[cfg(unix)]
+        closing.store(true, std::sync::atomic::Ordering::Relaxed);
+        if status.is_none() {
+            job.stop(Duration::from_secs(2))?;
+        }
+        drop(job);
+        result
+    })
+}
+
 /// Run in the owned relay. Only a compiled-in verb of this binary is allowed.
 pub fn relay(verb: &'static str) -> io::Result<()> {
     let code = Platform::console(verb)?;

@@ -83,9 +83,11 @@ class FlintSettings extends StatefulWidget {
 class _FlintSettingsState extends State<FlintSettings> {
   static const _workspaceSection = 5;
   static const _updatesSection = 6;
-  static const _budgetSection = 7;
-  static const _stopHookSection = 8;
-  static const _connectionsSection = 10;
+  static const _cliSection = 7;
+  static const _budgetSection = 8;
+  static const _stopHookSection = 9;
+  static const _snippetsSection = 10;
+  static const _connectionsSection = 11;
 
   static const _sections = [
     (
@@ -125,6 +127,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       keywords: 'update version release 检查更新 版本 升级 下载 重启',
     ),
     (
+      label: '本地 CLI 引擎',
+      icon: FlintGlyph.terminal,
+      keywords: 'codex claude code antigravity gemini cli 订阅 探测 自定义',
+    ),
+    (
       label: '预算与上下文',
       icon: FlintGlyph.shield,
       keywords: 'budget cost context 美元 上限 费用 每日 提醒',
@@ -145,6 +152,15 @@ class _FlintSettingsState extends State<FlintSettings> {
       keywords: 'remote daemon ssh tcp unix socket 连接管理 本机 端口 转发 套接字 连通性',
     ),
   ];
+
+  List<DetectedCliEngine>? _detected;
+  bool _addingCli = false;
+  final _cliName = TextEditingController();
+  final _cliProgram = TextEditingController();
+  final _cliArgs = TextEditingController();
+  final _cliNameFocus = FocusNode();
+  final _cliProgramFocus = FocusNode();
+  final _cliArgsFocus = FocusNode();
 
   late final _profiles = widget.profiles ?? DaemonProfileStore.memory();
   final _scope = FocusScopeNode();
@@ -367,6 +383,9 @@ class _FlintSettingsState extends State<FlintSettings> {
       _tierOut,
       _tierRead,
       _tierWrite,
+      _cliName,
+      _cliProgram,
+      _cliArgs,
       _mcpId,
       _mcpProgram,
       _mcpArgs,
@@ -394,6 +413,9 @@ class _FlintSettingsState extends State<FlintSettings> {
       _tierOutFocus,
       _tierReadFocus,
       _tierWriteFocus,
+      _cliNameFocus,
+      _cliProgramFocus,
+      _cliArgsFocus,
       _mcpIdFocus,
       _mcpProgramFocus,
       _mcpArgsFocus,
@@ -902,19 +924,19 @@ class _FlintSettingsState extends State<FlintSettings> {
     }
   }
 
-  Future<void> _updateRouting({
-    ModelRef? planner,
-    bool clearPlanner = false,
-    ModelRef? executor,
-    bool clearExecutor = false,
-    ModelRef? summarizer,
-    bool clearSummarizer = false,
-  }) async {
+  Future<void> _updateRouting(
+    ModelRole role,
+    ModelRef? model,
+    String? cli,
+  ) async {
     final cur = widget.settings.routing;
     final next = RoleRouting(
-      planner: clearPlanner ? null : (planner ?? cur.planner),
-      executor: clearExecutor ? null : (executor ?? cur.executor),
-      summarizer: clearSummarizer ? null : (summarizer ?? cur.summarizer),
+      planner: role == ModelRole.planner ? model : cur.planner,
+      plannerCli: role == ModelRole.planner ? cli : cur.plannerCli,
+      executor: role == ModelRole.executor ? model : cur.executor,
+      executorCli: role == ModelRole.executor ? cli : cur.executorCli,
+      summarizer: role == ModelRole.summarizer ? model : cur.summarizer,
+      summarizerCli: role == ModelRole.summarizer ? cli : cur.summarizerCli,
     );
     await _run(DesktopCommandSetRouting(routing: next), okMessage: '已更新角色路由配置');
   }
@@ -1117,13 +1139,14 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 p,
                                 widget.updates!,
                               ),
+                              _cliSection => _buildCliSection(p),
                               _budgetSection => _buildBudgetSection(p),
                               _stopHookSection => _StopHookSection(
                                 workspaces: widget.workspaces,
                                 activeWorkspaceId: widget.activeWorkspaceId,
                                 onCommand: widget.onCommand,
                               ),
-                              9 => PromptSnippetSettings(
+                              _snippetsSection => PromptSnippetSettings(
                                 store: widget.snippetStore,
                               ),
                               _connectionsSection => RemoteDaemonPanel(
@@ -2443,27 +2466,32 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   Widget _buildRoutingSection(FlintPalette p) {
     final models = widget.settings.availableModels.toList();
-    final routing = widget.settings.routing;
-
+    final settings = widget.settings;
+    final routing = settings.routing;
+    final profiles = settings.cliEngines.where((p) => p.enabled).toList();
     Widget roleRow({
       required String title,
       required String subtitle,
+      required ModelRole role,
       required ModelRef? current,
-      required bool optional,
-      required ValueChanged<ModelRef?> onChanged,
+      required String? cli,
     }) {
-      final opts = [
-        if (optional) '未启用',
-        for (final m in models) widget.settings.displayModel(m),
+      final optional = role != ModelRole.executor;
+      final choices = <(ModelRef?, String?, String)>[
+        if (optional) (null, null, '未启用'),
+        for (final m in models) (m.modelRef, null, settings.displayModel(m)),
+        for (final profile in profiles) (null, profile.id, profile.name),
       ];
-      final currentCfg = widget.settings.resolveModel(current);
-      final idx = currentCfg == null
-          ? (optional ? 0 : -1)
-          : models.indexOf(currentCfg) + (optional ? 1 : 0);
-      final label = currentCfg == null
-          ? (optional ? '未启用' : '未选择')
-          : widget.settings.displayModel(currentCfg);
-
+      final currentCfg = settings.resolveModel(current);
+      final idx = choices.indexWhere(
+        (item) =>
+            item.$2 == cli &&
+            (item.$1 == null
+                ? current == null
+                : currentCfg?.matchesRef(item.$1) == true),
+      );
+      final label = idx < 0 ? '未选择' : choices[idx].$3;
+      final offset = optional ? 1 : 0;
       return _SettingsCard(
         child: Row(
           spacing: 12,
@@ -2490,23 +2518,28 @@ class _FlintSettingsState extends State<FlintSettings> {
             ),
             Flexible(
               child: FlintPopoverMenu(
+                key: ValueKey('routing-${role.name}'),
                 label: label,
-                options: opts,
+                options: [for (final item in choices) item.$3],
+                sectionLabels: {
+                  if (models.isNotEmpty) offset: 'API 模型',
+                  if (profiles.isNotEmpty) offset + models.length: '本地订阅 CLI',
+                },
                 index: idx,
                 onSelected: _busy
                     ? null
-                    : (i) {
-                        if (optional && i == 0) {
-                          onChanged(null);
-                        } else {
-                          final m = models[optional ? i - 1 : i];
-                          onChanged(m.modelRef);
-                        }
-                      },
+                    : (i) => unawaited(
+                        _updateRouting(role, choices[i].$1, choices[i].$2),
+                      ),
               ),
             ),
             if (current != null && currentCfg?.supportsReasoning != false)
-              EffortPicker(model: current, onChanged: _busy ? null : onChanged),
+              EffortPicker(
+                model: current,
+                onChanged: _busy
+                    ? null
+                    : (ref) => unawaited(_updateRouting(role, ref, null)),
+              ),
           ],
         ),
       );
@@ -2517,40 +2550,45 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         const _SectionHeader(
           title: '编排与路由',
-          subtitle: '配置编排模型后，可在输入框选择「双模型编排」。选择任一单独模型即可切回单模型对话。',
+          subtitle: '在输入框的模型菜单中选择双模型编排或单个引擎。CLI 复用本机官方登录态，每次启动均需审批。',
         ),
-        if (models.isEmpty)
+        if (models.isEmpty && profiles.isEmpty)
           const _EmptySettingsCard(
-            title: '请先添加可用模型',
-            subtitle: '在「模型与费率」中启用至少一个模型后即可配置角色路由。',
+            title: '请先添加可用引擎',
+            subtitle: '启用 API 模型或本地订阅 CLI 后即可为各角色选择引擎。',
           )
         else ...[
+          if (settings.plannerName case final planner?)
+            _SettingsCard(
+              child: Text(
+                '规划：$planner → 执行：${settings.executorName ?? '未选择'}',
+                style: FlintText.style(
+                  size: 14,
+                  weight: FontWeight.w500,
+                  color: p.fg,
+                ),
+              ),
+            ),
           roleRow(
-            title: '编排模型（可选）',
-            subtitle: '负责只读勘察、任务拆解与预算封顶终审，派发子任务给执行模型。',
+            role: ModelRole.planner,
+            title: '主力规划（可选）',
+            subtitle: '只读勘察、拆解并复核任务。需绑定工作区并退出只读问答才能派发子任务。',
             current: routing.planner,
-            optional: true,
-            onChanged: (ref) => unawaited(
-              _updateRouting(planner: ref, clearPlanner: ref == null),
-            ),
+            cli: routing.plannerCli,
           ),
           roleRow(
+            role: ModelRole.executor,
             title: '默认执行模型',
-            subtitle: '新建会话默认使用的代码分析与修改执行模型。',
+            subtitle: '执行子任务，文件修改遵循工作区审批设置。',
             current: routing.executor,
-            optional: false,
-            onChanged: (ref) => unawaited(
-              _updateRouting(executor: ref, clearExecutor: ref == null),
-            ),
+            cli: routing.executorCli,
           ),
           roleRow(
+            role: ModelRole.summarizer,
             title: '后台摘要模型（可选）',
-            subtitle: '未单独指定时使用当前模型。摘要请求会计入模型用量。',
+            subtitle: '长对话自动生成增量摘要，未单独指定时使用当前 API 模型。摘要请求计入用量。',
             current: routing.summarizer,
-            optional: true,
-            onChanged: (ref) => unawaited(
-              _updateRouting(summarizer: ref, clearSummarizer: ref == null),
-            ),
+            cli: routing.summarizerCli,
           ),
         ],
         _compressionCard(p),
@@ -2835,6 +2873,256 @@ class _FlintSettingsState extends State<FlintSettings> {
     if (reply != null && mounted) {
       _syncShortcutControllers(null);
     }
+  }
+
+  Future<void> _probeCli() async {
+    final reply = await _run(const DesktopCommandProbeCliEngines());
+    if (mounted && reply is DesktopReplyDetectedCliEngines) {
+      setState(() => _detected = reply.engines);
+    }
+  }
+
+  Future<void> _saveCli(
+    CliEngineProfile profile, {
+    bool fromForm = false,
+  }) async {
+    final reply = await _run(
+      DesktopCommandSaveCliEngineProfile(profile: profile),
+      okMessage: '已更新本地 CLI 引擎',
+    );
+    if (mounted && reply is DesktopReplySettings && fromForm) {
+      setState(() {
+        _addingCli = false;
+        _cliName.clear();
+        _cliProgram.clear();
+        _cliArgs.clear();
+      });
+    }
+  }
+
+  void _addCustomCli() {
+    if (_cliName.text.trim().isEmpty || _cliProgram.text.trim().isEmpty) {
+      _flash('请填写引擎名称和程序绝对路径', error: true);
+      return;
+    }
+    final args = _cliArgs.text.trim();
+    unawaited(
+      _saveCli(
+        CliEngineProfile(
+          id: 'custom-${DateTime.now().microsecondsSinceEpoch}',
+          name: _cliName.text.trim(),
+          program: _cliProgram.text.trim(),
+          kind: CliEngineKind.custom,
+          args: args.isEmpty ? const [] : args.split(RegExp(r'\s+')),
+          enabled: true,
+        ),
+        fromForm: true,
+      ),
+    );
+  }
+
+  Widget _buildCliSection(FlintPalette p) {
+    final profiles = widget.settings.cliEngines;
+    Widget row(String name, String description, List<Widget> actions) =>
+        _SettingsCard(
+          child: Row(
+            spacing: 10,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 5,
+                  children: [
+                    Text(
+                      name,
+                      style: FlintText.style(
+                        size: 14,
+                        weight: FontWeight.w600,
+                        color: p.fg,
+                      ),
+                    ),
+                    Text(
+                      description,
+                      style: FlintText.style(
+                        size: 12,
+                        color: p.muted,
+                        height: 1.45,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              ...actions,
+            ],
+          ),
+        );
+    String status(CliEngineProfile profile) => [
+      profile.enabled ? '已启用' : '已停用',
+      ?profile.detectedVersion,
+      if (profile.verifiedDigestShort case final digest?) '已核验 $digest',
+    ].join(' · ');
+
+    Widget detected(DetectedCliEngine item) {
+      final path = item.programPath;
+      final id = 'local-${item.name.toLowerCase().replaceAll(' ', '-')}';
+      final added = profiles.any((e) => e.id == id);
+      if (!item.available || path == null) return row(item.name, '未检测到', []);
+      return row(item.name, '已发现 · ${item.versionHint ?? '版本未知'}\n$path', [
+        FlintButton(
+          label: added ? '已添加' : '添加',
+          tooltip: '添加 ${item.name}',
+          tonal: true,
+          onPressed: _busy || added
+              ? null
+              : () => unawaited(
+                  _saveCli(
+                    CliEngineProfile(
+                      id: id,
+                      name: item.name,
+                      program: path,
+                      kind: item.kind,
+                      detectedVersion: item.versionHint,
+                      enabled: true,
+                    ),
+                  ),
+                ),
+        ),
+      ]);
+    }
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      children: [
+        _SectionHeader(
+          title: '本地 CLI 引擎',
+          subtitle: '直接复用本机 CLI 官方登录态，Flint 不读取或存储账号凭证。',
+          trailing: FlintButton(
+            label: '探测本机 CLI',
+            icon: FlintGlyph.refresh,
+            primary: true,
+            onPressed: _busy ? null : () => unawaited(_probeCli()),
+          ),
+        ),
+        Text(
+          '仅添加可信程序。每次运行前都需确认，程序可使用当前用户的文件和网络权限。',
+          style: FlintText.style(size: 13, color: p.muted, height: 1.5),
+        ),
+        const SizedBox(height: 14),
+        if (_detected case final results?)
+          for (final item in results) detected(item)
+        else
+          const _EmptySettingsCard(
+            title: 'Codex、Claude Code、Antigravity 与 Gemini CLI',
+            subtitle: '探测会运行本机搜索路径中的程序来查询版本。请先确认这些程序可信。',
+          ),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                '我的引擎',
+                style: FlintText.style(
+                  size: 16,
+                  weight: FontWeight.w600,
+                  color: p.fg,
+                ),
+              ),
+            ),
+            FlintButton(
+              icon: FlintGlyph.plus,
+              label: '添加自定义 CLI',
+              onPressed: () => setState(() => _addingCli = !_addingCli),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        if (_addingCli)
+          _SettingsCard(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 10,
+              children: [
+                Text(
+                  '使用只读或受控程序，从标准输入读取问题，向标准输出逐行写入纯文本。请勿填写登录信息。',
+                  style: FlintText.style(size: 13, color: p.muted),
+                ),
+                _FormRow(
+                  label: '引擎名称',
+                  child: FlintField(
+                    key: const ValueKey('cli-name'),
+                    controller: _cliName,
+                    focusNode: _cliNameFocus,
+                    hint: '名称',
+                    onRail: true,
+                  ),
+                ),
+                _FormRow(
+                  label: '程序路径',
+                  child: FlintField(
+                    key: const ValueKey('cli-program'),
+                    controller: _cliProgram,
+                    focusNode: _cliProgramFocus,
+                    hint: '工作区外的本机可执行文件绝对路径',
+                    onRail: true,
+                  ),
+                ),
+                _FormRow(
+                  label: '固定参数',
+                  child: FlintField(
+                    key: const ValueKey('cli-args'),
+                    controller: _cliArgs,
+                    focusNode: _cliArgsFocus,
+                    hint: '可选，使用空格分隔非敏感选项',
+                    onRail: true,
+                  ),
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FlintButton(
+                    label: '保存引擎',
+                    primary: true,
+                    onPressed: _busy ? null : _addCustomCli,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        for (final profile in profiles)
+          row(profile.name, '${status(profile)}\n${profile.program}', [
+            FlintButton(
+              label: profile.enabled ? '停用' : '启用',
+              tonal: true,
+              onPressed: _busy
+                  ? null
+                  : () => unawaited(
+                      _saveCli(
+                        CliEngineProfile(
+                          id: profile.id,
+                          name: profile.name,
+                          kind: profile.kind,
+                          program: profile.program,
+                          args: profile.args,
+                          detectedVersion: profile.detectedVersion,
+                          verifiedDigestShort: profile.verifiedDigestShort,
+                          enabled: !profile.enabled,
+                        ),
+                      ),
+                    ),
+            ),
+            FlintButton(
+              icon: FlintGlyph.trash,
+              tooltip: '删除 ${profile.name}',
+              onPressed: _busy
+                  ? null
+                  : () => unawaited(
+                      _run(
+                        DesktopCommandRemoveCliEngineProfile(id: profile.id),
+                        okMessage: '已删除本地 CLI 引擎',
+                      ),
+                    ),
+            ),
+          ]),
+      ],
+    );
   }
 
   Widget _buildMcpSection(FlintPalette p) {

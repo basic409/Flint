@@ -2920,7 +2920,6 @@ void main() {
       final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
       expect(widthCmd.leftWidth, greaterThan(248));
 
-      // Settings keeps compact 32px rows as more sections are added.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
@@ -2928,8 +2927,18 @@ void main() {
       final tabs = find.byType(FlintPillTabs).first;
       final navigation = tester.widget<FlintPillTabs>(tabs);
       final labels = navigation.labels;
-      expect(labels, contains('常用提示模板'));
-      expect(labels, containsAll(['工作区设置', '预算与上下文', '项目验证']));
+      expect(
+        labels,
+        containsAll([
+          '编排与路由',
+          'MCP 服务',
+          '工作区设置',
+          '本地 CLI 引擎',
+          '预算与上下文',
+          '项目验证',
+          '常用提示模板',
+        ]),
+      );
       expect(navigation.itemHeight, FlintButtonSize.compact.height);
       expect(
         tester.getSize(tabs).height,

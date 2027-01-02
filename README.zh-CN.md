@@ -88,6 +88,7 @@ flint status
 | 执行命令并跟进任务 | [CLI](docs/CLI.md) | [命令行](docs/zh-CN/CLI.md) |
 | 配置模型并核对费用 | [Protocols](docs/PROTOCOLS.md) | [协议与计量](docs/zh-CN/PROTOCOLS.md) |
 | 审查 MCP 服务配置草稿 | [MCP templates](docs/MCP_TEMPLATES.md) | [MCP 配置模板](docs/zh-CN/MCP_TEMPLATES.md) |
+| 配置并审查生命周期钩子 | [Hooks](docs/HOOKS.md) | [生命周期钩子](docs/zh-CN/HOOKS.md) |
 | 了解权限与数据流向 | [Security](docs/SECURITY.md) | [安全说明](docs/zh-CN/SECURITY.md) |
 | 了解进程隔离与 Linux 可选沙箱 | [Sandbox](docs/SANDBOX.md) | [沙箱说明](docs/zh-CN/SANDBOX.md) |
 | 从源码追踪请求流程 | [Architecture](docs/ARCHITECTURE.md) | [架构说明](docs/zh-CN/ARCHITECTURE.md) |
