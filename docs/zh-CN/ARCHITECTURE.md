@@ -12,7 +12,7 @@ Flutter 桌面端与 `flint` CLI 共用当前用户的 Rust 后台服务。客�
 flowchart TB
   subgraph Clients["客户端"]
     direction LR
-    UI["<b>Flutter 桌面端</b><br/>Windows x64"]
+    UI["<b>Flutter 桌面端</b><br/>Windows x64<br/>Linux · macOS（开发版）"]
     CLI["<b>flint CLI</b><br/>Win · Linux · macOS"]
   end
 
@@ -54,11 +54,11 @@ flowchart TB
 | [CLI 托管](../../crates/cli-host) | 使用 ConPTY 和 POSIX PTY 管理进程，限制输出缓冲大小 |
 | [后台服务](../../crates/daemon) | 会话、调度、审批、工作树、凭据访问、本地 IPC 和 Windows 更新 |
 | [命令行](../../crates/cli) | 命令解析、服务请求、流式订阅和导出 |
-| [桌面端](../../apps/desktop) | Flutter 界面、本地客户端和 Windows 系统集成 |
+| [桌面端](../../apps/desktop) | Flutter 界面、本地客户端、Windows 系统集成及 [Linux GTK 和 macOS AppKit Runner](CROSS_PLATFORM_BUILD.md) |
 
 ## 请求流程
 
-1. 启动 Windows 应用或运行 `flint-daemon desktop-serve`。Windows 命名管道限制为当前用户 SID。Unix 在权限为 `0700` 的私有目录内使用权限为 `0600` 的套接字。这些客户端连接无需监听 TCP 端口。
+1. 启动桌面应用或运行 `flint-daemon desktop-serve`。桌面端优先连接本地服务，必要时启动同目录的后台服务。Windows 命名管道限制为当前用户 SID。Linux 和 macOS 上，桌面端与 CLI 共用私有目录（权限 `0700`）内的 Unix 域套接字 `~/.flint/history.sock`（权限 `0600`）。这些客户端连接无需监听 TCP 端口。
 2. [请求分发逻辑](../../crates/daemon/src/desktop.rs)核对会话、所选引擎与保存的权限策略。每个会话同时只能生成一个回复，跨会话最多同时生成四个。未绑定工作区的对话只读。
 3. 后台服务解析启用的模型和凭据，组装上下文并调用[配置的厂商](PROTOCOLS.md)。双模型编排时，编排模型明确委派文件范围。执行模型受本轮权限与委派范围共同约束。
 4. [权限检查](../../crates/core/src/permission.rs)核对操作和解析后的目标。内置工具在 Git 仓库中编辑时使用独立工作树。仓库边界无效时会阻止直接编辑，例如选中仓库内的子目录。独立的非 Git 目录则在原地修改。详见[审批与撤销边界](SECURITY.md)。
@@ -68,7 +68,9 @@ flowchart TB
 
 SQLite 使用 WAL 模式，保存会话历史、事件、检查点、快照引用和费用记录。较大的工具结果和 Diff 可按 BLAKE3 摘要单独存放。查询最近历史时可先读取摘要，按需加载大对象。
 
-启用关闭到托盘后，关闭窗口会保留后台服务。完全退出可能停止活跃任务。重启后需要复核中断的工作和待审批项，继续前先检查[历史](CLI.md#发送流式订阅与计量)与[变更](CLI.md#审批变更审查与回滚)。[备份](USER_GUIDE.md#更新与备份)时要将数据库和大对象一起保存。
+Windows 启用关闭到托盘后，关闭窗口会保留后台服务。Linux 和 macOS 关闭主窗口时会请求完全退出。关闭仅查看历史记录的窗口会保留后台服务。完全退出前，Flint 会检查活跃任务，并在停止这些任务前请求确认。后台服务会在退出前回收任务并执行 SQLite WAL 检查点操作。
+
+重启后需要复核中断的工作和待审批项，继续前先检查[历史](CLI.md#发送流式订阅与计量)与[变更](CLI.md#审批变更审查与回滚)。[备份](USER_GUIDE.md#更新与备份)时要将数据库和大对象一起保存。
 
 ## 验证
 
