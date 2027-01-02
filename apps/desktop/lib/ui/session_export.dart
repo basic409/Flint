@@ -527,7 +527,7 @@ class _ExportDialogState extends State<_ExportDialog> {
         excludeFromSemantics: true,
         onTap: toggle,
         child: Row(
-          spacing: 12,
+          spacing: 10,
           children: [
             Expanded(
               child: Text(
@@ -550,19 +550,19 @@ class _ExportDialogState extends State<_ExportDialog> {
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Material(
-          elevation: 0,
           color: p.popover,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: p.divider),
           ),
           child: SizedBox(
             width: 488,
             child: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 12,
+                spacing: 14,
                 children: [
                   Row(
                     children: [
@@ -592,16 +592,13 @@ class _ExportDialogState extends State<_ExportDialog> {
                   if (exporter == null && _feedback == null)
                     Text('正在读取会话…', style: FlintText.style(color: p.muted)),
                   if (exporter != null) ...[
-                    LayoutBuilder(
-                      builder: (context, bounds) => FlintPillTabs(
-                        vertical: bounds.maxWidth < 232,
-                        labels: [
-                          for (final f in SessionExportFormat.values) f.label,
-                        ],
-                        index: _format.index,
-                        onChanged: (i) => _update(
-                          () => _format = SessionExportFormat.values[i],
-                        ),
+                    FlintPillTabs(
+                      labels: [
+                        for (final f in SessionExportFormat.values) f.label,
+                      ],
+                      index: _format.index,
+                      onChanged: (i) => _update(
+                        () => _format = SessionExportFormat.values[i],
                       ),
                     ),
                     _option(
@@ -624,7 +621,7 @@ class _ExportDialogState extends State<_ExportDialog> {
                     DecoratedBox(
                       decoration: BoxDecoration(
                         color: p.surface,
-                        borderRadius: BorderRadius.circular(12),
+                        borderRadius: BorderRadius.circular(10),
                       ),
                       child: Padding(
                         padding: const EdgeInsets.all(12),
@@ -634,26 +631,17 @@ class _ExportDialogState extends State<_ExportDialog> {
                           children: [
                             Text(
                               '内容预览 · 共 $_length 个字符',
-                              style: FlintText.style(
-                                size: 12,
-                                monospace: true,
-                                color: p.muted,
-                              ),
+                              style: FlintText.style(size: 12, color: p.muted),
                             ),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(maxHeight: 136),
-                              child: SingleChildScrollView(
-                                primary: false,
-                                child: Text(
-                                  _preview,
-                                  key: const ValueKey('session-export-preview'),
-                                  style: FlintText.style(
-                                    size: 13,
-                                    color: p.fg,
-                                    monospace: true,
-                                    height: 1.5,
-                                  ),
-                                ),
+                            Text(
+                              _preview,
+                              key: const ValueKey('session-export-preview'),
+                              maxLines: 7,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 13,
+                                color: p.fg,
+                                height: 1.45,
                               ),
                             ),
                           ],

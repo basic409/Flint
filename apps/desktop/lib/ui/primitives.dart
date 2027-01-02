@@ -2,6 +2,7 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/gestures.dart' show GestureBinding;
+import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -20,33 +21,6 @@ EditableTextState? get focusedEditor => FocusManager
 bool get editorIsComposing {
   final editor = focusedEditor;
   return editor != null && isComposingText(editor.widget.controller.value);
-}
-
-extension ApprovalModeLabel on AgentMode {
-  String get label => switch (this) {
-    AgentMode.ask => '只读问答',
-    AgentMode.plan => '计划审批',
-    AgentMode.sandboxAuto => '受控审批',
-    AgentMode.fullAuto => '自主执行',
-  };
-
-  static const options = {
-    AgentMode.sandboxAuto: '受控审批 · 敏感操作需确认',
-    AgentMode.fullAuto: '自主执行 · 工作区内自动运行',
-  };
-}
-
-String approvalRiskLabel(String raw) {
-  final text = raw.trim();
-  final prefix = RegExp(r'^L([1-3])(?=\s|[：:·]|$)[\s：:·]*').firstMatch(text);
-  if (prefix == null) return text;
-  final detail = text.substring(prefix.end);
-  if (detail.isNotEmpty) return detail;
-  return switch (prefix[1]) {
-    '1' => '低风险',
-    '2' => '中风险',
-    _ => '高风险',
-  };
 }
 
 extension WorkspaceLabel on Workspace {
@@ -705,18 +679,6 @@ class _FlintIconPainter extends CustomPainter {
 
 String runningHint(String action) => '本轮正在执行，停止或等待本轮完成后可$action';
 
-String? sessionActionBlock(
-  String action, {
-  required bool running,
-  required bool pending,
-  required bool processing,
-}) {
-  if (running) return runningHint(action);
-  if (pending) return '请先处理待审批的请求，再$action';
-  if (processing) return '会话正在处理中，完成后可$action';
-  return null;
-}
-
 // Flutter's traditional highlight mode includes mouse clicks on desktop.
 // Observe navigation before traversal and clear it even on a click elsewhere.
 class _NavigationMode extends ValueNotifier<bool> {
@@ -769,7 +731,7 @@ class FlintFocusRing extends StatelessWidget {
   const FlintFocusRing({
     super.key,
     required this.child,
-    this.radius = FlintButtonSize.radius,
+    this.radius = 8,
     this.circular = false,
     this.inverse = false,
     this.focusNode,
@@ -816,7 +778,7 @@ class FlintFocusRing extends StatelessWidget {
 }
 
 /// Single-click tactile desktop button with keyboard-only focus feedback.
-class FlintButton extends StatelessWidget {
+class FlintButton extends StatefulWidget {
   const FlintButton({
     super.key,
     required this.onPressed,
@@ -883,20 +845,188 @@ class FlintButton extends StatelessWidget {
   final AlignmentGeometry alignment;
 
   @override
+  State<FlintButton> createState() => _FlintButtonState();
+}
+
+class _FlintButtonState extends State<FlintButton>
+    with SingleTickerProviderStateMixin {
+  final _states = WidgetStatesController();
+  late final AnimationController _scale = AnimationController.unbounded(
+    vsync: this,
+    value: 1.0,
+  );
+  bool _pressed = false;
+  bool _hovered = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _states.addListener(_syncStates);
+  }
+
+  void _syncStates() {
+    final nextPressed = _states.value.contains(WidgetState.pressed);
+    final nextHovered = _states.value.contains(WidgetState.hovered);
+    if (nextHovered != _hovered && mounted) {
+      setState(() => _hovered = nextHovered);
+    }
+    if (nextPressed == _pressed || !mounted) return;
+    _pressed = nextPressed;
+    final target = nextPressed && widget.onPressed != null ? 0.96 : 1.0;
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _scale.value = 1.0;
+    } else {
+      _scale.animateWith(
+        SpringSimulation(
+          FlintMotion.pressSpring,
+          _scale.value,
+          target,
+          _scale.velocity,
+        ),
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _states.removeListener(_syncStates);
+    _states.dispose();
+    _scale.dispose();
+    super.dispose();
+  }
+
+  Widget _animatedGlyph(FlintGlyph glyph) {
+    final base = FlintIcon(glyph, size: widget.iconSize);
+    if (widget.onPressed == null || MediaQuery.disableAnimationsOf(context)) {
+      return base;
+    }
+    final active = _hovered;
+    return switch (glyph) {
+      FlintGlyph.refresh => AnimatedRotation(
+        turns: active ? 0.5 : 0.0,
+        duration: const Duration(milliseconds: 280),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.settings => AnimatedRotation(
+        turns: active ? 0.15 : 0.0,
+        duration: const Duration(milliseconds: 220),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.plus || FlintGlyph.close => AnimatedScale(
+        scale: active ? 1.18 : 1.0,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.sun || FlintGlyph.spark || FlintGlyph.bolt => AnimatedSlide(
+        offset: active ? const Offset(0, -0.08) : Offset.zero,
+        duration: const Duration(milliseconds: 180),
+        curve: FlintMotion.easeOut,
+        child: AnimatedScale(
+          scale: active ? 1.18 : 1.0,
+          duration: const Duration(milliseconds: 180),
+          curve: FlintMotion.easeOut,
+          child: base,
+        ),
+      ),
+      FlintGlyph.moon => AnimatedSlide(
+        offset: active ? const Offset(0, -0.10) : Offset.zero,
+        duration: const Duration(milliseconds: 180),
+        curve: FlintMotion.easeOut,
+        child: AnimatedRotation(
+          turns: active ? -0.06 : 0.0,
+          duration: const Duration(milliseconds: 180),
+          curve: FlintMotion.easeOut,
+          child: base,
+        ),
+      ),
+      FlintGlyph.search => AnimatedSlide(
+        offset: active ? const Offset(0.06, -0.06) : Offset.zero,
+        duration: const Duration(milliseconds: 170),
+        curve: FlintMotion.easeOut,
+        child: AnimatedScale(
+          scale: active ? 1.16 : 1.0,
+          duration: const Duration(milliseconds: 170),
+          curve: FlintMotion.easeOut,
+          child: base,
+        ),
+      ),
+      FlintGlyph.arrowUp => AnimatedSlide(
+        offset: active ? const Offset(0, -0.18) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.arrowDown || FlintGlyph.download => AnimatedSlide(
+        offset: active ? const Offset(0, 0.18) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.arrowLeft || FlintGlyph.sidebarLeft => AnimatedSlide(
+        offset: active ? const Offset(-0.16, 0) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.sidebarRight => AnimatedSlide(
+        offset: active ? const Offset(0.16, 0) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.pin || FlintGlyph.edit => AnimatedSlide(
+        offset: active ? const Offset(0.10, -0.10) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.archive => AnimatedSlide(
+        offset: active ? const Offset(0, 0.14) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.trash => AnimatedRotation(
+        turns: active ? -0.06 : 0.0,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      FlintGlyph.folder ||
+      FlintGlyph.copy ||
+      FlintGlyph.diff ||
+      FlintGlyph.plan ||
+      FlintGlyph.terminal ||
+      FlintGlyph.shield ||
+      FlintGlyph.branch ||
+      FlintGlyph.link => AnimatedSlide(
+        offset: active ? const Offset(0, -0.14) : Offset.zero,
+        duration: const Duration(milliseconds: 160),
+        curve: FlintMotion.easeOut,
+        child: base,
+      ),
+      _ => base,
+    };
+  }
+
+  @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final enabled = onPressed != null;
-    final reason = enabled ? null : disabledTooltip;
-    final locked = !enabled && showLockBadge;
-    final iconOnly = label == null && icon != null;
-    final OutlinedBorder shape = circular
+    final enabled = widget.onPressed != null;
+    final reason = enabled ? null : widget.disabledTooltip;
+    final locked = !enabled && widget.showLockBadge;
+    final iconOnly = widget.label == null && widget.icon != null;
+    final OutlinedBorder shape = widget.circular
         ? const CircleBorder()
         : RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(FlintButtonSize.radius),
           );
 
     Color bg(Set<WidgetState> states) {
-      if (danger) {
+      if (widget.danger) {
         if (!enabled) return p.surface;
         if (states.contains(WidgetState.pressed)) {
           return Color.lerp(p.dangerBg, p.dangerFg, 0.12)!;
@@ -906,16 +1036,16 @@ class FlintButton extends StatelessWidget {
         }
         return p.dangerBg;
       }
-      if (!enabled && (selected || primary)) return p.active;
-      if (primary) {
+      if (!enabled && (widget.selected || widget.primary)) return p.active;
+      if (widget.primary) {
         if (states.contains(WidgetState.pressed)) return p.accentPressed;
         if (states.contains(WidgetState.hovered)) return p.accentHover;
         return p.accent;
       }
       if (enabled && states.contains(WidgetState.pressed)) return p.pressed;
-      if (selected) return p.accentSurface;
+      if (widget.selected) return p.accentSurface;
       if (enabled && states.contains(WidgetState.hovered)) return p.hover;
-      if (tonal) return p.elevated;
+      if (widget.tonal) return p.elevated;
       return Colors.transparent;
     }
 
@@ -923,10 +1053,10 @@ class FlintButton extends StatelessWidget {
       if (!enabled) {
         return reason == null ? p.muted : p.muted.withValues(alpha: 0.78);
       }
-      if (danger) return p.dangerFg;
-      if (primary) return p.onAccent;
+      if (widget.danger) return p.dangerFg;
+      if (widget.primary) return p.onAccent;
       if (states.contains(WidgetState.pressed)) return p.fg;
-      if (selected) return p.accent;
+      if (widget.selected) return p.accent;
       if (states.contains(WidgetState.hovered) ||
           states.contains(WidgetState.focused)) {
         return p.fg;
@@ -935,58 +1065,65 @@ class FlintButton extends StatelessWidget {
     }
 
     final pad =
-        padding ??
+        widget.padding ??
         (iconOnly
             ? EdgeInsets.zero
-            : EdgeInsets.symmetric(horizontal: _dimensions.inset));
+            : EdgeInsets.symmetric(horizontal: widget._dimensions.inset));
 
     final child = iconOnly
         ? Semantics(
-            label: tooltip,
-            child: FlintIcon(locked ? FlintGlyph.lock : icon!, size: iconSize),
+            label: widget.tooltip,
+            child: _animatedGlyph(locked ? FlintGlyph.lock : widget.icon!),
           )
         : Row(
-            mainAxisSize: expand ? MainAxisSize.max : MainAxisSize.min,
-            mainAxisAlignment: alignment == Alignment.centerLeft
+            mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
+            mainAxisAlignment: widget.alignment == Alignment.centerLeft
                 ? MainAxisAlignment.start
                 : MainAxisAlignment.center,
             spacing: 6,
             children: [
-              if (icon case final g?) FlintIcon(g, size: iconSize),
-              if (label case final text?)
+              if (widget.icon case final g?) _animatedGlyph(g),
+              if (widget.label case final text?)
                 Flexible(
                   child: Text(
                     text,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: FlintText.style(
-                      size: fontSize,
-                      weight: primary ? FontWeight.w600 : FontWeight.w500,
+                      size: widget.fontSize,
+                      weight: widget.primary
+                          ? FontWeight.w600
+                          : FontWeight.w500,
                     ),
                   ),
                 ),
               if (locked)
                 const FlintIcon(FlintGlyph.lock, size: 13)
-              else if (trailingIcon case final g?)
-                FlintIcon(g, size: math.max(12, iconSize - 2)),
+              else if (widget.trailingIcon case final g?)
+                FlintIcon(g, size: math.max(12, widget.iconSize - 2)),
             ],
           );
 
     Widget button = TextButton(
-      focusNode: focusNode,
-      onPressed: onPressed,
+      focusNode: widget.focusNode,
+      statesController: _states,
+      onPressed: widget.onPressed,
       style: ButtonStyle(
-        alignment: alignment,
+        alignment: widget.alignment,
         visualDensity: VisualDensity.standard,
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         minimumSize: WidgetStatePropertyAll(
-          iconOnly ? Size.square(height) : Size(_dimensions.minWidth, height),
+          iconOnly
+              ? Size.square(widget.height)
+              : Size(widget._dimensions.minWidth, widget.height),
         ),
         maximumSize: iconOnly
             ? null
-            : WidgetStatePropertyAll(Size.fromWidth(_dimensions.maxWidth)),
+            : WidgetStatePropertyAll(
+                Size.fromWidth(widget._dimensions.maxWidth),
+              ),
         fixedSize: iconOnly
-            ? WidgetStatePropertyAll(Size.square(height))
+            ? WidgetStatePropertyAll(Size.square(widget.height))
             : null,
         padding: WidgetStatePropertyAll(pad),
         shape: WidgetStatePropertyAll(shape),
@@ -1005,7 +1142,7 @@ class FlintButton extends StatelessWidget {
       child: child,
     );
 
-    final hint = reason ?? tooltip;
+    final hint = reason ?? widget.tooltip;
     if (hint != null) {
       button = Tooltip(
         message: hint,
@@ -1015,16 +1152,28 @@ class FlintButton extends StatelessWidget {
     }
 
     button = FlintFocusRing(
-      focusNode: focusNode,
-      circular: circular,
-      inverse: primary && !danger,
+      focusNode: widget.focusNode,
+      circular: widget.circular,
+      inverse: widget.primary && !widget.danger,
       child: button,
     );
-    if (expand && !iconOnly) {
+    if (widget.expand && !iconOnly) {
       // Loosen a stretching Column before applying the action width cap.
-      button = Align(widthFactor: 1, alignment: alignment, child: button);
+      button = Align(
+        widthFactor: 1,
+        alignment: widget.alignment,
+        child: button,
+      );
     }
-    return button;
+    return AnimatedBuilder(
+      animation: _scale,
+      child: button,
+      builder: (context, child) => Transform.scale(
+        scale: _scale.value,
+        transformHitTests: false,
+        child: child,
+      ),
+    );
   }
 }
 
@@ -1033,8 +1182,8 @@ class FlintFadeIn extends StatelessWidget {
   const FlintFadeIn({
     super.key,
     required this.child,
-    this.duration = FlintMotion.fast,
-    this.offsetY = 0,
+    this.duration = const Duration(milliseconds: 140),
+    this.offsetY = 4.0,
   });
 
   final Widget child;
@@ -1043,12 +1192,10 @@ class FlintFadeIn extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (MediaQuery.disableAnimationsOf(context) || duration == Duration.zero) {
-      return child;
-    }
+    if (MediaQuery.disableAnimationsOf(context)) return child;
     return TweenAnimationBuilder<double>(
       tween: Tween(begin: 0.0, end: 1.0),
-      duration: duration > FlintMotion.normal ? FlintMotion.normal : duration,
+      duration: duration,
       curve: FlintMotion.easeOut,
       child: child,
       builder: (context, t, child) => Opacity(
@@ -1056,7 +1203,7 @@ class FlintFadeIn extends StatelessWidget {
         child: offsetY == 0
             ? child
             : Transform.translate(
-                offset: Offset(0, snapToPixel(context, offsetY * (1.0 - t))),
+                offset: Offset(0, offsetY * (1.0 - t)),
                 child: child,
               ),
       ),
@@ -1064,17 +1211,18 @@ class FlintFadeIn extends StatelessWidget {
   }
 }
 
-/// Keep the incoming view legible from the first frame. There is only one
-/// live subtree, so a quick second switch never hits the previous view.
+/// Single-layer directional settle transition (starts at soft 0.4 opacity with
+/// a pixel-snapped 6px glide) — zero blank white flash, zero double-text
+/// ghosting, zero listener leaks.
 class FlintSlideSwitch extends StatelessWidget {
   const FlintSlideSwitch({
     super.key,
     required this.child,
     this.direction = 1.0,
     this.axis = Axis.vertical,
-    this.distance = 2,
-    this.duration = FlintMotion.normal,
-    this.reverseDuration = FlintMotion.fast,
+    this.distance = 6.0,
+    this.duration = const Duration(milliseconds: 165),
+    this.reverseDuration = const Duration(milliseconds: 110),
   });
 
   final Widget child;
@@ -1086,27 +1234,21 @@ class FlintSlideSwitch extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final time = direction < 0 ? reverseDuration : duration;
-    if (MediaQuery.disableAnimationsOf(context) || time == Duration.zero) {
-      return child;
-    }
+    if (MediaQuery.disableAnimationsOf(context)) return child;
     return ClipRect(
       child: TweenAnimationBuilder<double>(
         key: child.key,
         tween: Tween(begin: 0.0, end: 1.0),
-        duration: time > FlintMotion.normal ? FlintMotion.normal : time,
-        curve: FlintMotion.easeOut,
+        duration: duration,
+        curve: Curves.easeOutCubic,
         child: RepaintBoundary(child: child),
         builder: (context, t, inner) {
-          final delta = snapToPixel(
-            context,
-            (1.0 - t) * math.min(distance, 2.0) * direction,
-          );
+          final delta = snapToPixel(context, (1.0 - t) * distance * direction);
           final offset = axis == Axis.vertical
               ? Offset(0, delta)
               : Offset(delta, 0);
           return Opacity(
-            opacity: 0.8 + 0.2 * t,
+            opacity: 0.4 + 0.6 * t,
             child: Transform.translate(offset: offset, child: inner),
           );
         },
@@ -1140,6 +1282,8 @@ class _FlintPresenceState extends State<FlintPresence>
   late final AnimationController _ctrl = AnimationController(
     vsync: this,
     value: widget.visible ? 1.0 : 0.0,
+    duration: const Duration(milliseconds: 165),
+    reverseDuration: const Duration(milliseconds: 120),
   );
 
   @override
@@ -1152,7 +1296,9 @@ class _FlintPresenceState extends State<FlintPresence>
     } else {
       _ctrl.animateTo(
         target,
-        duration: widget.visible ? FlintMotion.fast : FlintMotion.close,
+        duration: widget.visible
+            ? const Duration(milliseconds: 165)
+            : const Duration(milliseconds: 120),
         curve: widget.visible ? FlintMotion.easeOut : FlintMotion.easeExit,
       );
     }
@@ -1175,7 +1321,7 @@ class _FlintPresenceState extends State<FlintPresence>
       }
       Widget out = Transform.translate(
         offset: Offset(0, snapToPixel(context, widget.slideY * (1.0 - t))),
-        child: child,
+        child: Transform.scale(scale: 0.93 + 0.07 * t, child: child),
       );
       if (widget.collapseWidth) {
         out = ClipRect(
@@ -1414,7 +1560,8 @@ class _FlintAccordionState extends State<FlintAccordion>
   );
 }
 
-/// A single selection surface travels independently of the tab labels.
+/// Borderless horizontal or vertical segmented tabs with interruptible
+/// spring-driven gliding pill.
 class FlintPillTabs extends StatefulWidget {
   const FlintPillTabs({
     super.key,
@@ -1473,18 +1620,14 @@ class _FlintPillTabsState extends State<FlintPillTabs>
         !mapEquals(oldWidget.groupTitles, widget.groupTitles)) {
       _pos.value = next;
     } else if (widget.index != oldWidget.index) {
-      // Carry velocity through a reversal, but always land within one short
-      // transition. The first cubic control point sets the initial slope.
-      final distance = next - _pos.value;
-      final seconds =
-          FlintMotion.normal.inMicroseconds / Duration.microsecondsPerSecond;
-      final slope = distance == 0
-          ? 0.0
-          : (_pos.velocity * seconds / distance).clamp(-1.0, 3.0);
-      _pos.animateTo(
-        next,
-        duration: FlintMotion.normal,
-        curve: Cubic(1 / 3, slope / 3, 2 / 3, 1),
+      _pos.animateWith(
+        SpringSimulation(
+          FlintMotion.pillSpring,
+          _pos.value,
+          next,
+          _pos.velocity,
+          snapToEnd: true,
+        ),
       );
     }
   }
@@ -1548,9 +1691,23 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                         decoration: BoxDecoration(
                           color: p.accentSurface,
                           borderRadius: BorderRadius.circular(
-                            FlintButtonSize.radius,
+                            widget.vertical ? 9 : FlintButtonSize.radius,
                           ),
                         ),
+                        child: widget.vertical
+                            ? Align(
+                                alignment: Alignment.centerLeft,
+                                child: Container(
+                                  width: 3,
+                                  height: 18,
+                                  margin: const EdgeInsets.only(left: 5),
+                                  decoration: BoxDecoration(
+                                    color: p.accent,
+                                    borderRadius: BorderRadius.circular(2),
+                                  ),
+                                ),
+                              )
+                            : null,
                       ),
                     ),
                     builder: (context, child) {
@@ -1601,7 +1758,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                       width: width(i),
                       height: widget.itemHeight,
                       child: FlintFocusRing(
-                        radius: FlintButtonSize.radius,
+                        radius: widget.vertical ? 9 : 7,
                         child: ValueListenableBuilder(
                           valueListenable: FlintFocusRing._navigation,
                           builder: (_, keyboard, _) =>
@@ -1653,14 +1810,16 @@ class _FlintPillTabsState extends State<FlintPillTabs>
           }),
           shape: WidgetStatePropertyAll(
             RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+              borderRadius: BorderRadius.circular(
+                widget.vertical ? 9 : FlintButtonSize.radius,
+              ),
             ),
           ),
           side: const WidgetStatePropertyAll(BorderSide.none),
           alignment: widget.vertical ? Alignment.centerLeft : Alignment.center,
           padding: WidgetStatePropertyAll(
             widget.vertical
-                ? const EdgeInsets.symmetric(horizontal: 10)
+                ? const EdgeInsets.only(left: 16, right: 10)
                 : EdgeInsets.zero,
           ),
         ),
@@ -1675,7 +1834,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: FlintText.style(
-                  size: widget.fontSize,
+                  size: widget.fontSize.roundToDouble(),
                   weight: selected ? FontWeight.w600 : FontWeight.w500,
                 ),
               ),
@@ -1713,10 +1872,14 @@ class _FlintSwitchState extends State<FlintSwitch>
     if (MediaQuery.disableAnimationsOf(context)) {
       _ctrl.value = target;
     } else {
-      _ctrl.animateTo(
-        target,
-        duration: FlintMotion.fast,
-        curve: FlintMotion.easeOut,
+      _ctrl.animateWith(
+        SpringSimulation(
+          FlintMotion.switchSpring,
+          _ctrl.value,
+          target,
+          _ctrl.velocity,
+          snapToEnd: true,
+        ),
       );
     }
   }
@@ -1804,7 +1967,7 @@ class FlintField extends StatelessWidget {
     this.enabled = true,
     this.maxLines = 1,
     this.minLines,
-    this.fontSize = 13,
+    this.fontSize = 14,
     this.toolbar = false,
     this.radius = FlintButtonSize.radius,
     this.onRail = false,
@@ -1969,23 +2132,27 @@ class FlintPopoverMenu extends StatefulWidget {
 
 class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     with SingleTickerProviderStateMixin {
+  static const _rowHeight = 38.0;
   static const _inset = 6.0;
 
   final _overlay = OverlayPortalController();
   final _trigger = FocusNode();
   final _menu = FocusScopeNode();
-  late final _motion =
-      AnimationController(
-        vsync: this,
-        duration: FlintMotion.menuOpen,
-        reverseDuration: FlintMotion.menuClose,
-      )..addStatusListener((status) {
-        if (!_open && status == AnimationStatus.dismissed) _overlay.hide();
-      });
+  late final AnimationController _motion =
+      AnimationController.unbounded(vsync: this, value: 0.0)
+        ..addStatusListener((_) {
+          if (!_open && !_motion.isAnimating && _motion.value <= 0.002) {
+            _motion.value = 0.0;
+            _overlay.hide();
+          }
+        });
+  late final Animation<double> _opacity = ClampedAnimation(_motion);
 
   bool _open = false;
   int _highlighted = -1;
   int? _pendingIndex;
+  Offset? _lockedOrigin;
+  Size? _lockedTriggerSize;
   double? _cachedWidest;
   int _cachedWidthKey = 0;
 
@@ -1998,11 +2165,17 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     if (_open && (widget.onSelected == null || widget.options.isEmpty)) {
       _open = false;
       _menu.unfocus();
-      // An async lock can arrive in the same frame as the open gesture.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_open) _overlay.hide();
-      });
+      _launchMotion(false);
     }
+  }
+
+  void _launchMotion(bool show) {
+    final target = show ? 1.0 : 0.0;
+    _motion.animateTo(
+      target,
+      duration: show ? FlintMotion.menuOpen : FlintMotion.menuClose,
+      curve: show ? FlintMotion.easeOut : FlintMotion.easeExit,
+    );
   }
 
   @override
@@ -2015,11 +2188,14 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 
   void _toggle(bool show, {bool restoreFocus = false}) {
     if (_open == show) return;
+    final coldOpen = show && !_overlay.isShowing;
     setState(() {
       _open = show;
       if (show) {
         _highlighted = -1;
         _pendingIndex = null;
+        _lockedOrigin = null;
+        _lockedTriggerSize = null;
       }
     });
     if (show) {
@@ -2034,14 +2210,17 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       _menu.unfocus();
       _trigger.unfocus();
     }
+    final target = show ? 1.0 : 0.0;
     if (MediaQuery.disableAnimationsOf(context)) {
-      _motion.value = show ? 1 : 0;
-    } else if (show) {
-      _motion.forward();
-    } else if (!_motion.isDismissed) {
-      _motion.reverse();
+      _motion.value = target;
+      if (!show) _overlay.hide();
+    } else if (coldOpen) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _open) _launchMotion(true);
+      });
+    } else {
+      _launchMotion(show);
     }
-    if (!show && _motion.isDismissed && _overlay.isShowing) _overlay.hide();
   }
 
   void _choose(int i, {bool restoreFocus = false}) {
@@ -2082,28 +2261,20 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
   Widget _popup(BuildContext context, OverlayChildLayoutInfo info) {
     final p = FlintPalette.of(context);
     final size = info.overlaySize;
-    final origin = MatrixUtils.transformPoint(
+    // Lock trigger anchor on open so the button's press-release spring never
+    // shifts the popup mid-flight (prevents end-of-open jitter).
+    final origin = _lockedOrigin ??= MatrixUtils.transformPoint(
       info.childPaintTransform,
       Offset.zero,
     );
-    final triggerSize = info.childSize;
+    final triggerSize = _lockedTriggerSize ??= info.childSize;
     final bottom = origin.dy + triggerSize.height;
     final footer = widget.footer;
-    // Reserve both scaled lines before positioning the menu. The sliver's
-    // extents and the actual rows must use the same text metrics.
-    final scaler = MediaQuery.textScalerOf(context);
-    final rowHeight = math.max(
-      38.0,
-      (scaler.scale(13) * _MenuRow.lineHeight).ceilToDouble() + 10,
-    );
-    final subtitleHeight = math.max(
-      20.0,
-      (scaler.scale(12) * _MenuRow.lineHeight).ceilToDouble(),
-    );
-    final sectionHeight = subtitleHeight + 8;
-    final footerH = footer == null ? 0.0 : rowHeight + 6;
+    final footerH = footer == null ? 0.0 : _rowHeight + 6;
+    const sectionHeight = 28.0;
+    const subtitleHeight = 20.0;
     final contentH =
-        widget.options.length * rowHeight +
+        widget.options.length * _rowHeight +
         widget.sectionLabels.length * sectionHeight +
         widget.subtitles.length * subtitleHeight;
     final desiredH = math.min(288.0, contentH + _inset * 2 + footerH);
@@ -2115,19 +2286,20 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final height = math
         .min(
           desiredH,
-          math.max(rowHeight + _inset * 2, showAbove ? aboveRoom : belowRoom),
+          math.max(_rowHeight + _inset * 2, showAbove ? aboveRoom : belowRoom),
         )
         .ceilToDouble();
 
+    final scaler = MediaQuery.textScalerOf(context);
     final widthKey = Object.hashAll([
       ...widget.options,
       ...widget.sectionLabels.values,
       ...widget.subtitles.values,
       widget.footer?.label,
-      scaler.scale(13),
+      scaler.scale(14),
     ]);
     if (_cachedWidest == null || _cachedWidthKey != widthKey) {
-      final style = FlintText.style(size: 13, weight: FontWeight.w500);
+      final style = FlintText.style(size: 14, weight: FontWeight.w500);
       double measure(String text, {bool hasIcon = false}) {
         final tp = TextPainter(
           text: TextSpan(text: text, style: style),
@@ -2164,8 +2336,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final left = origin.dx.clamp(8.0, math.max(8.0, size.width - width - 8));
     final top = showAbove ? origin.dy - height - 6 : bottom + 6;
     final checkedIdx = _pendingIndex ?? widget.index;
-    final showFooter =
-        footer != null && height >= footerH + rowHeight + _inset * 2;
+    final showFooter = footer != null && height >= footerH + _rowHeight;
 
     return Stack(
       children: [
@@ -2178,116 +2349,138 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
             ignoring: !_open,
             child: TapRegion(
               groupId: _overlay,
-              child: FadeTransition(
-                opacity: _motion,
-                child: RepaintBoundary(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      color: p.popover,
-                      borderRadius: BorderRadius.circular(
-                        FlintButtonSize.radius + 2,
+              child: AnimatedBuilder(
+                animation: _motion,
+                builder: (context, child) {
+                  final t = _motion.value.clamp(0.0, 1.0);
+                  // Pure pixel-snapped glide (no fractional Transform.scale on
+                  // 96 DPI Skia text) eliminates end-of-open snap/jitter.
+                  final dy = snapToPixel(
+                    context,
+                    (showAbove ? 6.0 : -6.0) * (1.0 - t),
+                  );
+                  return Transform.translate(
+                    offset: Offset(0, dy),
+                    child: child,
+                  );
+                },
+                child: FadeTransition(
+                  opacity: _opacity,
+                  child: RepaintBoundary(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        color: p.popover,
+                        borderRadius: BorderRadius.circular(
+                          FlintButtonSize.radius + _inset,
+                        ),
                       ),
-                    ),
-                    child: Padding(
-                      padding: const EdgeInsets.all(_inset),
-                      child: MouseRegion(
-                        onExit: (_) {
-                          if (_open && _highlighted != -1) {
-                            setState(() => _highlighted = -1);
-                          }
-                        },
-                        child: FocusScope(
-                          node: _menu,
-                          onKeyEvent: _onKey,
-                          child: Column(
-                            children: [
-                              Expanded(
-                                child: ListView.builder(
-                                  padding: EdgeInsets.zero,
-                                  primary: false,
-                                  itemExtentBuilder: (i, _) =>
-                                      rowHeight +
-                                      (widget.sectionLabels.containsKey(i)
-                                          ? sectionHeight
-                                          : 0) +
-                                      (widget.subtitles.containsKey(i)
-                                          ? subtitleHeight
-                                          : 0),
-                                  itemCount: showFooter
-                                      ? widget.options.length
-                                      : _entryCount,
-                                  itemBuilder: (context, i) {
-                                    final isFooter = i == widget.options.length;
-                                    final row = _MenuRow(
-                                      subtitle: widget.subtitles[i],
-                                      label: isFooter
-                                          ? footer!.label
-                                          : widget.options[i],
-                                      icon: isFooter ? footer!.icon : null,
-                                      checked: !isFooter && i == checkedIdx,
-                                      highlighted: i == _highlighted,
-                                      onHover: () {
-                                        if (_open && _highlighted != i) {
-                                          setState(() => _highlighted = i);
-                                        }
-                                      },
-                                      onTap: () => _choose(i),
-                                    );
-                                    final heading = widget.sectionLabels[i];
-                                    if (heading == null) return row;
-                                    return Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        Container(
-                                          height: sectionHeight,
-                                          alignment: Alignment.centerLeft,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 10,
-                                          ),
-                                          child: Text(
-                                            heading,
-                                            maxLines: 1,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: FlintText.style(
-                                              size: 12,
-                                              height: _MenuRow.lineHeight,
-                                              color: p.muted,
-                                              weight: FontWeight.w600,
+                      child: Padding(
+                        padding: const EdgeInsets.all(_inset),
+                        child: MouseRegion(
+                          onExit: (_) {
+                            if (_open && _highlighted != -1) {
+                              setState(() => _highlighted = -1);
+                            }
+                          },
+                          child: FocusScope(
+                            node: _menu,
+                            onKeyEvent: _onKey,
+                            child: Column(
+                              children: [
+                                Expanded(
+                                  child: ListView.builder(
+                                    padding: EdgeInsets.zero,
+                                    primary: false,
+                                    itemExtentBuilder: (i, _) =>
+                                        _rowHeight +
+                                        (widget.sectionLabels.containsKey(i)
+                                            ? sectionHeight
+                                            : 0) +
+                                        (widget.subtitles.containsKey(i)
+                                            ? subtitleHeight
+                                            : 0),
+                                    itemCount: showFooter
+                                        ? widget.options.length
+                                        : _entryCount,
+                                    itemBuilder: (context, i) {
+                                      final isFooter =
+                                          i == widget.options.length;
+                                      final row = _MenuRow(
+                                        subtitle: widget.subtitles[i],
+                                        label: isFooter
+                                            ? footer!.label
+                                            : widget.options[i],
+                                        icon: isFooter ? footer!.icon : null,
+                                        checked: !isFooter && i == checkedIdx,
+                                        highlighted: i == _highlighted,
+                                        onHover: () {
+                                          if (_open && _highlighted != i) {
+                                            setState(() => _highlighted = i);
+                                          }
+                                        },
+                                        onTap: () => _choose(i),
+                                      );
+                                      final heading = widget.sectionLabels[i];
+                                      if (heading == null) return row;
+                                      return Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          Container(
+                                            height: sectionHeight,
+                                            alignment: Alignment.centerLeft,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                            ),
+                                            child: Text(
+                                              heading,
+                                              style: FlintText.style(
+                                                size: 12,
+                                                color: p.muted,
+                                                weight: FontWeight.w600,
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                        Expanded(child: row),
-                                      ],
-                                    );
-                                  },
-                                ),
-                              ),
-                              if (showFooter) ...[
-                                const SizedBox(height: 6),
-                                SizedBox(
-                                  height: rowHeight,
-                                  child: _MenuRow(
-                                    label: footer.label,
-                                    icon: footer.icon,
-                                    checked: false,
-                                    highlighted:
-                                        _highlighted == widget.options.length,
-                                    onHover: () {
-                                      if (_open &&
-                                          _highlighted !=
-                                              widget.options.length) {
-                                        setState(
-                                          () => _highlighted =
-                                              widget.options.length,
-                                        );
-                                      }
+                                          Expanded(child: row),
+                                        ],
+                                      );
                                     },
-                                    onTap: () => _choose(widget.options.length),
                                   ),
                                 ),
+                                if (showFooter) ...[
+                                  Container(
+                                    height: 1,
+                                    margin: const EdgeInsets.symmetric(
+                                      horizontal: 6,
+                                      vertical: 2,
+                                    ),
+                                    color: p.divider,
+                                  ),
+                                  SizedBox(
+                                    height: _rowHeight,
+                                    child: _MenuRow(
+                                      label: footer.label,
+                                      icon: footer.icon,
+                                      checked: false,
+                                      highlighted:
+                                          _highlighted == widget.options.length,
+                                      onHover: () {
+                                        if (_open &&
+                                            _highlighted !=
+                                                widget.options.length) {
+                                          setState(
+                                            () => _highlighted =
+                                                widget.options.length,
+                                          );
+                                        }
+                                      },
+                                      onTap: () =>
+                                          _choose(widget.options.length),
+                                    ),
+                                  ),
+                                ],
                               ],
-                            ],
+                            ),
                           ),
                         ),
                       ),
@@ -2335,7 +2528,6 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 }
 
 class _MenuRow extends StatefulWidget {
-  static const lineHeight = 1.4;
   const _MenuRow({
     required this.label,
     this.subtitle,
@@ -2365,7 +2557,7 @@ class _MenuRowState extends State<_MenuRow>
     vsync: this,
     value: 0.0,
     duration: FlintMotion.checkDraw,
-    reverseDuration: FlintMotion.close,
+    reverseDuration: const Duration(milliseconds: 110),
   );
 
   @override
@@ -2422,7 +2614,7 @@ class _MenuRowState extends State<_MenuRow>
                 : widget.highlighted
                 ? p.popoverHover
                 : null,
-            borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+            borderRadius: BorderRadius.circular(8),
           ),
           child: Row(
             spacing: 8,
@@ -2439,8 +2631,7 @@ class _MenuRowState extends State<_MenuRow>
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: FlintText.style(
-                        size: 13,
-                        height: _MenuRow.lineHeight,
+                        size: 14,
                         weight: widget.checked
                             ? FontWeight.w600
                             : FontWeight.w500,
@@ -2454,11 +2645,7 @@ class _MenuRowState extends State<_MenuRow>
                           detail,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(
-                            size: 12,
-                            height: _MenuRow.lineHeight,
-                            color: p.muted,
-                          ),
+                          style: FlintText.style(size: 12, color: p.muted),
                         ),
                       ),
                   ],
@@ -2544,7 +2731,9 @@ Future<bool> showFlintConfirmDialog({
     barrierDismissible: true,
     barrierLabel: cancelLabel,
     barrierColor: Colors.black.withValues(alpha: dark ? 0.52 : 0.26),
-    transitionDuration: FlintMotion.resolve(context, FlintMotion.overlayOpen),
+    transitionDuration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 150),
     pageBuilder: (dialogContext, _, _) {
       final p = FlintPalette.of(dialogContext);
       return Center(
@@ -2560,7 +2749,7 @@ Future<bool> showFlintConfirmDialog({
           },
           child: Material(
             color: p.popover,
-            borderRadius: BorderRadius.circular(10),
+            borderRadius: BorderRadius.circular(16),
             clipBehavior: Clip.antiAlias,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 380, minWidth: 320),
@@ -2622,7 +2811,12 @@ Future<bool> showFlintConfirmDialog({
     },
     transitionBuilder: (ctx, animation, _, child) {
       if (MediaQuery.disableAnimationsOf(ctx)) return child;
-      return FadeTransition(opacity: animation, child: child);
+      final t = FlintMotion.easeOut.transform(animation.value);
+      final dy = snapToPixel(ctx, 6.0 * (1.0 - t));
+      return FadeTransition(
+        opacity: animation,
+        child: Transform.translate(offset: Offset(0, dy), child: child),
+      );
     },
   );
   return result == true;
@@ -2664,7 +2858,10 @@ Future<T?> showFlintPanel<T>(
           padding: const EdgeInsets.all(24),
           child: Material(
             color: p.popover,
-            borderRadius: BorderRadius.circular(10),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: p.divider),
+            ),
             child: SizedBox(
               width: 560,
               child: Padding(

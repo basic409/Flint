@@ -2,21 +2,41 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
-import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
-import 'context_menu.dart';
 import 'markdown.dart';
 import 'primitives.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 
 /// Count semantic added / removed lines in a unified diff string.
-({int added, int removed})? countDiffLines(String text) => diffStats(text);
+({int added, int removed})? countDiffLines(String text) {
+  if (text.isEmpty) return null;
+  var added = 0;
+  var removed = 0;
+  var sawDiffMarker = false;
+  for (final line in text.split('\n')) {
+    if (line.startsWith('@@') ||
+        line.startsWith('diff --git') ||
+        line.startsWith('--- ') ||
+        line.startsWith('+++ ')) {
+      sawDiffMarker = true;
+      continue;
+    }
+    if (line.startsWith('+')) {
+      added++;
+    } else if (line.startsWith('-')) {
+      removed++;
+    }
+  }
+  if (!sawDiffMarker && added == 0 && removed == 0) return null;
+  if (added == 0 && removed == 0) return null;
+  return (added: added, removed: removed);
+}
 
 /// Compact semantic `+N -M` line-delta badge used in both timeline rows and
 /// the Changes inspector.
@@ -86,7 +106,9 @@ final class InspectorFilePreview {
   final HistoryArtifact? artifact;
 }
 
-/// Chronological, virtualized document with one reading axis for every turn.
+/// Clean top-to-bottom conversation transcript with chronological interleaved
+/// thinking / text / 3-level hierarchical tool timelines, right-aligned user
+/// bubbles, and inline borderless approval cards.
 class FlintTranscript extends StatefulWidget {
   const FlintTranscript({
     super.key,
@@ -121,71 +143,34 @@ enum _JumpState { hidden, visible, unread }
 
 class _FlintTranscriptState extends State<FlintTranscript> {
   static const _jumpThreshold = 120.0;
-  static const _bottomTolerance = 1.0;
-  static const _columnWidth = 800.0;
   final _scroll = ScrollController();
-  bool _autoJump = false;
-  int _streamRevision = 0;
-  int _knownLength = 0;
-  bool _pageFailed = false;
-  HistoryTurn? _head;
-  Widget? _document;
-  final _receivedAt = <int, DateTime>{};
   final _jump = ValueNotifier(_JumpState.hidden);
   bool _follow = true;
   bool _returning = false;
   int _navigationId = 0;
   String _selectedText = '';
-  final _hasSelection = ValueNotifier(false);
   int? _lastHead;
   final Map<int, GlobalKey> _turnKeys = {};
 
   @override
   void initState() {
     super.initState();
+    _scroll.addListener(_onScroll);
     _watchSession();
   }
 
   void _watchSession() {
     final session = widget.session;
-    _head = session.length == 0 ? null : session[0];
-    _lastHead = _head?.number;
-    if (_head case final turn?
-        when turn.askState == AskState.streaming &&
-            session.head?.terminal != true) {
-      _receivedAt[turn.number] = DateTime.now();
-    }
-    _streamRevision = session.streamRevision.value;
-    _knownLength = session.length;
-    _pageFailed = session.pageFailed;
+    _lastHead = session.length == 0 ? null : session[0].number;
     session.addListener(_onSession);
     session.streamRevision.addListener(_onStream);
     session.compactionFeedback.addListener(_onCompaction);
     WidgetsBinding.instance.addPostFrameCallback((_) => _followBottom());
   }
 
-  // The shell also listens to the session and supplies fresh callbacks
-  // whenever a block closes. Reuse the delegate until its inputs change,
-  // forwarding actions through State so they always reach the current host.
-  static Object _viewOptions(FlintTranscript view) => (
-    view.session,
-    view.bottomPadding,
-    view.orchestrating,
-    view.onOpenFilePreview != null,
-    view.onOpenInspector != null,
-    view.onOpenChanges != null,
-    view.onRetry != null,
-    view.onQuoteSelection != null,
-    view.onReload != null,
-  );
-
   @override
   void didUpdateWidget(FlintTranscript oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.session.length == 0 ||
-        _viewOptions(oldWidget) != _viewOptions(widget)) {
-      _document = null;
-    }
     if (oldWidget.session != widget.session) {
       oldWidget.session.removeListener(_onSession);
       oldWidget.session.streamRevision.removeListener(_onStream);
@@ -194,9 +179,6 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       _returning = false;
       _navigationId++;
       _turnKeys.clear();
-      _receivedAt.clear();
-      _selectedText = '';
-      _hasSelection.value = false;
       _jump.value = _JumpState.hidden;
       _watchSession();
     }
@@ -208,90 +190,25 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     widget.session.streamRevision.removeListener(_onStream);
     widget.session.compactionFeedback.removeListener(_onCompaction);
     _jump.dispose();
-    _hasSelection.dispose();
+    _scroll.removeListener(_onScroll);
     _scroll.dispose();
     super.dispose();
   }
 
-  void _openPreview(InspectorFilePreview preview) {
-    final turn = preview.turn;
-    final path = preview.path;
-    // The host resolves a path-only change request against the newest turn.
-    // Keep a historical patch pinned to its original bytes and paging cursor.
-    if (preview.isDiff &&
-        turn != null &&
-        path != null &&
-        turn.number != _head?.number &&
-        (preview.artifact?.kind == ArtifactKind.diff ||
-            preview.text.startsWith('@@ ') ||
-            preview.text.startsWith('diff --git '))) {
-      widget.onOpenFilePreview?.call(
-        InspectorFilePreview(
-          title: '$path · 第 ${turn.number} 轮',
-          languageHint: preview.languageHint,
-          text: preview.text,
-          isDiff: true,
-          turn: turn,
-          artifact: preview.artifact,
-        ),
-      );
-    } else {
-      widget.onOpenFilePreview?.call(preview);
-    }
-  }
-
-  void _updateJump() {
-    if (!_scroll.hasClients) return;
+  void _onScroll() {
+    if (!_scroll.hasClients || _returning) return;
+    final pos = _scroll.position;
+    _follow = pos.extentAfter == 0;
     if (_follow) {
       _jump.value = _JumpState.hidden;
     } else if (_jump.value != _JumpState.unread) {
-      _jump.value = _scroll.position.extentAfter > _jumpThreshold
+      _jump.value = pos.extentAfter > _jumpThreshold
           ? _JumpState.visible
           : _JumpState.hidden;
     }
-  }
-
-  // Metrics only describe geometry. A shorter answer, resized window or
-  // revised sliver estimate must never restore a reader's detached position.
-  bool _onScroll(ScrollNotification event) {
-    if (event.depth != 0 || event.metrics.axis != Axis.vertical || _autoJump) {
-      return false;
+    if (pos.pixels <= 140 && widget.session.status == SessionStatus.online) {
+      unawaited(widget.session.older());
     }
-    final drag =
-        event is ScrollStartNotification && event.dragDetails != null ||
-        event is ScrollUpdateNotification && event.dragDetails != null;
-    final input =
-        drag ||
-        event is UserScrollNotification &&
-            event.direction != ScrollDirection.idle;
-    if (_returning && input) {
-      _navigationId++;
-      _returning = false;
-      _follow = false;
-    }
-    if (_returning) return false;
-    if (event is ScrollUpdateNotification) {
-      final pos = _scroll.position;
-      // A sliver may correct a provisional extent with a ballistic spring.
-      // A wheel, thumb or touch scroll carries a direction, a spring doesn't.
-      if (!drag &&
-          pos.userScrollDirection == ScrollDirection.idle &&
-          pos.isScrollingNotifier.value) {
-        return false;
-      }
-      final delta = event.scrollDelta ?? 0;
-      if (delta < 0) {
-        _follow = false;
-      } else if (delta > 0 && event.metrics.extentAfter <= _bottomTolerance) {
-        _follow = true;
-      }
-      _updateJump();
-      if (event.metrics.pixels <= 140 &&
-          widget.session.status == SessionStatus.online) {
-        unawaited(widget.session.older());
-      }
-    }
-    return false;
   }
 
   Future<void> _jumpToTurn(int offset, int count, int turnNumber) async {
@@ -363,46 +280,18 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     } finally {
       if (mounted && id == _navigationId) {
         _returning = false;
-        _updateJump();
+        _onScroll();
       }
     }
   }
 
   void _onSession() {
     final session = widget.session;
-    final head = session.length == 0 ? null : session[0];
-    final next = head?.number;
-    // TurnActivity already notifies the live row when a block freezes.
-    // Keep the list delegate and the complete ruler out of that update.
-    final revision = session.streamRevision.value;
-    final streamOnly =
-        head != null &&
-        revision != _streamRevision &&
-        identical(head, _head) &&
-        _knownLength == session.length &&
-        _pageFailed == session.pageFailed;
-    _knownLength = session.length;
-    _pageFailed = session.pageFailed;
-    _head = head;
-    _streamRevision = revision;
-    if (!streamOnly) setState(() => _document = null);
+    final next = session.length == 0 ? null : session[0].number;
     if (next != null && next != _lastHead) {
-      // History doesn't carry send times. Only timestamp newly observed
-      // streaming prompts, never rehydrated historical turns.
-      if (head?.askState == AskState.streaming && (_lastHead ?? 0) < next) {
-        _receivedAt[next] = DateTime.now();
-      }
       if (_follow) {
-        // The first page may arrive after an empty connecting state. Restore
-        // the tail immediately instead of animating through the whole history.
-        final firstPage = _lastHead == null;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (!mounted || !_follow || widget.session != session) return;
-          if (firstPage) {
-            _followBottom();
-          } else {
-            unawaited(_returnToBottom());
-          }
+          if (mounted && _follow) unawaited(_returnToBottom());
         });
       } else {
         _onStream();
@@ -415,10 +304,6 @@ class _FlintTranscriptState extends State<FlintTranscript> {
     final session = widget.session;
     final feedback = session.compactionFeedback.value;
     if (feedback == null || feedback.automatic || !session.compacting) return;
-    if (!_follow && session.generating.value != null) {
-      _onStream();
-      return;
-    }
     _navigationId++;
     _returning = false;
     _follow = true;
@@ -438,19 +323,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   void _followBottom() {
     if (!mounted || !_follow || _returning || !_scroll.hasClients) return;
     final pos = _scroll.position;
-    final correctingEstimate =
-        pos.pixels > pos.maxScrollExtent &&
-        pos.userScrollDirection == ScrollDirection.idle;
-    if (!correctingEstimate &&
-        (pos.extentAfter <= 0 || pos.isScrollingNotifier.value)) {
-      return;
-    }
-    _autoJump = true;
-    try {
-      _scroll.jumpTo(pos.maxScrollExtent);
-    } finally {
-      _autoJump = false;
-    }
+    if (pos.extentAfter > 0) _scroll.jumpTo(pos.maxScrollExtent);
   }
 
   Future<void> _returnToBottom() async {
@@ -472,8 +345,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       if (!_scroll.hasClients) return;
       final position = _scroll.position;
       if (position.pixels < math.min(target, position.maxScrollExtent) - 0.5) {
-        _follow = false;
-        _updateJump();
+        _onScroll();
         return;
       }
     }
@@ -487,10 +359,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
       SessionStatus.reconnecting => ('连接已断开，正在重新连接…', null),
       SessionStatus.online when !session.pageFailed => ('暂无消息', null),
       SessionStatus.online => ('历史记录加载失败', session.older),
-      _ => (
-        '会话加载失败，请重试。',
-        widget.onReload == null ? null : () => widget.onReload?.call(),
-      ),
+      _ => ('会话加载失败，请重试。', widget.onReload),
     };
     return Padding(
       padding: EdgeInsets.only(bottom: widget.bottomPadding),
@@ -519,16 +388,14 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   }
 
   @override
-  Widget build(BuildContext context) => FlintMenuSelectionScope(
-    notifier: _hasSelection,
-    child: _document ??= _buildDocument(),
-  );
-
-  Widget _buildDocument() {
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
     return ListenableBuilder(
-      listenable: widget.session.compactionFeedback,
+      listenable: Listenable.merge([
+        widget.session,
+        widget.session.compactionFeedback,
+      ]),
       builder: (context, _) {
-        final p = FlintPalette.of(context);
         final session = widget.session;
         final count = session.length;
         if (count == 0 && session.compactionFeedback.value == null) {
@@ -536,32 +403,25 @@ class _FlintTranscriptState extends State<FlintTranscript> {
         }
         return LayoutBuilder(
           builder: (context, viewport) {
-            final showRuler = count >= 2 && viewport.maxWidth >= 680;
-            final inset = math.max(
-              showRuler ? 40.0 : 16.0,
-              (viewport.maxWidth - _columnWidth) / 2,
-            );
             final entries = <_RulerEntry>[
-              if (showRuler)
-                for (var offset = 0; offset < count; offset++)
-                  if (session[count - 1 - offset].userText.trim().isNotEmpty)
-                    _RulerEntry(
-                      offset: offset,
-                      turnNumber: session[count - 1 - offset].number,
-                      text: session[count - 1 - offset].userText.trim(),
-                    ),
+              for (var offset = 0; offset < count; offset++)
+                if (session[count - 1 - offset].userText.trim().isNotEmpty)
+                  _RulerEntry(
+                    offset: offset,
+                    turnNumber: session[count - 1 - offset].number,
+                    text: session[count - 1 - offset].userText.trim(),
+                  ),
             ];
             return Stack(
               children: [
                 SelectionArea(
                   onSelectionChanged: (content) {
-                    _selectedText = content?.plainText ?? '';
-                    _hasSelection.value = _selectedText.isNotEmpty;
+                    _selectedText = content?.plainText.trim() ?? '';
                   },
                   contextMenuBuilder: (context, regionState) {
                     final palette = FlintPalette.of(context);
                     final selected = _selectedText;
-                    final hasText = selected.trim().isNotEmpty;
+                    final hasText = selected.isNotEmpty;
                     final anchor = regionState.contextMenuAnchors.primaryAnchor;
                     final screen = MediaQuery.sizeOf(context);
                     final left = (anchor.dx - 80)
@@ -627,31 +487,19 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                       ],
                     );
                   },
-                  child: FlintCodeScope(
-                    onQuote: widget.onQuoteSelection == null
-                        ? null
-                        : (text) => widget.onQuoteSelection?.call(text),
-                    onOpen: widget.onOpenFilePreview == null
-                        ? null
-                        : (code, language, path) => widget.onOpenFilePreview!(
-                            InspectorFilePreview(
-                              title: path ?? '$language 代码片段',
-                              path: language == 'diff' ? null : path,
-                              languageHint: language,
-                              text: code,
-                              isDiff: language == 'diff',
-                            ),
-                          ),
-                    child: NotificationListener<ScrollNotification>(
-                      onNotification: _onScroll,
+                  child: Align(
+                    alignment: Alignment.topCenter,
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 808),
                       child: RepaintBoundary(
                         child: NotificationListener<ScrollMetricsNotification>(
                           onNotification: (notification) {
-                            if (notification.depth == 0 && !_returning) {
+                            if (notification.depth == 0) {
                               if (_follow) {
                                 _followBottom();
-                              } else {
-                                _updateJump();
+                              } else if (notification.metrics.extentAfter <=
+                                  _jumpThreshold) {
+                                _onScroll();
                               }
                             }
                             return false;
@@ -661,9 +509,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                             // Each turn already has its own repaint boundary.
                             addRepaintBoundaries: false,
                             padding: EdgeInsets.fromLTRB(
-                              inset,
+                              24,
                               16,
-                              inset,
+                              24,
                               widget.bottomPadding,
                             ),
                             scrollCacheExtent: const ScrollCacheExtent.pixels(
@@ -733,28 +581,10 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                       turn: turn,
                                       isHead: isHead,
                                       orchestrating: widget.orchestrating,
-                                      onOpenInspector:
-                                          widget.onOpenInspector == null
-                                          ? null
-                                          : () =>
-                                                widget.onOpenInspector?.call(),
-                                      onOpenChanges:
-                                          widget.onOpenChanges == null
-                                          ? null
-                                          : () => widget.onOpenChanges?.call(),
+                                      onOpenInspector: widget.onOpenInspector,
+                                      onOpenChanges: widget.onOpenChanges,
                                       onOpenFilePreview:
-                                          widget.onOpenFilePreview == null
-                                          ? null
-                                          : _openPreview,
-                                      receivedAt: _receivedAt[turn.number],
-                                      onQuote: widget.onQuoteSelection == null
-                                          ? null
-                                          : (text) => widget.onQuoteSelection
-                                                ?.call(text),
-                                      onPromptRetry: widget.onRetry == null
-                                          ? null
-                                          : (text) =>
-                                                widget.onRetry?.call(text),
+                                          widget.onOpenFilePreview,
                                       onRetry: isHead && widget.onRetry != null
                                           ? () => widget.onRetry!(turn.userText)
                                           : null,
@@ -769,9 +599,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                     ),
                   ),
                 ),
-                if (entries.length >= 2)
+                if (entries.length >= 2 && viewport.maxWidth >= 680)
                   Positioned(
-                    left: inset - 36,
+                    left: 8,
                     top: 24,
                     bottom: math.max(24.0, widget.bottomPadding),
                     child: _UserTurnRuler(
@@ -782,7 +612,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                     ),
                   ),
                 Positioned(
-                  right: inset,
+                  right: math.min(28.0, math.max(0.0, viewport.maxWidth - 36)),
                   bottom: math.min(
                     math.max(20.0, widget.bottomPadding - 12),
                     math.max(0.0, viewport.maxHeight - 36),
@@ -961,8 +791,9 @@ class _UserTurnRulerState extends State<_UserTurnRuler> {
                             vertical: 10,
                           ),
                           decoration: BoxDecoration(
-                            color: p.popover,
+                            color: p.bg,
                             borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: p.divider),
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -1016,18 +847,18 @@ class _JumpButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return DecoratedBox(
-      key: const ValueKey('transcript-jump'),
       decoration: BoxDecoration(
+        shape: BoxShape.circle,
         color: p.elevated,
-        borderRadius: BorderRadius.circular(20),
+        border: Border.all(color: p.muted),
       ),
       child: Stack(
         children: [
           FlintButton(
             icon: FlintGlyph.arrowDown,
             tooltip: '回到底部',
-            label: unread ? '有新内容' : '回到底部',
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            circular: true,
+            tonal: true,
             onPressed: onPressed,
           ),
           if (unread)
@@ -1169,9 +1000,6 @@ class _TurnSection extends StatelessWidget {
     this.onOpenChanges,
     this.onOpenFilePreview,
     this.onRetry,
-    this.receivedAt,
-    this.onQuote,
-    this.onPromptRetry,
   });
 
   final DesktopSettings? settings;
@@ -1183,9 +1011,6 @@ class _TurnSection extends StatelessWidget {
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
   final VoidCallback? onRetry;
-  final DateTime? receivedAt;
-  final ValueChanged<String>? onQuote;
-  final ValueChanged<String>? onPromptRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -1194,66 +1019,43 @@ class _TurnSection extends StatelessWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 14,
       children: [
-        if (turn.userText.isNotEmpty)
-          _UserPrompt(
-            text: turn.userText,
-            number: turn.number,
-            receivedAt: receivedAt,
+        if (turn.userText.isNotEmpty) _UserBubble(text: turn.userText),
+        if (live != null)
+          _LiveTurnBody(
+            settings: settings,
             session: session,
-            onQuote: onQuote,
-            onRetry: onPromptRetry,
+            turn: turn,
+            live: live,
+            isHead: isHead,
+            orchestrating: orchestrating,
+            onOpenInspector: onOpenInspector,
+            onOpenChanges: onOpenChanges,
+            onOpenFilePreview: onOpenFilePreview,
+            onRetry: onRetry,
+          )
+        else
+          _HistoryTurnBody(
+            isHead: isHead,
+            session: session,
+            turn: turn,
+            onOpenChanges: onOpenChanges,
+            onOpenFilePreview: onOpenFilePreview,
+            onRetry: onRetry,
           ),
-        Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16),
-          child: live != null
-              ? _LiveTurnBody(
-                  settings: settings,
-                  session: session,
-                  turn: turn,
-                  live: live,
-                  isHead: isHead,
-                  orchestrating: orchestrating,
-                  onOpenInspector: onOpenInspector,
-                  onOpenChanges: onOpenChanges,
-                  onOpenFilePreview: onOpenFilePreview,
-                  onRetry: onRetry,
-                )
-              : _HistoryTurnBody(
-                  isHead: isHead,
-                  session: session,
-                  turn: turn,
-                  onOpenChanges: onOpenChanges,
-                  onOpenFilePreview: onOpenFilePreview,
-                  onRetry: onRetry,
-                ),
-        ),
       ],
     );
   }
 }
 
-class _UserPrompt extends StatefulWidget {
-  const _UserPrompt({
-    required this.text,
-    required this.number,
-    required this.session,
-    this.receivedAt,
-    this.onQuote,
-    this.onRetry,
-  });
-
+class _UserBubble extends StatefulWidget {
+  const _UserBubble({required this.text});
   final String text;
-  final int number;
-  final SessionController session;
-  final DateTime? receivedAt;
-  final ValueChanged<String>? onQuote;
-  final ValueChanged<String>? onRetry;
 
   @override
-  State<_UserPrompt> createState() => _UserPromptState();
+  State<_UserBubble> createState() => _UserBubbleState();
 }
 
-class _UserPromptState extends State<_UserPrompt> {
+class _UserBubbleState extends State<_UserBubble> {
   bool _hovered = false;
   bool _expanded = false;
   bool _copied = false;
@@ -1278,120 +1080,76 @@ class _UserPromptState extends State<_UserPrompt> {
     if (mounted) setState(() => _copied = false);
   }
 
-  void _retry() {
-    if (widget.session.generating.value == null) {
-      widget.onRetry?.call(widget.text);
-    }
-  }
-
-  List<({FlintGlyph icon, String label, VoidCallback run})> get _actions => [
-    (
-      icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
-      label: _copied ? '已复制' : '复制',
-      run: _copy,
-    ),
-    if (widget.onQuote != null)
-      (
-        icon: FlintGlyph.quote,
-        label: '引用',
-        run: () => widget.onQuote!(widget.text),
-      ),
-    if (widget.onRetry != null && widget.session.generating.value == null)
-      (icon: FlintGlyph.refresh, label: '重试', run: _retry),
-  ];
-
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final collapsible = _isLong;
-    final time = widget.receivedAt;
-    final caption = time == null
-        ? '你 · 第 ${widget.number} 轮'
-        : '你 · ${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
     final text = Text(
       collapsible && !_expanded ? _preview : widget.text,
-      textAlign: TextAlign.start,
       style: FlintText.body.copyWith(color: p.fg),
     );
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
-      child: FlintContextMenu(
-        items: [
-          for (final action in _actions)
-            FlintContextMenuItem(
-              label: action.label,
-              icon: action.icon,
-              onSelected: action.run,
-            ),
-        ],
-        child: Container(
-          key: ValueKey('prompt-${widget.number}'),
-          padding: const EdgeInsets.fromLTRB(16, 11, 12, 8),
-          decoration: BoxDecoration(
-            color: p.surface,
-            borderRadius: BorderRadius.circular(10),
-          ),
+      child: Align(
+        alignment: Alignment.centerRight,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 580),
           child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 6,
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: 4,
             children: [
-              if (collapsible)
-                AnimatedSize(
-                  duration: FlintMotion.resolve(
-                    context,
-                    FlintMotion.accordionOpen,
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  borderRadius: BorderRadius.circular(18),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 11,
                   ),
-                  reverseDuration: FlintMotion.resolve(
-                    context,
-                    FlintMotion.accordionClose,
-                  ),
-                  curve: FlintMotion.easeOut,
-                  alignment: Alignment.topLeft,
-                  child: text,
-                )
-              else
-                text,
-              SelectionContainer.disabled(
-                child: SizedBox(
-                  height: FlintButtonSize.compact.height,
-                  child: Row(
-                    spacing: 6,
-                    children: [
-                      Expanded(
-                        child: Text(
-                          caption,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(
-                            size: 11.5,
-                            weight: FontWeight.w500,
-                            color: p.muted,
-                          ),
-                        ),
-                      ),
-                      if (collapsible)
-                        _QuietLink(
-                          label: _expanded ? '收起' : '展开全文',
-                          onTap: () => setState(() => _expanded = !_expanded),
-                        ),
-                      if (_hovered || _copied)
-                        ValueListenableBuilder(
-                          valueListenable: widget.session.generating,
-                          builder: (context, _, _) => Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              for (final action in _actions)
-                                FlintButton(
-                                  size: FlintButtonSize.compact,
-                                  icon: action.icon,
-                                  tooltip: action.label,
-                                  onPressed: action.run,
+                  child: !collapsible
+                      ? text
+                      : Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          spacing: 6,
+                          children: [
+                            AnimatedSize(
+                              duration: FlintMotion.resolve(
+                                context,
+                                FlintMotion.accordionOpen,
+                              ),
+                              reverseDuration: FlintMotion.resolve(
+                                context,
+                                FlintMotion.accordionClose,
+                              ),
+                              curve: FlintMotion.easeOut,
+                              alignment: Alignment.topLeft,
+                              child: text,
+                            ),
+                            SelectionContainer.disabled(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: _QuietLink(
+                                  label: _expanded ? '收起' : '展开全文',
+                                  onTap: () =>
+                                      setState(() => _expanded = !_expanded),
                                 ),
-                            ],
-                          ),
+                              ),
+                            ),
+                          ],
                         ),
-                    ],
+                ),
+              ),
+              SelectionContainer.disabled(
+                child: AnimatedOpacity(
+                  opacity: _hovered || _copied ? 1.0 : 0.0,
+                  duration: FlintMotion.resolve(context, FlintMotion.fast),
+                  child: _QuietLink(
+                    icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
+                    label: _copied ? '已复制' : '复制',
+                    onTap: _copy,
                   ),
                 ),
               ),
@@ -1399,40 +1157,6 @@ class _UserPromptState extends State<_UserPrompt> {
           ),
         ),
       ),
-    );
-  }
-}
-
-class _AssistantReply extends StatelessWidget {
-  const _AssistantReply({
-    super.key,
-    required this.text,
-    this.streaming = false,
-  });
-
-  final String text;
-  final bool streaming;
-
-  @override
-  Widget build(BuildContext context) {
-    final quote = context
-        .dependOnInheritedWidgetOfExactType<FlintCodeScope>()
-        ?.onQuote;
-    return FlintContextMenu(
-      items: [
-        FlintContextMenuItem(
-          label: '复制回复',
-          icon: FlintGlyph.copy,
-          onSelected: () => Clipboard.setData(ClipboardData(text: text)),
-        ),
-        if (quote != null)
-          FlintContextMenuItem(
-            label: '引用回复',
-            icon: FlintGlyph.quote,
-            onSelected: () => quote(text),
-          ),
-      ],
-      child: FlintMarkdown(text: text, streaming: streaming),
     );
   }
 }
@@ -1478,7 +1202,7 @@ class _HistoryTurnBody extends StatelessWidget {
             onOpenFilePreview: onOpenFilePreview,
           ),
         if (turn.assistantText.isNotEmpty)
-          _AssistantReply(text: turn.assistantText),
+          FlintMarkdown(text: turn.assistantText),
         if (changes.files.isNotEmpty)
           _TurnChangesCard(
             changes: changes,
@@ -1595,8 +1319,14 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
                     live.state != TaskState.awaitingReview &&
                     live.state != TaskState.paused));
         final timeline = live.timeline;
-        final segments = _segmentTimeline(timeline);
-        final hasTimelineText = segments.any((s) => s.textStage != null);
+        final timelineTextBuf = StringBuffer();
+        for (final s in timeline) {
+          if (s.kind == WorkflowStageKind.text) {
+            timelineTextBuf.write(s.text);
+          }
+        }
+        final trimmedTimelineText = timelineTextBuf.toString().trim();
+        final hasTimelineText = trimmedTimelineText.isNotEmpty;
         final publishedText = turn.assistantText;
         final trimmedPublished = publishedText.trim();
         final approval = widget.isHead ? session.approval : null;
@@ -1617,6 +1347,10 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
           session.liveChangesFor(turn),
         );
 
+        // Group contiguous thinking/tools stages into rounded collapsible
+        // workflow capsules so multi-round reasoning+tools fold into one sleek
+        // master bar while keeping interleaved text in exact chronological order.
+        final segments = _segmentTimeline(timeline);
         final firstWorkflowIdx = segments.indexWhere((s) => s.workflow != null);
         final waiting =
             widget.isHead &&
@@ -1625,20 +1359,18 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
             !hasTimelineText &&
             trimmedPublished.isEmpty &&
             errText == null;
-        final hasWorkflowStages = firstWorkflowIdx >= 0;
+        final hasWorkflowStages = timeline.any(
+          (s) =>
+              s.kind == WorkflowStageKind.tools ||
+              s.kind == WorkflowStageKind.thinking,
+        );
         // Only rely on interleaved timeline text when still streaming OR when
         // timeline text actually captured the full authoritative answer (never
         // drop a final answer when a whitespace delta arrived before snapshot).
         final timelineCoversPublished =
             trimmedPublished.isEmpty ||
             (hasTimelineText &&
-                timeline
-                        .where((s) => s.kind == WorkflowStageKind.text)
-                        .map((s) => s.text)
-                        .join()
-                        .trim()
-                        .length >=
-                    trimmedPublished.length);
+                trimmedTimelineText.length >= trimmedPublished.length);
         final renderInterleavedText =
             trimmedPublished.isEmpty ||
             (hasWorkflowStages && timelineCoversPublished);
@@ -1694,18 +1426,16 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
                 )
               else if (segments[i].textStage case final textStage?)
                 if (renderInterleavedText)
-                  _AssistantReply(
+                  FlintMarkdown(
                     key: ValueKey('text-$i'),
                     text: textStage.text.toString(),
-                    streaming:
-                        !live.terminal && identical(textStage, timeline.last),
                   ),
             // Render authoritative publishedText whenever history finished
             // without live text deltas OR when a plain text reply (no tools or
             // thinking stages) transitions from streaming timeline to snapshot.
             if (publishedText.isNotEmpty &&
                 (!hasTimelineText || !renderInterleavedText))
-              _AssistantReply(text: publishedText),
+              FlintMarkdown(text: publishedText),
             if (changes.extraTools.isNotEmpty)
               _HistoryArtifactsGroup(
                 session: session,
@@ -1807,7 +1537,9 @@ String? _pendingCommandId(SessionController session, TurnActivity live) {
   return live.toolDisplayName(id) == 'run_workspace_command' ? id : null;
 }
 
-/// Keep reasoning and tool batches together until the next prose segment.
+/// Master rounded collapsible workflow capsule that rolls up multi-step
+/// thinking + tool batches into one sleek rounded bar (expanded while running,
+/// cleanly collapsed when completed) and unfolds smoothly downward.
 class _WorkflowGroupCard extends StatefulWidget {
   final _TurnChanges changes;
   const _WorkflowGroupCard({
@@ -1866,12 +1598,7 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
   bool get _expanded {
     if (_userExpanded case final expanded?) return expanded;
     if (widget.turnTerminal) return false;
-    if (widget.running &&
-        (widget.stages.last.kind == WorkflowStageKind.thinking ||
-            widget.stages.last.callIds.length > 1 &&
-                !widget.stages.last.callIds.any(widget.live.toolIsRunning))) {
-      return true;
-    }
+    if (widget.running) return true;
     // Keep the pending command visible while the workflow spinner is stopped.
     final id = _pendingCommandId(widget.session, widget.live);
     return id != null && widget.stages.any((s) => s.callIds.contains(id));
@@ -1956,110 +1683,81 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final latest = widget.stages.last.callIds.lastOrNull;
-    final singleThought =
-        widget.running &&
-        !_changingActor &&
-        widget.stages.length == 1 &&
-        latest == null &&
-        _expanded;
-    void toggle() => setState(() => _userExpanded = !_expanded);
     return DecoratedBox(
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(9),
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          if (!_expanded && latest != null)
-            _ToolActivityRow(
-              key: ValueKey('summary-$latest'),
-              session: widget.session,
-              turn: widget.turn,
-              live: widget.live,
-              callId: latest,
-              change: widget.changes.byCall[latest],
-              onOpenFilePreview: widget.onOpenFilePreview,
-              summary: _headerTitle(),
-              multipleCalls: widget.stages
-                  .expand((s) => s.callIds)
-                  .skip(1)
-                  .isNotEmpty,
-              onExpandGroup: toggle,
-            )
-          else if (!singleThought)
-            SelectionContainer.disabled(
-              child: MouseRegion(
-                cursor: SystemMouseCursors.click,
-                onEnter: (_) => setState(() => _hovered = true),
-                onExit: (_) => setState(() => _hovered = false),
-                child: GestureDetector(
-                  behavior: HitTestBehavior.opaque,
-                  onTap: toggle,
-                  child: AnimatedContainer(
-                    duration: FlintMotion.resolve(context, FlintMotion.fast),
-                    curve: FlintMotion.easeOut,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 7,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _hovered
-                          ? p.hover
-                          : p.hover.withValues(alpha: 0.0),
-                      borderRadius: BorderRadius.circular(12),
-                    ),
-                    child: Row(
-                      spacing: 8,
-                      children: [
-                        if (widget.running && widget.durationLabel == null)
-                          _PulseDot(color: p.fg)
-                        else
-                          FlintIcon(
-                            FlintGlyph.spark,
-                            size: 13.5,
-                            color: _hovered || _expanded ? p.fg : p.muted,
-                          ),
-                        Expanded(
-                          child: Text(
-                            _headerTitle(),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(
-                              size: 13,
-                              weight: FontWeight.w500,
-                              color: _hovered || _expanded ? p.fg : p.muted,
-                            ),
-                          ),
+          SelectionContainer.disabled(
+            child: MouseRegion(
+              cursor: SystemMouseCursors.click,
+              onEnter: (_) => setState(() => _hovered = true),
+              onExit: (_) => setState(() => _hovered = false),
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () => setState(() => _userExpanded = !_expanded),
+                child: AnimatedContainer(
+                  duration: FlintMotion.resolve(context, FlintMotion.fast),
+                  curve: FlintMotion.easeOut,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 9,
+                  ),
+                  decoration: BoxDecoration(
+                    color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Row(
+                    spacing: 8,
+                    children: [
+                      if (widget.running && widget.durationLabel == null)
+                        FlintSpinner(size: 13, strokeWidth: 1.5, color: p.fg)
+                      else
+                        FlintIcon(
+                          FlintGlyph.spark,
+                          size: 13.5,
+                          color: _hovered || _expanded ? p.fg : p.muted,
                         ),
-                        AnimatedRotation(
-                          turns: _expanded ? 0.25 : 0.0,
-                          duration: FlintMotion.resolve(
-                            context,
-                            FlintMotion.fast,
-                          ),
-                          curve: FlintMotion.easeOut,
-                          child: FlintIcon(
-                            FlintGlyph.chevronRight,
+                      Expanded(
+                        child: Text(
+                          _headerTitle(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FlintText.style(
                             size: 13,
+                            weight: FontWeight.w500,
                             color: _hovered || _expanded ? p.fg : p.muted,
                           ),
                         ),
-                      ],
-                    ),
+                      ),
+                      AnimatedRotation(
+                        turns: _expanded ? 0.25 : 0.0,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
+                        curve: FlintMotion.easeOut,
+                        child: FlintIcon(
+                          FlintGlyph.chevronRight,
+                          size: 13,
+                          color: _hovered || _expanded ? p.fg : p.muted,
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
             ),
+          ),
           FlintAccordion(
             expanded: _expanded,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 420),
               child: Padding(
-                padding: singleThought
-                    ? const EdgeInsets.all(3)
-                    : const EdgeInsets.fromLTRB(12, 0, 12, 10),
+                padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
                 child: CustomScrollView(
                   primary: false,
                   shrinkWrap: true,
@@ -2099,7 +1797,6 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
                         WorkflowStageKind.thinking => _ThinkingStage(
                           key: ObjectKey(stage),
                           stage: stage,
-                          showCount: singleThought,
                           active:
                               widget.running &&
                               !_changingActor &&
@@ -2201,6 +1898,9 @@ class _ModelActorBanner extends StatelessWidget {
               ),
             ),
           ),
+          Expanded(
+            child: ColoredBox(color: p.divider, child: SizedBox(height: 1)),
+          ),
         ],
       ),
     );
@@ -2229,14 +1929,7 @@ class _DurationHeader extends StatelessWidget {
 }
 
 class _ThinkingStage extends StatefulWidget {
-  const _ThinkingStage({
-    super.key,
-    required this.stage,
-    required this.active,
-    required this.showCount,
-  });
-
-  final bool showCount;
+  const _ThinkingStage({super.key, required this.stage, required this.active});
 
   final WorkflowStage stage;
   final bool active;
@@ -2297,7 +1990,7 @@ class _ThinkingStageState extends State<_ThinkingStage> {
                     if (states.contains(WidgetState.pressed)) return p.pressed;
                     return states.contains(WidgetState.hovered)
                         ? p.hover
-                        : p.surface;
+                        : Colors.transparent;
                   }),
                   side: const WidgetStatePropertyAll(BorderSide.none),
                   foregroundColor: foreground,
@@ -2317,11 +2010,6 @@ class _ThinkingStageState extends State<_ThinkingStage> {
                           style: FlintText.style(size: 13),
                         ),
                       ),
-                      if (widget.showCount)
-                        Text(
-                          '1 次思考',
-                          style: FlintText.style(size: 12, color: p.muted),
-                        ),
                       if (_expanded)
                         ExcludeSemantics(
                           child: Text('收起', style: FlintText.style(size: 13)),
@@ -2350,18 +2038,13 @@ class _ThinkingStageState extends State<_ThinkingStage> {
             expanded: _expanded,
             child: Container(
               margin: const EdgeInsets.only(top: 4, bottom: 4, left: 4),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              padding: const EdgeInsets.only(left: 12, top: 4, bottom: 4),
               decoration: BoxDecoration(
-                color: p.bg,
-                borderRadius: BorderRadius.circular(8),
+                border: Border(left: BorderSide(color: p.divider, width: 2)),
               ),
               child: DefaultTextStyle.merge(
                 style: FlintText.style(size: 13, height: 1.55, color: p.muted),
-                child: FlintMarkdown(
-                  text: content,
-                  streaming: widget.active,
-                  compact: true,
-                ),
+                child: FlintMarkdown(text: content),
               ),
             ),
           ),
@@ -2371,7 +2054,8 @@ class _ThinkingStageState extends State<_ThinkingStage> {
   }
 }
 
-/// Batch summary with individually inspectable calls.
+/// Level-1 tool batch summary -> Level-2 structured activity rows -> Level-3
+/// expandable inline output / diff / paged external artifact.
 class _ToolBatchStage extends StatefulWidget {
   final _TurnChanges changes;
   const _ToolBatchStage({
@@ -2497,7 +2181,7 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
                   vertical: 5,
                 ),
                 decoration: BoxDecoration(
-                  color: _hovered ? p.hover : p.elevated,
+                  color: _hovered ? p.hover : Colors.transparent,
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
@@ -2536,22 +2220,30 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
         FlintAccordion(
           expanded: _expanded,
           child: Padding(
-            padding: const EdgeInsets.only(top: 4, bottom: 2),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 5,
-              children: [
-                for (final callId in ids)
-                  _ToolActivityRow(
-                    key: ValueKey('call-$callId'),
-                    change: widget.changes.byCall[callId],
-                    session: widget.session,
-                    turn: widget.turn,
-                    live: widget.live,
-                    callId: callId,
-                    onOpenFilePreview: widget.onOpenFilePreview,
-                  ),
-              ],
+            padding: const EdgeInsets.only(left: 10, top: 4, bottom: 4),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                border: Border(left: BorderSide(color: p.divider, width: 1.5)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.only(left: 12),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 5,
+                  children: [
+                    for (final callId in ids)
+                      _ToolActivityRow(
+                        key: ValueKey('call-$callId'),
+                        change: widget.changes.byCall[callId],
+                        session: widget.session,
+                        turn: widget.turn,
+                        live: widget.live,
+                        callId: callId,
+                        onOpenFilePreview: widget.onOpenFilePreview,
+                      ),
+                  ],
+                ),
+              ),
             ),
           ),
         ),
@@ -2625,18 +2317,12 @@ class _ToolActivityRow extends StatefulWidget {
     required this.live,
     required this.callId,
     this.onOpenFilePreview,
-    this.summary,
-    this.multipleCalls = false,
-    this.onExpandGroup,
   });
 
   final SessionController session;
   final HistoryTurn turn;
   final TurnActivity live;
   final String callId;
-  final String? summary;
-  final bool multipleCalls;
-  final VoidCallback? onExpandGroup;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
 
   @override
@@ -2654,14 +2340,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
     for (final a in widget.turn.artifacts) {
       if (a.callId == widget.callId) return a;
     }
-    // During streaming the blob event can precede the history snapshot.
-    final blob = widget.live.toolBlob(widget.callId);
-    if (blob == null) return null;
-    return HistoryArtifact(
-      callId: widget.callId,
-      kind: ArtifactKind.tool,
-      body: HistoryBodyExternal(blob: blob),
-    );
+    return null;
   }
 
   Future<void> _loadMore(HistoryArtifact item) async {
@@ -2712,13 +2391,12 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
         ? null
         : path ?? live.toolDetail(widget.callId);
     final detail = raw == null ? null : _cleanDisplayPath(raw);
-    final running = !live.terminal && live.toolIsRunning(widget.callId);
+    final running = live.toolIsRunning(widget.callId);
     final completion = live.toolCompletion(widget.callId);
     final inline = live.toolInlineOutput(widget.callId);
     final blob = live.toolBlob(widget.callId);
     final artifact = _matchingArtifact();
-    final cat = _classifyTool(name, path: raw);
-    final isCommand = cat == _ToolCategory.command;
+    final isCommand = name == 'run_workspace_command';
     final refusal = isCommand ? _commandRefusal(inline) : null;
     final timedOut = isCommand && inline == 'Tool timed out.';
     final result = isCommand
@@ -2728,26 +2406,19 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                 (artifact == null ? null : _previewText(artifact)),
           )
         : null;
-    final duration = name == 'run_workspace_command'
-        ? result?.elapsed
-        : live.toolDurationMs(widget.callId);
+    final duration = isCommand ? null : live.toolDurationMs(widget.callId);
     final failed =
         completion != null && !completion.success ||
         result != null && result.exitCode != 0;
     final patchFailure =
         failed && (name == 'apply_patch' || name == 'replace_in_file');
-    final canShowDiff =
-        !isCommand &&
-        !patchFailure &&
-        (widget.change != null ||
-            artifact?.kind == ArtifactKind.diff ||
-            inline?.startsWith('@@ ') == true ||
-            inline?.startsWith('diff --git ') == true);
+    final canShowDiff = !isCommand && !patchFailure;
     final routed = name == 'cli_engine' || name == 'delegate_task';
     final failureColor = isCommand || patchFailure || routed
         ? p.fg
         : p.dangerFg;
 
+    final cat = _classifyTool(name, path: raw);
     final awaitingApproval =
         isCommand && _pendingCommandId(widget.session, live) == widget.callId;
     final verb = awaitingApproval
@@ -2757,11 +2428,9 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
         : name == 'delegate_task'
         ? (running ? '正在委派' : '委派子任务')
         : _verbFor(cat, running);
-    // A single file's delta isn't a total for a batch of calls.
-    final delta = widget.multipleCalls
-        ? null
-        : widget.change?.delta ??
-              (canShowDiff && inline != null ? countDiffLines(inline) : null);
+    final delta =
+        widget.change?.delta ??
+        (canShowDiff && inline != null ? countDiffLines(inline) : null);
     final hasDetails =
         (inline != null && inline.trim().isNotEmpty) ||
         blob != null ||
@@ -2773,74 +2442,36 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
       'delegate_task' when detail != null => summarizePlanStep(detail).title,
       _ => _formatToolTarget(name, detail),
     };
-    final summary = widget.summary;
-    final badge = summary == null && _isFileTool(cat)
-        ? fileTypeBadge(detail)
-        : null;
+    final badge = _isFileTool(cat) ? fileTypeBadge(detail) : null;
     final rowIcon = _iconForTool(name, cat);
-    final canOpen =
-        widget.onOpenFilePreview != null &&
-        (hasDetails || (widget.change != null && detail != null));
-    void open() {
-      final loaded = artifact == null
-          ? null
-          : widget.session.loadedArtifactText(widget.turn, artifact);
-      final output =
-          loaded ??
-          (artifact == null ? null : _previewText(artifact)) ??
-          inline ??
-          blob?.preview.value ??
-          '';
-      widget.onOpenFilePreview!(
-        InspectorFilePreview(
-          title: displayTarget,
-          path: isCommand ? null : detail,
-          languageHint: isCommand ? null : detail,
-          text: refusal ?? (isCommand ? output : _cleanDisplayPath(output)),
-          isCommand: isCommand,
-          isDiff: canShowDiff,
-          turn: widget.turn,
-          artifact: artifact,
-        ),
-      );
-    }
-
-    final toggle = widget.onExpandGroup ?? () => _toggle(artifact);
-    final interactive = canOpen || hasDetails || summary != null;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         SelectionContainer.disabled(
           child: MouseRegion(
-            cursor: interactive
+            cursor: hasDetails
                 ? SystemMouseCursors.click
                 : SystemMouseCursors.basic,
             onEnter: (_) => setState(() => _hovered = true),
             onExit: (_) => setState(() => _hovered = false),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTap: canOpen
-                  ? open
-                  : interactive
-                  ? toggle
-                  : null,
+              onTap: hasDetails ? () => _toggle(artifact) : null,
               child: AnimatedContainer(
                 duration: FlintMotion.resolve(context, FlintMotion.fast),
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
                 decoration: BoxDecoration(
-                  color: _hovered && interactive
+                  color: _hovered && hasDetails
                       ? p.hover
-                      : summary == null
-                      ? p.bg
-                      : p.surface,
+                      : p.hover.withValues(alpha: 0.0),
                   borderRadius: BorderRadius.circular(8),
                 ),
                 child: Row(
                   spacing: 8,
                   children: [
-                    FlintIcon(rowIcon, size: 14, color: p.muted),
-                    if (running && !awaitingApproval) _PulseDot(color: p.fg),
+                    if (running && !awaitingApproval)
+                      FlintSpinner(size: 13, strokeWidth: 1.5, color: p.fg),
                     Text(
                       verb,
                       style: FlintText.style(
@@ -2867,6 +2498,12 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                             monospace: true,
                           ),
                         ),
+                      )
+                    else
+                      FlintIcon(
+                        rowIcon,
+                        size: 13.5,
+                        color: failed && !isCommand ? failureColor : p.muted,
                       ),
                     Expanded(
                       child: Tooltip(
@@ -2899,51 +2536,28 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                           color: failureColor,
                         ),
                       ),
-                    if (blob != null && !isCommand && summary == null)
+                    if (blob != null && !isCommand)
                       Text(
                         _formatBytes(blob.bytes.value),
                         style: FlintText.style(size: 11.5, color: p.muted),
                       ),
-                    if (summary != null)
-                      Flexible(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: toggle,
-                          child: Text(
-                            summary,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(size: 12, color: p.muted),
-                          ),
-                        ),
-                      ),
-                    if (duration != null &&
-                        (summary == null || !summary.contains('用时')))
+                    if (duration != null)
                       Text(
                         '${duration}ms',
                         style: FlintText.style(size: 11.5, color: p.muted),
                       ),
-                    if (hasDetails || summary != null)
-                      GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: toggle,
-                        child: SizedBox.square(
-                          dimension: 22,
-                          child: Center(
-                            child: AnimatedRotation(
-                              turns: _expanded ? 0.25 : 0.0,
-                              duration: FlintMotion.resolve(
-                                context,
-                                FlintMotion.fast,
-                              ),
-                              curve: FlintMotion.easeOut,
-                              child: FlintIcon(
-                                FlintGlyph.chevronRight,
-                                size: 13,
-                                color: _hovered || _expanded ? p.fg : p.muted,
-                              ),
-                            ),
-                          ),
+                    if (hasDetails)
+                      AnimatedRotation(
+                        turns: _expanded ? 0.25 : 0.0,
+                        duration: FlintMotion.resolve(
+                          context,
+                          FlintMotion.fast,
+                        ),
+                        curve: FlintMotion.easeOut,
+                        child: FlintIcon(
+                          FlintGlyph.chevronRight,
+                          size: 13,
+                          color: _hovered || _expanded ? p.fg : p.muted,
                         ),
                       ),
                   ],
@@ -2952,7 +2566,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
             ),
           ),
         ),
-        if (summary == null && refusal != null && !_expanded)
+        if (refusal != null && !_expanded)
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
             child: Text(
@@ -2960,7 +2574,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
               style: FlintText.style(size: 12, color: p.muted),
             ),
           ),
-        if (summary == null && result != null)
+        if (result != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(8, 0, 8, 4),
             child: Column(
@@ -2989,7 +2603,7 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
               ],
             ),
           ),
-        if (summary == null && hasDetails)
+        if (hasDetails)
           FlintAccordion(
             expanded: _expanded,
             child: Padding(
@@ -3009,7 +2623,37 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                       loading: _loading,
                       error: _loadError,
                       onLoadMore: () => _loadMore(artifact),
-                      onOpenInInspector: canOpen ? open : null,
+                      onOpenInInspector: widget.onOpenFilePreview == null
+                          ? null
+                          : () {
+                              final loaded = widget.session.loadedArtifactText(
+                                widget.turn,
+                                artifact,
+                              );
+                              final text =
+                                  loaded ??
+                                  (artifact.body as HistoryBodyExternal)
+                                      .blob
+                                      .preview
+                                      .value;
+                              widget.onOpenFilePreview!(
+                                InspectorFilePreview(
+                                  title: displayTarget,
+                                  path: isCommand ? null : detail,
+                                  isCommand: isCommand,
+                                  languageHint: detail,
+                                  text: isCommand
+                                      ? text
+                                      : _cleanDisplayPath(text),
+                                  isDiff:
+                                      canShowDiff &&
+                                      (artifact.kind == ArtifactKind.diff ||
+                                          countDiffLines(text) != null),
+                                  turn: widget.turn,
+                                  artifact: artifact,
+                                ),
+                              );
+                            },
                     );
                   }
                   if (canShowDiff && artifact?.kind == ArtifactKind.diff) {
@@ -3029,7 +2673,17 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                               icon: FlintGlyph.sidebarRight,
                               label: '在变更栏查看',
                               tonal: true,
-                              onPressed: open,
+                              onPressed: () => widget.onOpenFilePreview!(
+                                InspectorFilePreview(
+                                  title: displayTarget,
+                                  path: path ?? detail,
+                                  languageHint: path ?? detail,
+                                  text: _previewText(artifact),
+                                  isDiff: true,
+                                  turn: widget.turn,
+                                  artifact: artifact,
+                                ),
+                              ),
                             ),
                           ),
                       ],
@@ -3041,6 +2695,10 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                         HistoryBodyInline(:final text) => text.value,
                         _ => blob?.preview.value ?? '',
                       };
+                  final isEditTool =
+                      cat == _ToolCategory.edit ||
+                      cat == _ToolCategory.create ||
+                      cat == _ToolCategory.delete;
                   if (canShowDiff && countDiffLines(body) != null) {
                     return FlintDiffView(text: body, maxHeight: 260);
                   }
@@ -3052,7 +2710,20 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                     text: cleaned,
                     patchFailure: patchFailure,
                     languageHint: detail,
-                    onOpenInInspector: canOpen ? open : null,
+                    onOpenInInspector: widget.onOpenFilePreview == null
+                        ? null
+                        : () => widget.onOpenFilePreview!(
+                            InspectorFilePreview(
+                              title: displayTarget,
+                              path: isCommand ? null : path ?? detail,
+                              isCommand: isCommand,
+                              languageHint: path ?? detail,
+                              text: result?.details ?? cleaned,
+                              isDiff: canShowDiff && isEditTool,
+                              turn: widget.turn,
+                              artifact: artifact,
+                            ),
+                          ),
                   );
                 },
               ),
@@ -3063,7 +2734,8 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
   }
 }
 
-/// Historical tool outputs without corresponding live events.
+/// Level-1 + Level-2 + Level-3 collapsible group for historical turn artifacts
+/// (replaces orphaned bottom "工具输出" clutter).
 class _HistoryArtifactsGroup extends StatefulWidget {
   const _HistoryArtifactsGroup({
     required this.session,
@@ -3261,33 +2933,9 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
       HistoryBodyInline() => null,
     };
     final change = widget.change;
-    final preview = inlineText ?? externalBlob!.preview.value;
-    final isCommand = WorkspaceCommandOutput.parse(preview) != null;
-    final isDiff =
-        !isCommand &&
-        (change != null ||
-            item.kind == ArtifactKind.diff ||
-            preview.startsWith('@@ ') ||
-            preview.startsWith('diff --git '));
-    final delta = change?.delta ?? (isDiff ? countDiffDelta(item) : null);
-    void open() {
-      final text =
-          widget.session.loadedArtifactText(widget.turn, item) ?? preview;
-      widget.onOpenFilePreview!(
-        InspectorFilePreview(
-          title: change?.path ?? item.callId,
-          path: change?.path,
-          languageHint: change?.path,
-          text: isCommand ? text : _cleanDisplayPath(text),
-          isDiff: isDiff,
-          isCommand: isCommand,
-          turn: widget.turn,
-          artifact: item,
-        ),
-      );
-    }
-
-    final canOpen = widget.onOpenFilePreview != null;
+    final delta =
+        change?.delta ??
+        (inlineText != null ? countDiffLines(inlineText) : null);
     final badge = fileTypeBadge(change?.path);
 
     return Column(
@@ -3300,7 +2948,7 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
             onExit: (_) => setState(() => _hovered = false),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTap: canOpen ? open : _toggle,
+              onTap: _toggle,
               child: AnimatedContainer(
                 duration: FlintMotion.resolve(context, FlintMotion.fast),
                 constraints: const BoxConstraints(minHeight: 28),
@@ -3365,29 +3013,46 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
                         _formatBytes(externalBlob.bytes.value),
                         style: FlintText.style(size: 11, color: p.muted),
                       ),
-                    if (canOpen)
+                    if (widget.onOpenFilePreview != null)
                       FlintButton(
                         size: FlintButtonSize.compact,
-                        icon: _expanded
-                            ? FlintGlyph.chevronDown
-                            : FlintGlyph.chevronRight,
-                        tooltip: _expanded ? '收起预览' : '展开预览',
-                        onPressed: _toggle,
-                      )
-                    else
-                      AnimatedRotation(
-                        turns: _expanded ? 0.25 : 0.0,
-                        duration: FlintMotion.resolve(
-                          context,
-                          FlintMotion.fast,
-                        ),
-                        curve: FlintMotion.easeOut,
-                        child: FlintIcon(
-                          FlintGlyph.chevronRight,
-                          size: 12,
-                          color: _hovered || _expanded ? p.fg : p.muted,
-                        ),
+                        icon: FlintGlyph.sidebarRight,
+                        tooltip: '在右侧检查器查看',
+                        onPressed: () {
+                          final raw =
+                              inlineText ??
+                              widget.session.loadedArtifactText(
+                                widget.turn,
+                                item,
+                              ) ??
+                              externalBlob?.preview.value ??
+                              '';
+                          widget.onOpenFilePreview!(
+                            InspectorFilePreview(
+                              title: change?.path ?? item.callId,
+                              path: change?.path,
+                              languageHint: change?.path,
+                              text: _cleanDisplayPath(raw),
+                              isDiff:
+                                  change != null ||
+                                  item.kind == ArtifactKind.diff ||
+                                  countDiffLines(raw) != null,
+                              turn: widget.turn,
+                              artifact: item,
+                            ),
+                          );
+                        },
                       ),
+                    AnimatedRotation(
+                      turns: _expanded ? 0.25 : 0.0,
+                      duration: FlintMotion.resolve(context, FlintMotion.fast),
+                      curve: FlintMotion.easeOut,
+                      child: FlintIcon(
+                        FlintGlyph.chevronRight,
+                        size: 12,
+                        color: _hovered || _expanded ? p.fg : p.muted,
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -3402,29 +3067,59 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
               listenable: widget.session.artifactRevision,
               builder: (context, _) {
                 if (inlineText != null) {
-                  return isDiff &&
-                          (item.kind == ArtifactKind.diff ||
-                              countDiffLines(inlineText) != null)
+                  return item.kind == ArtifactKind.diff ||
+                          countDiffLines(inlineText) != null
                       ? FlintDiffView(text: inlineText, maxHeight: 240)
                       : _OutputBox(
-                          text: isCommand
-                              ? WorkspaceCommandOutput.parse(inlineText)!
-                                    .details
-                              : _cleanDisplayPath(inlineText),
+                          text: _cleanDisplayPath(inlineText),
                           languageHint: change?.path,
-                          onOpenInInspector: canOpen ? open : null,
+                          onOpenInInspector: widget.onOpenFilePreview == null
+                              ? null
+                              : () => widget.onOpenFilePreview!(
+                                  InspectorFilePreview(
+                                    title: change?.path ?? item.callId,
+                                    path: change?.path,
+                                    languageHint: change?.path,
+                                    text: _cleanDisplayPath(inlineText),
+                                    turn: widget.turn,
+                                    artifact: item,
+                                  ),
+                                ),
                         );
                 }
                 return _ExternalArtifactBody(
                   session: widget.session,
                   turn: widget.turn,
                   item: item,
-                  isCommand: isCommand,
                   languageHint: change?.path,
                   loading: _loading,
                   error: _error,
                   onLoadMore: _loadMore,
-                  onOpenInInspector: canOpen ? open : null,
+                  onOpenInInspector: widget.onOpenFilePreview == null
+                      ? null
+                      : () {
+                          final raw =
+                              widget.session.loadedArtifactText(
+                                widget.turn,
+                                item,
+                              ) ??
+                              externalBlob?.preview.value ??
+                              '';
+                          widget.onOpenFilePreview!(
+                            InspectorFilePreview(
+                              title: change?.path ?? item.callId,
+                              path: change?.path,
+                              languageHint: change?.path,
+                              text: _cleanDisplayPath(raw),
+                              isDiff:
+                                  change != null ||
+                                  item.kind == ArtifactKind.diff ||
+                                  countDiffLines(raw) != null,
+                              turn: widget.turn,
+                              artifact: item,
+                            ),
+                          );
+                        },
                 );
               },
             ),
@@ -3576,12 +3271,7 @@ Widget buildFlintCodeBody({
     }
   }
   final maxDigits = nums.fold<int>(2, (m, n) => n.length > m ? n.length : m);
-  final gutterWidth =
-      maxDigits * MediaQuery.textScalerOf(context).scale(fontSize) + 12;
-  final strut = StrutStyle.fromTextStyle(
-    FlintText.code.copyWith(fontSize: fontSize, height: 1.55),
-    forceStrutHeight: true,
-  );
+  final gutterWidth = maxDigits * 7.5 + 18.0;
   final codeJoined = codes.join('\n');
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -3590,9 +3280,11 @@ Widget buildFlintCodeBody({
         child: Container(
           width: gutterWidth,
           padding: const EdgeInsets.only(right: 10),
+          decoration: BoxDecoration(
+            border: Border(right: BorderSide(color: p.divider)),
+          ),
           child: Text(
             nums.join('\n'),
-            strutStyle: strut,
             textAlign: TextAlign.right,
             style: FlintText.code.copyWith(
               fontSize: fontSize,
@@ -3617,12 +3309,10 @@ Widget buildFlintCodeBody({
                     fontSize: fontSize,
                     height: 1.55,
                   ),
-                  strutStyle: strut,
                   softWrap: false,
                 )
               : Text(
                   codeJoined,
-                  strutStyle: strut,
                   softWrap: false,
                   style: FlintText.code.copyWith(
                     fontSize: fontSize,
@@ -3699,7 +3389,10 @@ class _PatchDiagnostic extends StatelessWidget {
     return Container(
       key: const ValueKey('patch-diagnostic'),
       padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(color: p.bg),
+      decoration: BoxDecoration(
+        color: p.bg,
+        border: Border(bottom: BorderSide(color: p.divider)),
+      ),
       child: Column(
         spacing: 5,
         children: [
@@ -3772,6 +3465,7 @@ class _OutputBoxState extends State<_OutputBox> {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3782,7 +3476,10 @@ class _OutputBoxState extends State<_OutputBox> {
                     lang != null ||
                     widget.onOpenInInspector != null))
               DecoratedBox(
-                decoration: BoxDecoration(color: p.elevated),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  border: Border(bottom: BorderSide(color: p.divider)),
+                ),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -4170,7 +3867,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                 ),
                 _ApprovalField(
                   label: '风险',
-                  value: _localizeApprovalText(approvalRiskLabel(req.risk)),
+                  value: _localizeApprovalText(req.risk),
                   color: highRisk ? p.dangerFg : null,
                 ),
               ],
@@ -4614,7 +4311,7 @@ class _CommandDisclosure extends StatelessWidget {
         ? '仅查询指定文件，结果可能包含本机路径。'
         : request.risk == 'high-risk system operation' || request.risk.isEmpty
         ? '可能执行项目代码、修改文件或访问网络。仅在信任此项目时允许。'
-        : approvalRiskLabel(request.risk);
+        : request.risk;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 10,
@@ -4961,6 +4658,7 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
         decoration: BoxDecoration(
           color: p.surface,
           borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5083,7 +4781,7 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
                   child: Stack(
                     fit: StackFit.expand,
                     children: [
-                      ColoredBox(color: p.elevated),
+                      ColoredBox(color: p.divider),
                       FractionallySizedBox(
                         alignment: Alignment.centerLeft,
                         widthFactor: progress.clamp(0.0, 1.0),
@@ -5285,6 +4983,7 @@ class _PlanStepRowState extends State<_PlanStepRow> {
                       decoration: BoxDecoration(
                         color: p.bg,
                         borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: p.divider),
                       ),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
@@ -5370,6 +5069,7 @@ class _ExecutionRecord extends StatelessWidget {
       decoration: BoxDecoration(
         color: p.bg,
         borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: p.divider),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5394,6 +5094,7 @@ class _ExecutionRecord extends StatelessWidget {
             ),
           ),
           if (summary != null || activity.toolBlob(callId) != null) ...[
+            ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
               child: summary != null
@@ -5444,6 +5145,7 @@ class _TurnChangesCard extends StatelessWidget {
           decoration: BoxDecoration(
             color: p.surface,
             borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: p.divider),
           ),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
@@ -5564,37 +5266,19 @@ class _TurnChangesCard extends StatelessWidget {
                             onOpenFilePreview: onOpenFilePreview,
                           )
                         else
-                          MouseRegion(
-                            cursor: onOpenFilePreview == null
-                                ? SystemMouseCursors.basic
-                                : SystemMouseCursors.click,
-                            child: GestureDetector(
-                              onTap: onOpenFilePreview == null
-                                  ? null
-                                  : () => onOpenFilePreview!(
-                                      InspectorFilePreview(
-                                        title: file.path,
-                                        path: file.path,
-                                        text: '',
-                                        turn: turn,
-                                        isDiff: true,
-                                      ),
-                                    ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 6,
-                                ),
-                                child: Text(
-                                  file.path,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: FlintText.style(
-                                    size: 12.5,
-                                    color: undone ? p.muted : p.fg,
-                                    monospace: true,
-                                  ),
-                                ),
+                          Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 5,
+                            ),
+                            child: Text(
+                              file.path,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12,
+                                color: undone ? p.muted : p.fg,
+                                monospace: true,
                               ),
                             ),
                           ),

@@ -7,22 +7,15 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
-import 'context_menu.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
-/// Threads appear once, in attention order followed by workspace and archive.
-enum _Attention { pending, running, processing, pinned }
-
-double _tileHeight(BuildContext context) {
-  final scaler = MediaQuery.textScalerOf(context);
-  return math.max(
-    54,
-    (scaler.scale(14) * 1.3 + scaler.scale(12) * 1.25 + 17).ceilToDouble(),
-  );
-}
-
+/// Clean, airy, borderless left navigation sidebar with workspace groups,
+/// smooth `FlintAccordion` collapsing, interruptible gliding session selection
+/// pill + left accent bar (matching Settings nav), per-session hover &
+/// right-click action menu (rename, pin, archive, export, delete), collapsible
+/// archived section, workspace unbind, search, and minimal Settings + Theme dock.
 class FlintSidebar extends StatefulWidget {
   const FlintSidebar({
     super.key,
@@ -113,74 +106,18 @@ class FlintSidebarState extends State<FlintSidebar>
     with TickerProviderStateMixin {
   final Set<int?> _collapsed = {};
   final _listKey = GlobalKey();
-  final _activity = <String, DateTime>{};
-  Timer? _minute;
-
-  _Attention? _attention(ChatSession session, FlintSidebar sidebar) {
-    final id = session.sessionId;
-    if (sidebar.pendingSessionIds.contains(id)) return _Attention.pending;
-    if (sidebar.runningSessionIds.contains(id)) return _Attention.running;
-    if (sidebar.processingSessionIds.contains(id)) return _Attention.processing;
-    return session.pinned == true ? _Attention.pinned : null;
-  }
-
-  // The catalog has an event cursor, no timestamps. Only date progress
-  // actually observed here, never initial loads, pagination or a pin change.
-  void _recordActivity(FlintSidebar previous) {
-    if (identical(previous.sessions, widget.sessions) &&
-        setEquals(previous.runningSessionIds, widget.runningSessionIds)) {
-      return;
-    }
-    final prior = {for (final s in previous.sessions) s.sessionId: s};
-    final now = DateTime.now();
-    for (final s in widget.sessions) {
-      final id = s.sessionId;
-      final old = prior[id];
-      if (old == null) continue;
-      if (s.after.compareTo(old.after) > 0 ||
-          (previous.runningSessionIds.contains(id) &&
-              !widget.runningSessionIds.contains(id))) {
-        _activity[id] = now;
-      }
-    }
-    if (_activity.isEmpty) return;
-    final ids = widget.sessions.map((s) => s.sessionId).toSet();
-    _activity.removeWhere((id, _) => !ids.contains(id));
-    if (_activity.isEmpty) {
-      _minute?.cancel();
-      _minute = null;
-    } else {
-      _minute ??= Timer.periodic(
-        const Duration(minutes: 1),
-        (_) => setState(() {}),
-      );
-    }
-  }
-
-  String? _elapsed(String id) {
-    final time = _activity[id];
-    if (time == null) return null;
-    final age = DateTime.now().difference(time);
-    if (age.inDays > 0) return '${age.inDays} 天前';
-    if (age.inHours > 0) return '${age.inHours} 小时前';
-    if (age.inMinutes > 0) return '${age.inMinutes} 分钟前';
-    return '刚刚';
-  }
-
   final Map<String, GlobalKey> _tileKeys = {};
 
   String? _renamingId;
-  // The menu route stays open across sidebar rebuilds.
+  // The context menu lives in the root overlay, outside sidebar rebuilds.
   final _actionRevision = ValueNotifier(0);
 
   String? _sessionReason(String id, String action) {
     if (!mounted) return '会话已关闭';
-    return sessionActionBlock(
-      action,
-      running: widget.runningSessionIds.contains(id),
-      pending: widget.pendingSessionIds.contains(id),
-      processing: widget.processingSessionIds.contains(id),
-    );
+    if (widget.runningSessionIds.contains(id)) return runningHint(action);
+    if (widget.pendingSessionIds.contains(id)) return '请先处理待审批的请求，再$action';
+    if (widget.processingSessionIds.contains(id)) return '会话正在处理中，完成后可$action';
+    return null;
   }
 
   Future<void> _confirmDeleteSession(ChatSession target) async {
@@ -250,29 +187,20 @@ class FlintSidebarState extends State<FlintSidebar>
   void initState() {
     super.initState();
     widget.searchController.addListener(_onSearchChanged);
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    // The text scale can change independently of the catalog.
     _scheduleMeasure(animate: false);
   }
 
   String _orderSignature(FlintSidebar w) {
-    final query = w.searchController.text.trim().toLowerCase();
     final buf = StringBuffer();
     for (final ws in w.workspaces) {
       buf.write('w:${ws.workspaceId},');
     }
     for (final s in w.sessions) {
-      if (!_matches(s, query)) continue;
-      buf.write('${s.sessionId}@${s.workspaceId}:${_attention(s, w)},');
+      buf.write('${s.sessionId}@${s.workspaceId}:${s.pinned == true ? 1 : 0},');
     }
-    if (w.archivedExpanded && !w.loadingArchived) {
+    if (w.archivedExpanded) {
       buf.write('|a:');
       for (final s in w.archivedSessions) {
-        if (!_matches(s, query)) continue;
         buf.write('${s.sessionId},');
       }
     }
@@ -282,7 +210,6 @@ class FlintSidebarState extends State<FlintSidebar>
   @override
   void didUpdateWidget(FlintSidebar oldWidget) {
     super.didUpdateWidget(oldWidget);
-    _recordActivity(oldWidget);
     if (!setEquals(oldWidget.runningSessionIds, widget.runningSessionIds) ||
         !setEquals(oldWidget.pendingSessionIds, widget.pendingSessionIds) ||
         !setEquals(oldWidget.runningWorkspaceIds, widget.runningWorkspaceIds) ||
@@ -304,7 +231,7 @@ class FlintSidebarState extends State<FlintSidebar>
     if (selectionChanged) {
       _scheduleMeasure(animate: true);
     } else if (orderChanged) {
-      _scheduleMeasure(animate: _hasPill, keepVisible: _selectedInView());
+      _scheduleMeasure(animate: _hasPill);
     } else if (oldWidget.archivedExpanded != widget.archivedExpanded) {
       _scheduleMeasure(animate: false);
     }
@@ -317,7 +244,6 @@ class FlintSidebarState extends State<FlintSidebar>
   @override
   void dispose() {
     widget.searchController.removeListener(_onSearchChanged);
-    _minute?.cancel();
     _renameCtrl.dispose();
     _actionRevision.dispose();
     _renameFocus.dispose();
@@ -357,39 +283,27 @@ class FlintSidebarState extends State<FlintSidebar>
     widget.onRenameSession?.call(session, next);
   }
 
-  bool _matches(ChatSession session, String query) =>
-      query.isEmpty || session.label.toLowerCase().contains(query);
-
   // Use the same group order and search expansion as the rendered list.
   ({
-    List<ChatSession> attention,
     Map<int?, List<ChatSession>> groups,
     List<ChatSession> archived,
     String query,
   })
   get _catalog {
     final query = widget.searchController.text.trim().toLowerCase();
-    bool matches(ChatSession s) => _matches(s, query);
+    bool matches(ChatSession s) =>
+        query.isEmpty || s.label.toLowerCase().contains(query);
     final groups = <int?, List<ChatSession>>{
       for (final w in widget.workspaces) w.workspaceId: [],
       null: [],
     };
-    final buckets = {
-      for (final rank in _Attention.values) rank: <ChatSession>[],
-    };
     for (final session in widget.sessions.where(matches)) {
-      final rank = _attention(session, widget);
-      if (rank != null) {
-        buckets[rank]!.add(session);
-      } else {
-        groups.putIfAbsent(session.workspaceId, () => []).add(session);
-      }
+      groups.putIfAbsent(session.workspaceId, () => []).add(session);
     }
     groups.removeWhere(
       (id, rows) => rows.isEmpty && (id == null || query.isNotEmpty),
     );
     return (
-      attention: buckets.values.expand((rows) => rows).toList(),
       groups: groups,
       archived: widget.archivedSessions.where(matches).toList(),
       query: query,
@@ -403,7 +317,6 @@ class FlintSidebarState extends State<FlintSidebar>
     if (_renamingId != null) return false;
     final catalog = _catalog;
     final visible = [
-      ...catalog.attention,
       for (final group in catalog.groups.entries)
         if (_expanded(group.key, catalog.query)) ...group.value,
       if (widget.onToggleArchived != null &&
@@ -445,13 +358,17 @@ class FlintSidebarState extends State<FlintSidebar>
     final query = widget.searchController.text.trim().toLowerCase();
     for (final s in widget.sessions) {
       if (s.sessionId != id) continue;
-      if (!_matches(s, query)) return false;
-      return _attention(s, widget) != null || _expanded(s.workspaceId, query);
+      if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
+        return false;
+      }
+      return _expanded(s.workspaceId, query);
     }
     if (widget.archivedExpanded) {
       for (final s in widget.archivedSessions) {
         if (s.sessionId != id) continue;
-        if (!_matches(s, query)) return false;
+        if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
+          return false;
+        }
         return true;
       }
     }
@@ -491,36 +408,9 @@ class FlintSidebarState extends State<FlintSidebar>
     });
   }
 
-  // A visible selection follows its task across sections. Leave the scroll
-  // position alone if the user was browsing a different part of the list.
-  bool _selectedInView() {
-    final tile = _tileKeys[widget.selectedSessionId]?.currentContext;
-    if (tile == null) return false;
-    final viewport = Scrollable.maybeOf(tile)?.context.findRenderObject();
-    final box = tile.findRenderObject();
-    if (viewport is! RenderBox ||
-        box is! RenderBox ||
-        !viewport.hasSize ||
-        !box.hasSize) {
-      return false;
-    }
-    final y = box
-        .localToGlobal(box.size.center(Offset.zero), ancestor: viewport)
-        .dy;
-    return y >= 0 && y <= viewport.size.height;
-  }
-
-  void _scheduleMeasure({required bool animate, bool keepVisible = false}) {
+  void _scheduleMeasure({required bool animate}) {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      final movedOffscreen = keepVisible && !_selectedInView();
-      _syncGlidingPill(animate: animate && !movedOffscreen);
-      if (movedOffscreen && _hasPill) {
-        final tile = _tileKeys[widget.selectedSessionId]?.currentContext;
-        if (tile != null) {
-          unawaited(Scrollable.ensureVisible(tile, alignment: 0.5));
-        }
-      }
+      if (mounted) _syncGlidingPill(animate: animate);
     });
   }
 
@@ -586,55 +476,57 @@ class FlintSidebarState extends State<FlintSidebar>
     }
   }
 
-  List<FlintContextMenuItem> _sessionActions(
-    ChatSession s, {
-    required bool archived,
-  }) {
-    final items = <FlintContextMenuItem>[];
+  List<_ActionItem> _sessionActions(ChatSession s, {required bool archived}) {
+    final items = <_ActionItem>[];
     if (!archived && widget.onRenameSession != null) {
       items.add(
-        FlintContextMenuItem(
+        _ActionItem(
           label: '重命名',
           icon: FlintGlyph.edit,
-          onSelected: () => _startInlineRename(s),
+          onTap: () => _startInlineRename(s),
         ),
       );
     }
     if (!archived && widget.onPinSession != null) {
       final pinned = s.pinned == true;
       items.add(
-        FlintContextMenuItem(
+        _ActionItem(
           label: pinned ? '取消置顶' : '置顶会话',
           icon: FlintGlyph.pin,
-          onSelected: () => widget.onPinSession!(s, !pinned),
+          onTap: () => widget.onPinSession!(s, !pinned),
         ),
       );
     }
     if (widget.onArchiveSession != null) {
       items.add(
-        FlintContextMenuItem(
+        _ActionItem(
           label: archived ? '恢复会话' : '归档会话',
           icon: archived ? FlintGlyph.refresh : FlintGlyph.archive,
-          onSelected: () => widget.onArchiveSession!(s, !archived),
+          onTap: () => widget.onArchiveSession!(s, !archived),
         ),
       );
     }
     if (widget.onExportSession != null) {
+      final exportAvailability = (
+        changes: _actionRevision,
+        reason: () => _sessionReason(s.sessionId, '导出会话'),
+      );
       items.add(
-        FlintContextMenuItem(
+        _ActionItem(
           label: '导出会话',
           icon: FlintGlyph.download,
-          availability: (
-            changes: _actionRevision,
-            reason: () => _sessionReason(s.sessionId, '导出会话'),
-          ),
-          onSelected: () => widget.onExportSession?.call(s),
+          availability: exportAvailability,
+          onTap: () {
+            if (exportAvailability.reason() == null) {
+              widget.onExportSession?.call(s);
+            }
+          },
         ),
       );
     }
     if (widget.onRequestDeleteSession != null) {
       items.add(
-        FlintContextMenuItem(
+        _ActionItem(
           label: '删除会话',
           icon: FlintGlyph.trash,
           danger: true,
@@ -642,7 +534,7 @@ class FlintSidebarState extends State<FlintSidebar>
             changes: _actionRevision,
             reason: () => _sessionReason(s.sessionId, '删除会话'),
           ),
-          onSelected: () => unawaited(_confirmDeleteSession(s)),
+          onTap: () => unawaited(_confirmDeleteSession(s)),
         ),
       );
     }
@@ -715,18 +607,25 @@ class FlintSidebarState extends State<FlintSidebar>
                 if (hint == null) return const SizedBox.shrink();
                 return Padding(
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                  child: FlintButton(
-                    icon: switch (updates.state?.phase) {
-                      UpdatePhase.ready => FlintGlyph.refresh,
-                      UpdatePhase.verifying => FlintGlyph.shield,
-                      _ => FlintGlyph.download,
-                    },
-                    label: hint,
-                    tooltip: '查看应用更新',
-                    tonal: true,
-                    expand: true,
-                    alignment: Alignment.centerLeft,
-                    onPressed: widget.onOpenUpdates,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: p.divider),
+                    ),
+                    child: FlintButton(
+                      icon: switch (updates.state?.phase) {
+                        UpdatePhase.ready => FlintGlyph.refresh,
+                        UpdatePhase.verifying => FlintGlyph.shield,
+                        _ => FlintGlyph.download,
+                      },
+                      label: hint,
+                      tooltip: '查看应用更新',
+                      tonal: true,
+                      expand: true,
+                      alignment: Alignment.centerLeft,
+                      onPressed: widget.onOpenUpdates,
+                    ),
                   ),
                 );
               },
@@ -760,40 +659,11 @@ class FlintSidebarState extends State<FlintSidebar>
   }
 
   Widget _buildGroups(FlintPalette p) {
-    final (:attention, :groups, :archived, :query) = _catalog;
+    final (:groups, :archived, :query) = _catalog;
     final wsMap = {for (final w in widget.workspaces) w.workspaceId: w};
-    final activeWorkspaces = attention.map((s) => s.workspaceId).toSet();
 
     final showArchivedSection = widget.onToggleArchived != null;
-    final empty = groups.isEmpty && attention.isEmpty;
-    String workspaceLabel(int? id) =>
-        id == null ? '自由对话' : wsMap[id]?.displayName ?? '工作区 #$id';
-
-    Widget tile(ChatSession session, {bool archived = false}) {
-      final id = session.sessionId;
-      return _SessionTile(
-        key: _tileKeys.putIfAbsent(id, GlobalKey.new),
-        session: session,
-        workspace: workspaceLabel(session.workspaceId),
-        attention: archived ? null : _attention(session, widget),
-        elapsed: archived ? null : _elapsed(id),
-        selected: id == widget.selectedSessionId,
-        pillMoving: _pillMoving,
-        editing: !archived && _renamingId == id,
-        archived: archived,
-        renameController: _renameCtrl,
-        renameFocus: _renameFocus,
-        onTap: () => widget.onSelectSession(session),
-        onQuickArchiveOrRestore: widget.onArchiveSession == null
-            ? null
-            : () => widget.onArchiveSession!(session, !archived),
-        onCommitRename: () => _commitInlineRename(session),
-        onCancelRename: _cancelInlineRename,
-        actions: _sessionActions(session, archived: archived),
-      );
-    }
-
-    if (empty && !showArchivedSection) {
+    if (groups.isEmpty && !showArchivedSection) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
@@ -814,7 +684,7 @@ class FlintSidebarState extends State<FlintSidebar>
             left: 0,
             right: 0,
             top: 0,
-            height: _tileHeight(context),
+            height: 38,
             child: IgnorePointer(
               child: AnimatedBuilder(
                 animation: _pillY,
@@ -824,8 +694,20 @@ class FlintSidebarState extends State<FlintSidebar>
                   child: RepaintBoundary(
                     child: DecoratedBox(
                       decoration: BoxDecoration(
-                        color: p.active,
-                        borderRadius: BorderRadius.circular(8),
+                        color: p.accentSurface,
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: Align(
+                        alignment: Alignment.centerLeft,
+                        child: Container(
+                          width: 3,
+                          height: 18,
+                          margin: const EdgeInsets.only(left: 5),
+                          decoration: BoxDecoration(
+                            color: p.accent,
+                            borderRadius: BorderRadius.circular(2),
+                          ),
+                        ),
                       ),
                     ),
                   ),
@@ -840,40 +722,7 @@ class FlintSidebarState extends State<FlintSidebar>
           Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (attention.isNotEmpty)
-                Padding(
-                  key: const ValueKey('sidebar-attention'),
-                  padding: const EdgeInsets.only(bottom: 12),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    spacing: 3,
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(10, 4, 10, 6),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '当前任务',
-                                style: FlintText.style(
-                                  size: 13,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              '${attention.length}',
-                              style: FlintText.style(size: 12, color: p.muted),
-                            ),
-                          ],
-                        ),
-                      ),
-                      for (final s in attention) tile(s),
-                    ],
-                  ),
-                ),
-              if (empty)
+              if (groups.isEmpty)
                 Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 12,
@@ -888,8 +737,9 @@ class FlintSidebarState extends State<FlintSidebar>
               for (final wsId in groups.keys)
                 _WorkspaceGroup(
                   key: ValueKey('ws-group-${wsId ?? 'free'}'),
-                  title: workspaceLabel(wsId),
-                  hasAttention: activeWorkspaces.contains(wsId),
+                  title: wsId == null
+                      ? '自由对话'
+                      : (wsMap[wsId]?.displayName ?? '工作区 #$wsId'),
                   workspace: wsId == null ? null : wsMap[wsId],
                   expanded: _expanded(wsId, query),
                   onToggle: () => _toggleGroup(wsId),
@@ -913,7 +763,21 @@ class FlintSidebarState extends State<FlintSidebar>
                         : null,
                   ),
                   sessions: groups[wsId]!,
-                  tile: tile,
+                  selectedSessionId: widget.selectedSessionId,
+                  pillMoving: _pillMoving,
+                  pendingSessionIds: widget.pendingSessionIds,
+                  runningSessionIds: widget.runningSessionIds,
+                  renamingId: _renamingId,
+                  renameController: _renameCtrl,
+                  renameFocus: _renameFocus,
+                  tileKeyFor: (id) => _tileKeys.putIfAbsent(id, GlobalKey.new),
+                  onSelectSession: widget.onSelectSession,
+                  onQuickArchive: widget.onArchiveSession == null
+                      ? null
+                      : (s) => widget.onArchiveSession!(s, true),
+                  onCommitRename: _commitInlineRename,
+                  onCancelRename: _cancelInlineRename,
+                  actionsFor: (s) => _sessionActions(s, archived: false),
                 ),
               if (widget.hasMoreSessions)
                 Padding(
@@ -932,10 +796,19 @@ class FlintSidebarState extends State<FlintSidebar>
                   hasMore: widget.hasMoreArchived,
                   loadingMore: widget.loadingMoreArchived,
                   sessions: archived,
-                  tile: (s) => tile(s, archived: true),
+                  selectedSessionId: widget.selectedSessionId,
+                  pillMoving: _pillMoving,
+                  pendingSessionIds: widget.pendingSessionIds,
+                  runningSessionIds: widget.runningSessionIds,
+                  tileKeyFor: (id) => _tileKeys.putIfAbsent(id, GlobalKey.new),
                   onToggle: widget.onToggleArchived!,
                   onAccordionTick: _onAccordionTick,
+                  onSelectSession: widget.onSelectSession,
+                  onQuickRestore: widget.onArchiveSession == null
+                      ? null
+                      : (s) => widget.onArchiveSession!(s, false),
                   onLoadMore: widget.onLoadMoreArchived,
+                  actionsFor: (s) => _sessionActions(s, archived: true),
                 ),
             ],
           ),
@@ -970,7 +843,10 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
     return Center(
       child: Material(
         color: p.popover,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
         child: SizedBox(
           width: 380,
           child: Padding(
@@ -1037,6 +913,290 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
         ),
       ),
     );
+  }
+}
+
+typedef _ActionAvailability = ({Listenable changes, String? Function() reason});
+
+final class _ActionItem {
+  const _ActionItem({
+    required this.label,
+    required this.icon,
+    required this.onTap,
+    this.danger = false,
+    this.availability,
+  });
+
+  final String label;
+  final FlintGlyph icon;
+  final VoidCallback onTap;
+  final bool danger;
+  final _ActionAvailability? availability;
+}
+
+/// Anchored, borderless, zero-shadow action popover matching `FlintPopoverMenu`.
+void _showFlintActionMenu({
+  required BuildContext context,
+  required Offset anchor,
+  required List<_ActionItem> items,
+}) {
+  if (items.isEmpty) return;
+  final overlay = Overlay.of(context, rootOverlay: true);
+  late OverlayEntry entry;
+  entry = OverlayEntry(
+    builder: (ctx) => _ActionMenuOverlay(
+      anchor: anchor,
+      items: items,
+      onDismiss: () {
+        if (entry.mounted) entry.remove();
+      },
+    ),
+  );
+  overlay.insert(entry);
+}
+
+class _ActionMenuOverlay extends StatefulWidget {
+  const _ActionMenuOverlay({
+    required this.anchor,
+    required this.items,
+    required this.onDismiss,
+  });
+
+  final Offset anchor;
+  final List<_ActionItem> items;
+  final VoidCallback onDismiss;
+
+  @override
+  State<_ActionMenuOverlay> createState() => _ActionMenuOverlayState();
+}
+
+class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _anim = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 145),
+    reverseDuration: const Duration(milliseconds: 105),
+  );
+  late final CurvedAnimation _curved = CurvedAnimation(
+    parent: _anim,
+    curve: FlintMotion.easeOut,
+    reverseCurve: FlintMotion.easeExit,
+  );
+  final _focus = FocusScopeNode();
+  bool _closing = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _anim.value = _closing ? 0 : 1;
+    } else if (_anim.isDismissed && !_closing) {
+      _anim.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    _focus.dispose();
+    _curved.dispose();
+    _anim.dispose();
+    super.dispose();
+  }
+
+  void _close([VoidCallback? after]) {
+    if (_closing) return;
+    _closing = true;
+    _focus.unfocus(disposition: UnfocusDisposition.previouslyFocusedChild);
+    if (MediaQuery.disableAnimationsOf(context)) {
+      widget.onDismiss();
+      after?.call();
+      return;
+    }
+    _anim.reverse().whenCompleteOrCancel(() {
+      if (!mounted) return;
+      widget.onDismiss();
+      after?.call();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final screen = MediaQuery.sizeOf(context);
+    const width = 192.0;
+    final estHeight = widget.items.length * 35.0 + 7.0;
+    final left = widget.anchor.dx
+        .clamp(8.0, math.max(8.0, screen.width - width - 8.0))
+        .toDouble();
+    final flipUp = widget.anchor.dy + estHeight > screen.height - 12;
+    final top =
+        (flipUp
+                ? (widget.anchor.dy - estHeight).clamp(
+                    8.0,
+                    screen.height - 48.0,
+                  )
+                : widget.anchor.dy.clamp(8.0, screen.height - 48.0))
+            .toDouble();
+
+    return FocusScope(
+      node: _focus,
+      onKeyEvent: (_, event) {
+        if (event is KeyUpEvent) return KeyEventResult.ignored;
+        if (event.logicalKey == LogicalKeyboardKey.arrowDown) {
+          _focus.focusedChild?.nextFocus();
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.arrowUp) {
+          _focus.focusedChild?.previousFocus();
+          return KeyEventResult.handled;
+        }
+        if (event.logicalKey == LogicalKeyboardKey.escape) {
+          _close();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              onTap: _close,
+              onSecondaryTap: _close,
+            ),
+          ),
+          Positioned(
+            left: snapToPixel(context, left),
+            top: snapToPixel(context, top),
+            width: width,
+            child: AnimatedBuilder(
+              animation: _curved,
+              builder: (context, child) {
+                final t = _curved.value.clamp(0.0, 1.0);
+                final dy = snapToPixel(
+                  context,
+                  (flipUp ? 6.0 : -6.0) * (1.0 - t),
+                );
+                return Transform.translate(offset: Offset(0, dy), child: child);
+              },
+              child: FadeTransition(
+                opacity: _curved,
+                child: Material(
+                  color: p.popover,
+                  borderRadius: BorderRadius.circular(
+                    FlintButtonSize.radius + 5,
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Padding(
+                    padding: const EdgeInsets.all(5),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 3,
+                      children: [
+                        for (final item in widget.items)
+                          _ActionMenuRow(
+                            item: item,
+                            autofocus: item == widget.items.first,
+                            onTap: () => _close(item.onTap),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ActionMenuRow extends StatelessWidget {
+  const _ActionMenuRow({
+    required this.item,
+    required this.onTap,
+    required this.autofocus,
+  });
+
+  final bool autofocus;
+
+  final _ActionItem item;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final availability = item.availability;
+    if (availability == null) return _enabled(context);
+    return ListenableBuilder(
+      listenable: availability.changes,
+      builder: (context, _) {
+        final reason = availability.reason();
+        if (reason == null) return _enabled(context);
+        return FlintButton(
+          size: FlintButtonSize.toolbar,
+          label: item.label,
+          icon: item.icon,
+          alignment: Alignment.centerLeft,
+          showLockBadge: true,
+          disabledTooltip: reason,
+          onPressed: null,
+        );
+      },
+    );
+  }
+
+  Widget _enabled(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final fg = item.danger ? p.dangerFg : p.fg;
+    final row = SizedBox(
+      height: 32,
+      child: TextButton(
+        autofocus: autofocus,
+        onPressed: onTap,
+        style: ButtonStyle(
+          animationDuration: FlintMotion.instant,
+          padding: const WidgetStatePropertyAll(
+            EdgeInsets.symmetric(horizontal: 10),
+          ),
+          shape: WidgetStatePropertyAll(
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+            ),
+          ),
+          overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+          backgroundColor: WidgetStateProperty.resolveWith((states) {
+            final pressed = states.contains(WidgetState.pressed);
+            if (!pressed && !states.contains(WidgetState.hovered)) {
+              return Colors.transparent;
+            }
+            if (item.danger) return p.dangerBg;
+            return pressed ? p.popoverActive : p.popoverHover;
+          }),
+          side: const WidgetStatePropertyAll(BorderSide.none),
+        ),
+        child: Row(
+          spacing: 8,
+          children: [
+            FlintIcon(item.icon, size: 14, color: fg),
+            Expanded(
+              child: Text(
+                item.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: FlintText.style(
+                  size: 13,
+                  weight: FontWeight.w500,
+                  color: fg,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    return FlintFocusRing(radius: 7, child: row);
   }
 }
 
@@ -1195,8 +1355,19 @@ class _WorkspaceGroup extends StatefulWidget {
     required this.onRequestRemoveWorkspace,
     required this.removeAvailability,
     required this.sessions,
-    required this.tile,
-    required this.hasAttention,
+    required this.selectedSessionId,
+    required this.pillMoving,
+    required this.pendingSessionIds,
+    required this.runningSessionIds,
+    required this.renamingId,
+    required this.renameController,
+    required this.renameFocus,
+    required this.tileKeyFor,
+    required this.onSelectSession,
+    required this.onQuickArchive,
+    required this.onCommitRename,
+    required this.onCancelRename,
+    required this.actionsFor,
   });
 
   final String title;
@@ -1208,10 +1379,21 @@ class _WorkspaceGroup extends StatefulWidget {
   final ValueChanged<Workspace>? onRenameWorkspace;
   final ValueChanged<Workspace>? onClearAlias;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
-  final FlintMenuAvailability removeAvailability;
+  final _ActionAvailability removeAvailability;
   final List<ChatSession> sessions;
-  final Widget Function(ChatSession) tile;
-  final bool hasAttention;
+  final String? selectedSessionId;
+  final ValueListenable<bool> pillMoving;
+  final Set<String> pendingSessionIds;
+  final Set<String> runningSessionIds;
+  final String? renamingId;
+  final TextEditingController renameController;
+  final FocusNode renameFocus;
+  final GlobalKey Function(String sessionId) tileKeyFor;
+  final ValueChanged<ChatSession> onSelectSession;
+  final ValueChanged<ChatSession>? onQuickArchive;
+  final ValueChanged<ChatSession> onCommitRename;
+  final VoidCallback onCancelRename;
+  final List<_ActionItem> Function(ChatSession session) actionsFor;
 
   @override
   State<_WorkspaceGroup> createState() => _WorkspaceGroupState();
@@ -1224,35 +1406,34 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
     final ws = widget.workspace;
     final onRemove = widget.onRequestRemoveWorkspace;
     if (ws == null) return;
-    FlintContextMenu.show(
-      context,
-      globalPosition: anchor,
-      focusFirst: true,
+    _showFlintActionMenu(
+      context: context,
+      anchor: anchor,
       items: [
         if (widget.onNewSession case final create?)
-          FlintContextMenuItem(
+          _ActionItem(
             label: '在此项目新建对话',
             icon: FlintGlyph.plus,
-            onSelected: () => create(ws),
+            onTap: () => create(ws),
           ),
         if (widget.onRenameWorkspace case final edit?)
-          FlintContextMenuItem(
+          _ActionItem(
             label: '设置工作区别名',
             icon: FlintGlyph.edit,
-            onSelected: () => edit(ws),
+            onTap: () => edit(ws),
           ),
         if (ws.alias != null && widget.onClearAlias != null)
-          FlintContextMenuItem(
+          _ActionItem(
             label: '清空别名',
             icon: FlintGlyph.close,
-            onSelected: () => widget.onClearAlias!(ws),
+            onTap: () => widget.onClearAlias!(ws),
           ),
         if (onRemove != null)
-          FlintContextMenuItem(
+          _ActionItem(
             label: '解绑工作区',
             availability: widget.removeAvailability,
             icon: FlintGlyph.trash,
-            onSelected: () => onRemove(ws),
+            onTap: () => onRemove(ws),
           ),
       ],
     );
@@ -1412,12 +1593,31 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                     Padding(
                       padding: const EdgeInsets.fromLTRB(26, 4, 8, 6),
                       child: Text(
-                        widget.hasAttention ? '会话已列入当前任务' : '暂无会话',
+                        '暂无会话',
                         style: FlintText.style(size: 12, color: p.muted),
                       ),
                     )
                   else
-                    for (final s in widget.sessions) widget.tile(s),
+                    for (final s in widget.sessions)
+                      _SessionTile(
+                        key: widget.tileKeyFor(s.sessionId),
+                        session: s,
+                        selected: s.sessionId == widget.selectedSessionId,
+                        pillMoving: widget.pillMoving,
+                        pending: widget.pendingSessionIds.contains(s.sessionId),
+                        running: widget.runningSessionIds.contains(s.sessionId),
+                        editing: widget.renamingId == s.sessionId,
+                        archived: false,
+                        renameController: widget.renameController,
+                        renameFocus: widget.renameFocus,
+                        onTap: () => widget.onSelectSession(s),
+                        onQuickArchiveOrRestore: widget.onQuickArchive == null
+                            ? null
+                            : () => widget.onQuickArchive!(s),
+                        onCommitRename: () => widget.onCommitRename(s),
+                        onCancelRename: widget.onCancelRename,
+                        actions: widget.actionsFor(s),
+                      ),
                 ],
               ),
             ),
@@ -1435,10 +1635,17 @@ class _ArchivedGroup extends StatefulWidget {
     required this.hasMore,
     required this.loadingMore,
     required this.sessions,
-    required this.tile,
+    required this.selectedSessionId,
+    required this.pillMoving,
+    required this.pendingSessionIds,
+    required this.runningSessionIds,
+    required this.tileKeyFor,
     required this.onToggle,
     required this.onAccordionTick,
+    required this.onSelectSession,
+    required this.onQuickRestore,
     required this.onLoadMore,
+    required this.actionsFor,
   });
 
   final bool expanded;
@@ -1446,10 +1653,17 @@ class _ArchivedGroup extends StatefulWidget {
   final bool hasMore;
   final bool loadingMore;
   final List<ChatSession> sessions;
-  final Widget Function(ChatSession) tile;
+  final String? selectedSessionId;
+  final ValueListenable<bool> pillMoving;
+  final Set<String> pendingSessionIds;
+  final Set<String> runningSessionIds;
+  final GlobalKey Function(String sessionId) tileKeyFor;
   final VoidCallback onToggle;
   final VoidCallback onAccordionTick;
+  final ValueChanged<ChatSession> onSelectSession;
+  final ValueChanged<ChatSession>? onQuickRestore;
   final VoidCallback? onLoadMore;
+  final List<_ActionItem> Function(ChatSession session) actionsFor;
 
   @override
   State<_ArchivedGroup> createState() => _ArchivedGroupState();
@@ -1544,7 +1758,22 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
                       ),
                     )
                   else ...[
-                    for (final s in widget.sessions) widget.tile(s),
+                    for (final s in widget.sessions)
+                      _SessionTile(
+                        key: widget.tileKeyFor(s.sessionId),
+                        session: s,
+                        selected: s.sessionId == widget.selectedSessionId,
+                        pillMoving: widget.pillMoving,
+                        pending: widget.pendingSessionIds.contains(s.sessionId),
+                        running: widget.runningSessionIds.contains(s.sessionId),
+                        editing: false,
+                        archived: true,
+                        onTap: () => widget.onSelectSession(s),
+                        onQuickArchiveOrRestore: widget.onQuickRestore == null
+                            ? null
+                            : () => widget.onQuickRestore!(s),
+                        actions: widget.actionsFor(s),
+                      ),
                     if (widget.hasMore && widget.onLoadMore != null)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
@@ -1574,9 +1803,8 @@ class _SessionTile extends StatefulWidget {
     required this.session,
     required this.selected,
     required this.pillMoving,
-    required this.workspace,
-    required this.attention,
-    required this.elapsed,
+    required this.pending,
+    required this.running,
     required this.editing,
     required this.archived,
     this.renameController,
@@ -1591,9 +1819,8 @@ class _SessionTile extends StatefulWidget {
   final ChatSession session;
   final bool selected;
   final ValueListenable<bool> pillMoving;
-  final String workspace;
-  final _Attention? attention;
-  final String? elapsed;
+  final bool pending;
+  final bool running;
   final bool editing;
   final bool archived;
   final TextEditingController? renameController;
@@ -1602,7 +1829,7 @@ class _SessionTile extends StatefulWidget {
   final VoidCallback? onQuickArchiveOrRestore;
   final VoidCallback? onCommitRename;
   final VoidCallback? onCancelRename;
-  final List<FlintContextMenuItem> actions;
+  final List<_ActionItem> actions;
 
   @override
   State<_SessionTile> createState() => _SessionTileState();
@@ -1613,10 +1840,9 @@ class _SessionTileState extends State<_SessionTile> {
 
   void _openMenu(Offset anchor) {
     if (widget.actions.isEmpty) return;
-    FlintContextMenu.show(
-      context,
-      globalPosition: anchor,
-      focusFirst: true,
+    _showFlintActionMenu(
+      context: context,
+      anchor: anchor,
       items: widget.actions,
     );
   }
@@ -1628,8 +1854,8 @@ class _SessionTileState extends State<_SessionTile> {
         widget.renameController != null &&
         widget.renameFocus != null) {
       return Container(
-        height: _tileHeight(context),
-        padding: const EdgeInsets.only(left: 12, right: 8),
+        height: 38,
+        padding: const EdgeInsets.only(left: 16, right: 8),
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: p.elevated,
@@ -1666,22 +1892,7 @@ class _SessionTileState extends State<_SessionTile> {
     }
 
     final hasActions = widget.actions.isNotEmpty;
-    final overlayBg = widget.selected ? p.active : p.hover;
-    final status = switch (widget.attention) {
-      _Attention.pending => '待审批',
-      _Attention.running => '运行中',
-      _Attention.processing => '处理中',
-      _Attention.pinned => '已置顶',
-      null when widget.archived => '已归档',
-      null => widget.elapsed ?? '待续',
-    };
-    final mode = widget.session.cli == true
-        ? '只读 CLI'
-        : widget.session.planner == true
-        ? '编排'
-        : '单模型';
-    final active = widget.attention != null;
-    final statusColor = widget.attention == _Attention.pending ? p.fg : p.muted;
+    final overlayBg = widget.selected ? p.accentSurface : p.hover;
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onEnter: (_) => setState(() => _hovered = true),
@@ -1691,104 +1902,81 @@ class _SessionTileState extends State<_SessionTile> {
         onTap: widget.onTap,
         onMenu: hasActions ? _openMenu : null,
         child: Container(
-          key: ValueKey('session-row-${widget.session.sessionId}'),
-          height: _tileHeight(context),
+          height: 38,
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
-            color: widget.selected
-                ? null
-                : _hovered
-                ? p.hover
-                : active
-                ? p.elevated
-                : null,
-            borderRadius: BorderRadius.circular(8),
+            color: !widget.selected && _hovered ? p.hover : null,
+            borderRadius: BorderRadius.circular(9),
           ),
           child: Stack(
             fit: StackFit.expand,
             children: [
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: 3,
+                padding: EdgeInsets.only(
+                  left: 16,
+                  right: _hovered && hasActions
+                      ? _actionInset(
+                          widget.onQuickArchiveOrRestore == null ? 1 : 2,
+                        )
+                      : 8,
+                ),
+                child: Row(
                   children: [
-                    Padding(
-                      padding: EdgeInsets.only(
-                        right: _hovered && hasActions
-                            ? _actionInset(
-                                    widget.onQuickArchiveOrRestore == null
-                                        ? 1
-                                        : 2,
-                                  ) -
-                                  12
-                            : 0,
+                    if (widget.session.pinned == true)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: FlintIcon(
+                          FlintGlyph.pin,
+                          size: 12,
+                          color: p.muted,
+                        ),
                       ),
-                      child: Row(
-                        spacing: 5,
-                        children: [
-                          if (widget.session.pinned == true && !widget.archived)
-                            FlintIcon(FlintGlyph.pin, size: 13, color: p.muted),
-                          Expanded(
-                            child: Text(
-                              widget.session.label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FlintText.style(
-                                size: 14,
-                                height: 1.3,
-                                weight: widget.selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w400,
+                    Expanded(
+                      child: Text(
+                        widget.session.label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 14,
+                          weight: widget.selected
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: widget.selected
+                              ? p.accent
+                              : _hovered
+                              ? p.fg
+                              : p.muted,
+                        ),
+                      ),
+                    ),
+                    if (widget.pending || widget.running)
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6, right: 2),
+                        child: widget.pending
+                            ? Container(
+                                width: 7,
+                                height: 7,
+                                decoration: BoxDecoration(
+                                  color: p.dangerFg,
+                                  shape: BoxShape.circle,
+                                ),
+                              )
+                            : FlintSpinner(
+                                size: 12,
+                                strokeWidth: 1.5,
                                 color: p.fg,
                               ),
-                            ),
-                          ),
-                        ],
                       ),
-                    ),
-                    Row(
-                      spacing: 6,
-                      children: [
-                        Expanded(
-                          child: Text(
-                            '${widget.workspace} · $mode',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(
-                              size: 12,
-                              height: 1.25,
-                              color: p.muted,
-                            ),
-                          ),
-                        ),
-                        if (active && widget.attention != _Attention.pinned)
-                          DecoratedBox(
-                            decoration: BoxDecoration(
-                              color: statusColor,
-                              shape: BoxShape.circle,
-                            ),
-                            child: const SizedBox.square(dimension: 6),
-                          ),
-                        Text(
-                          status,
-                          style: FlintText.style(
-                            size: 12,
-                            height: 1.25,
-                            color: statusColor,
-                            weight: active ? FontWeight.w600 : FontWeight.w400,
-                          ),
-                        ),
-                      ],
-                    ),
                   ],
                 ),
               ),
+              // Full-height clipped overlay stays flush with the row's rounded
+              // edge and stays hidden while the gliding pill is in flight.
               if (hasActions)
                 Positioned(
                   right: 0,
-                  top: 4,
+                  top: 0,
+                  bottom: 0,
                   child: ValueListenableBuilder<bool>(
                     valueListenable: widget.pillMoving,
                     builder: (context, moving, child) {
