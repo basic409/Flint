@@ -151,6 +151,13 @@ fn title(prompt: &str) -> String {
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    // Provenance survives deletion of the parent. Catalog IDs are never reused.
+    if !tx.column_exists(None, "desktop_sessions", "parent_session_id")? {
+        tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN parent_session_id TEXT")?;
+    }
+    if !tx.column_exists(None, "desktop_sessions", "forked_from_turn")? {
+        tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN forked_from_turn INTEGER")?;
+    }
     if !tx.column_exists(None, "desktop_workspaces", "alias")? {
         tx.execute_batch("ALTER TABLE desktop_workspaces ADD COLUMN alias TEXT")?;
     }
@@ -340,13 +347,17 @@ impl History {
         )?)
     }
 
-    pub fn rename_session(&self, id: u32, label: &str) -> Result<()> {
+    pub(super) fn validate_title(label: &str) -> Result<&str> {
         if label.trim().is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
             return Err(HistoryError::Invalid("invalid session title"));
         }
+        Ok(label.trim())
+    }
+
+    pub fn rename_session(&self, id: u32, label: &str) -> Result<()> {
         changed(self.db.execute(
             "UPDATE desktop_sessions SET title=?2,custom_title=1 WHERE id=?1",
-            params![id, label.trim()],
+            params![id, Self::validate_title(label)?],
         )?)
     }
 
@@ -480,16 +491,14 @@ impl History {
     pub(super) fn collect_session_blobs(&self) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         {
-            let mut stmt = tx.prepare(
-                "SELECT hash,EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash=hash)
-                OR EXISTS(SELECT 1 FROM desktop_images WHERE blob_hash=hash) FROM desktop_blob_gc",
-            )?;
+            let mut may_remove = super::maintenance::removal_lookup(&tx, &self.blobs);
+            let mut stmt = tx.prepare("SELECT hash FROM desktop_blob_gc")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
                 let hash = blake3::Hash::from_hex(&key)
                     .map_err(|_| HistoryError::Invalid("invalid blob id"))?;
-                if row.get::<_, bool>(1)? || self.blobs.remove_unreferenced(hash)? {
+                if !may_remove(hash)? || self.blobs.remove_unreferenced(hash)? {
                     tx.execute("DELETE FROM desktop_blob_gc WHERE hash=?1", [key])?;
                 }
             }

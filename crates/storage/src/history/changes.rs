@@ -295,7 +295,15 @@ impl History {
             };
             encoded.push((image, stored));
         }
-        let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let batch = self.write_batch()?;
+        batch
+            .pending_hashes
+            .borrow_mut()
+            .extend(encoded.iter().filter_map(|(_, stored)| match stored {
+                StoredBytes::External { hash, .. } => Some(*hash),
+                StoredBytes::Inline(_) => None,
+            }));
+        let tx = batch.transaction()?;
         for (image, stored) in encoded {
             let (byte_len, inline, blob_hash) = match stored {
                 StoredBytes::Inline(bytes) => {
@@ -353,8 +361,7 @@ impl History {
                 ],
             )?;
         }
-        tx.commit()?;
-        Ok(())
+        batch.commit()
     }
 
     pub fn complete_undo(

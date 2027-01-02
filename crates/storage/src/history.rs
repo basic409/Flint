@@ -2,8 +2,11 @@ mod ask;
 mod budget;
 mod changes;
 mod desktop;
+mod fork;
 mod git;
 mod images;
+mod maintenance;
+pub use maintenance::{BlobPruneReport, DEFAULT_BLOB_GRACE_PERIOD, IntegrityReport};
 mod mcp;
 mod memory;
 pub use mcp::mcp_binding;
@@ -249,10 +252,11 @@ impl History {
     /// Run after joining all desktop writers. SQLite reports a busy checkpoint
     /// as a result row, even when the pragma itself succeeded.
     pub fn checkpoint_wal(&self) -> Result<()> {
+        self.require_writable()?;
         self.stop_search_check();
         let busy: i32 = self
             .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         if busy != 0 {
             return Err(HistoryError::Invalid("WAL checkpoint busy"));
         }
@@ -327,7 +331,9 @@ impl History {
             schema_version,
             search_index: RefCell::default(),
         };
-        history.recover_blobs()?;
+        let recovery = Transaction::new_unchecked(&history.db, TransactionBehavior::Immediate)?;
+        history.recover_blobs(&recovery)?;
+        recovery.commit()?;
         Ok(history)
     }
 
@@ -438,39 +444,30 @@ impl History {
         self.write_batch()
     }
 
-    fn write_batch(&self) -> Result<WriteBatch<'_>> {
+    fn require_writable(&self) -> Result<()> {
         if !self.blobs.writable {
             return Err(
                 io::Error::new(io::ErrorKind::PermissionDenied, "read-only history").into(),
             );
         }
-        self.recover_blobs()?;
+        Ok(())
+    }
+
+    fn write_batch(&self) -> Result<WriteBatch<'_>> {
+        self.require_writable()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        self.recover_blobs(&tx)?;
         Ok(WriteBatch {
             tx: Some(tx),
             blobs: &self.blobs,
-            pending_hashes: RefCell::new(HashSet::new()),
+            pending_hashes: RefCell::new(Vec::new()),
         })
     }
 
-    fn recover_blobs(&self) -> Result<()> {
+    fn recover_blobs(&self, tx: &Transaction<'_>) -> Result<()> {
+        let mut may_remove = maintenance::removal_lookup(tx, &self.blobs);
         self.blobs
-            .recover(|hash| {
-                let sql = if self.db.table_exists(None,"desktop_images").map_err(io::Error::other)? {
-                    "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash=?1) OR EXISTS(SELECT 1 FROM desktop_images WHERE blob_hash=?1)"
-                } else {
-                    "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash=?1)"
-                };
-                let referenced: i64 = self
-                    .db
-                    .query_row(
-                        sql,
-                        params![hash.to_hex().as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                Ok(referenced != 0)
-            })
+            .recover(|hash| may_remove(hash).map_err(io::Error::other))
             .map_err(HistoryError::Io)
     }
 
@@ -582,6 +579,20 @@ impl History {
         Ok(turns)
     }
 
+    // Read-only reports may be opened on a pre-fork store without migrating it.
+    fn usage_ledger(&self) -> Result<&'static str> {
+        Ok(
+            if self
+                .db
+                .column_exists(None, "usage_snapshots", "inherited")?
+            {
+                "(SELECT * FROM usage_snapshots WHERE inherited=0)"
+            } else {
+                "usage_snapshots"
+            },
+        )
+    }
+
     /// The desktop only accepts cursors issued for the selected session.
     pub fn has_usage_sequence(&self, session: &str, sequence: u64) -> Result<bool> {
         let Ok(sequence) = i64::try_from(sequence) else {
@@ -592,9 +603,10 @@ impl History {
         }
         Ok(self
             .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM usage_snapshots WHERE session_id=?1 AND sequence=?2)",
-            )?
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE session_id=?1 AND sequence=?2)",
+                self.usage_ledger()?
+            ))?
             .query_row(params![session, sequence], |r| r.get(0))?)
     }
 
@@ -620,15 +632,13 @@ impl History {
         let limit = i64::from(limit);
         match scope {
             UsageScope::Session(session_id) => self.usage_page_query(
-                "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json
-                 FROM usage_snapshots WHERE session_id=?1
+                "WHERE session_id=?1
                    AND sequence <= ?2
                  ORDER BY sequence DESC LIMIT ?3",
                 params![session_id, last, limit],
             ),
             UsageScope::Task(task_id) => self.usage_page_query(
-                "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json
-                 FROM usage_snapshots WHERE task_id=?1
+                "WHERE task_id=?1
                    AND sequence <= ?2
                  ORDER BY sequence DESC LIMIT ?3",
                 params![task_id, last, limit],
@@ -637,8 +647,7 @@ impl History {
                 session_id,
                 turn_no,
             } => self.usage_page_query(
-                "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json
-                 FROM usage_snapshots WHERE session_id=?1 AND turn_no=?2
+                "WHERE session_id=?1 AND turn_no=?2
                    AND sequence <= ?3
                  ORDER BY sequence DESC LIMIT ?4",
                 params![session_id, turn_no, last, limit],
@@ -702,11 +711,7 @@ impl History {
         let totals = if self.schema_version < 3 {
             UsageTotals::empty()
         } else {
-            self.usage_totals_query(
-                &format!("SELECT request_id,snapshot_json FROM usage_snapshots {dated}"),
-                parameters(),
-                visit,
-            )?
+            self.usage_totals_query(dated, parameters(), visit)?
         };
         tx.commit()?;
         Ok(UsageStatistics {
@@ -732,12 +737,12 @@ impl History {
         }
         match scope {
             UsageScope::Session(session_id) => self.usage_totals_query(
-                "SELECT request_id,snapshot_json FROM usage_snapshots WHERE session_id=?1 ORDER BY sequence",
+                "WHERE session_id=?1 ORDER BY sequence",
                 params![session_id],
                 visit,
             ),
             UsageScope::Task(task_id) => self.usage_totals_query(
-                "SELECT request_id,snapshot_json FROM usage_snapshots WHERE task_id=?1 ORDER BY sequence",
+                "WHERE task_id=?1 ORDER BY sequence",
                 params![task_id],
                 visit,
             ),
@@ -745,8 +750,7 @@ impl History {
                 session_id,
                 turn_no,
             } => self.usage_totals_query(
-                "SELECT request_id,snapshot_json FROM usage_snapshots
-                 WHERE session_id=?1 AND turn_no=?2 ORDER BY sequence",
+                "WHERE session_id=?1 AND turn_no=?2 ORDER BY sequence",
                 params![session_id, turn_no],
                 visit,
             ),
@@ -1199,6 +1203,10 @@ impl History {
         let has_prefixes: bool = self.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='desktop_prompt_prefixes')"
         )?.query_row([], |r| r.get(0))?;
+        let sql = format!(
+            "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json FROM {} {sql}",
+            self.usage_ledger()?
+        );
         let query = if has_prefixes {
             format!(
                 "SELECT u.*,p.changes FROM ({sql}) u
@@ -1253,7 +1261,10 @@ impl History {
         parameters: P,
         mut visit: impl FnMut(&Usage) -> Result<()>,
     ) -> Result<UsageTotals> {
-        let mut statement = self.db.prepare_cached(sql)?;
+        let mut statement = self.db.prepare_cached(&format!(
+            "SELECT request_id,snapshot_json FROM {} {sql}",
+            self.usage_ledger()?
+        ))?;
         let mut rows = statement.query(parameters)?;
         let mut accumulator = UsageTotalsAccumulator::new();
         while let Some(row) = rows.next()? {
@@ -1655,7 +1666,8 @@ fn decode_body(row: &rusqlite::Row<'_>, start: usize) -> Result<StoredText> {
 pub struct WriteBatch<'a> {
     tx: Option<Transaction<'a>>,
     blobs: &'a BlobStore,
-    pending_hashes: RefCell<HashSet<Hash>>,
+    // Preserve multiplicity so one batch can finish several identical puts.
+    pending_hashes: RefCell<Vec<Hash>>,
 }
 
 impl<'a> WriteBatch<'a> {
@@ -1725,7 +1737,7 @@ impl<'a> WriteBatch<'a> {
                     "INSERT INTO blob_refs (blob_hash,owner_kind,owner_key) VALUES (?1,'artifact',?2)",
                     params![hash_text.as_str(), artifact_owner_key(session, number, &artifact.call_id)],
                 )?;
-                self.pending_hashes.borrow_mut().insert(*hash);
+                self.pending_hashes.borrow_mut().push(*hash);
                 (size, None, Some(hash_text), Some(preview.as_str()))
             }
         };
@@ -1980,16 +1992,9 @@ impl<'a> WriteBatch<'a> {
             .take()
             .ok_or(HistoryError::Invalid("batch is already finished"))?;
         tx.commit()?;
-        let hashes = self
-            .pending_hashes
-            .borrow()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        for hash in hashes {
+        while let Some(hash) = self.pending_hashes.get_mut().pop() {
             self.blobs.release_pending(hash)?;
         }
-        self.pending_hashes.borrow_mut().clear();
         Ok(())
     }
 }
@@ -1999,7 +2004,7 @@ impl Drop for WriteBatch<'_> {
         // Explicitly drop the transaction first so recovery never observes its
         // uncommitted refs as ownership.
         drop(self.tx.take());
-        for hash in self.pending_hashes.get_mut().drain() {
+        for hash in self.pending_hashes.get_mut().drain(..) {
             let _ = self.blobs.unlock_pending(hash);
         }
     }

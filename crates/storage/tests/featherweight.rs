@@ -85,7 +85,7 @@ fn read_plans() -> Test {
         check_plan(
             &db,
             "sessions",
-            include_str!("../src/history/chat_sessions.sql"),
+            flint_storage::History::CHAT_SESSIONS_SQL,
             params![false, 2, i64::MAX, i64::MAX],
             &[
                 "desktop_catalog",
@@ -122,7 +122,7 @@ fn read_plans() -> Test {
     check_plan(
         &db,
         "budget",
-        include_str!("../src/history/budget_summary.sql"),
+        History::BUDGET_SUMMARY_SQL,
         [CHAT],
         &["usage_by_session", "usage_by_recorded_at"],
     )?;

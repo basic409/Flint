@@ -8,6 +8,23 @@ pub(super) const TURN_INDEX: &str =
     "CREATE INDEX IF NOT EXISTS desktop_turn_events ON session_events(session_id,turn_no,sequence)";
 
 impl History {
+    /// Only a committed answer for the exact worker being reaped can hand
+    /// off. A tool denial can be followed by an otherwise successful answer.
+    pub fn follow_up_allowed(&self, session: &str, turn: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM ask_requests a
+             WHERE a.session_id=?1 AND a.stream_turn=?2 AND a.state='answered'
+             AND NOT EXISTS(SELECT 1 FROM session_events e
+                WHERE e.session_id=a.session_id AND e.turn_no=a.turn_no AND (
+                   (json_extract(e.payload_json,'$.type')='ApprovalResolved'
+                    AND json_extract(e.payload_json,'$.approved')=0)
+                   OR (json_extract(e.payload_json,'$.type')='Error'
+                    AND json_extract(e.payload_json,'$.retryable')=0))))",
+            params![session, turn],
+            |row| row.get(0),
+        )?)
+    }
+
     /// Concatenate only recorded display deltas for one exported turn. The
     /// caller must redact the joined text before publishing it, because a
     /// sensitive span may cross provider frame boundaries.

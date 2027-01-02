@@ -12,6 +12,7 @@ pub use history::{
     UnconfirmedNativeEffect, UndoFile, UsageRecord, UsageScope, UsageStatistics, UsageTotals,
     UsageWrite, WriteBatch,
 };
+pub use history::{BlobPruneReport, DEFAULT_BLOB_GRACE_PERIOD, IntegrityReport};
 pub use history::{CheckoutOwner, CheckoutRow};
 pub use history::{CliAdapter, CodePlan, CodeStep, TurnImage, WorktreeRecord, mcp_binding};
 pub use history::{SnapshotRow, snapshot_diff};

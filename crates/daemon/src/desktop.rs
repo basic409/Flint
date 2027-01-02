@@ -25,6 +25,8 @@ mod compaction;
 mod credentials;
 mod engines;
 mod export;
+mod follow_up;
+use follow_up::{ActiveTurn, Images, Submission};
 mod git;
 pub(crate) fn redact_git_subject(text: &str) -> String {
     export::redact(text, &[])
@@ -655,7 +657,9 @@ pub(crate) struct Desktop {
     mcp: mcp::Pending,
     mcp_permits: mcp::CallPermits,
     uploads: images::Uploads,
-    active: HashMap<String, SessionBackend>,
+    active: HashMap<String, ActiveTurn>,
+    deferred_finish: Option<(String, String)>,
+    queue_aborts: HashMap<String, &'static str>,
     compactions: compaction::Jobs,
     terminals: VecDeque<(String, String, flint_cli_host::Terminal)>,
     runtime: Runtime,
@@ -736,6 +740,8 @@ impl Desktop {
             mcp_permits: mcp::CallPermits::default(),
             uploads: images::Uploads::default(),
             active: HashMap::new(),
+            deferred_finish: None,
+            queue_aborts: HashMap::new(),
             compactions: compaction::Jobs::default(),
             terminals: VecDeque::new(),
             page_blob: None,
@@ -775,31 +781,13 @@ impl Desktop {
         );
         // Signal every sibling before waiting for any one process tree.
         for backend in self.active.values() {
-            result = result.and(backend.cancel_active());
+            result = result.and(backend.backend.cancel_active());
         }
         self.compactions.shutdown();
         for (_, backend) in self.active.drain() {
-            result = result.and(self.runtime.block_on(backend.shutdown()));
+            result = result.and(self.runtime.block_on(backend.backend.shutdown()));
         }
         result
-    }
-
-    fn reap(&mut self) -> Result<()> {
-        self.compactions.reap();
-        let mut done = Vec::new();
-        for (id, backend) in &self.active {
-            if !backend.busy().map_err(unavailable)? {
-                done.push(id.to_owned());
-            }
-        }
-        for id in done {
-            if let Some(backend) = self.active.remove(&id) {
-                self.runtime
-                    .block_on(backend.shutdown())
-                    .map_err(unavailable)?;
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn probe(&self, id: &str) -> Result<Probe> {
@@ -1290,6 +1278,7 @@ impl Desktop {
                 }
                 self.uploads.append(
                     &self.owner.store,
+                    self.reserved_images(),
                     session_id,
                     turn_id,
                     image_id,
@@ -1403,7 +1392,7 @@ impl Desktop {
                 let running = self
                     .active
                     .get(&session_id)
-                    .map_or(Ok(false), SessionBackend::busy)
+                    .map_or(Ok(false), ActiveTurn::busy)
                     .map_err(unavailable)?;
                 let frame = if running {
                     terminal.lines(after.0)
@@ -1515,7 +1504,7 @@ impl Desktop {
                 let count = self
                     .active
                     .get(&session_id)
-                    .map_or(Ok(0), SessionBackend::trim_tools)
+                    .map_or(Ok(0), |active| active.backend.trim_tools())
                     .map_err(unavailable)?;
                 Ok(DesktopReply::Trimmed { count })
             }
@@ -1534,6 +1523,25 @@ impl Desktop {
                         other => unavailable(other),
                     })?;
                 Ok(DesktopReply::SearchResults { results })
+            }
+            DesktopCommand::ForkSession {
+                session_id,
+                up_to_turn_number,
+                title,
+            } => {
+                let id = self.chat_id(&session_id)?;
+                let session = db
+                    .fork_session(id, up_to_turn_number, title.as_deref())
+                    .map_err(|error| match error {
+                        flint_storage::HistoryError::Invalid("invalid session title") => {
+                            rejected("标题不能为空、包含控制字符或超过 128 字节")
+                        }
+                        flint_storage::HistoryError::Invalid("fork requires a completed turn") => {
+                            rejected("只能从已完成的轮次分叉，请检查轮次号")
+                        }
+                        _ => unavailable(error),
+                    })?;
+                Ok(DesktopReply::Created { session })
             }
             DesktopCommand::SearchSessions {
                 query,
@@ -1613,6 +1621,7 @@ impl Desktop {
                         _ => unavailable(error),
                     })?;
                 self.uploads.remove(&session_id, None, None);
+                self.queue_aborts.remove(&session_id);
                 self.terminals.retain(|(s, _, _)| *s != session_id);
                 Ok(DesktopReply::Accepted {})
             }
@@ -1922,13 +1931,20 @@ impl Desktop {
             DesktopCommand::Control {
                 session_id,
                 command,
-            } => {
-                let backend = self
-                    .active
-                    .get(&session_id)
-                    .ok_or_else(|| rejected("当前会话没有正在执行的任务"))?;
-                self.runtime.block_on(backend.control(command))?;
-                Ok(DesktopReply::Accepted {})
+            } => self.control_turn(session_id, command),
+            DesktopCommand::QueueFollowUp {
+                session_id,
+                prompt,
+                attachments,
+                mode,
+            } => self.enqueue(session_id, prompt, attachments.unwrap_or_default(), mode),
+            DesktopCommand::GetFollowUpQueue { session_id } => self.queue_reply(&session_id, None),
+            DesktopCommand::CancelQueuedFollowUp {
+                session_id,
+                queue_id,
+            } => self.remove_queued(&session_id, Some(&queue_id)),
+            DesktopCommand::ClearFollowUpQueue { session_id } => {
+                self.remove_queued(&session_id, None)
             }
             send @ (DesktopCommand::Send { .. }
             | DesktopCommand::SendCli { .. }
@@ -1972,119 +1988,28 @@ impl Desktop {
                     ),
                     _ => return Err(rejected("无效发送指令")),
                 };
-                let id = self.chat_id(&session_id)?;
                 self.reap()?;
-                if self.active.contains_key(&session_id) {
-                    return Err(rejected("当前会话正在生成"));
-                }
-                if self.compactions.running(&session_id) {
-                    return Err(rejected("正在压缩上下文，请稍后再试"));
-                }
-                if self.active.len() + self.compactions.len() >= MAX_ACTIVE {
-                    return Err(rejected("已有 4 个会话正在生成，请稍后再试"));
-                }
-                let db = &self.owner.history;
-                let persisted = db.chat_mode(id).map_err(unavailable)?;
-                if mode.is_some() && persisted.is_some() && mode != persisted {
-                    return Err(rejected("会话权限已变化，请刷新后重试"));
-                }
-                let root = self.workspace_root(id)?;
-                if db.chat_uses_cli(id).map_err(unavailable)? != cli {
-                    return Err(rejected("会话引擎已变化，请刷新后重试"));
-                }
-                // This is the turn's permission ceiling. A planner delegates
-                // within it and never receives editing authority itself.
-                let policy = if cli || root.is_none() || role == ModelRole::Summarizer {
-                    AgentMode::Ask
-                } else {
-                    persisted.or(mode).unwrap_or(AgentMode::SandboxAuto)
-                };
-                let config =
-                    if cli && let Some(profile) = db.chat_cli_engine(id).map_err(unavailable)? {
-                        let Profile { profile, digest } = engines::driver(&self.owner, &profile)?;
-                        Engine::Profile { profile, digest }
-                    } else if cli {
-                        let workspace = db
-                            .chat_workspace(id)
-                            .map_err(unavailable)?
-                            .ok_or_else(|| rejected("未绑定项目"))?;
-                        let (directory, digest) = db
-                            .cli(workspace)
-                            .map_err(unavailable)?
-                            .ok_or_else(|| rejected("未登记只读 CLI"))?;
-                        Engine::Cli {
-                            directory: directory.into(),
-                            digest,
-                            kind: db.cli_adapter(workspace).map_err(unavailable)?,
-                        }
-                    } else {
-                        let mut routes = routes(&self.owner, &self.mcp_permits, id, role, policy)?;
-                        if let Some(ids) = images {
-                            if matches!(routes.primary, Route::Local { .. }) {
-                                return Err(rejected("本地 CLI 暂不支持图片，请选择 API 模型"));
-                            }
-                            routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
-                        }
-                        Engine::Byok(Box::new(routes))
-                    };
-                let (capture, terminal) = flint_cli_host::terminal();
-                let backend = self
-                    .runtime
-                    .block_on(SessionBackend::open_chat(
-                        &self.owner,
-                        &session_id,
-                        config,
-                        root,
-                        capture,
-                    ))
-                    .map_err(unavailable)?;
-                let task = StartTask {
-                    session_id: session_id.clone(),
-                    task_id: turn_id.clone(),
-                    turn_id: turn_id.clone(),
-                    mode: policy,
-                    prompt,
-                };
-                // Journal readers have independent cursors. A lost reply cannot
-                // cause a second dispatch with the same turn identity.
-                match self.runtime.block_on(backend.start(task)) {
-                    Ok(reader) => drop(reader),
-                    Err(error) => {
-                        self.runtime
-                            .block_on(backend.shutdown())
-                            .map_err(unavailable)?;
-                        return Err(error);
-                    }
-                }
-                self.uploads.remove(&session_id, Some(&turn_id), None);
-                self.terminals.retain(|(id, _, _)| *id != session_id);
-                // Keep at most four captures total, including finished turns.
-                // Never evict a live sibling when a different session starts.
-                if self.terminals.len() >= MAX_ACTIVE
-                    && let Some(i) = self
-                        .terminals
-                        .iter()
-                        .position(|(s, _, _)| !self.active.contains_key(s))
-                {
-                    self.terminals.remove(i);
-                }
-                self.terminals
-                    .push_back((session_id.clone(), turn_id, terminal));
-                self.active.insert(session_id, backend);
+                self.start_turn(
+                    Submission {
+                        session_id,
+                        images: images.map(|ids| Images::Staged {
+                            turn: turn_id.clone(),
+                            ids,
+                        }),
+                        turn_id,
+                        prompt,
+                        mode,
+                        role,
+                        cli,
+                    },
+                    VecDeque::new(),
+                )?;
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::Cancel {
                 session_id,
                 task_id,
-            } => {
-                let backend = self
-                    .active
-                    .get(&session_id)
-                    .ok_or_else(|| rejected("当前会话没有正在生成的回复"))?;
-                self.runtime
-                    .block_on(backend.control(BackendControl::Cancel { task_id }))?;
-                Ok(DesktopReply::Accepted {})
-            }
+            } => self.control_turn(session_id, BackendControl::Cancel { task_id }),
             other => self.update(other),
         }
     }
