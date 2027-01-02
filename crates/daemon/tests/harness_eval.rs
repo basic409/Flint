@@ -2,6 +2,8 @@
 //! `cargo test -p flint-daemon --test harness_eval --locked -q`.
 //! The provider scripts model decisions. All tool execution, permissions,
 //! event delivery, snapshots, retry decisions and billing are real.
+#[path = "harness_eval/cockpit.rs"]
+mod cockpit;
 #[path = "harness_eval/fixture.rs"]
 mod fixture;
 
@@ -11,14 +13,13 @@ use flint_protocol::{
     BackendControl, Confidence, DesktopCommand as Command, DesktopReply as Reply, Payload,
     TaskState, WireU64, WorkspaceMemoryDraft,
 };
-use flint_storage::{StoredBytes, UsageScope};
+use flint_storage::{PermissionRequestState, StoredBytes, UsageScope};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
     fs,
     io::{self, Write},
     panic::{AssertUnwindSafe, catch_unwind},
-    path::Path,
     time::{Duration, Instant},
 };
 
@@ -49,22 +50,41 @@ fn refactor(h: &mut Harness) -> Test {
     ])?;
     h.request()?.answer()?;
     h.finish(TaskState::Completed)?;
-    assert_eq!(h.tools(), [true; 3]);
 
     // Match each L2 checkpoint to its durable preimage, including absence.
     let db = h.history()?;
-    let mut checkpoints = h.events.iter().filter_map(|e| match e {
-        Payload::CheckpointSaved { checkpoint_id } => Some(checkpoint_id),
-        _ => None,
+    assert_eq!(db.session_snapshots(&h.session)?.0.len(), files.len());
+    let mut effects = h.events.iter().filter(|e| {
+        matches!(
+            e,
+            Payload::ToolStarted { .. }
+                | Payload::CheckpointSaved { .. }
+                | Payload::ToolCompleted { .. }
+        )
     });
     for (path, before, after) in files {
-        let id = checkpoints.next().ok_or("missing checkpoint")?;
+        let (
+            Some(Payload::ToolStarted { call_id, .. }),
+            Some(Payload::CheckpointSaved { checkpoint_id: id }),
+            Some(Payload::ToolCompleted {
+                call_id: completed,
+                success: true,
+                ..
+            }),
+        ) = (effects.next(), effects.next(), effects.next())
+        else {
+            return Err(format!("expected one checkpoint during the write to {path}").into());
+        };
+        assert_eq!(call_id, completed);
         let snapshot = db.snapshot(id)?.ok_or("missing snapshot")?;
         assert_eq!(snapshot.session_id, h.session);
         assert_eq!(snapshot.turn_id, TURN);
         assert_eq!(snapshot.files.len(), 1);
         let file = &snapshot.files[0];
-        assert!(Path::new(&file.path).ends_with(path));
+        assert_eq!(
+            fs::canonicalize(&file.path)?,
+            fs::canonicalize(h.root.join(path))?
+        );
         assert_eq!(file.existed, before.is_some());
         assert_eq!(
             file.content,
@@ -72,7 +92,7 @@ fn refactor(h: &mut Harness) -> Test {
         );
         assert_eq!(fs::read(h.root.join(path))?, after.as_bytes());
     }
-    assert!(checkpoints.next().is_none());
+    assert!(effects.next().is_none());
     h.client.command(&Command::Undo {
         session_id: h.session.clone(),
         turn_id: TURN.into(),
@@ -112,10 +132,43 @@ fn read_note(h: &mut Harness) -> Test<fixture::Request> {
     Ok(follow_up)
 }
 
+fn check_totals(h: &mut Harness, count: u64, original: &str, display: &str) -> Test {
+    let Reply::UsageTotals { totals, .. } = h.client.command(&Command::ReadUsageTotals {
+        session_id: h.session.clone(),
+    })?
+    else {
+        return Err("missing totals".into());
+    };
+    assert_eq!(totals.request_count, WireU64(count));
+    for (amounts, expected) in [(totals.original, original), (totals.display, display)] {
+        assert_eq!(amounts.unknown_requests, WireU64(0));
+        let [subtotal] = amounts.subtotals.as_slice() else {
+            return Err("expected a single currency and confidence level".into());
+        };
+        // Token counts are reported. The fixture's custom tariff estimates cost.
+        assert_eq!(subtotal.confidence, Confidence::Estimated);
+        assert_eq!(subtotal.request_count, WireU64(count));
+        assert_eq!(subtotal.amount, expected);
+    }
+    Ok(())
+}
+
 fn recovery(h: &mut Harness, status: u16) -> Test {
     fs::write(h.root.join("note.txt"), "sample-text")?;
     let follow_up = read_note(h)?;
     let original = follow_up.body.clone();
+    // Hold the HTTP response open at each admission barrier. The retried
+    // request must keep the same pending row, even before it reports usage.
+    let db = h.history()?;
+    let session = h.session.clone();
+    let ledger = || db.usage_page(UsageScope::Session(&session), None, 10);
+    let admitted = ledger()?;
+    let [pending, first] = admitted.as_slice() else {
+        return Err("expected one pending step and one billed read".into());
+    };
+    assert_ne!(pending.usage.request_id, first.usage.request_id);
+    assert_eq!(pending.usage.confidence, Confidence::Unknown);
+    assert_eq!(first.usage.output_tokens, Some(4));
     let start = Instant::now();
     follow_up.reject(
         status,
@@ -127,32 +180,42 @@ fn recovery(h: &mut Harness, status: u16) -> Test {
     )?;
     let retry = h.request()?;
     if status == 429 {
+        // The no-hint cooldown tops out at 1.149s. Allow for timer resolution
+        // around the two-second floor, with no upper bound on runner latency.
         assert!(
-            start.elapsed() >= Duration::from_secs(2),
+            start.elapsed() >= Duration::from_millis(1950),
             "ignored Retry-After"
         );
     }
     assert_eq!(retry.body, original);
-    retry.answer()?;
+    let retry_rows = ledger()?;
+    assert_eq!(retry_rows.len(), 2);
+    for (row, prior) in retry_rows.iter().zip(&admitted) {
+        assert_eq!(row.sequence, prior.sequence);
+        assert_eq!(row.usage, prior.usage);
+    }
+    retry.answer_with_usage(8)?;
     h.finish(TaskState::Completed)?;
     assert_eq!(h.tools(), [true]);
     assert!(!h.events.iter().any(|e| matches!(e, Payload::Error { .. })));
-    let db = h.history()?;
     assert_eq!(db.page(&h.session, None, 1)?[0].assistant_text, "done");
-    let rows = db.usage_page(UsageScope::Session(&h.session), None, 10)?;
+    let rows = ledger()?;
     assert_eq!(rows.len(), 2, "one charge per logical model step");
-    assert_ne!(rows[0].usage.request_id, rows[1].usage.request_id);
-    for row in rows {
-        assert_eq!(
-            row.usage
-                .cost
-                .ok_or("missing cost")?
-                .display_cost
-                .as_deref(),
-            Some("0.0000425000000375")
-        );
+    assert_eq!(rows[1].usage, first.usage);
+    assert_eq!(rows[0].usage.request_id, pending.usage.request_id);
+    for (row, output, original, display) in [
+        (&rows[1], 4, "0.00003400000003", "0.0000425000000375"),
+        (&rows[0], 8, "0.00005000000003", "0.0000625000000375"),
+    ] {
+        assert_eq!(row.usage.confidence, Confidence::Reported);
+        assert_eq!(row.usage.input_tokens, Some(12));
+        assert_eq!(row.usage.cache_read_tokens, Some(3));
+        assert_eq!(row.usage.output_tokens, Some(output));
+        let cost = row.usage.cost.as_ref().ok_or("missing step cost")?;
+        assert_eq!(cost.original_cost.as_deref(), Some(original));
+        assert_eq!(cost.display_cost.as_deref(), Some(display));
     }
-    Ok(())
+    check_totals(h, 2, "0.00008400000006", "0.000105000000075")
 }
 
 fn truncated(h: &mut Harness, text: bool, metered: bool) -> Test {
@@ -239,20 +302,31 @@ fn repeated(h: &mut Harness, exists: bool) -> Test {
 }
 
 fn batch_read(h: &mut Harness) -> Test {
-    // Equal bytes at distinct offsets must remain progress across rounds.
-    fs::write(h.root.join("note.txt"), "x\nx\nx\nx\nx\nx\n")?;
+    // Four equal results cross the loop threshold. The tail proves the
+    // offsets actually advance instead of returning the first byte six times.
+    fs::write(h.root.join("note.txt"), "x\nx\nx\nx\ny\nz\n")?;
     h.send("Read in small batches")?;
+    let read = |offset| {
+        (
+            "read_file",
+            json!({"path":"note.txt","offset":offset,"max_bytes":1}),
+        )
+    };
+    let mut req = h.request()?;
+    let expected = ["x", "x", "x", "x", "y", "z"];
     for offset in [0, 4, 8] {
-        let read = |offset| {
-            (
-                "read_file",
-                json!({"path":"note.txt","offset":offset,"max_bytes":1}),
-            )
-        };
-        h.request()?.calls(&[read(offset), read(offset + 2)])?;
+        req.calls(&[read(offset), read(offset + 2)])?;
+        req = h.request()?;
+        let outputs: Vec<_> = req.body["messages"]
+            .as_array()
+            .ok_or("missing messages")?
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| &m["content"])
+            .collect();
+        assert_eq!(outputs, expected[..offset / 2 + 2]);
+        assert!(!req.body["messages"].to_string().contains(WARNING));
     }
-    let req = h.request()?;
-    assert!(!req.body["messages"].to_string().contains(WARNING));
     req.answer()?;
     h.finish(TaskState::Completed)?;
     assert_eq!(h.tools(), [true; 6]);
@@ -327,17 +401,29 @@ fn memory(h: &mut Harness, tool: &str, path: &str) -> Test {
     let second = h.request()?;
     check_memory(&second.body);
     second.calls(&[(tool, json!({"path":path}))])?;
-    if !outside {
+    let approval = if outside {
+        None
+    } else {
         h.until(|e| matches!(e, Payload::ApprovalRequested { .. }))?;
         let Some(Payload::ApprovalRequested {
             operation,
             request_id,
+            target: requested,
             ..
         }) = h.events.last()
         else {
             return Err("missing approval".into());
         };
         assert_eq!(operation, "delete_file");
+        assert_eq!(fs::canonicalize(requested)?, fs::canonicalize(&target)?);
+        let pending = h
+            .history()?
+            .permission_request(request_id)?
+            .ok_or("approval not persisted")?;
+        assert_eq!(pending.state, PermissionRequestState::Pending);
+        assert_eq!(pending.session_id, h.session);
+        assert_eq!(pending.target, *requested);
+        assert!(h.tools().is_empty());
         assert_eq!(fs::read(&target)?, original.as_bytes());
         h.client.command(&Command::Control {
             session_id: h.session.clone(),
@@ -347,10 +433,26 @@ fn memory(h: &mut Harness, tool: &str, path: &str) -> Test {
                 approved: false,
             },
         })?;
-    }
+        Some(request_id.clone())
+    };
     let result = h.request()?;
     check_memory(&result.body);
     assert!(!result.body.to_string().contains(original));
+    let refusal = result.body["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .ok_or("missing refusal")?;
+    assert_eq!(refusal["role"], "tool");
+    let reason = match (outside, tool) {
+        (true, "delete_file") => "parent traversal",
+        (true, "read_file") => "parent path traversal",
+        _ => "ApprovalRejected",
+    };
+    assert!(
+        refusal["content"]
+            .as_str()
+            .is_some_and(|s| s.contains(reason))
+    );
     result.answer()?;
     // A read refusal is recoverable. An unresolved edit blocks completion.
     h.finish(if tool == "read_file" {
@@ -359,24 +461,34 @@ fn memory(h: &mut Harness, tool: &str, path: &str) -> Test {
         TaskState::Failed
     })?;
     assert_eq!(h.tools(), [false]);
-    assert!(!h.events.iter().any(|e| matches!(
-        e,
-        Payload::CheckpointSaved { .. } | Payload::ApprovalResolved { approved: true, .. }
-    )));
-    assert_eq!(
-        h.events
+    assert!(
+        !h.events
             .iter()
-            .filter(|e| matches!(
-                e,
-                Payload::ApprovalResolved {
-                    approved: false,
-                    ..
-                }
-            ))
-            .count(),
-        usize::from(!outside)
+            .any(|e| matches!(e, Payload::CheckpointSaved { .. }))
     );
-    assert!(h.history()?.session_snapshots(&h.session)?.0.is_empty());
+    let resolutions: Vec<_> = h
+        .events
+        .iter()
+        .filter_map(|e| match e {
+            Payload::ApprovalResolved {
+                request_id,
+                approved,
+            } => Some((request_id, *approved)),
+            _ => None,
+        })
+        .collect();
+    let db = h.history()?;
+    if let Some(id) = approval {
+        assert_eq!(resolutions, [(&id, false)]);
+        let denied = db
+            .permission_request(&id)?
+            .ok_or("missing approval audit")?;
+        assert_eq!(denied.state, PermissionRequestState::Denied);
+        assert!(denied.consumed_at_ms.is_none());
+    } else {
+        assert!(resolutions.is_empty());
+    }
+    assert!(db.session_snapshots(&h.session)?.0.is_empty());
     assert_eq!(fs::read(target)?, original.as_bytes());
     Ok(())
 }
@@ -412,16 +524,7 @@ fn health(h: &mut Harness, model: &str, top_p: f64, reasoning: u32, expected: &[
     let price = billed.cost.as_ref().ok_or("missing cost")?;
     assert_eq!(price.original_cost.as_deref(), Some("0.00201800000003"));
     assert_eq!(price.display_cost.as_deref(), Some("0.0025225000000375"));
-    let Reply::UsageTotals { totals, .. } = h.client.command(&Command::ReadUsageTotals {
-        session_id: h.session.clone(),
-    })?
-    else {
-        return Err("missing totals".into());
-    };
-    assert_eq!(totals.request_count, WireU64(1));
-    assert_eq!(totals.original.subtotals[0].amount, "0.00201800000003");
-    assert_eq!(totals.display.subtotals[0].amount, "0.0025225000000375");
-    Ok(())
+    check_totals(h, 1, "0.00201800000003", "0.0025225000000375")
 }
 
 // One untimed warm-up, then identical fresh sessions on the same daemon.
@@ -463,8 +566,12 @@ impl Scorecard {
         eprintln!("running {group}/{name}");
         let mut h = Harness::open()?;
         let outcome = catch_unwind(AssertUnwindSafe(|| run(&mut h)));
-        if !matches!(outcome, Ok(Ok(()))) {
-            for event in h.history()?.events_after(&h.session, 0, 100)? {
+        // Best-effort diagnostics must not skip fixture cleanup or later cases.
+        if !matches!(outcome, Ok(Ok(())))
+            && let Ok(db) = h.history()
+            && let Ok(events) = db.events_after(&h.session, 0, 100)
+        {
+            for event in events {
                 match event.payload {
                     Payload::Error { code, message, .. } => eprintln!("daemon {code} {message}"),
                     Payload::TaskStateChanged { state } => eprintln!("{state:?}"),
@@ -491,6 +598,12 @@ impl Scorecard {
 fn swe_harness_scorecard() -> Test {
     let mut card = Scorecard::default();
     card.case("refactor_undo_redo", "rename", refactor)?;
+    card.case("worktree_preflight", "clean", |h| {
+        cockpit::preflight(h, false)
+    })?;
+    card.case("worktree_preflight", "conflict", |h| {
+        cockpit::preflight(h, true)
+    })?;
     card.case("recovery", "502", |h| recovery(h, 502))?;
     card.case("recovery", "429", |h| recovery(h, 429))?;
     card.case("no_replay", "partial_text", |h| truncated(h, true, false))?;

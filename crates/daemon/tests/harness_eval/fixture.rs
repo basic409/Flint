@@ -17,7 +17,9 @@ use std::{
 use tokio::{net::TcpListener, runtime::Runtime};
 
 pub type Test<T = ()> = Result<T, Box<dyn std::error::Error>>;
-const TIMEOUT: Duration = Duration::from_secs(15);
+// Deadlock guard only. Requests wait on socket readiness and Subscribe waits
+// for committed events. Neither Git startup nor latency samples have a speed goal.
+const TIMEOUT: Duration = Duration::from_secs(90);
 pub const TURN: &str = "eval";
 pub const MODEL: &str = "gpt-5";
 
@@ -146,6 +148,9 @@ impl Harness {
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
         let mut reader = BufReader::new(&socket);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line)?;
+        assert_eq!(request_line, "POST /v1/chat/completions HTTP/1.1\r\n");
         let mut length = None;
         for line in reader.by_ref().lines() {
             let line = line?;
@@ -284,10 +289,14 @@ impl Request {
     }
 
     pub fn answer(self) -> Test {
+        self.answer_with_usage(4)
+    }
+
+    pub fn answer_with_usage(self, output: u32) -> Test {
         self.sse(
             &[
                 json!({"choices":[{"delta":{"content":"done"}}]}),
-                usage(4, 0),
+                usage(output, 0),
             ],
             true,
         )
