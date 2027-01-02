@@ -1,19 +1,22 @@
-# Homebrew Cask template for the Flint arm64 desktop app and CLI resource.
-cask "flint" do
-  version "{{VERSION}}"
-  sha256 "{{SHA256}}"
-
-  url "https://github.com/basic409/Flint/releases/download/v#{version}/flint-#{version}-macos-arm64.dmg"
-  name "Flint"
-  desc "Local-first AI coding workbench"
+class Flint < Formula
+  desc "Flint command-line client and daemon"
   homepage "https://github.com/basic409/Flint"
+  version "{{VERSION}}"
+  license "MIT"
 
-  app "Flint.app"
+  on_macos do
+    depends_on arch: :arm64
+    url "https://github.com/basic409/Flint/releases/download/v{{VERSION}}/Flint-v{{VERSION}}-macos-arm64-cli.tar.gz"
+    sha256 "{{MACOS_CLI_SHA256}}"
+  end
 
-  # The resource supplies the matching arm64 CLI archive for users who need
-  # the command-line client alongside the desktop application.
-  resource "flint-cli" do
-    url "https://github.com/basic409/Flint/releases/download/v#{version}/Flint-v#{version}-macos-arm64-cli.tar.gz"
-    sha256 "{{CLI_SHA256}}"
+  on_linux do
+    depends_on arch: :x86_64
+    url "https://github.com/basic409/Flint/releases/download/v{{VERSION}}/Flint-v{{VERSION}}-linux-x86_64-cli.tar.gz"
+    sha256 "{{LINUX_CLI_SHA256}}"
+  end
+
+  def install
+    bin.install "bin/flint", "bin/flint-daemon"
   end
 end

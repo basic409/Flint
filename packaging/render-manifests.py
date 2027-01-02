@@ -4,277 +4,359 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from urllib.parse import urlparse
 
 
 ROOT = Path(__file__).resolve().parent
-TEMPLATE_FILES = (
-    Path("winget/basic409.Flint.yaml"),
-    Path("scoop/flint.json"),
-    Path("homebrew/flint.rb"),
+DOWNLOAD = "https://github.com/basic409/Flint/releases/download"
+WINGET = Path("winget/basic409.Flint.yaml")
+SCOOP = Path("scoop/flint.json")
+HOMEBREW = Path("homebrew/flint.rb")
+# Map exact release filenames to CLI options. Never infer a digest from URL order.
+ASSETS = {
+    "windows_installer": "windows-x64-setup.exe",
+    "windows_zip": "windows-x64.zip",
+    "macos_cli": "macos-arm64-cli.tar.gz",
+    "linux_cli": "linux-x86_64-cli.tar.gz",
+}
+NUMBER = r"(?:0|[1-9][0-9]*)"
+IDENTIFIERS = r"[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*"
+VERSION_PATTERN = re.compile(
+    rf"{NUMBER}\.{NUMBER}\.{NUMBER}(?:-({IDENTIFIERS}))?(?:\+{IDENTIFIERS})?"
 )
-VERSION_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+\-]{0,63}\Z")
-PLACEHOLDER_PATTERN = re.compile(r"\{\{([A-Z][A-Z0-9_]*)\}\}")
-ALLOWED_PLACEHOLDERS = {"VERSION", "SHA256", "CLI_SHA256"}
-SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}\Z")
-YAML_KEY_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*\Z")
+SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
+CHECKSUM_ENTRY = re.compile(rf"({SHA256_PATTERN.pattern}) [ *](.*)")
 
 
 class ManifestError(ValueError):
-    """Raised when a template or rendered manifest is invalid."""
-
-
-def fail(message: str) -> None:
-    raise ManifestError(message)
-
-
-def read_template(relative_path: Path) -> str:
-    path = ROOT / relative_path
-    try:
-        text = path.read_text(encoding="utf-8")
-    except UnicodeDecodeError as exc:
-        fail(f"{relative_path} is not UTF-8: {exc}")
-    except OSError as exc:
-        fail(f"cannot read {relative_path}: {exc}")
-    if any(ord(char) < 32 and char not in "\n\r\t" for char in text):
-        fail(f"{relative_path} contains an illegal control character")
-    placeholders = set(PLACEHOLDER_PATTERN.findall(text))
-    unknown = placeholders - ALLOWED_PLACEHOLDERS
-    if unknown:
-        fail(f"{relative_path} contains unknown placeholders: {sorted(unknown)}")
-    if "{{VERSION}}" not in text:
-        fail(f"{relative_path} is missing the {{VERSION}} placeholder")
-    return text
-
-
-def parse_checksums(path: Path) -> dict[str, str]:
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as exc:
-        fail(f"cannot read checksums file {path}: {exc}")
-    result: dict[str, str] = {}
-    for number, line in enumerate(lines, 1):
-        stripped = line.strip()
-        if not stripped:
-            continue
-        parts = stripped.split(maxsplit=1)
-        if len(parts) != 2 or not SHA256_PATTERN.fullmatch(parts[0]):
-            fail(f"invalid SHA256 entry on line {number} of {path}")
-        name = parts[1].lstrip("*").strip()
-        if not name:
-            fail(f"missing filename on line {number} of {path}")
-        basename = Path(name).name
-        if basename in result:
-            fail(f"duplicate checksum filename: {basename}")
-        result[basename] = parts[0].lower()
-    return result
-
-
-def artifact_names(text: str, version: str | None) -> list[str]:
-    if version is not None:
-        text = text.replace("{{VERSION}}", version)
-        text = text.replace("#{version}", version)
-    names: list[str] = []
-    for url in re.findall(r"https?://[^\s\"']+", text):
-        name = Path(urlparse(url).path).name
-        if name and name not in names:
-            names.append(name)
-    return names
-
-
-def checksum_for_placeholder(
-    placeholder: str,
-    names: list[str],
-    checksums: dict[str, str],
-) -> str | None:
-    if placeholder == "CLI_SHA256":
-        candidates = [name for name in names if "cli" in name.lower()]
-    elif placeholder == "DMG_SHA256":
-        candidates = [name for name in names if name.lower().endswith(".dmg")]
-    else:
-        candidates = names
-    for name in candidates:
-        if name in checksums:
-            return checksums[name]
-    return None
-
-
-def render_text(
-    relative_path: Path,
-    source: str,
-    version: str | None,
-    checksums: dict[str, str] | None,
-) -> tuple[str, list[str]]:
-    rendered = source
-    if version is not None:
-        rendered = rendered.replace("{{VERSION}}", version)
-    unresolved: list[str] = []
-    names = artifact_names(source, version)
-    checksums = checksums or {}
-    for placeholder in sorted(set(PLACEHOLDER_PATTERN.findall(rendered))):
-        if placeholder == "VERSION":
-            unresolved.append("{{VERSION}}")
-            continue
-        value = checksum_for_placeholder(placeholder, names, checksums)
-        token = "{{" + placeholder + "}}"
-        if value is None:
-            unresolved.append(token)
-        else:
-            rendered = rendered.replace(token, value)
-    if checksums and unresolved:
-        fail(f"{relative_path} has no matching checksum for: {', '.join(unresolved)}")
-    return rendered, unresolved
-
-
-def yaml_scalar_is_valid(value: str, path: Path, line_number: int) -> None:
-    value = value.strip()
-    if not value:
-        return
-    if value.startswith('"'):
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError as exc:
-            fail(f"invalid YAML quoted scalar in {path} line {line_number}: {exc}")
-        if not isinstance(parsed, str):
-            fail(f"invalid YAML string scalar in {path} line {line_number}")
-    elif value.startswith("'"):
-        if len(value) < 2 or not value.endswith("'"):
-            fail(f"unterminated YAML quote in {path} line {line_number}")
-    elif '"' in value or "'" in value:
-        fail(f"unexpected quote in YAML scalar in {path} line {line_number}")
-
-
-def validate_yaml(text: str, path: Path) -> None:
-    if "\t" in text:
-        fail(f"tabs are not valid indentation in {path}")
-    documents = re.split(r"^---\s*$", text, flags=re.MULTILINE)
-    if len(documents) != 3:
-        fail(f"{path} must contain version, locale, and installer YAML documents")
-    required = (
-        {"PackageIdentifier", "PackageVersion", "DefaultLocale", "ManifestType", "ManifestVersion"},
-        {"PackageIdentifier", "PackageVersion", "PackageLocale", "PackageName", "ManifestType", "ManifestVersion"},
-        {"PackageIdentifier", "PackageVersion", "InstallerType", "Installers", "ManifestType", "ManifestVersion"},
-    )
-    for document_index, document in enumerate(documents):
-        top_keys: set[str] = set()
-        for line_number, line in enumerate(document.splitlines(), 1):
-            if not line.strip() or line.lstrip().startswith("#"):
-                continue
-            if line.startswith(" "):
-                stripped = line.lstrip()
-                if stripped.startswith("- "):
-                    item = stripped[2:].strip()
-                    if not item:
-                        fail(f"empty YAML list item in {path} line {line_number}")
-                    if ":" in item:
-                        key, value = item.split(":", 1)
-                        if not YAML_KEY_PATTERN.fullmatch(key.strip()):
-                            fail(f"invalid YAML key in {path} line {line_number}")
-                        yaml_scalar_is_valid(value, path, line_number)
-                    continue
-                if ":" not in stripped:
-                    fail(f"invalid YAML mapping in {path} line {line_number}")
-                key, value = stripped.split(":", 1)
-                if not YAML_KEY_PATTERN.fullmatch(key.strip()):
-                    fail(f"invalid YAML key in {path} line {line_number}")
-                yaml_scalar_is_valid(value, path, line_number)
-                continue
-            if ":" not in line:
-                fail(f"invalid YAML mapping in {path} line {line_number}")
-            key, value = line.split(":", 1)
-            if not YAML_KEY_PATTERN.fullmatch(key.strip()):
-                fail(f"invalid YAML key in {path} line {line_number}")
-            top_keys.add(key.strip())
-            yaml_scalar_is_valid(value, path, line_number)
-        missing = required[document_index] - top_keys
-        if missing:
-            fail(f"{path} document {document_index + 1} is missing: {sorted(missing)}")
-
-
-def validate_json(text: str, path: Path) -> None:
-    try:
-        value = json.loads(text)
-    except json.JSONDecodeError as exc:
-        fail(f"invalid JSON in {path}: {exc}")
-    if not isinstance(value, dict):
-        fail(f"{path} must contain a JSON object")
-    for key in ("version", "url", "hash", "autoupdate"):
-        if key not in value:
-            fail(f"{path} is missing JSON key: {key}")
-
-
-def validate_rendered(relative_path: Path, text: str) -> None:
-    if relative_path.suffix == ".json":
-        validate_json(text, relative_path)
-    elif relative_path.suffix == ".yaml":
-        validate_yaml(text, relative_path)
-    elif relative_path.suffix == ".rb":
-        if 'cask "flint"' not in text or 'resource "flint-cli"' not in text:
-            fail(f"{relative_path} does not contain the Flint Cask and CLI resource")
-
-
-def validate_templates() -> dict[Path, str]:
-    sources: dict[Path, str] = {}
-    for relative_path in TEMPLATE_FILES:
-        source = read_template(relative_path)
-        validate_rendered(relative_path, source)
-        sources[relative_path] = source
-    return sources
+    """Raised when a checksum, template or rendered manifest is invalid."""
 
 
 def parse_version(value: str) -> str:
-    if not VERSION_PATTERN.fullmatch(value):
-        raise argparse.ArgumentTypeError(
-            "version must match [A-Za-z0-9][A-Za-z0-9._+-]{0,63}"
-        )
+    match = VERSION_PATTERN.fullmatch(value) if len(value) <= 64 else None
+    if not match:
+        raise argparse.ArgumentTypeError("expected a SemVer version without v (max 64 characters)")
+    # The desktop updater parses each SemVer core number as a Rust u64.
+    core = value.partition("+")[0].partition("-")[0]
+    if any(int(part) >= 2**64 for part in core.split(".")):
+        raise argparse.ArgumentTypeError("version component exceeds the updater's numeric range")
+    if match[1] and any(
+        part.isdigit() and len(part) > 1 and part.startswith("0")
+        for part in match[1].split(".")
+    ):
+        raise argparse.ArgumentTypeError("numeric prerelease identifiers cannot have leading zeros")
     return value
 
 
+def parse_digest(value: str) -> str:
+    if not SHA256_PATTERN.fullmatch(value):
+        raise argparse.ArgumentTypeError("expected 64 hexadecimal digits")
+    return value.lower()
+
+
+def parse_checksums(path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    # Accept LF or CRLF only. splitlines() also treats control characters as new lines.
+    text = path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+    for number, line in enumerate(text.split("\n"), 1):
+        if not line:
+            continue
+        entry = CHECKSUM_ENTRY.fullmatch(line)
+        if not entry:
+            raise ManifestError(f"invalid SHA256 entry in {path} line {number}")
+        name = entry[2].removeprefix("./")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) or name.endswith("."):
+            raise ManifestError(f"invalid filename in {path} line {number}: {name!r}")
+        if name in result:
+            raise ManifestError(f"duplicate checksum filename: {name}")
+        result[name] = entry[1].lower()
+    return result
+
+
+def resolve_digests(
+    names: dict[str, str], path: Path | None, overrides: dict[str, str], dry_run: bool
+) -> dict[str, str]:
+    # Use distinct in-memory samples only for a template-only dry run.
+    if dry_run and not path and not overrides:
+        return {key: hashlib.sha256(name.encode()).hexdigest() for key, name in names.items()}
+    checksums = parse_checksums(path) if path else {}
+    digests = {}
+    for key, name in names.items():
+        digest = overrides.get(key) or checksums.get(name)
+        if not digest:
+            raise ManifestError(f"missing SHA256 for {name}")
+        digests[key] = digest
+    return digests
+
+
+def render(version: str, digests: dict[str, str]) -> dict[Path, str]:
+    replacements = {
+        WINGET: {"SHA256": digests["windows_installer"]},
+        SCOOP: {"SHA256": digests["windows_zip"]},
+        HOMEBREW: {
+            "MACOS_CLI_SHA256": digests["macos_cli"],
+            "LINUX_CLI_SHA256": digests["linux_cli"],
+        },
+    }
+    files = {}
+    for path, fields in replacements.items():
+        text = (ROOT / path).read_text(encoding="utf-8")
+        for key, value in {"VERSION": version, **fields}.items():
+            token = "{{" + key + "}}"
+            if token not in text:
+                raise ManifestError(f"{path} is missing {token}")
+            text = text.replace(token, value)
+        if "{{" in text or "}}" in text:
+            raise ManifestError(f"unresolved placeholder in {path}")
+        if any(not char.isprintable() and char != "\n" for char in text):
+            raise ManifestError(f"illegal control character in {path}")
+        files[path] = text
+    return files
+
+
+def unique_mapping(pairs: list) -> dict:
+    record = {}
+    for key, value in pairs:
+        if not isinstance(key, str) or key in record:
+            raise ManifestError(f"invalid or duplicate manifest key: {key!r}")
+        record[key] = value
+    return record
+
+
+def read_yaml(text: str) -> list:
+    try:
+        import yaml
+    except ImportError:
+        # Hosted runners also have Ruby's standard YAML parser.
+        if not shutil.which("ruby"):
+            raise ManifestError("Winget validation requires PyYAML or Ruby") from None
+        script = r"""
+documents = STDIN.read.split(/^---$/, -1).map do |s|
+  stream = YAML.parse_stream(s)
+  abort "expected one document" unless stream.children.size == 1
+  stream.each do |node|
+    next unless node.is_a?(Psych::Nodes::Mapping)
+    keys = node.children.each_slice(2).map { |key, _| key.value }
+    abort "duplicate manifest key" unless keys.uniq == keys
+  end
+  YAML.safe_load(s)
+end
+puts JSON.generate(documents)
+"""
+        result = subprocess.run(
+            ["ruby", "-ryaml", "-rjson", "-e", script],
+            input=text,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        if result.returncode:
+            raise ManifestError(f"invalid YAML in {WINGET}: {result.stderr}")
+        return json.loads(result.stdout)
+
+    class ManifestLoader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            return unique_mapping(self.construct_pairs(node, deep=deep))
+
+    try:
+        return list(yaml.load_all(text, Loader=ManifestLoader))
+    except yaml.YAMLError as exc:
+        raise ManifestError(f"invalid YAML in {WINGET}: {exc}") from exc
+
+
+def require_fields(path: Path, record: object, **expected: object) -> None:
+    for key, value in expected.items():
+        if not isinstance(record, dict) or record.get(key) != value:
+            raise ManifestError(f"{path}: missing or inconsistent {key}")
+
+
+def require_keys(path: Path, record: dict, *keys: str) -> None:
+    if record.keys() != set(keys):
+        raise ManifestError(f"{path}: missing or unexpected manifest fields")
+
+
+def verify_winget(text: str, version: str, url: str, digest: str) -> None:
+    documents = read_yaml(text)
+    if len(documents) != 3:
+        raise ManifestError(f"{WINGET} must contain three YAML documents")
+    for doc, kind in zip(documents, ("version", "defaultLocale", "installer")):
+        require_fields(
+            WINGET, doc, PackageIdentifier="basic409.Flint", PackageVersion=version,
+            ManifestType=kind, ManifestVersion="1.6.0",
+        )
+    require_fields(WINGET, documents[0], DefaultLocale="en-US")
+    require_fields(WINGET, documents[1], PackageLocale="en-US", PackageName="Flint")
+    require_fields(WINGET, documents[2], InstallerType="exe")
+    require_keys(
+        WINGET, documents[2], "PackageIdentifier", "PackageVersion", "ManifestType",
+        "ManifestVersion", "InstallerType", "Installers",
+    )
+    installers = documents[2].get("Installers")
+    if not isinstance(installers, list) or len(installers) != 1:
+        raise ManifestError(f"{WINGET} must have one installer")
+    require_fields(
+        WINGET, installers[0], Architecture="x64", InstallerUrl=url, InstallerSha256=digest,
+        InstallerSwitches={"Silent": "/S", "SilentWithProgress": "/S"},
+    )
+    require_keys(
+        WINGET, installers[0], "Architecture", "InstallerUrl", "InstallerSha256", "InstallerSwitches",
+    )
+
+
+def verify_scoop(text: str, version: str, url: str, digest: str) -> None:
+    def reject_constant(value: str) -> None:
+        raise ManifestError(f"invalid JSON constant in {SCOOP}: {value}")
+
+    try:
+        manifest = json.loads(text, object_pairs_hook=unique_mapping, parse_constant=reject_constant)
+    except json.JSONDecodeError as exc:
+        raise ManifestError(f"invalid JSON in {SCOOP}: {exc}") from exc
+    require_fields(
+        SCOOP, manifest, version=version, url=url, hash=digest,
+        extract_dir=f"Flint-v{version}-windows-x64",
+        bin=[["bin/flint.exe", "flint"]], shortcuts=[["flint.exe", "Flint"]],
+        checkver={"github": "basic409/Flint"},
+    )
+    require_keys(
+        SCOOP, manifest, "version", "description", "homepage", "license", "url", "hash",
+        "extract_dir", "bin", "shortcuts", "checkver", "autoupdate",
+    )
+    update = manifest.get("autoupdate")
+    require_fields(
+        SCOOP, update, url=f"{DOWNLOAD}/v$version/Flint-v$version-windows-x64.zip",
+        extract_dir="Flint-v$version-windows-x64",
+    )
+    require_fields(
+        SCOOP, update.get("hash"), url=f"{DOWNLOAD}/v$version/SHA256SUMS.txt",
+        regex=r"(?i)$sha256\s+Flint-v$version-windows-x64\.zip",
+    )
+    require_keys(SCOOP, update, "url", "extract_dir", "hash")
+    require_keys(SCOOP, update["hash"], "url", "regex")
+
+
+def verify_homebrew(
+    text: str, version: str, urls: dict[str, str], digests: dict[str, str]
+) -> None:
+    # Check the complete, small Formula syntax even on hosts without Ruby.
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if (
+        len(lines) < 2
+        or lines[0] != "class Flint < Formula"
+        or not re.fullmatch(r'desc "[^"\\#]+"', lines[1])
+    ):
+        raise ManifestError(f"invalid Ruby formula header in {HOMEBREW}")
+    expected = [
+        'homepage "https://github.com/basic409/Flint"',
+        f'version "{version}"',
+        'license "MIT"',
+    ]
+    for system, arch in (("macos", "arm64"), ("linux", "x86_64")):
+        key = f"{system}_cli"
+        expected.extend([
+            f"on_{system} do",
+            f"depends_on arch: :{arch}",
+            f'url "{urls[key]}"',
+            f'sha256 "{digests[key]}"',
+            "end",
+        ])
+    expected.extend(['def install', 'bin.install "bin/flint", "bin/flint-daemon"', "end", "end"])
+    if lines[2:] != expected:
+        raise ManifestError(
+            f"invalid Ruby syntax or inconsistent version, URL or SHA256 in {HOMEBREW}"
+        )
+
+
+def verify(
+    files: dict[Path, str], version: str, names: dict[str, str], digests: dict[str, str]
+) -> None:
+    urls = {key: f"{DOWNLOAD}/v{version}/{name}" for key, name in names.items()}
+    verify_winget(files[WINGET], version, urls["windows_installer"], digests["windows_installer"])
+    verify_scoop(files[SCOOP], version, urls["windows_zip"], digests["windows_zip"])
+    verify_homebrew(files[HOMEBREW], version, urls, digests)
+
+
+def check_destinations(output: Path, files: dict[Path, str], verify_output: bool) -> None:
+    # The workflow archives these three subdirectories in full.
+    root = output.resolve()
+    if output.is_symlink() or root == ROOT:
+        raise ManifestError("refusing to write to a link or the template directory")
+    for path in files:
+        target = root / path
+        if (
+            target.parent.is_symlink() or target.is_symlink() or target.resolve() != target
+            or (target.parent.exists() and not target.parent.is_dir())
+            or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1))
+        ):
+            raise ManifestError(f"unsafe output path: {path}")
+        if verify_output and target.parent.is_dir():
+            for child in target.parent.iterdir():
+                if child.name != target.name:
+                    raise ManifestError(f"unexpected file in output: {child.name!r}")
+
+
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", type=parse_version, help="release version")
-    parser.add_argument("--checksums", type=Path, help="SHA256SUMS-style checksum file")
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--version", type=parse_version, help="release version without leading v")
+    parser.add_argument(
+        "--check-version", action="store_true", help="check only the version before building",
+    )
+    parser.add_argument("--checksums-file", "--checksums", type=Path, help="release SHA256SUMS.txt")
+    for key, suffix in ASSETS.items():
+        parser.add_argument(
+            "--" + key.replace("_", "-") + "-sha256", dest=key, type=parse_digest,
+            help=f"override the SHA256 for {suffix}",
+        )
     parser.add_argument("--output-dir", type=Path, help="directory for rendered manifests")
-    parser.add_argument("--dry-run", action="store_true", help="validate without writing files")
+    parser.add_argument("--dry-run", action="store_true", help="validate in memory without writing")
+    parser.add_argument(
+        "--verify-output", action="store_true",
+        help="check syntax, versions, release URLs and digests and verify files after writing",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.version is None and not args.dry_run:
-        parser.error("--version is required unless --dry-run is used")
+    overrides = {key: value for key in ASSETS if (value := getattr(args, key))}
+    if args.check_version:
+        if not args.version or any((
+            args.dry_run, args.verify_output, args.checksums_file, args.output_dir, overrides,
+        )):
+            parser.error("--check-version requires --version alone")
+        return 0
+    if not args.version and (not args.dry_run or args.checksums_file or overrides):
+        parser.error("--version is required except for a template-only --dry-run")
+    version = args.version or "0.0.0"
+    names = {key: f"Flint-v{version}-{suffix}" for key, suffix in ASSETS.items()}
     try:
-        sources = validate_templates()
-        checksums = parse_checksums(args.checksums) if args.checksums else None
-        rendered: dict[Path, tuple[str, list[str]]] = {
-            path: render_text(path, source, args.version, checksums)
-            for path, source in sources.items()
-        }
-        for path, (text, _) in rendered.items():
-            validate_rendered(path, text)
+        digests = resolve_digests(names, args.checksums_file, overrides, args.dry_run)
+        files = render(version, digests)
+        verify(files, version, names, digests)
         if args.dry_run:
-            print(f"Dry run OK: validated {len(sources)} manifest templates.")
+            print(f"Dry run OK: validated {len(files)} manifest templates.")
             return 0
-        output_dir = args.output_dir
-        if output_dir is None:
-            output_dir = Path(tempfile.mkdtemp(prefix="flint-manifests-"))
-        output_dir.mkdir(parents=True, exist_ok=True)
-        for relative_path, (text, _) in rendered.items():
-            destination = output_dir / relative_path
+
+        output = args.output_dir or Path(tempfile.mkdtemp(prefix="flint-manifests-"))
+        check_destinations(output, files, args.verify_output)
+        for path, text in files.items():
+            destination = output / path
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text(text, encoding="utf-8", newline="\n")
-        unresolved = sorted({token for _, (_, values) in rendered.items() for token in values})
-        print(f"Rendered {len(rendered)} manifests to {output_dir}")
-        if unresolved:
-            print("Unresolved placeholders: " + ", ".join(unresolved), file=sys.stderr)
+        if args.verify_output:
+            for path, text in files.items():
+                if (output / path).read_bytes() != text.encode("utf-8"):
+                    raise ManifestError(f"written output differs from verified manifest: {path}")
+            print("Verified output against release version, URLs and checksums.")
+        print(f"Rendered {len(files)} manifests to {output}")
         return 0
-    except ManifestError as exc:
+    except (ManifestError, OSError, UnicodeError) as exc:
         print(f"render-manifests.py: {exc}", file=sys.stderr)
         return 1
 

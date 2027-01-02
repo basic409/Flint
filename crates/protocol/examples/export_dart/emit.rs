@@ -109,6 +109,7 @@ impl Codec {
             "String" => Ok(Self::Primitive("String", "_string")),
             "bool" => Ok(Self::Primitive("bool", "_boolean")),
             "f64" => Ok(Self::Primitive("double", "_double")),
+            "u8" => Ok(Self::Primitive("int", "_u8")),
             "u32" => Ok(Self::Primitive("int", "_u32")),
             "i32" => Ok(Self::Primitive("int", "_i32")),
             _ if name.starts_with(char::is_uppercase) => Ok(Self::Model(name)),
@@ -216,31 +217,49 @@ fn record(
                 .ok_or("expected named field")?
                 .to_string(),
         );
-        let codec = Codec::parse(field.ty)?;
+        let codec = match (name, key) {
+            // #[serde(with = "optional_micros")] uses the canonical string codec.
+            ("BudgetConfig", "session_budget_usd_micros" | "daily_budget_usd_micros") => {
+                Codec::Optional(Box::new(Codec::Model("WireU64".into())))
+            }
+            _ => Codec::parse(field.ty)?,
+        };
         writeln!(out, "final {} {ident};", codec.dart_type())?;
-        if !matches!(codec, Codec::Optional(_)) {
-            params.push_str("required ");
-        }
-        write!(params, "this.{ident},")?;
         write!(keys, "'{key}',")?;
-        let value = codec.decode(&format!("json['{key}']"));
-        let default = match (&codec, field.attrs.default()) {
-            (Codec::Primitive("bool", _), SerdeDefault::Default) => Some(false),
+        let decoded = codec.decode(&format!("json['{key}']"));
+        let constructor_default = match (name, key) {
+            ("DesktopSettings", "budget") => Some("const BudgetConfig()"),
+            ("BudgetConfig", "context_warn_percent") => Some("80"),
+            ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
+            ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
+            ("CompressionConfig", "auto_enabled") => Some("true"),
+            _ => None,
+        };
+        if let Some(value) = constructor_default {
+            write!(params, "this.{ident} = {value},")?;
+        } else {
+            if !matches!(codec, Codec::Optional(_)) {
+                params.push_str("required ");
+            }
+            write!(params, "this.{ident},")?;
+        }
+        // Keep Docker flags required in Dart. Serde defaults apply only to absent keys.
+        let decode_default = match (&codec, field.attrs.default()) {
+            (Codec::Primitive("bool", _), SerdeDefault::Default) => Some("false"),
             (Codec::Primitive("bool", _), SerdeDefault::Path(path))
                 if path.path.is_ident("default_network_disabled") =>
             {
-                Some(true)
+                Some("true")
             }
-            _ => None,
+            _ => constructor_default,
         };
-        if let Some(default) = default {
-            // Like Serde, only default missing fields. Explicit null is invalid.
+        if let Some(value) = decode_default {
             write!(
                 decode,
-                "{ident}: json.containsKey('{key}') ? {value} : {default},"
+                "{ident}: json.containsKey('{key}') ? {decoded} : {value},"
             )?;
         } else {
-            write!(decode, "{ident}: {value},")?;
+            write!(decode, "{ident}: {decoded},")?;
         }
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
