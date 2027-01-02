@@ -158,6 +158,10 @@ pub(super) fn install(store: &Path, root: &Path) -> Test {
         fn main() {
             let root = PathBuf::from(env::args_os().nth(1).expect("root"));
             let program = env::current_exe().expect("program");
+            if root.ends_with("apps/service") {
+                assert_eq!(env::args().skip(2).collect::<Vec<_>>(), ["go", "test", "./..."]);
+                std::fs::write("preset-started", b"ready").expect("record invocation");
+            }
             if root.join("slow").exists() {
                 println!("\x1b[32m验证进行中\x1b[0m");
                 eprintln!("{} {}", ["pass","word"].concat(), "hidden-terminal");
@@ -250,6 +254,134 @@ fn create(value: &str) -> Vec<u8> {
 fn patch(before: &str, after: &str) -> Vec<u8> {
     let diff = format!("@@ -1,1 +1,1 @@\n-{}\n+{}\n", source(before), source(after));
     calls(&[("apply_patch", json!({"path":"src.rs","patch":diff}))])
+}
+
+#[test]
+fn saved_preset_is_frozen_for_the_reviewed_adapter_and_still_needs_approval() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("工作区");
+    let store = tmp.path().join("private");
+    let project = root.join("apps/service");
+    fs::create_dir_all(&project)?;
+    fs::write(project.join("go.mod"), [])?;
+    fs::write(project.join("src.rs"), source("2"))?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    client.command(&Command::SaveStopHook {
+        workspace_id: 1,
+        preset_id: "go-test@apps/service".into(),
+        timeout_secs: 120,
+    })?;
+    drop(client);
+    server.shutdown()?;
+    install(&store, &root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    assert!(matches!(
+        client.command(&Command::GetStopHook { workspace_id: 1 })?,
+        Reply::StopHook {
+            preset: Some(_),
+            verifier_registered: true
+        }
+    ));
+    let worker = thread::spawn(move || {
+        respond(&listener, &create("1"));
+        respond(&listener, &full_body());
+        respond(&listener, &full_body());
+    });
+    client.command(&send(&session, "preset", "edit"))?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    approve_check(&mut client, &mut cursor, "preset", "build", true)?;
+    let mut pending = None;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::ApprovalRequested {
+            operation,
+            target,
+            arguments,
+            request_id,
+            impact,
+            ..
+        } = event
+        {
+            assert_eq!(operation, "test");
+            assert!(target.ends_with("test.exe"));
+            assert!(Path::new(&arguments[0]).ends_with("apps/service"));
+            assert_eq!(arguments[1..], ["go", "test", "./..."]);
+            assert!(impact.contains("120"));
+            pending = Some(request_id);
+            return true;
+        }
+        false
+    })?;
+    let started = store.with_file_name("adapters").join("preset-started");
+    assert!(!started.exists());
+    client.command(&Command::ClearStopHook { workspace_id: 1 })?;
+    client.command(&Command::Control {
+        session_id: session.clone(),
+        command: BackendControl::Reply {
+            task_id: "preset".into(),
+            request_id: pending.ok_or("approval")?,
+            approved: true,
+        },
+    })?;
+    workflow(&mut client, &mut cursor, completed)?;
+    assert!(started.is_file());
+    fs::remove_file(&started)?;
+
+    // A manifest can disappear while the approval is on screen. The
+    // unchanged project directory alone must not authorize an adapter run.
+    client.command(&Command::SaveStopHook {
+        workspace_id: 1,
+        preset_id: "go-test@apps/service".into(),
+        timeout_secs: 120,
+    })?;
+    client.command(&send(&session, "stale", "check"))?;
+    approve_check(&mut client, &mut cursor, "stale", "build", true)?;
+    let mut pending = None;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::ApprovalRequested {
+            operation,
+            request_id,
+            ..
+        } = event
+        {
+            assert_eq!(operation, "test");
+            pending = Some(request_id);
+            return true;
+        }
+        false
+    })?;
+    fs::remove_file(project.join("go.mod"))?;
+    client.command(&Command::Control {
+        session_id: session,
+        command: BackendControl::Reply {
+            task_id: "stale".into(),
+            request_id: pending.ok_or("approval")?,
+            approved: true,
+        },
+    })?;
+    let mut blocked = false;
+    workflow(&mut client, &mut cursor, |event| {
+        if let Payload::Error { ref message, .. } = event {
+            blocked |= message.contains("project marker unavailable");
+        }
+        matches!(
+            event,
+            Payload::TaskStateChanged {
+                state: TaskState::Failed
+            }
+        )
+    })?;
+    assert!(blocked && !started.exists());
+    worker.join().expect("provider");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
 }
 
 #[test]
