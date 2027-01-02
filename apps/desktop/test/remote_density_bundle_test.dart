@@ -648,7 +648,7 @@ void main() {
     await openSettingsSection(tester, '连接与远端服务');
     expect(find.text('连接管理'), findsOneWidget);
     expect(find.text('应用更新'), findsOneWidget);
-    await _tap(tester, find.text('工作区运行环境'));
+    await _tap(tester, find.text('工作区设置'));
     await tester.pumpAndSettle();
     await _until(tester, () => find.text('Ubuntu').evaluate().isNotEmpty);
     expect(peers['GetWorkspaceRuntimeEnv'], same(peers['Sessions']));
