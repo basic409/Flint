@@ -9,6 +9,7 @@ import '../generated/protocol.dart';
 import 'context_menu.dart';
 import 'line_delta.dart';
 import 'primitives.dart';
+import 'session_tags.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
@@ -51,6 +52,7 @@ class FlintSidebar extends StatefulWidget {
     this.onRenameWorkspace,
     this.onPinSession,
     this.onArchiveSession,
+    this.onEditSessionTags,
     this.onExportSession,
     this.onRequestDeleteSession,
     this.onRequestRemoveWorkspace,
@@ -58,6 +60,9 @@ class FlintSidebar extends StatefulWidget {
     this.updates,
     this.onOpenUpdates,
     required this.onToggleTheme,
+    this.availableTags = const [],
+    this.selectedTag,
+    this.onTagSelected,
   });
 
   final List<Workspace> workspaces;
@@ -93,6 +98,7 @@ class FlintSidebar extends StatefulWidget {
   onRenameWorkspace;
   final void Function(ChatSession session, bool pinned)? onPinSession;
   final void Function(ChatSession session, bool archived)? onArchiveSession;
+  final ValueChanged<ChatSession>? onEditSessionTags;
   final ValueChanged<ChatSession>? onExportSession;
   final ValueChanged<ChatSession>? onRequestDeleteSession;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
@@ -100,6 +106,9 @@ class FlintSidebar extends StatefulWidget {
   final FlintUpdates? updates;
   final VoidCallback? onOpenUpdates;
   final VoidCallback onToggleTheme;
+  final List<String> availableTags;
+  final String? selectedTag;
+  final ValueChanged<String?>? onTagSelected;
 
   @override
   FlintSidebarState createState() => FlintSidebarState();
@@ -185,6 +194,7 @@ class FlintSidebarState extends State<FlintSidebar>
 
   final _renameCtrl = TextEditingController();
   final _renameFocus = FocusNode();
+  String _committedQuery = '';
 
   late final AnimationController _pillY = AnimationController.unbounded(
     vsync: this,
@@ -203,6 +213,7 @@ class FlintSidebarState extends State<FlintSidebar>
   @override
   void initState() {
     super.initState();
+    _readCommittedQuery();
     widget.searchController.addListener(_onSearchChanged);
     _scheduleMeasure(animate: false);
   }
@@ -246,11 +257,23 @@ class FlintSidebarState extends State<FlintSidebar>
     if (oldWidget.searchController != widget.searchController) {
       oldWidget.searchController.removeListener(_onSearchChanged);
       widget.searchController.addListener(_onSearchChanged);
+      _committedQuery = '';
+      _readCommittedQuery();
+      _scheduleMeasure(animate: false);
     }
     final selectionChanged =
         oldWidget.selectedSessionId != widget.selectedSessionId;
     final orderChanged = _orderSignature(oldWidget) != _orderSignature(widget);
-    if (selectionChanged) {
+    final tagsChanged =
+        oldWidget.selectedTag != widget.selectedTag ||
+        (widget.selectedTag != null &&
+            (oldWidget.sessions != widget.sessions ||
+                oldWidget.archivedSessions != widget.archivedSessions)) ||
+        oldWidget.availableTags.isEmpty != widget.availableTags.isEmpty;
+    if (tagsChanged) {
+      if (!_isSelectedSessionVisible()) _hidePill();
+      _scheduleMeasure(animate: false);
+    } else if (selectionChanged) {
       _scheduleMeasure(animate: true);
     } else if (orderChanged) {
       _scheduleMeasure(animate: _hasPill);
@@ -275,7 +298,17 @@ class FlintSidebarState extends State<FlintSidebar>
     super.dispose();
   }
 
-  void _onSearchChanged() => _scheduleMeasure(animate: false);
+  void _readCommittedQuery() {
+    final value = widget.searchController.value;
+    if (!isComposingText(value)) {
+      _committedQuery = value.text.trim().toLowerCase();
+    }
+  }
+
+  void _onSearchChanged() {
+    _readCommittedQuery();
+    _scheduleMeasure(animate: false);
+  }
 
   FocusNode? get renameFocus => _renamingId == null ? null : _renameFocus;
 
@@ -387,51 +420,51 @@ class FlintSidebarState extends State<FlintSidebar>
     );
   }
 
+  bool get _hasFilters =>
+      _filter != _SessionFilter.all ||
+      _committedQuery.isNotEmpty ||
+      widget.selectedTag != null;
+
+  bool _matchesSession(ChatSession s) =>
+      _matchesStatus(s.sessionId) &&
+      (_committedQuery.isEmpty ||
+          s.label.toLowerCase().contains(_committedQuery)) &&
+      (widget.selectedTag == null ||
+          matchingSessionTag(s.tags, widget.selectedTag) != null);
+
   // Use the same group order and search expansion as the rendered list.
-  ({
-    Map<int?, List<ChatSession>> groups,
-    List<ChatSession> archived,
-    String query,
-  })
+  ({Map<int?, List<ChatSession>> groups, List<ChatSession> archived})
   get _catalog {
-    final query = widget.searchController.text.trim().toLowerCase();
-    bool matches(ChatSession s) =>
-        _matchesStatus(s.sessionId) &&
-        (query.isEmpty || s.label.toLowerCase().contains(query));
     final groups = <int?, List<ChatSession>>{
       for (final w in widget.workspaces) w.workspaceId: [],
       null: [],
     };
-    for (final session in widget.sessions.where(matches)) {
+    for (final session in widget.sessions.where(_matchesSession)) {
       groups.putIfAbsent(session.workspaceId, () => []).add(session);
     }
     groups.removeWhere(
-      (id, rows) =>
-          rows.isEmpty &&
-          (id == null || query.isNotEmpty || _filter != _SessionFilter.all),
+      (id, rows) => rows.isEmpty && (id == null || _hasFilters),
     );
     return (
       groups: groups,
-      archived: widget.archivedSessions.where(matches).toList(),
-      query: query,
+      archived: widget.archivedSessions.where(_matchesSession).toList(),
     );
   }
 
-  bool _expanded(int? id, String query) =>
-      _filter != _SessionFilter.all ||
-      query.isNotEmpty ||
-      !_collapsed.contains(id);
+  bool _expanded(int? id) => _hasFilters || !_collapsed.contains(id);
+
+  bool get _archivesVisible =>
+      widget.onToggleArchived != null &&
+      widget.archivedExpanded &&
+      !widget.loadingArchived;
 
   bool selectAdjacent({required bool forward}) {
     if (_renamingId != null) return false;
     final catalog = _catalog;
     final visible = [
       for (final group in catalog.groups.entries)
-        if (_expanded(group.key, catalog.query)) ...group.value,
-      if (widget.onToggleArchived != null &&
-          widget.archivedExpanded &&
-          !widget.loadingArchived)
-        ...catalog.archived,
+        if (_expanded(group.key)) ...group.value,
+      if (_archivesVisible) ...catalog.archived,
     ];
     if (visible.isEmpty) return false;
     final current = visible.indexWhere(
@@ -463,25 +496,12 @@ class FlintSidebarState extends State<FlintSidebar>
 
   bool _isSelectedSessionVisible() {
     final id = widget.selectedSessionId;
-    if (id == null || !_matchesStatus(id)) return false;
-    final query = widget.searchController.text.trim().toLowerCase();
-    for (final s in widget.sessions) {
-      if (s.sessionId != id) continue;
-      if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
-        return false;
-      }
-      return _expanded(s.workspaceId, query);
-    }
-    if (widget.archivedExpanded) {
-      for (final s in widget.archivedSessions) {
-        if (s.sessionId != id) continue;
-        if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
-          return false;
-        }
-        return true;
-      }
-    }
-    return false;
+    if (id == null) return false;
+    bool selected(ChatSession s) => s.sessionId == id && _matchesSession(s);
+    return widget.sessions.any(
+          (s) => selected(s) && _expanded(s.workspaceId),
+        ) ||
+        (_archivesVisible && widget.archivedSessions.any(selected));
   }
 
   void _hidePill() {
@@ -611,6 +631,16 @@ class FlintSidebarState extends State<FlintSidebar>
         ),
       );
     }
+    if (widget.onEditSessionTags != null) {
+      items.add(
+        FlintMenuAction(
+          label: '编辑标签',
+          shortcut: const SingleActivator(LogicalKeyboardKey.keyT),
+          icon: FlintGlyph.edit,
+          onTap: () => widget.onEditSessionTags!(s),
+        ),
+      );
+    }
     if (widget.onArchiveSession != null) {
       items.add(
         FlintMenuAction(
@@ -704,6 +734,18 @@ class FlintSidebarState extends State<FlintSidebar>
             ),
           ),
           _filters(p),
+          if (widget.availableTags.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FlintSessionTagFilter(
+                  tags: widget.availableTags,
+                  selected: widget.selectedTag,
+                  onSelected: widget.onTagSelected,
+                ),
+              ),
+            ),
           const SizedBox(height: 12),
           Expanded(
             child: ValueListenableBuilder<TextEditingValue>(
@@ -764,7 +806,8 @@ class FlintSidebarState extends State<FlintSidebar>
   }
 
   Widget _buildGroups(FlintPalette p) {
-    final (:groups, :archived, :query) = _catalog;
+    final (:groups, :archived) = _catalog;
+    final emptyLabel = _hasFilters ? '没有匹配的会话' : '暂无会话';
     final wsMap = {for (final w in widget.workspaces) w.workspaceId: w};
 
     final showArchivedSection =
@@ -775,7 +818,7 @@ class FlintSidebarState extends State<FlintSidebar>
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 20),
           child: Text(
-            query.isEmpty && _filter == _SessionFilter.all ? '暂无会话' : '没有匹配的会话',
+            emptyLabel,
             style: FlintText.style(size: 13, color: p.muted),
           ),
         ),
@@ -836,9 +879,7 @@ class FlintSidebarState extends State<FlintSidebar>
                     vertical: 24,
                   ),
                   child: Text(
-                    query.isEmpty && _filter == _SessionFilter.all
-                        ? '暂无会话'
-                        : '没有匹配的会话',
+                    emptyLabel,
                     textAlign: TextAlign.center,
                     style: FlintText.style(size: 13, color: p.muted),
                   ),
@@ -850,7 +891,7 @@ class FlintSidebarState extends State<FlintSidebar>
                       ? '自由对话'
                       : (wsMap[wsId]?.displayName ?? '工作区 #$wsId'),
                   workspace: wsId == null ? null : wsMap[wsId],
-                  expanded: _expanded(wsId, query),
+                  expanded: _expanded(wsId),
                   onToggle: () => _toggleGroup(wsId),
                   onAccordionTick: _onAccordionTick,
                   onNewSession: widget.onNewSessionForWorkspace,
@@ -1782,21 +1823,45 @@ class _SessionTileState extends State<_SessionTile> {
                         ),
                       ),
                     Expanded(
-                      child: Text(
-                        widget.session.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 14,
-                          weight: widget.selected
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                          color: widget.selected
-                              ? p.accent
-                              : _hovered
-                              ? p.fg
-                              : p.muted,
-                        ),
+                      child: Row(
+                        spacing: 5,
+                        children: [
+                          Flexible(
+                            flex: 3,
+                            child: Text(
+                              widget.session.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 14,
+                                weight: widget.selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: widget.selected
+                                    ? p.accent
+                                    : _hovered
+                                    ? p.fg
+                                    : p.muted,
+                              ),
+                            ),
+                          ),
+                          if (widget.session.tags case final tags?
+                              when tags.isNotEmpty)
+                            Flexible(
+                              child: Tooltip(
+                                message: tags.join(' · '),
+                                child: Text(
+                                  '#${tags.first}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 12,
+                                    color: p.muted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     if (widget.delta case final delta?

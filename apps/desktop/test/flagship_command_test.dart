@@ -14,6 +14,7 @@ import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -152,6 +153,7 @@ Future<void> _mount(
   WidgetTester tester,
   List<DesktopCommand> sent, {
   Brightness tone = Brightness.light,
+  Map<int, List<String>> tags = const {},
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1440, 900);
@@ -200,9 +202,14 @@ Future<void> _mount(
                       model: _executor,
                       planner: i == 0,
                       pinned: i == 0,
+                      tags: tags[i],
                     ),
                 ],
               ),
+              DesktopCommandListSessionTags() when tags.isNotEmpty =>
+                DesktopReplySessionTags(
+                  tags: tags.values.expand((t) => t).toSet().toList(),
+                ),
               DesktopCommandWorkspaceStatus() =>
                 const DesktopReplyWorkspaceStatus(branch: 'feat/retry-policy'),
               DesktopCommandChanges() => DesktopReplyChanges(files: _files),
@@ -321,6 +328,54 @@ void main() {
     expect(find.byKey(const ValueKey('filter-all')), findsNothing);
     expect(_row(0), findsOneWidget);
     expect(_row(1), findsOneWidget);
+  });
+
+  testWidgets('标签与任务状态取交集，右键菜单仍可编辑待审批会话的标签', (tester) async {
+    await _mount(
+      tester,
+      [],
+      tags: const {
+        0: ['网络'],
+        1: ['网络'],
+        3: ['网络'],
+      },
+    );
+    _seed(await _select(tester, 0), running: true);
+    _seed(await _select(tester, 2), running: true);
+    final waiting = await _select(tester, 1);
+    _seed(waiting, running: true);
+    _request(waiting);
+    await _settle(tester);
+
+    await tester.tap(find.text('全部标签'));
+    await _settle(tester);
+    await tester.tap(find.text('网络'));
+    await _settle(tester);
+    expect(_row(2), findsNothing);
+    expect(_row(3), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('filter-running')));
+    await _settle(tester);
+    expect(_row(0), findsOneWidget);
+    expect(_row(1), findsNothing);
+    expect(_row(2), findsNothing);
+    expect(_row(3), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('filter-pending')));
+    await _settle(tester);
+    expect(_row(0), findsNothing);
+    expect(_row(1), findsOneWidget);
+    expect(find.text('#网络'), findsOneWidget);
+
+    await tester.tap(
+      _row(1),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    await _settle(tester);
+    expect(find.text('编辑标签'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyT);
+    await _settle(tester);
+    expect(find.text('会话标签'), findsOneWidget);
+    expect(find.byType(InputChip), findsOneWidget);
   });
 
   testWidgets('用量浮层打开和关闭动画期间，审批键不穿透', (tester) async {

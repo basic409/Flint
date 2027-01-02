@@ -38,6 +38,7 @@ const _preedit = TextEditingValue(
 const _templates = DesktopReplyPromptTemplates(
   templates: [PromptTemplate(name: 'demo', content: '测试')],
 );
+const _tags = DesktopReplySessionTags(tags: []);
 
 bool _templatesReceived(WidgetTester tester) => tester
     .widget<FlintComposer>(find.byType(FlintComposer))
@@ -64,7 +65,10 @@ DaemonEndpointProfile _profile(int port, {String name = '开发机'}) =>
 
 Future<DesktopReply> _reply(DesktopCommand command) async => switch (command) {
   DesktopCommandSessions() => _catalog,
-  DesktopCommandSearchHistory() => const DesktopReplySearchResults(results: []),
+  DesktopCommandListSessionTags() => _tags,
+  DesktopCommandSearchSessions() => const DesktopReplySessionSearchResults(
+    results: [],
+  ),
   _ => const DesktopReplyPromptTemplates(templates: []),
 };
 
@@ -231,11 +235,13 @@ void main() {
     final server = (await tester.runAsync(
       () => LoopbackTestServer.bind((peer, request) {
         if (request['type'] == 'Sessions') peer.add(testFrame(_catalog));
+        if (request['type'] == 'ListSessionTags') peer.add(testFrame(_tags));
       }),
     ))!;
     addTearDown(server.close);
     final store = await _mount(tester, command: null, port: server.port);
-    await _until(tester, () => server.requests.length == 2);
+    await _until(tester, () => server.requests.length == 3);
+    expect(server.requests.last['type'], 'PromptTemplates');
     await store.probe('dev');
     // Hold a real control request open to distinguish it from the probe.
     await tester.runAsync(
@@ -276,6 +282,8 @@ void main() {
           } else {
             peer.add(testFrame(_catalog));
           }
+        } else if (request['type'] == 'ListSessionTags') {
+          peer.add(testFrame(_tags));
         } else {
           peer.add(testFrame(_templates));
         }
@@ -310,14 +318,20 @@ void main() {
       expect(prefs.size, ReadingSize.values[i]);
       await tester.pump(const Duration(milliseconds: 1));
     }
-    await _until(tester, () => find.text('已连接').evaluate().isNotEmpty);
+    await _until(
+      tester,
+      () =>
+          find.text('已连接').evaluate().isNotEmpty && server.requests.length == 7,
+    );
     expect(server.connections, 4);
     expect(server.requests.map((r) => r['type']), [
       'Sessions',
+      'ListSessionTags',
       'PromptTemplates',
       'Sessions',
       'Sessions',
       'Sessions',
+      'ListSessionTags',
     ]);
     await _tap(tester, find.text('返回应用'));
     await tester.pumpAndSettle();
@@ -351,6 +365,7 @@ void main() {
         if (request.containsKey('cursor')) return;
         final response = switch (request['type']) {
           'Sessions' => catalog,
+          'ListSessionTags' => _tags,
           'PromptTemplates' => _templates,
           _ => page,
         };
@@ -402,6 +417,7 @@ void main() {
         }
         final response = switch (request['type']) {
           'Sessions' => catalog,
+          'ListSessionTags' => _tags,
           'PromptTemplates' => _templates,
           'ListSessionSnapshots' => const DesktopReplySessionSnapshots(
             snapshots: [],
@@ -619,6 +635,7 @@ void main() {
         peers[request['type'] as String] = peer;
         final reply = switch (DesktopCommand.fromJson(request)) {
           DesktopCommandSessions() => catalog,
+          DesktopCommandListSessionTags() => _tags,
           DesktopCommandWorkspaceStatus() =>
             const DesktopReplyWorkspaceStatus(),
           DesktopCommandPromptTemplates() => _templates,
@@ -686,14 +703,14 @@ void main() {
 
   testWidgets('重连完成时 IME 组合文本、键盘焦点和未提交命令保持不变', (tester) async {
     var attempts = 0;
-    final searches = <DesktopCommandSearchHistory>[];
+    final searches = <DesktopCommandSearchSessions>[];
     await _mount(
       tester,
       command: (command) async {
         if (command is DesktopCommandSessions && ++attempts == 1) {
           throw const PipeDisconnected();
         }
-        if (command is DesktopCommandSearchHistory) searches.add(command);
+        if (command is DesktopCommandSearchSessions) searches.add(command);
         return _reply(command);
       },
     );
