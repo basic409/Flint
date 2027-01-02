@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/history_pipe.dart';
@@ -200,7 +201,7 @@ void main() {
         return DesktopReplyMcpApproval(
           requestId: 'pending',
           server: cmd.server,
-          digest: 'preview',
+          digest: 'a' * 64,
           risk: '需要人工审阅',
           expiresAtMs: WireU64('10000'),
         );
@@ -228,7 +229,8 @@ void main() {
     expect(find.byType(FlintMcpTemplatePicker), findsOneWidget);
     await _tap(tester, find.byTooltip('关闭模板'));
     expect(find.text('登记本地 MCP 服务'), findsNothing);
-    for (final template in kFlintMcpTemplates) {
+    final media = kFlintMcpTemplates.singleWhere((t) => t.id == 'media-batch');
+    for (final template in [...kFlintMcpTemplates, media]) {
       await _tap(tester, find.text('预设模板'));
       await _tap(tester, find.text(template.category));
       await _tap(tester, find.text('填充到表单'));
@@ -248,16 +250,20 @@ void main() {
       }
       expect(calls.whereType<DesktopCommandRegisterMcp>(), isEmpty);
     }
+    await tester.enterText(
+      find.widgetWithText(TextField, media.program),
+      Platform.resolvedExecutable,
+    );
     final submit = find.widgetWithText(FlintButton, '发起审批登记');
     final staleSubmit = tester.widget<FlintButton>(submit).onPressed!;
     await _tap(tester, submit);
     final request = calls.whereType<DesktopCommandRegisterMcp>().single;
-    expect(request.server.id, kFlintMcpTemplates.last.id);
+    expect(request.server.id, media.id);
     expect(request.server.readOnly, isFalse);
     expect(request.server.endpoint, isNull);
     expect(calls.whereType<DesktopCommandResolveMcp>(), isEmpty);
     expect(find.text('待确认登记 · ${request.server.id}'), findsOneWidget);
-    expect(tester.widget<FlintButton>(submit).onPressed, isNull);
+    expect(submit, findsNothing);
     staleSubmit();
     await tester.pumpAndSettle();
     expect(calls.whereType<DesktopCommandRegisterMcp>(), hasLength(1));
