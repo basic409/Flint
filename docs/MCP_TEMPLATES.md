@@ -24,7 +24,7 @@ Templates reduce typing errors in the desktop MCP form. **Fill form** (填充到
 
 ### Local stdio
 
-Replace the placeholder, such as `C:\path\to\office-mcp.exe`, with the absolute path to a trusted local MCP executable outside project directories and Flint's data directory. A Python interpreter or FFmpeg alone cannot serve MCP.
+Replace the placeholder path (for example, the one ending in `office-mcp.exe`) with the absolute path to a trusted local MCP executable outside project directories and Flint's data directory. A Python interpreter or FFmpeg alone cannot serve MCP.
 
 The form splits fixed arguments on whitespace. Keep `--transport stdio` only if the server accepts those two arguments. Otherwise, replace them with the required literal arguments or clear the field. Do not paste a shell command.
 

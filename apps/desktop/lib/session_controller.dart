@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -27,7 +28,11 @@ List<SessionController> launchSessions(
     final endpoint = args[i + 1];
     final id = args[i + 2];
     final label = args[i + 3];
-    HistoryPipe.validateEndpoint(endpoint);
+    if (Platform.isWindows) {
+      HistoryPipe.validateEndpoint(endpoint);
+    } else {
+      HistoryPipe.validateUnixEndpoint(endpoint);
+    }
     if (args[i] != '--history' || !sources.add((endpoint, id))) throw invalid;
     for (final value in [id, label]) {
       if (value.trim().isEmpty ||
@@ -490,11 +495,13 @@ final class SessionController extends ChangeNotifier {
     this.feed, {
     this.trace,
     this.command,
+    this.onUsageChanged,
     FlintSessionBudget? budget,
   }) : _budget = budget ?? FlintSessionBudget();
 
   final RowTrace? trace;
   final Future<DesktopReply> Function(DesktopCommand)? command;
+  final VoidCallback? onUsageChanged;
   String _label;
   String get label => _label;
   // A fresh view must replay the current turn, including partial text, but
@@ -538,10 +545,18 @@ final class SessionController extends ChangeNotifier {
     meterRevision.value++;
   }
 
-  FlintBudgetAlert? budgetAlert(ContextMeter meter, {String? contextRole}) {
-    if (_budget.dismissedTurn == _budgetTurn) return null;
+  FlintBudgetAlert? budgetAlert(
+    ContextMeter meter, {
+    String? contextRole,
+    BudgetConfig? budget,
+    BudgetSummary? summary,
+    bool beforeSend = false,
+  }) {
+    if (!beforeSend && _budget.dismissedTurn == _budgetTurn) return null;
     final alert = evaluateBudgetAlert(
       config: FlintBudgetConfig(sessionCostCapUsd: costLimitUsd),
+      budget: budget,
+      summary: summary,
       contextRole: contextRole,
       meter: _budget.compactedTurn == _budgetTurn
           ? const ContextMeter()
@@ -556,8 +571,15 @@ final class SessionController extends ChangeNotifier {
     meterRevision.value++;
   }
 
-  // Context pressure alone never requires confirmation before sending.
-  FlintBudgetAlert? get nextTurnCostAlert => budgetAlert(const ContextMeter());
+  FlintBudgetAlert? nextTurnCostAlert(
+    BudgetConfig budget,
+    BudgetSummary? summary,
+  ) => budgetAlert(
+    const ContextMeter(),
+    budget: budget,
+    summary: summary,
+    beforeSend: true,
+  );
 
   final compactionFeedback = ValueNotifier<CompactionFeedback?>(null);
   bool get compacting =>
@@ -617,6 +639,7 @@ final class SessionController extends ChangeNotifier {
       _budget.compactedTurn = _budgetTurn;
     }
     // Manual summaries are billed outside the event stream, even on failure.
+    onUsageChanged?.call();
     if (costLimitUsd != null) unawaited(_refreshCost());
     compactionFeedback.value = result;
     meterRevision.value++;
@@ -1316,6 +1339,7 @@ final class SessionController extends ChangeNotifier {
   void setCaughtUp(bool value) {
     if (_closed || value == _caughtUp) return;
     _caughtUp = value;
+    if (value) onUsageChanged?.call();
     if (costLimitUsd != null) unawaited(_refreshCost());
     if (!value) {
       _changesVersion++;
@@ -1526,6 +1550,7 @@ final class SessionController extends ChangeNotifier {
         reviewRevision.value++;
       } else if (payload is PayloadUsageUpdated || payload is PayloadBlobRef) {
         if (payload is PayloadUsageUpdated) {
+          if (_caughtUp) onUsageChanged?.call();
           if (payload.usage.role != ModelRole.summarizer &&
               _hasReading(payload.usage)) {
             _budget.compactedTurn = null;
