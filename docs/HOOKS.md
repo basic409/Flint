@@ -41,40 +41,41 @@ For existing configurations, add `trustedFiles` to the private file before enabl
 
 ## Package a plugin
 
-Create `.flint/plugins/format/plugin.json` in a workspace or `plugins/format/plugin.json` in the private Flint store. The directory name identifies the plugin. A workspace copy shadows the entire global copy, even when disabled. Existing workspace directories with only `hooks.json` still work as hook-only plugins.
+Try a rule in a desktop BYOK workspace. Create two UTF-8 files in the project. No executable or hook approval is needed for this example.
 
-```json
-{
-  "name": "Format helpers",
-  "description": "Review formatting before a write",
-  "version": "1.0.0",
-  "author": "Example team",
-  "homepage": "https://example.org/format",
-  "repository": "https://example.org/format/source",
-  "disabled": true
-}
-```
+1. Save `{"name":"Format helpers"}` as `.flint/plugins/format/plugin.json`.
+2. Put one line in `.flint/plugins/format/rules/style.md`, such as “Use four spaces for indentation in Python examples.”
+3. Start a new turn in that workspace and ask for a short Python function. Check the indentation. To confirm discovery independently of the model's answer, look for `plugins/format/rules/style.md` in the inventory.
 
-All fields are optional. The display name defaults to the directory name and `disabled` defaults to false. Metadata strings never select paths. Invalid manifests are skipped. Keep each JSON file within 64 KiB.
+To install for all workspaces, put the same files under `plugins/format/` in the private Flint store. The directory name is the ID. A workspace copy replaces the entire global bundle, even if disabled or broken. A workspace directory with only `hooks.json` remains a hook-only plugin.
+
+An empty object `{}` is a valid manifest. The optional `name` defaults to the directory ID. Use a nonblank display label without path separators, colons or control characters. The optional `description`, `version`, `author`, `homepage` and `repository` fields are strings. Set `"disabled": true` to ship a plugin turned off. Metadata never selects file paths. Keep each JSON file within 64 KiB.
 
 | File beside the manifest | Effect |
 | --- | --- |
 | `rules/*.md` | Adds top-level Markdown rules to workspace model context. |
 | `skills/<skill>/SKILL.md` | Adds the skill instructions to the same context. |
-| `hooks.json` | Requires independent approval as described below. |
-| `mcp_config.json` | Presence only. Flint never imports or starts servers from this file. Register and approve servers separately in Flint. |
+| `hooks.json` | Requires separate approval for this workspace and source, as described below. |
+| `mcp_config.json` | Presence only. Register and approve servers separately in Flint. |
 
-Review plugin Markdown before using a workspace. Enabled documents may be sent to the configured model. Flint labels each document with its plugin-relative key, such as `plugins/format/skills/check/SKILL.md`. It skips unsafe links, non-UTF-8 text and documents rejected by the outbound filter. Use at most 128 entries per directory. Each scan considers up to 512 rule and skill candidates. Context uses at most 128 documents and 64 KiB in total, in plugin directory order, rules before skills. Documents grant no tool permissions or exemptions from approvals and pre-write snapshots.
+Review Markdown before opening a workspace. Enabled documents may be sent to the selected model. Flint labels their sources and skips unsafe links, invalid UTF-8 and documents rejected by the outbound filter. Documents grant no permissions. Keep each directory within 128 entries. Each scan considers up to 512 rule and skill candidates. Context uses at most 128 documents and 64 KiB total, in plugin ID order, rules before skills.
 
 ### Save a personal choice
 
-Merge this entry into `config.json` in the **private Flint store**. Set `enabled` to false to turn the plugin off. The explicit choice overrides the manifest for this directory name across workspaces and survives updates and reinstalls.
+Hosts can inspect plugins and change settings without editing files. Pass the private store and workspace as absolute local paths.
 
-```json
-{"plugins":{"format":{"enabled":true}}}
+```rust
+use flint_core::plugins;
+
+let report = plugins::inventory(store, Some(workspace))?;
+plugins::set_enabled(store, "format", false)?; // Off
+plugins::set_enabled(store, "format", true)?;  // On
+plugins::set_enabled(store, "format", None)?;  // Use the manifest default
 ```
 
-Hosts can call `flint_core::plugins::discover(store, workspace)` for the inventory and `flint_core::plugins::set_enabled(store, "format", true)` to save a choice. The setter preserves other settings and never edits a bundle. Disabled plugins remain visible. Their instructions and commands are excluded from new turns. A missing or invalid grant cannot be repaired by enabling a plugin.
+Pass `None` instead of a workspace to see only global plugins. Each entry in `report.plugins` includes the source directory, scope, shadowing status, effective state, saved choice and component lists or presence flags. Check `report.diagnostics` for rejected paths and reasons. The daemon exposes `ExecutionWorker::plugin_inventory` and `ExecutionWorker::set_plugin_enabled`.
+
+A choice in the private `config.json` applies to that ID across workspaces and survives updates and reinstalls. Disabled plugins stay visible. New turns skip their documents and commands. Enabling a plugin never grants approval. If the private settings are corrupt, Flint stops loading plugins and leaves the file untouched.
 
 ## Authorize a workspace or plugin
 

@@ -98,6 +98,25 @@ pub(super) fn root(db: &History, id: u32) -> Result<PathBuf> {
     Ok(root)
 }
 
+impl ExecutionWorker {
+    /// Inspect the selected project, or only global plugins when no project is open.
+    pub fn plugin_inventory(
+        &self,
+        project: Option<&Path>,
+    ) -> crate::Result<flint_core::plugins::Inventory> {
+        Ok(flint_core::plugins::inventory(&self.store, project)?)
+    }
+
+    /// Save a private choice for this directory ID. None restores the bundle default.
+    pub fn set_plugin_enabled(&self, dir_name: &str, enabled: Option<bool>) -> crate::Result<()> {
+        Ok(flint_core::plugins::set_enabled(
+            &self.store,
+            dir_name,
+            enabled,
+        )?)
+    }
+}
+
 pub(super) fn rules(owner: &ExecutionWorker, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
     let Some(workspace_id) = owner.history.chat_workspace(id).map_err(unavailable)? else {
         return Ok(Vec::new());
@@ -172,6 +191,26 @@ fn load_rules(root: &Path, store: &Path, id: u32) -> Result<Vec<flint_core::Pref
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_lists_and_resets_plugin_overrides() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("repo");
+        let dir = root.join(".flint/plugins/style");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("plugin.json"), r#"{"disabled":true}"#)?;
+        crate::run_headless(&base.join("store"), |worker| {
+            assert!(worker.plugin_inventory(None)?.plugins.is_empty());
+            assert!(!worker.plugin_inventory(Some(&root))?.plugins[0].enabled);
+            worker.set_plugin_enabled("style", Some(true))?;
+            assert!(worker.plugin_inventory(Some(&root))?.plugins[0].enabled);
+            worker.set_plugin_enabled("style", None)?;
+            assert!(!worker.plugin_inventory(Some(&root))?.plugins[0].enabled);
+            assert!(worker.set_plugin_enabled("../style", Some(true)).is_err());
+            Ok(())
+        })
+    }
 
     #[test]
     fn plugin_context_is_filtered_and_tracks_private_switches() -> crate::Result<()> {

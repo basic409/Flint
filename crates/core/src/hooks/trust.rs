@@ -79,7 +79,10 @@ pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > CONFIG_LIMIT {
-        return Err(invalid());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds 64 KiB",
+        ));
     }
     Ok(bytes)
 }

@@ -41,40 +41,41 @@
 
 ## 打包插件
 
-在工作区创建 `.flint/plugins/format/plugin.json`，或在 Flint 私有数据目录创建 `plugins/format/plugin.json`。目录名是插件标识。工作区插件会整体覆盖同名全局插件，即使工作区副本已禁用。原先只有 `hooks.json` 的工作区插件仍可作为纯钩子插件使用。
+先在桌面端使用自带密钥（BYOK）的工作区里试一条规则。只需在项目中创建两个 UTF-8 文件，无需准备可执行文件或授权钩子。
 
-```json
-{
-  "name": "格式助手",
-  "description": "写入前检查格式",
-  "version": "1.0.0",
-  "author": "示例团队",
-  "homepage": "https://example.org/format",
-  "repository": "https://example.org/format/source",
-  "disabled": true
-}
-```
+1. 把 `{"name":"Format helpers"}` 保存为 `.flint/plugins/format/plugin.json`。
+2. 在 `.flint/plugins/format/rules/style.md` 中写一行，例如“Python 示例统一用四个空格缩进。”
+3. 在该工作区发起新一轮对话，请模型写一个简短的 Python 函数，检查缩进。要独立确认插件已被发现，可在插件清单中查找 `plugins/format/rules/style.md`。
 
-所有字段均可省略。显示名默认为目录名，`disabled` 默认为 false。清单中的文本不参与路径解析。无效清单会被跳过。每份 JSON 文件请控制在 64 KiB 以内。
+要让所有工作区都能使用，把同样的文件放到 Flint 私有数据目录的 `plugins/format/` 下。目录名就是插件标识。工作区副本会整体覆盖同名全局插件，即使工作区副本已停用或损坏。只有 `hooks.json` 的旧工作区插件仍可作为纯钩子插件使用。
 
-| 相对于清单的文件位置 | 作用 |
+清单只写空对象 `{}` 也有效。省略 `name` 时用目录名作为显示名。显示名不能全为空白，也不能包含路径分隔符、冒号或控制字符。可选字段 `description`、`version`、`author`、`homepage` 和 `repository` 都是字符串。发布时若要默认停用插件，可设置 `"disabled": true`。元数据不能指定文件路径。每个 JSON 文件不得超过 64 KiB。
+
+| 清单旁的文件 | 作用 |
 | --- | --- |
-| `rules/*.md` | 将该目录下的 Markdown 规则加入工作区模型上下文。 |
+| `rules/*.md` | 将顶层 Markdown 规则加入工作区的模型上下文。 |
 | `skills/<skill>/SKILL.md` | 将技能说明加入同一上下文。 |
-| `hooks.json` | 需要按下文单独授权。 |
-| `mcp_config.json` | 仅记录文件是否存在。Flint 不从此处导入或启动服务器，请在 Flint 中单独注册和授权。 |
+| `hooks.json` | 需要针对当前工作区和插件来源单独授权，步骤见下文。 |
+| `mcp_config.json` | 只标记文件存在。请在 Flint 中单独注册和授权服务器。 |
 
-使用工作区前请审阅插件中的 Markdown。启用后的文档可能发送给所选模型。Flint 用 `plugins/format/skills/check/SKILL.md` 这样的相对路径标明来源，跳过不安全的链接、非 UTF-8 文本和未通过出站过滤的文档。每个目录最多放 128 项，每次扫描最多检查 512 个规则和技能候选项。上下文按插件目录名排序，每个插件先规则后技能，最多 128 份文档，合计不超过 64 KiB。文档不授予工具权限，也无法豁免审批或写前快照。
+打开工作区前请审阅 Markdown。启用的文档可能发送给所选模型。Flint 会标明来源，跳过不安全的链接、无效的 UTF-8 文本和未通过出站过滤的文档。文档不授予任何权限。每个目录最多放 128 项，每次扫描最多检查 512 个规则和技能候选项。上下文按插件标识排序，每个插件先规则后技能，最多 128 份文档，合计不超过 64 KiB。
 
 ### 保存个人开关
 
-将下面的条目合并到 **Flint 私有数据目录** 下的 `config.json`。将 `enabled` 设为 false 即可停用。显式开关优先于插件清单，对各工作区的同名目录生效，更新和重装后仍然保留。
+宿主可以直接查询插件和修改设置，无需手动编辑文件。私有数据目录和工作区都使用本地绝对路径。
 
-```json
-{"plugins":{"format":{"enabled":true}}}
+```rust
+use flint_core::plugins;
+
+let report = plugins::inventory(store, Some(workspace))?;
+plugins::set_enabled(store, "format", false)?; // 停用
+plugins::set_enabled(store, "format", true)?;  // 启用
+plugins::set_enabled(store, "format", None)?;  // 恢复清单默认值
 ```
 
-宿主可调用 `flint_core::plugins::discover(store, workspace)` 列出插件，调用 `flint_core::plugins::set_enabled(store, "format", true)` 保存选择。写入会保留其他设置，不修改插件包。停用后仍能看到插件，新一轮对话不再加载其说明和命令。启用插件不会补发缺失或失效的授权。
+工作区参数传 `None` 时只查看全局插件。`report.plugins` 中每一项都提供来源目录、作用域、覆盖状态、实际启用状态、个人选择以及组件列表或文件存在标记。查看 `report.diagnostics` 可找到被拒绝的路径和原因。守护进程提供 `ExecutionWorker::plugin_inventory` 和 `ExecutionWorker::set_plugin_enabled`。
+
+个人选择保存在私有 `config.json` 中，对所有工作区的同名插件生效，更新和重装后仍然保留。停用的插件仍会列出，新一轮对话会跳过其文档和命令。启用插件不会授予任何权限。私有设置损坏时，Flint 会停止加载插件，保留原文件。
 
 ## 授信工作区或插件
 

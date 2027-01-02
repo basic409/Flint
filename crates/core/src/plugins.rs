@@ -5,16 +5,17 @@ use crate::{
     hooks::trust::{CONFIG_LIMIT, local_path, open, overlaps, read},
     lock_directories,
 };
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    fs,
-    io::{self, Write},
+    fs, io,
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 
-const CONFIG: &str = "config.json";
+mod preferences;
+use preferences::preferences;
+pub use preferences::set_enabled;
+
 const MAX_ENTRIES: usize = 128;
 const MAX_MARKDOWN_FILES: usize = 512;
 
@@ -45,18 +46,35 @@ pub struct Markdown {
 #[derive(Debug, PartialEq, Eq)]
 pub struct Plugin {
     pub dir_name: String,
+    /// Absolute directory of the selected copy.
+    pub root: PathBuf,
     pub scope: Scope,
+    pub shadows_global: bool,
     /// Absent only for legacy workspace hook directories.
     pub manifest: Option<Manifest>,
     pub enabled: bool,
+    /// None means the manifest (or legacy default) controls enablement.
+    pub enabled_override: Option<bool>,
     pub has_hooks: bool,
     pub has_mcp_config: bool,
     pub skills: Vec<Markdown>,
     pub rules: Vec<Markdown>,
 }
 
-fn invalid() -> io::Error {
-    io::ErrorKind::InvalidData.into()
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Inventory {
+    pub plugins: Vec<Plugin>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Diagnostic {
+    pub path: PathBuf,
+    pub reason: String,
+}
+
+fn invalid(reason: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
 pub(crate) fn identifier(name: &str) -> bool {
@@ -71,9 +89,14 @@ fn object(path: &Path) -> io::Result<Option<Value>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         other => other?,
     };
-    let value: Value = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid JSON at line {}, column {}", e.line(), e.column()),
+        )
+    })?;
     if !value.is_object() {
-        return Err(invalid());
+        return Err(invalid("expected a JSON object"));
     }
     Ok(Some(value))
 }
@@ -87,12 +110,27 @@ impl Manifest {
                     v.as_str()
                         .filter(|s| !s.contains('\0'))
                         .map(str::to_owned)
-                        .ok_or_else(invalid)
+                        .ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!("{key} must be a string without NUL"),
+                            )
+                        })
                 })
                 .transpose()
         };
+        let name = text("name")?.unwrap_or_else(|| dir_name.to_owned());
+        if name.trim().is_empty()
+            || matches!(name.trim(), "." | "..")
+            || name.contains(['/', '\\', ':'])
+            || name.chars().any(char::is_control)
+        {
+            return Err(invalid(
+                "name must be a nonempty display label without path separators, colons or control characters",
+            ));
+        }
         Ok(Self {
-            name: text("name")?.unwrap_or_else(|| dir_name.to_owned()),
+            name: name.trim().to_owned(),
             description: text("description")?,
             version: text("version")?,
             author: text("author")?,
@@ -100,119 +138,92 @@ impl Manifest {
             repository: text("repository")?,
             disabled: value
                 .get("disabled")
-                .map(|v| v.as_bool().ok_or_else(invalid))
+                .map(|v| {
+                    v.as_bool()
+                        .ok_or_else(|| invalid("disabled must be a boolean"))
+                })
                 .transpose()?
                 .unwrap_or(false),
         })
     }
 }
 
-fn preferences(store: &Path) -> io::Result<Value> {
-    let config = object(&store.join(CONFIG))?.unwrap_or_else(|| json!({}));
-    if let Some(plugins) = config.get("plugins") {
-        for options in plugins.as_object().ok_or_else(invalid)?.values() {
-            if !options.is_object() || options.get("enabled").is_some_and(|v| !v.is_boolean()) {
-                return Err(invalid());
-            }
+// Only the host's workspace root may be an alias. In particular, a dangling
+// link below it must not look like a missing directory and enable a fallback.
+#[cfg(windows)]
+use crate::lock_directories as guard;
+#[cfg(unix)]
+use flint_cli_host::unix_fs::pin as guard;
+
+impl Diagnostic {
+    fn new(path: &Path, reason: impl ToString) -> Self {
+        Self {
+            path: path.to_owned(),
+            reason: reason.to_string(),
         }
     }
-    Ok(config)
 }
 
-/// Persist an explicit choice, even if the plugin is currently uninstalled.
-/// The host must pass its existing private store. Never write inside a bundle.
-pub fn set_enabled(store: &Path, dir_name: &str, enabled: bool) -> io::Result<()> {
-    static WRITER: Mutex<()> = Mutex::new(());
-    if !identifier(dir_name) {
-        return Err(io::ErrorKind::InvalidInput.into());
-    }
-    local_path(store)?;
-    let _guard = lock_directories(store)?;
-    let _writer = WRITER.lock().map_err(|_| invalid())?;
-    let mut config = preferences(store)?;
-    config["plugins"][dir_name]["enabled"] = Value::Bool(enabled);
-    let bytes = serde_json::to_vec_pretty(&config).map_err(|_| invalid())?;
-    if bytes.len() as u64 > CONFIG_LIMIT {
-        return Err(invalid());
-    }
-    publish(store, &bytes)
-}
-
-fn publish(store: &Path, bytes: &[u8]) -> io::Result<()> {
-    let nonce =
-        getrandom::u64().map_err(|_| io::Error::other("plugin config nonce unavailable"))?;
-    let stage = format!(".plugins-{nonce:016x}.tmp");
-    #[cfg(unix)]
-    use flint_cli_host::unix_fs;
-    #[cfg(unix)]
-    let parent = unix_fs::pin(store)?;
-    #[cfg(unix)]
-    let mut file = unix_fs::create_stage(&parent, stage.as_ref())?;
-    #[cfg(windows)]
-    let mut file = fs::File::create_new(store.join(&stage))?;
-    let result = (|| {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        #[cfg(unix)]
-        {
-            unix_fs::publish(&parent, stage.as_ref(), CONFIG.as_ref(), true)
-        }
-        #[cfg(windows)]
-        {
-            fs::rename(store.join(&stage), store.join(CONFIG))
-        }
-    })();
-    if result.is_err() {
-        #[cfg(unix)]
-        let _ = unix_fs::remove(&parent, stage.as_ref());
-        #[cfg(windows)]
-        let _ = fs::remove_file(store.join(stage));
-    }
-    result
-}
-
-// Select by directory identity before applying defaults or looking for assets.
-// A disabled or malformed workspace copy must never activate a global fallback.
 struct Bundle {
     root: PathBuf,
     scope: Scope,
     manifest: Option<Manifest>,
-    enabled: bool,
+    enabled_override: Option<bool>,
 }
 
-fn resolve(store: &Path, workspace: &Path, name: &str, config: &Value) -> io::Result<Bundle> {
-    if !identifier(name) {
-        return Err(invalid());
+impl Bundle {
+    fn enabled(&self) -> bool {
+        self.enabled_override
+            .unwrap_or_else(|| !self.manifest.as_ref().is_some_and(|m| m.disabled))
     }
-    let local = workspace.join(".flint/plugins").join(name);
-    let (root, scope, _locks) = match lock_directories(&local) {
-        Ok(locks) => (local, Scope::Workspace, locks),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let global = store.join("plugins").join(name);
-            let locks = lock_directories(&global)?;
-            (global, Scope::Global, locks)
+}
+
+// Inventory and grant lookup must agree on the selected copy. Only a missing
+// workspace directory permits fallback, even if the local manifest is invalid.
+fn resolve(
+    store: &Path,
+    workspace: Option<&Path>,
+    name: &str,
+    config: &Value,
+) -> Result<Bundle, Diagnostic> {
+    let global = || {
+        let root = store.join("plugins").join(name);
+        let locks = guard(&root).map_err(|e| Diagnostic::new(&root, e))?;
+        Ok((root, Scope::Global, locks))
+    };
+    let (root, scope, _locks) = if let Some(workspace) = workspace {
+        let local = workspace.join(".flint/plugins").join(name);
+        match guard(&local) {
+            Ok(locks) => (local, Scope::Workspace, locks),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => global()?,
+            Err(e) => return Err(Diagnostic::new(&local, e)),
         }
-        Err(e) => return Err(e),
+    } else {
+        global()?
     };
-    // Reject alternate spellings on case-insensitive volumes. A grant and
-    // a preference must both use the installed directory's actual name.
-    if fs::canonicalize(&root)?.file_name() != root.file_name() {
-        return Err(invalid());
+    // On case-insensitive volumes, require the installed spelling for both
+    // grants and preferences.
+    if fs::canonicalize(&root)
+        .map_err(|e| Diagnostic::new(&root, e))?
+        .file_name()
+        != root.file_name()
+    {
+        return Err(Diagnostic::new(
+            &root,
+            "directory name does not match installed spelling",
+        ));
     }
-    let manifest = match object(&root.join("plugin.json"))? {
-        Some(value) => Some(Manifest::parse(value, name)?),
+    let path = root.join("plugin.json");
+    let manifest = match object(&path).map_err(|e| Diagnostic::new(&path, e))? {
+        Some(value) => Some(Manifest::parse(value, name).map_err(|e| Diagnostic::new(&path, e))?),
         None if scope == Scope::Workspace && open(&root.join("hooks.json")).is_ok() => None,
-        None => return Err(invalid()),
+        None => return Err(Diagnostic::new(&path, "missing plugin.json")),
     };
-    let enabled = config["plugins"][name]["enabled"]
-        .as_bool()
-        .unwrap_or_else(|| !manifest.as_ref().is_some_and(|m| m.disabled));
     Ok(Bundle {
         root,
         scope,
         manifest,
-        enabled,
+        enabled_override: config["plugins"][name]["enabled"].as_bool(),
     })
 }
 
@@ -226,20 +237,22 @@ pub(crate) fn hook_root(store: &Path, workspace: &Path, key: &str) -> io::Result
     let name = relative
         .strip_prefix("plugins/")
         .and_then(|s| s.strip_suffix("/hooks.json"))
-        .ok_or_else(invalid)?;
-    let bundle = resolve(store, workspace, name, &preferences(store)?)?;
-    Ok((bundle.scope == scope && bundle.enabled).then_some(bundle.root))
+        .filter(|s| identifier(s))
+        .ok_or_else(|| invalid("invalid plugin grant key"))?;
+    let bundle = resolve(store, Some(workspace), name, &preferences(store)?)
+        .map_err(|_| invalid("unavailable plugin"))?;
+    Ok((bundle.scope == scope && bundle.enabled()).then_some(bundle.root))
 }
 
 fn entries(path: &Path) -> io::Result<BTreeSet<String>> {
-    let _locks = match lock_directories(path) {
+    let _locks = match guard(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
         other => other?,
     };
     let mut names = BTreeSet::new();
     for (index, entry) in fs::read_dir(path)?.enumerate() {
         if index >= MAX_ENTRIES {
-            return Err(invalid());
+            return Err(invalid("plugin directory exceeds 128 entries"));
         }
         if let Ok(name) = entry?.file_name().into_string() {
             names.insert(name);
@@ -257,77 +270,143 @@ fn asset_name(name: &str) -> bool {
             .all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
 }
 
-fn markdown(root: &Path, name: &str, kind: &str, budget: &mut usize) -> Vec<Markdown> {
-    let dir = root.join(kind);
-    entries(&dir)
-        .unwrap_or_default()
-        .into_iter()
-        .take(*budget)
-        .filter_map(|entry| {
-            *budget -= 1;
-            let leaf = match kind {
-                "skills" if asset_name(&entry) => format!("{entry}/SKILL.md"),
-                "rules" if entry.strip_suffix(".md").is_some_and(asset_name) => entry,
-                _ => return None,
-            };
-            let path = dir.join(&leaf);
-            open(&path).ok()?;
-            Some(Markdown {
-                key: format!("plugins/{name}/{kind}/{leaf}"),
+fn present(path: &Path, diagnostics: &mut Vec<Diagnostic>) -> bool {
+    match open(path) {
+        Ok(_) => true,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                diagnostics.push(Diagnostic::new(path, e));
+            }
+            false
+        }
+    }
+}
+
+fn markdown(
+    plugin: &Plugin,
+    kind: &str,
+    budget: &mut usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<Markdown> {
+    let dir = plugin.root.join(kind);
+    let mut files = Vec::new();
+    let names = match entries(&dir) {
+        Ok(names) => names,
+        Err(e) => {
+            diagnostics.push(Diagnostic::new(&dir, e));
+            return files;
+        }
+    };
+    for entry in names {
+        if *budget == 0 {
+            diagnostics.push(Diagnostic::new(&dir, "Markdown scan limit reached"));
+            break;
+        }
+        *budget -= 1;
+        let leaf = match kind {
+            "skills" if asset_name(&entry) => format!("{entry}/SKILL.md"),
+            "rules" if entry.strip_suffix(".md").is_some_and(asset_name) => entry,
+            _ => continue,
+        };
+        let path = dir.join(&leaf);
+        if present(&path, diagnostics) {
+            files.push(Markdown {
+                key: format!("plugins/{}/{kind}/{leaf}", plugin.dir_name),
                 path,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    files
 }
 
 /// List effective bundles in directory-name order, including disabled bundles.
-/// Inventory checks file types only. It does not parse or trust bundled commands.
 pub fn discover(store: &Path, workspace: &Path) -> io::Result<Vec<Plugin>> {
+    Ok(inventory(store, Some(workspace))?.plugins)
+}
+
+/// Inspect installed components and rejected paths. Pass None for global plugins
+/// alone. Inventory neither parses command definitions nor authorizes them.
+pub fn inventory(store: &Path, workspace: Option<&Path>) -> io::Result<Inventory> {
     scan(store, workspace, false)
 }
 
-fn scan(store: &Path, workspace: &Path, active_only: bool) -> io::Result<Vec<Plugin>> {
+fn scan(store: &Path, workspace: Option<&Path>, active_only: bool) -> io::Result<Inventory> {
     local_path(store)?;
-    local_path(workspace)?;
     let _store_guard = lock_directories(store)?;
     let store = fs::canonicalize(store)?;
-    let workspace = fs::canonicalize(workspace)?;
-    local_path(&workspace)?;
-    let _root_guard = lock_directories(&workspace)?;
-    if overlaps(&store, &workspace) {
-        return Err(invalid());
-    }
+    let workspace = workspace
+        .map(|path| {
+            local_path(path)?;
+            let root = fs::canonicalize(path)?;
+            local_path(&root)?;
+            if overlaps(&store, &root) {
+                return Err(invalid("private store and workspace overlap"));
+            }
+            Ok(root)
+        })
+        .transpose()?;
+    let workspace = workspace.as_deref();
+    let _root_guard = workspace.map(guard).transpose()?;
     let config = preferences(&store)?;
-    let mut names = entries(&workspace.join(".flint/plugins"))?;
-    names.extend(entries(&store.join("plugins"))?);
-    let mut plugins = Vec::new();
+    let global = entries(&store.join("plugins"))?;
+    let local = match workspace {
+        Some(root) => entries(&root.join(".flint/plugins"))?,
+        None => BTreeSet::new(),
+    };
+    let mut result = Inventory::default();
+    let diagnostics = &mut result.diagnostics;
     let mut budget = MAX_MARKDOWN_FILES;
-    for dir_name in names {
-        let Ok(bundle) = resolve(&store, &workspace, &dir_name, &config) else {
-            continue;
-        };
-        if active_only && !bundle.enabled {
+    for name in local.union(&global) {
+        if !identifier(name) {
+            if !name.starts_with('.') {
+                let base = workspace
+                    .filter(|_| local.contains(name))
+                    .map(|p| p.join(".flint"))
+                    .unwrap_or_else(|| store.clone());
+                diagnostics.push(Diagnostic::new(
+                    &base.join("plugins").join(name),
+                    "invalid plugin directory name",
+                ));
+            }
             continue;
         }
-        let root = &bundle.root;
+        let shadows_global = local.contains(name) && global.contains(name);
+        let bundle = match resolve(&store, workspace, name, &config) {
+            Ok(bundle) => bundle,
+            Err(mut issue) => {
+                if shadows_global {
+                    issue.reason.push_str(" (global copy remains shadowed)");
+                }
+                diagnostics.push(issue);
+                continue;
+            }
+        };
+        let enabled = bundle.enabled();
+        if active_only && !enabled {
+            continue;
+        }
         let mut plugin = Plugin {
-            has_hooks: open(&root.join("hooks.json")).is_ok(),
+            has_hooks: !active_only && present(&bundle.root.join("hooks.json"), diagnostics),
             has_mcp_config: false,
             skills: Vec::new(),
             rules: Vec::new(),
-            enabled: bundle.enabled,
+            enabled,
+            enabled_override: bundle.enabled_override,
+            root: bundle.root,
             scope: bundle.scope,
+            shadows_global,
             manifest: bundle.manifest,
-            dir_name,
+            dir_name: name.clone(),
         };
         if plugin.manifest.is_some() {
-            plugin.has_mcp_config = open(&root.join("mcp_config.json")).is_ok();
-            plugin.rules = markdown(root, &plugin.dir_name, "rules", &mut budget);
-            plugin.skills = markdown(root, &plugin.dir_name, "skills", &mut budget);
+            plugin.has_mcp_config =
+                !active_only && present(&plugin.root.join("mcp_config.json"), diagnostics);
+            plugin.rules = markdown(&plugin, "rules", &mut budget, diagnostics);
+            plugin.skills = markdown(&plugin, "skills", &mut budget, diagnostics);
         }
-        plugins.push(plugin);
+        result.plugins.push(plugin);
     }
-    Ok(plugins)
+    Ok(result)
 }
 
 /// Produce bounded, source-labelled prompt entries for workspace turns.
@@ -335,13 +414,14 @@ fn scan(store: &Path, workspace: &Path, active_only: bool) -> io::Result<Vec<Plu
 pub fn instructions(store: &Path, workspace: &Path) -> io::Result<Vec<PrefixEntry>> {
     let mut result = Vec::new();
     let mut remaining = CONFIG_LIMIT as usize;
-    for asset in scan(store, workspace, true)?
+    for asset in scan(store, Some(workspace), true)?
+        .plugins
         .into_iter()
         .flat_map(|plugin| plugin.rules.into_iter().chain(plugin.skills))
         .take(MAX_ENTRIES)
     {
-        let Ok(text) =
-            read(&asset.path).and_then(|data| String::from_utf8(data).map_err(|_| invalid()))
+        let Ok(text) = read(&asset.path)
+            .and_then(|data| String::from_utf8(data).map_err(|_| invalid("invalid UTF-8")))
         else {
             continue;
         };
