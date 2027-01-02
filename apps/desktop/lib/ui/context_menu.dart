@@ -135,8 +135,12 @@ void showFlintActionMenu({
   required List<FlintMenuAction> items,
 }) {
   if (items.isEmpty) return;
-  final controller = ContextMenuController();
   final focus = FlintMenuFocus.of(context);
+  late final ContextMenuController controller;
+  controller = ContextMenuController(
+    onRemove: () => focus?.activeMenus.remove(controller),
+  );
+  focus?.activeMenus.add(controller);
   controller.show(
     context: context,
     contextMenuBuilder: (_) => _ActionMenuOverlay(

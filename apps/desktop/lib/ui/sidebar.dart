@@ -235,6 +235,10 @@ class FlintSidebarState extends State<FlintSidebar>
           widget.processingSessionIds,
         )) {
       if (_filter != _SessionFilter.all) _scheduleMeasure(animate: false);
+      if (widget.runningSessionIds.isEmpty &&
+          widget.pendingSessionIds.isEmpty) {
+        _filter = _SessionFilter.all;
+      }
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) _actionRevision.value++;
       });
@@ -318,32 +322,23 @@ class FlintSidebarState extends State<FlintSidebar>
     final running = widget.runningSessionIds
         .difference(widget.pendingSessionIds)
         .length;
-    return ListenableBuilder(
-      listenable: widget.searchFocus,
-      builder: (context, _) {
-        if (running + pending == 0 &&
-            _filter == _SessionFilter.all &&
-            !widget.searchFocus.hasFocus) {
-          return const SizedBox.shrink();
-        }
-        return Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-          child: Row(
-            spacing: 3,
-            children: [
-              for (final filter in _SessionFilter.values)
-                Expanded(
-                  flex: filter == _SessionFilter.all ? 2 : 3,
-                  child: _filterChip(filter, switch (filter) {
-                    _SessionFilter.all => 0,
-                    _SessionFilter.running => running,
-                    _SessionFilter.pending => pending,
-                  }, p),
-                ),
-            ],
-          ),
-        );
-      },
+    if (running + pending == 0) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+      child: Row(
+        spacing: 3,
+        children: [
+          for (final filter in _SessionFilter.values)
+            Expanded(
+              flex: filter == _SessionFilter.all ? 2 : 3,
+              child: _filterChip(filter, switch (filter) {
+                _SessionFilter.all => 0,
+                _SessionFilter.running => running,
+                _SessionFilter.pending => pending,
+              }, p),
+            ),
+        ],
+      ),
     );
   }
 
@@ -1118,6 +1113,9 @@ class _SidebarAction extends StatelessWidget {
 
   KeyEventResult _onKey(FocusNode node, KeyEvent event) {
     if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    if (FlintMenuFocus.blocksKey(node.context!, event)) {
+      return KeyEventResult.handled;
+    }
     final keyboard = HardwareKeyboard.instance;
     bool matches(LogicalKeyboardKey key) =>
         SingleActivator(key).accepts(event, keyboard);
@@ -1697,7 +1695,7 @@ class _SessionTileState extends State<_SessionTile> {
     if (widget.editing &&
         widget.renameController != null &&
         widget.renameFocus != null) {
-      void finishFromKeyboard(VoidCallback? finish) {
+      void finishRename(VoidCallback? finish) {
         finish?.call();
         FlintMenuFocus.of(context)?.resolve()?.requestFocus();
       }
@@ -1712,9 +1710,12 @@ class _SessionTileState extends State<_SessionTile> {
         ),
         child: Focus(
           onKeyEvent: (_, event) {
+            if (isComposingText(widget.renameController!.value)) {
+              return KeyEventResult.skipRemainingHandlers;
+            }
             if (event is KeyDownEvent &&
                 event.logicalKey == LogicalKeyboardKey.escape) {
-              finishFromKeyboard(widget.onCancelRename);
+              finishRename(widget.onCancelRename);
               return KeyEventResult.handled;
             }
             return KeyEventResult.ignored;
@@ -1733,8 +1734,8 @@ class _SessionTileState extends State<_SessionTile> {
               border: InputBorder.none,
               contentPadding: EdgeInsets.symmetric(vertical: 6),
             ),
-            onSubmitted: (_) => finishFromKeyboard(widget.onCommitRename),
-            onTapOutside: (_) => widget.onCommitRename?.call(),
+            onSubmitted: (_) => finishRename(widget.onCommitRename),
+            onTapOutside: (_) => finishRename(widget.onCommitRename),
           ),
         ),
       );

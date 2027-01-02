@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
@@ -125,6 +126,7 @@ class FlintTranscript extends StatefulWidget {
     this.settings,
     this.readingPosition,
     this.workspaceRunning = false,
+    this.workspaceVersions,
     this.bottomPadding = 160,
     this.orchestrating = false,
     this.onOpenInspector,
@@ -139,6 +141,7 @@ class FlintTranscript extends StatefulWidget {
   final SessionController session;
   final TranscriptPosition? readingPosition;
   final bool workspaceRunning;
+  final Map<SessionController, int>? Function()? workspaceVersions;
   final double bottomPadding;
   final bool orchestrating;
   final VoidCallback? onOpenInspector;
@@ -354,7 +357,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   void _followBottom() {
     if (!mounted || !_follow || _returning || !_scroll.hasClients) return;
     final pos = _scroll.position;
-    if (pos.extentAfter > 0) _scroll.jumpTo(pos.maxScrollExtent);
+    // Lazy layout can revise the estimated extent down as well as up.
+    // Leaving the viewport past the real tail consumes the first wheel tick.
+    if (pos.pixels != pos.maxScrollExtent) _scroll.jumpTo(pos.maxScrollExtent);
   }
 
   Future<void> _returnToBottom() async {
@@ -871,8 +876,9 @@ class _UserTurnRulerState extends State<_UserTurnRuler> {
                                     },
                                     decoration: BoxDecoration(
                                       color: switch (hovered == null
-                                          ? 99
+                                          ? null
                                           : (i - hovered).abs()) {
+                                        null => p.muted.withValues(alpha: 0),
                                         0 => p.fg,
                                         1 => p.fg.withValues(alpha: 0.65),
                                         2 => p.muted.withValues(alpha: 0.6),
@@ -3958,62 +3964,47 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                   color: highRisk ? p.dangerFg : null,
                 ),
               ],
-              if (!cli && widget.session.changesReady)
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: _QuietLink(
-                        icon: _showChanges
-                            ? FlintGlyph.chevronDown
-                            : FlintGlyph.chevronRight,
-                        label: _showChanges ? '收起本轮变更' : '查看本轮变更',
-                        onTap: _toggleChanges,
-                      ),
-                    ),
-                    FlintAccordion(
-                      expanded: _showChanges,
-                      child: Padding(
-                        padding: const EdgeInsets.only(top: 6),
-                        child: _loadingChanges
-                            ? Text(
-                                '正在读取变更…',
-                                style: FlintText.style(
-                                  size: 12,
-                                  color: p.muted,
-                                ),
-                              )
-                            : _changesError != null
-                            ? Text(
-                                _changesError!,
-                                style: FlintText.style(size: 12, color: p.fg),
-                              )
-                            : _files.isEmpty
-                            ? Text(
-                                '当前暂无已记录的文件变更',
-                                style: FlintText.style(
-                                  size: 12,
-                                  color: p.muted,
-                                ),
-                              )
-                            : _files.length == 1
-                            ? _approvalFileRow(_files.single, p)
-                            : ConstrainedBox(
-                                constraints: const BoxConstraints(
-                                  maxHeight: 280,
-                                ),
-                                child: ListView.builder(
-                                  shrinkWrap: true,
-                                  itemCount: _files.length,
-                                  itemBuilder: (context, i) =>
-                                      _approvalFileRow(_files[i], p),
-                                ),
-                              ),
-                      ),
-                    ),
-                  ],
+              if (!cli && widget.session.changesReady) ...[
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: _QuietLink(
+                    icon: _showChanges
+                        ? FlintGlyph.chevronDown
+                        : FlintGlyph.chevronRight,
+                    label: _showChanges ? '收起本轮变更' : '查看本轮变更',
+                    onTap: _toggleChanges,
+                  ),
                 ),
+                FlintAccordion(
+                  expanded: _showChanges,
+                  child: _loadingChanges
+                      ? Text(
+                          '正在读取变更…',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        )
+                      : _changesError != null
+                      ? Text(
+                          _changesError!,
+                          style: FlintText.style(size: 12, color: p.fg),
+                        )
+                      : _files.isEmpty
+                      ? Text(
+                          '当前暂无已记录的文件变更',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        )
+                      : _files.length == 1
+                      ? _approvalFileRow(_files.single, p)
+                      : ConstrainedBox(
+                          constraints: const BoxConstraints(maxHeight: 280),
+                          child: ListView.builder(
+                            shrinkWrap: true,
+                            itemCount: _files.length,
+                            itemBuilder: (context, i) =>
+                                _approvalFileRow(_files[i], p),
+                          ),
+                        ),
+                ),
+              ],
               if (notice != null)
                 Text(notice, style: FlintText.style(size: 12, color: p.muted)),
               LayoutBuilder(
@@ -5242,12 +5233,23 @@ class _TurnChangesCardState extends State<_TurnChangesCard> {
     final session = widget.session;
     final turn = widget.turn;
     final version = session.changesVersion;
+    final readVersions = context
+        .findAncestorWidgetOfExactType<FlintTranscript>()
+        ?.workspaceVersions;
+    final versions = readVersions?.call();
     bool current() =>
         mounted &&
         widget.session == session &&
         widget.turn == turn &&
         session.changesVersion == version &&
+        (readVersions == null ||
+            versions != null && mapEquals(versions, readVersions())) &&
         _blocked == null;
+    const stale = '会话或工作区状态已改变，未执行回退。请重新核对。';
+    if (readVersions != null && versions == null) {
+      setState(() => _feedback = stale);
+      return;
+    }
     setState(() {
       _confirming = true;
       _feedback = null;
@@ -5257,7 +5259,11 @@ class _TurnChangesCardState extends State<_TurnChangesCard> {
       // Only the daemon's complete turn, never inferred tool paths, is
       // eligible for a snapshot rollback.
       final page = await session.loadChanges(before: turn.number + 1);
-      if (!mounted || !current()) return;
+      if (!mounted) return;
+      if (!current()) {
+        _feedback = stale;
+        return;
+      }
       final files = page.files
           .where(
             (file) =>
@@ -5278,7 +5284,7 @@ class _TurnChangesCardState extends State<_TurnChangesCard> {
       );
       if (!confirmed || !mounted) return;
       if (!current()) {
-        _feedback = '会话或工作区状态已改变，未执行回退。请重新核对。';
+        _feedback = stale;
         return;
       }
       await session.undoTurn(files.first, version);

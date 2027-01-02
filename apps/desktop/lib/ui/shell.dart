@@ -1364,6 +1364,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   void _commitTopTitleRename(ChatSession meta) {
     final next = _topTitleCtrl.text.trim();
     setState(() => _renamingTopTitle = false);
+    _returnFocus()?.requestFocus();
     if (next.isEmpty || next == meta.label) return;
     unawaited(_renameSession(meta, next));
   }
@@ -1988,14 +1989,20 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 
   // Focus travels from the active field outwards: fixed navigation, Flutter's
   // editing actions (including the composer's image paste), then saved chords.
-  Widget _keyboardScope({required Widget child}) => FocusScope(
-    autofocus: true,
-    onKeyEvent: _handleGlobalShortcut,
-    child: DefaultTextEditingShortcuts(
-      child: Focus(
-        canRequestFocus: false,
-        onKeyEvent: _handleFixedShortcut,
-        child: FlintMenuFocus(resolve: _returnFocus, child: child),
+  final _activeMenus = <Object>{};
+
+  Widget _keyboardScope({required Widget child}) => FlintMenuFocus(
+    resolve: _returnFocus,
+    activeMenus: _activeMenus,
+    child: FocusScope(
+      autofocus: true,
+      onKeyEvent: _handleGlobalShortcut,
+      child: DefaultTextEditingShortcuts(
+        child: Focus(
+          canRequestFocus: false,
+          onKeyEvent: _handleFixedShortcut,
+          child: child,
+        ),
       ),
     ),
   );
@@ -2071,9 +2078,12 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     return true;
   }
 
-  KeyEventResult _handleFixedShortcut(FocusNode _, KeyEvent event) {
+  KeyEventResult _handleFixedShortcut(FocusNode node, KeyEvent event) {
     if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     if (editorIsComposing) return KeyEventResult.skipRemainingHandlers;
+    if (FlintMenuFocus.blocksKey(node.context!, event)) {
+      return KeyEventResult.handled;
+    }
     final hw = HardwareKeyboard.instance;
     if (ReadingShortcut.match(event) case final action?) {
       switch (action) {
@@ -2110,11 +2120,12 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         return KeyEventResult.handled;
       }
     }
-    if (!_composerFocus.hasFocus &&
-        focusedEditor == null &&
-        FocusManager.instance.primaryFocus?.context
-                ?.findAncestorWidgetOfExactType<FlintButton>() ==
-            null &&
+    // Only a bare workbench can fall back to approval. Focused controls,
+    // including selectable transcript text, own their own Enter and Escape.
+    if (node.hasPrimaryFocus &&
+        _composerCtrl.text.isEmpty &&
+        _draftImages[_selectedSessionId]?.isNotEmpty != true &&
+        _draftQuotes[_selectedSessionId]?.isNotEmpty != true &&
         _handleApprovalKey(event)) {
       return KeyEventResult.handled;
     }
@@ -2647,10 +2658,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                               border: InputBorder.none,
                               contentPadding: EdgeInsets.symmetric(vertical: 4),
                             ),
-                            onSubmitted: (_) {
-                              _commitTopTitleRename(activeMeta);
-                              _restoreComposer();
-                            },
+                            onSubmitted: (_) =>
+                                _commitTopTitleRename(activeMeta),
                             onTapOutside: (_) =>
                                 _commitTopTitleRename(activeMeta),
                           ),
@@ -2910,6 +2919,29 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     );
   }
 
+  // A sibling task can start and finish while a rollback dialog is open.
+  // Read the controllers directly, even between two workbench rebuilds.
+  Map<SessionController, int>? _workspaceVersions(SessionController target) {
+    if (!mounted || target != _activeController) return null;
+    final workspace = _activeMeta?.workspaceId;
+    final versions = <SessionController, int>{};
+    for (final entry in _controllers.entries) {
+      final session = entry.value;
+      final meta = _metaFor(entry.key) ?? _selections[entry.key]?.session;
+      if (session != target &&
+          (workspace == null || meta?.workspaceId != workspace)) {
+        continue;
+      }
+      if (session.generating.value != null ||
+          session.compacting ||
+          _sending.contains(entry.key)) {
+        return null;
+      }
+      versions[session] = session.changesVersion;
+    }
+    return versions;
+  }
+
   Widget _buildMainStage(
     FlintPalette p,
     SessionController? activeCtrl,
@@ -2968,6 +3000,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           }
           return FlintTranscript(
             workspaceRunning: workspaceRunning,
+            workspaceVersions: () => _workspaceVersions(activeCtrl),
             readingPosition: _readingPositions.putIfAbsent(
               stageKey,
               TranscriptPosition.new,

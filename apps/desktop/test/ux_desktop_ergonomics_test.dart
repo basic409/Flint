@@ -268,7 +268,16 @@ void main() {
     final composer = _composer(tester);
     composer.controller.text = '未发送';
     await tester.pumpAndSettle();
-    await _tap(tester, _sidebar('快捷键与焦点'), right: true);
+    await tester.tap(
+      _sidebar('快捷键与焦点'),
+      kind: PointerDeviceKind.mouse,
+      buttons: kSecondaryMouseButton,
+    );
+    // Even before the first overlay frame the source row must not activate.
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(_menu, findsOneWidget);
+    expect(_composer(tester).session, same(composer.session));
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 25));
@@ -508,6 +517,39 @@ void main() {
     await tester.testTextInput.receiveAction(TextInputAction.done);
     await tester.pumpAndSettle();
     expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+  });
+
+  testWidgets('重命名期间由输入法先处理 Esc，点击空白结束后恢复输入焦点', (tester) async {
+    await _mount(tester);
+    await _tap(tester, _sidebar(_title), right: true);
+    await _key(tester, LogicalKeyboardKey.f2);
+    final sidebar = tester.state<FlintSidebarState>(find.byType(FlintSidebar));
+    const composing = TextEditingValue(
+      text: 'ming',
+      selection: TextSelection.collapsed(offset: 4),
+      composing: TextRange(start: 0, end: 4),
+    );
+    tester.testTextInput.updateEditingValue(composing);
+    await _key(tester, LogicalKeyboardKey.escape);
+    expect(sidebar.renameFocus?.hasPrimaryFocus, isTrue);
+    tester.testTextInput.updateEditingValue(
+      composing.copyWith(composing: TextRange.empty),
+    );
+    await _key(tester, LogicalKeyboardKey.escape);
+    expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+    for (final title in [true, false]) {
+      if (title) {
+        await _doubleClick(tester, find.text(_title).last);
+        await tester.pumpAndSettle();
+      } else {
+        await _tap(tester, _sidebar(_title), right: true);
+        await _key(tester, LogicalKeyboardKey.f2);
+      }
+      expect(_composer(tester).focusNode.hasPrimaryFocus, isFalse);
+      await tester.tapAt(const Offset(2, 2), kind: PointerDeviceKind.mouse);
+      await tester.pumpAndSettle();
+      expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+    }
   });
 
   testWidgets('历史回复重试发送所选原文，生成中不允许重试', (tester) async {

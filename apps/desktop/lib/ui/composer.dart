@@ -446,6 +446,7 @@ class _FlintComposerState extends State<FlintComposer> {
     }
     final menu = _editMenu.currentState;
     if (menu != null) return menu.handleKey(event);
+    if (FlintMenuFocus.blocksKey(context, event)) return KeyEventResult.handled;
     final hw = HardwareKeyboard.instance;
     if (hw.isShiftPressed ||
         hw.isAltPressed ||
@@ -1445,7 +1446,7 @@ class FlintUsageButton extends StatefulWidget {
 
 class _FlintUsageButtonState extends State<FlintUsageButton>
     with SingleTickerProviderStateMixin {
-  final _overlay = OverlayPortalController();
+  final _overlay = FlintMenuPortal();
   final _trigger = FocusNode();
   final _popoverFocus = FocusScopeNode();
   late final AnimationController _motion =
@@ -1500,6 +1501,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
 
   @override
   void dispose() {
+    _overlay.dispose();
     _trigger.dispose();
     _popoverFocus.dispose();
     _motion.dispose();
@@ -1511,7 +1513,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
     final coldOpen = show && !_overlay.isShowing;
     setState(() => _open = show);
     if (show) {
-      if (!_overlay.isShowing) _overlay.show();
+      if (!_overlay.isShowing) _overlay.show(context);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _open) _popoverFocus.requestFocus();
       });
@@ -1948,7 +1950,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
         groupId: _overlay,
         onTapOutside: _open ? (_) => _toggle(false, restoreFocus: false) : null,
         child: OverlayPortal.overlayChildLayoutBuilder(
-          controller: _overlay,
+          controller: _overlay.controller,
           overlayChildBuilder: _popover,
           child: Tooltip(
             message: '本轮用量与费用',

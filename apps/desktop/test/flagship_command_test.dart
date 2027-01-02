@@ -8,6 +8,7 @@ import 'package:flint/session_controller.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/line_delta.dart';
+import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/prompt_snippets.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/sidebar.dart';
@@ -297,6 +298,122 @@ void _request(SessionController session) {
 }
 
 void main() {
+  testWidgets('最后一个任务结束后退出筛选，恢复全部会话并隐藏胶囊', (tester) async {
+    await _mount(tester, []);
+    final first = await _select(tester, 0);
+    _seed(first, running: true);
+    final second = await _select(tester, 1);
+    _seed(second, running: true, count: 0);
+    _request(second);
+    await _settle(tester);
+    final rail = find.byType(FlintSidebar);
+    Finder inside(Finder finder) => find.descendant(of: rail, matching: finder);
+    expect(inside(find.byType(FlintPulseDot)), findsOneWidget);
+    expect(inside(find.byType(LineDeltaLabel)), findsOneWidget);
+    final amber = tester.widget<Text>(inside(find.text('待审批')));
+    expect(amber.style?.color, const Color(0xFF955100));
+    await tester.tap(find.byKey(const ValueKey('filter-pending')));
+    await _settle(tester);
+    expect(_row(0), findsNothing);
+    _seed(first);
+    _seed(second);
+    await _settle(tester);
+    expect(find.byKey(const ValueKey('filter-all')), findsNothing);
+    expect(_row(0), findsOneWidget);
+    expect(_row(1), findsOneWidget);
+  });
+
+  testWidgets('用量浮层打开和关闭动画期间，审批键不穿透', (tester) async {
+    final sent = <DesktopCommand>[];
+    await _mount(tester, sent);
+    final session = await _select(tester, 1);
+    _seed(session, running: true, count: 0);
+    _request(session);
+    await _settle(tester);
+    await tester.tap(find.byType(FlintUsageButton));
+    await _settle(tester);
+    expect(find.byKey(const ValueKey('context-popover')), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pump();
+    expect(sent.whereType<DesktopCommandControl>(), isEmpty);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+    await _settle(tester);
+    expect(sent.whereType<DesktopCommandControl>(), isEmpty);
+    expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    expect(sent.whereType<DesktopCommandControl>(), hasLength(1));
+  });
+
+  testWidgets('模型下拉退出期间拦截回车，保留输入框草稿', (tester) async {
+    final sent = <DesktopCommand>[];
+    await _mount(tester, sent);
+    final session = await _select(tester, 1);
+    _seed(session);
+    await _settle(tester);
+    final composer = _composer(tester);
+    composer.controller.text = '保存草稿  ';
+    await tester.tap(find.byKey(const ValueKey('composer-model')));
+    await _settle(tester);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await _settle(tester);
+    expect(sent.whereType<DesktopCommandSend>(), isEmpty);
+    expect(composer.controller.text, '保存草稿  ');
+    expect(composer.focusNode.hasPrimaryFocus, isTrue);
+    expect(_composer(tester).session, same(session));
+  });
+
+  testWidgets('输入法组合中回车、Esc 不审批也不发送或切换', (tester) async {
+    final sent = <DesktopCommand>[];
+    await _mount(tester, sent);
+    final session = await _select(tester, 1);
+    _seed(session, running: true, count: 0);
+    _request(session);
+    await _settle(tester);
+    const composing = TextEditingValue(
+      text: 'pinyin',
+      selection: TextSelection.collapsed(offset: 6),
+      composing: TextRange(start: 0, end: 6),
+    );
+    final editor = _composer(tester).controller;
+    editor.value = composing;
+    for (final key in [
+      LogicalKeyboardKey.enter,
+      LogicalKeyboardKey.escape,
+      LogicalKeyboardKey.numpadEnter,
+    ]) {
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      expect(editor.value, composing);
+      expect(_composer(tester).session, same(session));
+    }
+    expect(sent.whereType<DesktopCommandControl>(), isEmpty);
+    expect(sent.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('同项目另一会话在确认框期间开始并结束任务，原回退失效', (tester) async {
+    final sent = <DesktopCommand>[];
+    await _mount(tester, sent);
+    final other = await _select(tester, 1);
+    _seed(other);
+    final session = await _select(tester, 0);
+    _seed(session);
+    await _settle(tester);
+    await tester.tap(find.text('回退本轮'));
+    await _settle(tester);
+    _seed(other, running: true);
+    await tester.pump();
+    _seed(other);
+    await _settle(tester);
+    await tester.tap(find.text('确认回退'));
+    await _settle(tester);
+    expect(sent.whereType<DesktopCommandUndo>(), isEmpty);
+    expect(find.textContaining('未执行回退'), findsOneWidget);
+  });
+
   testWidgets('会话状态筛选互斥，草稿和流式阅读位置独立保留', (tester) async {
     await _mount(tester, []);
     Finder filter(String id) => find.byKey(ValueKey('filter-$id'));
@@ -337,6 +454,44 @@ void main() {
     await _settle(tester);
     await _select(tester, 1);
     expect(_composer(tester).controller.text, '草稿二');
+  });
+
+  testWidgets('滚轮打断平滑回底后保持阅读点，再次回底才恢复流式跟随', (tester) async {
+    await _mount(tester, []);
+    final session = await _select(tester, 0);
+    _seed(session, running: true);
+    _emit(session, 1, PayloadTextDelta(text: '流式输出\n' * 64));
+    await _settle(tester);
+    final position = _position(tester);
+    expect(position.extentAfter, 0);
+    expect(position.maxScrollExtent, greaterThan(600));
+    expect(position.pixels, closeTo(position.maxScrollExtent, 0.1));
+    final bottom = position.pixels;
+    position.pointerScroll(-600);
+    await _settle(tester);
+    final start = position.pixels;
+    expect(start, closeTo(bottom - 600, 0.1));
+    await tester.tap(find.text('回到最新'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 8));
+    expect(position.pixels, greaterThan(start));
+    expect(position.extentAfter, greaterThan(0));
+    position.pointerScroll(-500);
+    await tester.pump();
+    final heldAt = position.pixels;
+    _emit(session, 2, PayloadTextDelta(text: '新消息\n' * 16));
+    await _settle(tester);
+    expect(position.pixels, closeTo(heldAt, 0.1));
+    expect(position.extentAfter, greaterThan(0));
+    expect(find.text('回到最新'), findsOneWidget);
+    await tester.tap(find.text('回到最新'));
+    await _settle(tester);
+    final before = position.pixels;
+    _emit(session, 3, PayloadTextDelta(text: '继续输出\n' * 6));
+    await _settle(tester);
+    expect(position.pixels, greaterThan(before));
+    expect(position.extentAfter, 0);
+    expect(find.text('回到最新'), findsNothing);
   });
 
   for (final allow in [true, false]) {

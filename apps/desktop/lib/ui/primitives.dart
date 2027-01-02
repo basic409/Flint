@@ -2035,8 +2035,23 @@ class FlintMenuFocus extends InheritedWidget {
   const FlintMenuFocus({
     super.key,
     required this.resolve,
+    required this.activeMenus,
     required super.child,
   });
+
+  final Set<Object> activeMenus;
+
+  // Focus can still be on the old control during the first frame, or
+  // already back on the editor while a popup is fading out.
+  static bool blocksKey(BuildContext context, KeyEvent event) {
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.enter &&
+        key != LogicalKeyboardKey.numpadEnter &&
+        key != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    return of(context)?.activeMenus.isNotEmpty == true;
+  }
 
   // Inline editing can start or end without rebuilding the workbench.
   final FocusNode? Function() resolve;
@@ -2056,7 +2071,31 @@ class FlintMenuFocus extends InheritedWidget {
 
   @override
   bool updateShouldNotify(FlintMenuFocus oldWidget) =>
-      oldWidget.resolve != resolve;
+      oldWidget.resolve != resolve || oldWidget.activeMenus != activeMenus;
+}
+
+/// Track the entire visible lifetime, including both animation edges.
+class FlintMenuPortal {
+  final controller = OverlayPortalController();
+  Set<Object>? _activeMenus;
+
+  bool get isShowing => controller.isShowing;
+
+  void show(BuildContext context) {
+    _activeMenus = FlintMenuFocus.of(context)?.activeMenus;
+    _activeMenus?.add(this);
+    controller.show();
+  }
+
+  void hide() {
+    controller.hide();
+    dispose();
+  }
+
+  void dispose() {
+    _activeMenus?.remove(this);
+    _activeMenus = null;
+  }
 }
 
 /// Content-fitted, trigger-anchored popover menu with animated
@@ -2104,7 +2143,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
   static const _rowHeight = 38.0;
   static const _inset = 6.0;
 
-  final _overlay = OverlayPortalController();
+  final _overlay = FlintMenuPortal();
   final _trigger = FocusNode();
   final _menu = FocusScopeNode();
   late final AnimationController _motion =
@@ -2149,6 +2188,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 
   @override
   void dispose() {
+    _overlay.dispose();
     _trigger.dispose();
     _menu.dispose();
     _motion.dispose();
@@ -2168,7 +2208,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       }
     });
     if (show) {
-      if (!_overlay.isShowing) _overlay.show();
+      if (!_overlay.isShowing) _overlay.show(context);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _open) _menu.requestFocus();
       });
@@ -2466,7 +2506,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     groupId: _overlay,
     onTapOutside: _open ? (_) => _toggle(false, restoreFocus: false) : null,
     child: OverlayPortal.overlayChildLayoutBuilder(
-      controller: _overlay,
+      controller: _overlay.controller,
       overlayChildBuilder: _popup,
       child: FlintButton(
         focusNode: _trigger,
