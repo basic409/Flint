@@ -170,7 +170,15 @@ fn daemon_check(endpoint: &LocalHistoryEndpoint) -> Check {
 }
 
 fn git_check() -> Check {
-    let output = Command::new("git")
+    // Inherited Git trace settings can write to files even for --version.
+    let mut git = Command::new("git");
+    git.env_clear();
+    for name in ["PATH", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            git.env(name, value);
+        }
+    }
+    let output = git
         .arg("--version")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env(
@@ -296,11 +304,11 @@ pub(super) fn stats(
     out: &mut dyn Write,
 ) -> Result<()> {
     let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
-    let since = days.map(|n| now.saturating_sub(u64::from(n) * DAY_MS));
+    let window = days.map(|n| now.saturating_sub(u64::from(n).saturating_mul(DAY_MS))..=now);
     let report =
         LocalReport::open(endpoint).map_err(|_| "无法只读打开本地历史库，请运行 flint doctor")?;
-    let (data, charges) = report
-        .usage(since)
+    let (data, mut charges) = report
+        .usage(window)
         .map_err(|_| "无法读取完整的用量记录，请检查历史库和时间范围")?;
     let totals = data.totals;
     let tokens = json!({
@@ -310,10 +318,9 @@ pub(super) fn stats(
         "context_used": totals.context_used,
     });
     let mut known = Vec::new();
+    display::redact_charges(&mut charges);
     for charge in charges.subtotals {
-        let mut currency = json!(charge.currency);
-        display::redact_export(&mut currency);
-        known.push(json!({"currency": currency, "amount": charge.amount,
+        known.push(json!({"currency": charge.currency, "amount": charge.amount,
             "requests": charge.request_count.0, "confidence": charge.confidence}));
     }
     let unknown = charges.unknown_requests.0;

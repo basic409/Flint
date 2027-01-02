@@ -827,7 +827,7 @@ fn local_usage_window_counts_only_dated_turns_and_latest_request_snapshots() -> 
         let reader = History::report_reader(dir.path())?;
         assert_eq!(reader.schema_version(), version);
         let mut visited = Vec::new();
-        let stats = reader.usage_statistics_with(Some(100), |usage| {
+        let stats = reader.usage_statistics_with(Some(100..=100), |usage| {
             visited.push(usage.request_id.clone());
             Ok(())
         })?;
@@ -842,11 +842,13 @@ fn local_usage_window_counts_only_dated_turns_and_latest_request_snapshots() -> 
         assert_eq!(all.totals.request_count, 3);
         assert_eq!(
             reader
-                .usage_statistics_with(Some(101), |_| Ok(()))?
+                .usage_statistics_with(Some(101..=200), |_| Ok(()))?
                 .totals
                 .request_count,
             0
         );
+        let early = reader.usage_statistics_with(Some(1..=99), |_| Ok(()))?;
+        assert_eq!((early.message_count, early.totals.request_count), (2, 1));
     }
     Ok(())
 }

@@ -67,10 +67,10 @@ impl LocalReport {
 
     pub fn usage(
         &self,
-        since_ms: Option<u64>,
+        window_ms: Option<std::ops::RangeInclusive<u64>>,
     ) -> Result<(UsageStatistics, UsageAmounts), HistoryError> {
         let mut original = ChargeGroups::default();
-        let stats = self.0.usage_statistics_with(since_ms, |usage| {
+        let stats = self.0.usage_statistics_with(window_ms, |usage| {
             let charge = usage.cost.as_ref().and_then(|cost| {
                 Some((
                     &cost.confidence,

@@ -1,16 +1,12 @@
 //! Verify newest-first history against the daemon's oldest-first, sanitized export.
-//! Only turn numbers spill to disk. Raw history bodies never enter the formatter.
+//! Only turn numbers are indexed in memory. Stdout exports create no files.
 use super::{
     Action, Command, HistoryPage, HistoryQuery, LocalHistoryClient, LocalIpcError, Path, Reply,
     Result, display, history_page, next_cursor,
 };
 use flint_protocol::ExportFormat as WireFormat;
 use serde_json::Value;
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::io::{self, BufWriter, Write};
 
 const PAGE_SIZE: u32 = 20;
 
@@ -92,7 +88,7 @@ fn valid_path(path: &Path) -> bool {
         use std::path::{Component, Prefix};
         let name = match component {
             Component::Normal(value) => value.to_string_lossy(),
-            Component::Prefix(p) => return matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
+            Component::Prefix(p) => return matches!(p.kind(), Prefix::Disk(_)),
             _ => return true,
         };
         let base = name
@@ -115,40 +111,6 @@ fn valid_path(path: &Path) -> bool {
     })
 }
 
-// Create exclusively in the destination directory. Close before publishing on Windows.
-fn temporary(
-    directory: &Path,
-    publish: Option<&Path>,
-    replace: bool,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = directory.join(format!(".flint-{}-{nonce}.tmp", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path)?;
-    let result = write(&mut file);
-    drop(file);
-    let result = match (result, publish) {
-        (Ok(()), Some(target)) if replace => match fs::rename(&path, target) {
-            Ok(()) => return Ok(()),
-            Err(error) => Err(error.into()),
-        },
-        (Ok(()), Some(target)) => match fs::hard_link(&path, target) {
-            Ok(()) => {
-                fs::remove_file(&path)?;
-                return Ok(());
-            }
-            Err(error) => Err(error.into()),
-        },
-        (result, _) => result,
-    };
-    fs::remove_file(path)?;
-    result
-}
-
 fn destination(
     output: Option<&Path>,
     stdout: &mut dyn Write,
@@ -166,13 +128,24 @@ fn destination(
         _ => {}
     }
     let parent = target.parent().ok_or("无效的输出路径")?;
-    temporary(parent, Some(target), replace, |file| {
-        let mut out = BufWriter::new(file);
+    let mut staged = tempfile::Builder::new()
+        .prefix(".flint-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    {
+        let mut out = BufWriter::new(staged.as_file_mut());
         render(&mut out)?;
         out.flush()?;
-        out.get_ref().sync_all()?;
-        Ok(())
-    })
+    }
+    staged.as_file().sync_all()?;
+    // The preflight check gives a useful message. Enforce no-clobber again
+    // at publication, even when another writer wins the race during render.
+    if replace {
+        staged.persist(target).map_err(|e| e.error)?;
+    } else {
+        staged.persist_noclobber(target).map_err(|e| e.error)?;
+    }
+    Ok(())
 }
 
 // A cursor is exclusive. Validate the entire page before trusting its last number.
@@ -206,47 +179,22 @@ fn chronological<C>(
         before: None,
         limit: PAGE_SIZE,
     };
-    let (ids, next) = numbers(&query, fetch(client, &query)?)?;
+    let (mut ids, mut next) = numbers(&query, fetch(client, &query)?)?;
     // The session may have changed between opening the export and reading history.
     if ids.first().copied().unwrap_or(0) != through {
         return Err(LocalIpcError::InvalidFrame.into());
     }
-    if next.is_none() {
-        for id in ids.into_iter().rev() {
-            emit(client, id)?;
-        }
-        return Ok(());
+    while let Some(before) = next {
+        query.before = Some(before);
+        let (page, cursor) = numbers(&query, fetch(client, &query)?)?;
+        ids.try_reserve(page.len())?;
+        ids.extend(page);
+        next = cursor;
     }
-
-    // Fixed-width reverse index, four bytes per turn, independent of transcript size.
-    temporary(&std::env::temp_dir(), None, false, |file| {
-        let mut writer = BufWriter::new(&mut *file);
-        let mut page = (ids, next);
-        loop {
-            for id in page.0 {
-                writer.write_all(&id.to_le_bytes())?;
-            }
-            query.before = page.1;
-            if query.before.is_none() {
-                break;
-            }
-            page = numbers(&query, fetch(client, &query)?)?;
-        }
-        writer.flush()?;
-        drop(writer);
-        let mut end = file.stream_position()?;
-        let mut buffer = [0; 4096];
-        while end != 0 {
-            let size = end.min(buffer.len() as u64) as usize;
-            end -= size as u64;
-            file.seek(SeekFrom::Start(end))?;
-            file.read_exact(&mut buffer[..size])?;
-            for &bytes in buffer[..size].as_chunks::<4>().0.iter().rev() {
-                emit(client, u32::from_le_bytes(bytes))?;
-            }
-        }
-        Ok(())
-    })
+    for id in ids.into_iter().rev() {
+        emit(client, id)?;
+    }
+    Ok(())
 }
 
 fn block(out: &mut dyn Write, format: Format, heading: &str, value: &Value) -> Result<()> {
@@ -265,7 +213,12 @@ fn block(out: &mut dyn Write, format: Format, heading: &str, value: &Value) -> R
     Ok(())
 }
 
-fn header(out: &mut dyn Write, format: Format, data: &Value) -> Result<()> {
+fn header(out: &mut dyn Write, format: Format, data: &mut Value) -> Result<()> {
+    // Project through the wire schema so unknown metadata and object keys
+    // cannot pass straight from the daemon to any of the output formats.
+    let mut totals = serde_json::from_value(data["usage"].take())?;
+    display::redact_totals(&mut totals);
+    data["usage"] = serde_json::to_value(totals)?;
     match format {
         Format::Json => {
             write!(
@@ -313,6 +266,22 @@ fn turn(out: &mut dyn Write, format: Format, data: &Value, first: bool) -> Resul
     block(out, format, "助手", &data["assistant"])
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ExportTurn {
+    turn_no: u32,
+    user: String,
+    assistant: String,
+    tools: Vec<ExportTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ExportTool {
+    kind: flint_protocol::ArtifactKind,
+    summary: String,
+}
+
 // Each daemon fragment contains one turn, except the empty session. Keep its
 // configured-value masking and idle/snapshot checks, then scrub again locally.
 fn render<C>(
@@ -346,7 +315,10 @@ fn render<C>(
     if turns.len() != usize::from(through != 0) {
         return Err(LocalIpcError::InvalidFrame.into());
     }
-    let first = turns.pop();
+    let first = turns
+        .pop()
+        .map(serde_json::from_value::<ExportTurn>)
+        .transpose()?;
     display::redact_export(&mut data);
     let mut after = 0;
     let mut initial = first.map(|item| (item, next_after));
@@ -380,22 +352,21 @@ fn render<C>(
         };
         if number <= after
             || number > through
-            || item["turn_no"] != number
+            || item.turn_no != number
             || next != (number < through).then_some(number)
         {
             return Err(LocalIpcError::InvalidFrame.into());
         }
         if after == 0 {
-            header(out, format, &data)?;
+            header(out, format, &mut data)?;
         }
-        let fields = item.as_object_mut().ok_or(LocalIpcError::InvalidFrame)?;
-        fields.retain(|name, _| {
-            matches!(name.as_str(), "turn_no" | "user" | "assistant" | "tools")
-                || (options.include_thinking && name == "thinking")
-        });
+        if !options.include_thinking {
+            item.thinking = None;
+        }
         if !options.include_tools {
-            fields.insert("tools".into(), Value::Array(Vec::new()));
+            item.tools.clear();
         }
+        let mut item = serde_json::to_value(item)?;
         display::redact_export(&mut item);
         turn(out, format, &item, after == 0)?;
         after = number;
@@ -405,7 +376,7 @@ fn render<C>(
         return Err(LocalIpcError::InvalidFrame.into());
     }
     if after == 0 {
-        header(out, format, &data)?;
+        header(out, format, &mut data)?;
     }
     if matches!(format, Format::Json) {
         out.write_all(b"]}\n")?;
@@ -444,6 +415,7 @@ mod tests {
     use super::*;
     use flint_protocol::HistoryTurn;
     use serde_json::json;
+    use std::fs;
 
     fn page(ids: &[u32], next_before: Option<u32>) -> HistoryPage {
         HistoryPage {
@@ -624,9 +596,9 @@ mod tests {
     #[test]
     fn private_paths_are_redacted_in_every_export_field() {
         let mut data = json!({
-            "title":r"folder C:\Users\Example\repo",
-            "user":"path: /home/example/my repo",
-            "assistant":r"\\host\share\project",
+            "title":format!(r"folder {}:\fixture\sample project", 'Z'),
+            "user":"path: /fixture/sample project",
+            "assistant":r"\\fixture.invalid\share\project",
             "tools":[{"summary":"open ~/folder"}],
             "ordinary":"check src/file.rs"
         });
@@ -636,6 +608,92 @@ mod tests {
         }
         assert_eq!(data["tools"][0]["summary"], "[redacted]");
         assert_eq!(data["ordinary"], "check src/file.rs");
+    }
+
+    #[test]
+    fn export_masks_continuations_controls_and_quoted_paths() {
+        let mut data = json!([
+            "[redacted sensitive output]\ncontinuation",
+            concat!("a", "pi", "\u{200b}", "_to", "ken"),
+            concat!("to", "ken", " \t= value"),
+            "‘/fixture/reports/data’",
+            "open <file:/fixture/data>",
+            r"open \fixture\folder",
+            concat!("api", "\t", "key"),
+        ]);
+        display::redact_export(&mut data);
+        assert!(
+            data.as_array()
+                .expect("fields")
+                .iter()
+                .all(|v| v == "[redacted]")
+        );
+    }
+
+    #[test]
+    fn export_emits_only_public_tool_and_usage_fields() -> Result<()> {
+        let content = json!({
+            "session_id":"chat-1", "title":"example",
+            "usage":{
+                "request_count":"1", "extra":"omitted",
+                "original":{"unknown_requests":"0", "subtotals":[{
+                    "amount":"0", "currency":"omitted", "confidence":"Reported",
+                    "request_count":"1", "extra":"omitted"
+                }]},
+                "display":{"unknown_requests":"1","subtotals":[]}
+            },
+            "turns":[{
+                "turn_no":1, "user":"hello", "assistant":"reply", "thinking":"omitted",
+                "tools":[{"kind":"Tool","summary":"done","extra":"omitted"}]
+            }]
+        });
+        let mut stdout = Vec::new();
+        render(
+            &mut (),
+            &Options {
+                session: "chat-1",
+                format: Format::Json,
+                output: None,
+                replace: false,
+                include_tools: true,
+                include_thinking: false,
+            },
+            &mut stdout,
+            |_, _| Ok(page(&[1], None)),
+            |_, _| {
+                Ok(Reply::Exported {
+                    content: content.to_string(),
+                    next_after: None,
+                    through: 1,
+                })
+            },
+        )?;
+        let output: Value = serde_json::from_slice(&stdout)?;
+        assert!(!output.to_string().contains("omitted"));
+        assert_eq!(output["turns"][0]["tools"][0]["summary"], "done");
+        let charge = &output["usage"]["original"]["subtotals"][0];
+        assert_eq!(charge["currency"], "[redacted]");
+        assert_eq!(charge["amount"], "0");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_private_and_force_refuses_a_symlink() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("report");
+        destination(Some(&file), &mut Vec::new(), false, |out| {
+            out.write_all(b"original")?;
+            Ok(())
+        })?;
+        assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+        let link = dir.path().join("link");
+        symlink(&file, &link)?;
+        assert!(destination(Some(&link), &mut Vec::new(), true, |_| panic!("symlink")).is_err());
+        assert_eq!(fs::read(&file)?, b"original");
+        assert!(link.is_symlink());
+        Ok(())
     }
 
     #[test]

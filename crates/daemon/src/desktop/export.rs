@@ -66,14 +66,20 @@ fn block(content: &mut String, text: &str) {
 
 impl Desktop {
     pub(crate) fn export_session(
-        &mut self,
+        &self,
         session: String,
         format: ExportFormat,
         cursor: Option<(u32, u32)>,
         include_thinking: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<DesktopReply> {
-        let id = self.idle_chat(&session)?;
+        // Check the selected task without reaping unrelated workers.
+        let id = self.chat_id(&session)?;
+        if let Some(backend) = self.active.get(&session)
+            && backend.busy().map_err(unavailable)?
+        {
+            return Err(rejected("请先结束此会话的当前任务或审批"));
+        }
         let db = &self.owner.history;
         let through = db.last_turn(&session).map_err(unavailable)?;
         let after = match cursor {
@@ -87,7 +93,23 @@ impl Desktop {
             .iter()
             .map(|p| key_for(db, p))
             .collect::<Result<Vec<_>>>()?;
-        let clean = |text: &str| redact(text, &keys);
+        let clean = |text: &str| {
+            // Formatting characters removed by the CLI must not reconstruct
+            // a configured value that was split across lines or deltas.
+            let control = |c: char| {
+                c.is_control()
+                    || matches!(c,
+                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            };
+            if !keys.is_empty() && text.contains(control) {
+                let stripped = text.replace(control, "");
+                if keys.iter().any(|key| key.occurs_in(&stripped)) {
+                    return "[redacted sensitive output]".to_owned();
+                }
+            }
+            redact(text, &keys)
+        };
         let mut content = String::new();
         if after == 0 {
             let title = clean(&db.chat_title(id).map_err(unavailable)?);

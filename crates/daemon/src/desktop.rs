@@ -1049,9 +1049,19 @@ impl Desktop {
         connection: std::sync::Weak<()>,
         cancelled: impl Fn() -> bool,
     ) -> Result<DesktopReply> {
-        self.expire_git()?;
-        self.expire_mcp()?;
-        self.uploads.expire();
+        // The CLI probes ServerInfo before exporting or reading usage. None of
+        // those requests should persist revocations or remove staged uploads.
+        if !matches!(
+            command,
+            DesktopCommand::ServerInfo {}
+                | DesktopCommand::ReadUsageTotals { .. }
+                | DesktopCommand::ExportSession { .. }
+                | DesktopCommand::ContinueExport { .. }
+        ) {
+            self.expire_git()?;
+            self.expire_mcp()?;
+            self.uploads.expire();
+        }
         let db = &self.owner.history;
         match command {
             #[cfg(windows)]
@@ -1761,6 +1771,58 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn reporting_does_not_revoke_disconnected_approvals() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        desktop.owner.history.create_chat_in(None)?;
+        let connection = std::sync::Arc::new(());
+        let server = flint_protocol::McpServer {
+            id: "local".into(),
+            workspace_id: None,
+            program: String::new(),
+            arguments: vec![],
+            endpoint: Some("http://[::1]:80/sse".into()),
+            read_only: true,
+        };
+        let DesktopReply::McpApproval { request_id, .. } = desktop
+            .propose_mcp(server, std::sync::Arc::downgrade(&connection), &|| false)
+            .expect("pending approval")
+        else {
+            panic!("expected approval")
+        };
+        drop(connection);
+        for command in [
+            DesktopCommand::ServerInfo {},
+            DesktopCommand::ReadUsageTotals {
+                session_id: "chat-1".into(),
+            },
+            DesktopCommand::ExportSession {
+                session_id: "chat-1".into(),
+                format: flint_protocol::ExportFormat::Json,
+            },
+        ] {
+            desktop.execute(command, || false).expect("read-only query");
+            assert!(
+                desktop
+                    .owner
+                    .history
+                    .permission_revocation(&request_id)?
+                    .is_none()
+            );
+        }
+        desktop.expire_mcp().expect("regular maintenance");
+        assert!(
+            desktop
+                .owner
+                .history
+                .permission_revocation(&request_id)?
+                .is_some()
+        );
+        desktop.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn read_terminal_drains_every_retained_line_and_flushes_the_final_publication()

@@ -930,7 +930,10 @@ mod windows {
             }
             Ok(())
         });
-        invoke(&server, &["send", "chat-1"], "first")?;
+        // Removing a zero-width character must not reconstruct the configured
+        // fixture value in the generated title or the transcript.
+        let split = format!("fixture-\u{200b}{}", std::process::id());
+        invoke(&server, &["send", "chat-1"], &split)?;
         let mut client = connect(server.endpoint())?;
         let Reply::Sessions { mut settings, .. } = client.command(&Command::Sessions {
             before: None,
@@ -967,9 +970,11 @@ mod windows {
             let mut args = vec!["sessions", "export", "chat-1", "--format", format];
             let compact = String::from_utf8(invoke(&server, &args, "")?)?;
             assert!(!compact.contains("片段"));
+            assert!(!compact.contains("fixture-") && compact.contains("[redacted]"));
             args.push("--include-thinking");
             let expanded = String::from_utf8(invoke(&server, &args, "")?)?;
             assert_eq!(expanded.matches("片段合并").count(), 2);
+            assert!(!expanded.contains("fixture-"));
         }
         server.shutdown()?;
         Ok(())
@@ -1153,9 +1158,27 @@ fn export_arguments_require_unique_flags_and_a_file_name() {
         );
     }
     #[cfg(windows)]
-    for name in ["NUL.txt", "file:stream", "COM1", "a?.md", "trailing."] {
+    for name in [
+        "NUL.txt",
+        "file:stream",
+        "COM1",
+        "a?.md",
+        "trailing.",
+        r"\\fixture.invalid\share\report",
+    ] {
         assert!(parse(&["export", "chat-1", "--output", name]).is_none());
     }
+}
+
+#[test]
+fn report_errors_do_not_echo_backend_or_file_details() {
+    let backend = LocalIpcError::Backend(flint_protocol::BackendError::Rejected {
+        reason: "omitted details".into(),
+    });
+    let file = io::Error::other("omitted details");
+    assert!(!report_message(&backend).contains("omitted"));
+    assert!(!report_message(&file).contains("omitted"));
+    assert!(report_message(&io::Error::from(io::ErrorKind::AlreadyExists)).contains("--force"));
 }
 
 #[test]

@@ -26,7 +26,7 @@ impl History {
             else {
                 return Err(HistoryError::Invalid("unexpected thinking event"));
             };
-            if result.len() + text.len() > 1024 * 1024 {
+            if result.len().saturating_add(text.len()) > 1024 * 1024 {
                 return Err(HistoryError::PageBudget);
             }
             result.push_str(&text);

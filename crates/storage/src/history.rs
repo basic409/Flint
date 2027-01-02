@@ -351,9 +351,19 @@ impl History {
         if wal != shm || present("history.sqlite3-journal")? {
             return Err(HistoryError::Invalid("incomplete journal"));
         }
-        if wal {
-            return Self::read_only(root);
-        }
+        let db = if wal {
+            Connection::open_with_flags(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?
+        } else {
+            Self::immutable_reader(&file)?
+        };
+        // Window joins and distinct counts must not spill to a temporary file.
+        db.execute_batch(
+            "PRAGMA query_only=ON; PRAGMA temp_store=MEMORY; PRAGMA trusted_schema=OFF;",
+        )?;
+        Self::from_reader(root, db)
+    }
+
+    fn immutable_reader(file: &Path) -> Result<Connection> {
         let path = file
             .to_str()
             .ok_or(HistoryError::Invalid("invalid store path"))?;
@@ -370,7 +380,7 @@ impl History {
             format!("file:{path}?immutable=1"),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        Self::from_reader(root, db)
+        Ok(db)
     }
 
     fn from_reader(root: &Path, db: Connection) -> Result<Self> {
@@ -613,64 +623,67 @@ impl History {
     /// included only in all-time reports. An empty assistant slot is not a reply.
     pub fn usage_statistics_with(
         &self,
-        since_ms: Option<u64>,
+        window_ms: Option<std::ops::RangeInclusive<u64>>,
         visit: impl FnMut(&Usage) -> Result<()>,
     ) -> Result<UsageStatistics> {
         let tx = self.db.unchecked_transaction()?;
-        let since = since_ms
-            .map(i64::try_from)
-            .transpose()
-            .map_err(|_| HistoryError::Invalid("statistics time overflow"))?;
-        let dated = match (since, self.schema_version) {
+        let time =
+            |ms| i64::try_from(ms).map_err(|_| HistoryError::Invalid("statistics time overflow"));
+        let bounds = match window_ms {
+            Some(window) => Some([time(*window.start())?, time(*window.end())?]),
+            None => None,
+        };
+        let dated = match (bounds, self.schema_version) {
             (None, _) => "",
             (Some(_), 12) => {
                 "JOIN (
-                SELECT session_id,turn_no FROM ask_requests WHERE started_at_ms>=?1
+                SELECT session_id,turn_no FROM ask_requests WHERE started_at_ms BETWEEN ?1 AND ?2
                 UNION SELECT c.session_id,c.turn_no FROM code_tasks c
-                JOIN task_executions e USING(run_id) WHERE e.started_at_ms>=?1
+                JOIN task_executions e USING(run_id) WHERE e.started_at_ms BETWEEN ?1 AND ?2
             ) USING(session_id,turn_no)"
             }
             (Some(_), 10..=11) => {
                 "JOIN (
-                SELECT session_id,turn_no FROM ask_requests WHERE started_at_ms>=?1
+                SELECT session_id,turn_no FROM ask_requests WHERE started_at_ms BETWEEN ?1 AND ?2
             ) USING(session_id,turn_no)"
             }
             _ => return Err(HistoryError::Invalid("no recorded turn timestamps")),
         };
-        let (mut session_count, message_count): (i64, i64) = tx.query_row(
+        let parameters = || rusqlite::params_from_iter(bounds.into_iter().flatten());
+        let (sessions, messages): (i64, i64) = tx.query_row(
             &format!(
                 "SELECT count(DISTINCT session_id),
                       coalesce(sum((user_text!='') + (assistant_text!='')),0)
                       FROM turns {dated}"
             ),
-            rusqlite::params_from_iter(since),
+            parameters(),
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?;
-        if since.is_none() && tx.table_exists(None, "desktop_sessions")? {
-            session_count += tx.query_row(
+        let count = |n| u64::try_from(n).map_err(|_| HistoryError::Invalid("invalid usage count"));
+        let mut session_count = count(sessions)?;
+        let message_count = count(messages)?;
+        if bounds.is_none() && tx.table_exists(None, "desktop_sessions")? {
+            let empty: i64 = tx.query_row(
                 "SELECT count(*) FROM desktop_sessions s WHERE NOT EXISTS
                  (SELECT 1 FROM turns WHERE session_id='chat-'||s.id)",
                 [],
-                |row| row.get::<_, i64>(0),
+                |row| row.get(0),
             )?;
+            session_count = session_count.saturating_add(count(empty)?);
         }
         let totals = if self.schema_version < 3 {
             UsageTotals::empty()
         } else {
             self.usage_totals_query(
                 &format!("SELECT request_id,snapshot_json FROM usage_snapshots {dated}"),
-                rusqlite::params_from_iter(since),
+                parameters(),
                 visit,
             )?
         };
         tx.commit()?;
         Ok(UsageStatistics {
-            session_count: session_count
-                .try_into()
-                .map_err(|_| HistoryError::Invalid("invalid session count"))?,
-            message_count: message_count
-                .try_into()
-                .map_err(|_| HistoryError::Invalid("invalid message count"))?,
+            session_count,
+            message_count,
             totals,
         })
     }
@@ -1223,7 +1236,7 @@ impl History {
                 return Err(HistoryError::Invalid("usage request id mismatch"));
             }
             visit(&usage)?;
-            accumulator.include(&usage)?;
+            accumulator.include(&usage);
         }
         Ok(accumulator.finish())
     }
@@ -1488,16 +1501,12 @@ impl TokenTotal {
         }
     }
 
-    fn include(&mut self, value: Option<u32>) -> Result<()> {
+    fn include(&mut self, value: Option<u32>) {
         if let Some(value) = value {
-            self.value = self
-                .value
-                .checked_add(u64::from(value))
-                .ok_or(HistoryError::Invalid("usage aggregate overflow"))?;
+            self.value = self.value.saturating_add(u64::from(value));
         } else {
             self.complete = false;
         }
-        Ok(())
     }
 
     fn finish(&self) -> Option<u64> {
@@ -1516,6 +1525,17 @@ struct UsageTotalsAccumulator {
     context_used: TokenTotal,
 }
 
+#[test]
+fn token_totals_saturate_and_missing_values_stay_unknown() {
+    let mut total = TokenTotal::new();
+    total.value = u64::MAX - 1;
+    total.include(Some(u32::MAX));
+    assert_eq!(total.finish(), Some(u64::MAX));
+    total.include(None);
+    total.include(Some(0));
+    assert_eq!(total.finish(), None);
+}
+
 impl UsageTotalsAccumulator {
     fn new() -> Self {
         Self {
@@ -1530,18 +1550,15 @@ impl UsageTotalsAccumulator {
         }
     }
 
-    fn include(&mut self, usage: &Usage) -> Result<()> {
-        self.request_count = self
-            .request_count
-            .checked_add(1)
-            .ok_or(HistoryError::Invalid("usage aggregate overflow"))?;
-        self.input_tokens.include(usage.input_tokens)?;
-        self.output_tokens.include(usage.output_tokens)?;
-        self.reasoning_tokens.include(usage.reasoning_tokens)?;
-        self.cache_read_tokens.include(usage.cache_read_tokens)?;
-        self.cache_write_tokens.include(usage.cache_write_tokens)?;
-        self.uncached_tokens.include(usage.uncached_tokens)?;
-        self.context_used.include(usage.context_used)
+    fn include(&mut self, usage: &Usage) {
+        self.request_count = self.request_count.saturating_add(1);
+        self.input_tokens.include(usage.input_tokens);
+        self.output_tokens.include(usage.output_tokens);
+        self.reasoning_tokens.include(usage.reasoning_tokens);
+        self.cache_read_tokens.include(usage.cache_read_tokens);
+        self.cache_write_tokens.include(usage.cache_write_tokens);
+        self.uncached_tokens.include(usage.uncached_tokens);
+        self.context_used.include(usage.context_used);
     }
 
     fn finish(self) -> UsageTotals {

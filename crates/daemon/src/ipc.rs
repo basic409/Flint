@@ -109,7 +109,17 @@ impl LocalHistoryEndpoint {
     /// Returns the private store when this endpoint was derived from a
     /// directory. Custom named endpoints deliberately have no inferred path.
     pub fn store_directory(&self) -> Option<&Path> {
-        self.directory.as_deref()
+        let path = self.directory.as_deref()?;
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            {
+                return None;
+            }
+        }
+        Some(path)
     }
 }
 

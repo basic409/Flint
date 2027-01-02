@@ -198,7 +198,7 @@ impl SessionHistory {
                         Read::Report(query, reply) => {
                             // A diagnostic ping never runs desktop command maintenance
                             // (which may expire persisted Git or MCP approvals).
-                            let result = desktop.as_mut().ok_or_else(rejected).and_then(
+                            let result = desktop.as_ref().ok_or_else(rejected).and_then(
                                 |desktop| match query {
                                     ReportQuery::Doctor {} => {
                                         crate::ipc::encode_page(&env!("CARGO_PKG_VERSION"))

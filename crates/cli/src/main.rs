@@ -842,12 +842,16 @@ fn run_with_err(
             }
         }
         Action::Usage(id) => {
-            let reply = command(Command::ReadUsageTotals {
+            let mut reply = command(Command::ReadUsageTotals {
                 session_id: id.into(),
             })?;
-            if !matches!(&reply, Reply::UsageTotals { session_id, .. } if session_id == id) {
+            let Reply::UsageTotals { session_id, totals } = &mut reply else {
+                return Err(LocalIpcError::InvalidFrame.into());
+            };
+            if session_id != id {
                 return Err(LocalIpcError::InvalidFrame.into());
             }
+            display::redact_totals(totals);
             let mut data = serde_json::to_value(&reply)?;
             display::redact_export(&mut data);
             line(out, &data)?;
@@ -977,6 +981,24 @@ fn main() -> ExitCode {
     dispatch(&args, start)
 }
 
+fn report_message(error: &(dyn std::error::Error + 'static)) -> String {
+    // Backend reasons, parser diagnostics and filesystem errors may quote
+    // arbitrary input. Only CLI-authored guidance is safe to pass through.
+    if error.is::<LocalIpcError>() || error.is::<serde_json::Error>() {
+        return "无法读取本地会话，请确认服务版本匹配、会话存在且导出时空闲".into();
+    }
+    if let Some(io) = error.downcast_ref::<io::Error>() {
+        return match io.kind() {
+            io::ErrorKind::AlreadyExists => "输出文件已存在，请检查目标或使用 --force",
+            _ => "无法完成输出，请检查目标位置、可用空间和写入权限",
+        }
+        .into();
+    }
+    let mut message = serde_json::Value::String(error.to_string());
+    display::redact_export(&mut message);
+    message.as_str().unwrap_or_default().to_owned()
+}
+
 fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>) -> ExitCode {
     match args {
         [] | ["--help" | "-h"] => {
@@ -1001,9 +1023,7 @@ fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>)
         Ok(code) => code,
         Err(error) => {
             if reporting {
-                let mut message = serde_json::Value::String(error.to_string());
-                display::redact_export(&mut message);
-                eprintln!("flint: {}", message.as_str().unwrap_or_default());
+                eprintln!("flint: {}", report_message(error.as_ref()));
             } else {
                 eprintln!("flint: {error}");
             }
