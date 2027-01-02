@@ -20,6 +20,8 @@ pub(super) enum VerificationStage {
 
 pub(super) struct Correction {
     pub check_id: String,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
     pub message: String,
 }
 
@@ -247,9 +249,10 @@ impl Verification {
         };
         let repairable = matches!(result.check_id.as_str(), "build" | "test")
             && (result.timed_out || result.exit_code.is_some_and(|code| code != 0));
-        let key = describe(&repeat_diagnostic(&result.summary));
+        let diagnostic = crate::desktop::redact(&result.summary, &turn.mcp.keys);
+        let key = describe(&repeat_diagnostic(&diagnostic));
         let repeats = self.failures.entry(key).or_default();
-        let evidence = describe(&result.summary);
+        let evidence = describe(&diagnostic);
         *repeats += 1;
         let exhausted =
             self.repairs >= limits.max_repairs || *repeats >= limits.max_repeated_errors;
@@ -296,6 +299,8 @@ impl Verification {
         };
         Ok(Some(Correction {
             check_id: result.check_id,
+            exit_code: result.exit_code,
+            timed_out: result.timed_out,
             message,
         }))
     }
@@ -438,8 +443,12 @@ impl Runner<'_, '_> {
                 }
             }
         };
-        let diagnostic = (result.exit_code.is_some_and(|code| code != 0) || result.timed_out)
-            .then(|| &result.summary[..result.summary.floor_char_boundary(1024)]);
+        let diagnostic =
+            (result.exit_code.is_some_and(|code| code != 0) || result.timed_out).then(|| {
+                let mut summary = crate::desktop::redact(&result.summary, &self.turn.mcp.keys);
+                summary.truncate(summary.floor_char_boundary(1024));
+                summary
+            });
         let passed = result.exit_code == Some(0) && !result.timed_out && !result.cancelled;
         let status = if result.cancelled {
             "cancelled"

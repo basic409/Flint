@@ -31,6 +31,11 @@ mod scratch {
 pub trait CliObserver {
     fn consumed(&mut self) -> Result<(), StopHookError>;
     fn stdout(&mut self, bytes: &[u8]) -> io::Result<()>;
+    /// Charge diagnostics to the same output budget before formatting them.
+    /// Role invocations can suppress the unstructured channel entirely.
+    fn display_stderr(&mut self, _len: usize) -> io::Result<bool> {
+        Ok(true)
+    }
     fn finish(&mut self) -> io::Result<String>;
 }
 
@@ -537,7 +542,10 @@ impl PinnedCli {
                     || cancellation.is_cancelled(),
                     |stderr, chunk| {
                         if stderr {
-                            lines.accept(chunk)
+                            if observer.display_stderr(chunk.len())? {
+                                lines.accept(chunk)?;
+                            }
+                            Ok(())
                         } else {
                             observer.stdout(chunk)
                         }

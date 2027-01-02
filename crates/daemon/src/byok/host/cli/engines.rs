@@ -4,18 +4,19 @@ use super::{
     harness::Approval,
     parsers::{CliStreamDialect as Dialect, CliStreamEvent as Event, CliStreamParser},
 };
-use flint_protocol::{CliEngineKind, Payload, Usage};
-use std::{collections::VecDeque, io};
+use flint_protocol::{CliEngineKind, ModelRole, Payload, TaskState, Usage};
+use std::{collections::VecDeque, io, time::Instant};
 
 const MAX_TEXT: usize = flint_cli_host::ask::MAX_ANSWER;
 
 pub(super) struct Routed {
     pub call: String,
     pub planner: bool,
+    pub phase: TaskState,
     pub keys: Vec<flint_core::ApiKey>,
 }
 
-pub(super) struct Stream {
+pub(super) struct Stream<'a> {
     parser: CliStreamParser,
     kind: CliEngineKind,
     pub(super) usage: Usage,
@@ -23,14 +24,15 @@ pub(super) struct Stream {
     answer: String,
     pending: String,
     thinking: String,
+    progress_bytes: usize,
     answer_hidden: bool,
     thinking_hidden: bool,
     calls: VecDeque<(Option<String>, String)>,
     count: usize,
-    bytes: usize,
+    bytes: &'a mut usize,
     complete: bool,
-    // Routed stdout is private to the host until a whole reply has been
-    // validated. Native CLI tool events never authorize Flint operations.
+    // Routed answers stay private until validated. Only sanitized summaries
+    // and host-labelled activity may be published during the invocation.
     pub(super) routed: Option<Routed>,
 }
 
@@ -39,25 +41,112 @@ fn invalid() -> io::Error {
 }
 
 fn clean(text: &str) -> String {
-    clean_chunk(text, &mut false)
+    clean_chunk(text, &[], &mut false)
 }
 
-fn clean_chunk(text: &str, hidden: &mut bool) -> String {
+fn clean_chunk(text: &str, keys: &[flint_core::ApiKey], hidden: &mut bool) -> String {
     // Advance multiline redaction even if a control character forces the
     // display to suppress the entire chunk.
     let clean =
-        crate::desktop::redact_chunk(&text.replace("\r\n", "\n").replace('\r', ""), &[], hidden);
+        crate::desktop::redact_chunk(&text.replace("\r\n", "\n").replace('\r', ""), keys, hidden);
     if text.chars().any(|c| {
         (c.is_control() && !matches!(c, '\n' | '\t' | '\r'))
-            || matches!(c,'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
+            || matches!(c,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2066}'..='\u{2069}')
     }) {
         return "[输出行已隐藏]".into();
     }
     clean
 }
 
-impl Stream {
-    pub(super) fn new(kind: CliEngineKind, usage: Usage, digest: [u8; 32]) -> Self {
+// Even a provider's "summary" can be a raw environment dump or part of a
+// credential split across records. Classify redacted text locally and publish
+// only host-owned descriptions, never substrings from the process.
+fn progress_summary(text: &str, remaining: usize) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|s| !s.is_empty())?;
+    if line.contains(['{', '}', '[', ']', '"', '=', '$', '%'])
+        || line.contains("```")
+        || line.contains("~~~")
+    {
+        return None;
+    }
+    let lower = line.to_ascii_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let label = if mentions(&["测试", "验证", "test", "verif"]) {
+        "CLI 正在分析验证结果\n"
+    } else if mentions(&["差异", "变更", "diff", "review"]) {
+        "CLI 正在复核变更\n"
+    } else if mentions(&["搜索", "查找", "search", "locat"]) {
+        "CLI 正在搜索项目\n"
+    } else if mentions(&["检查", "文件", "inspect", "file", "read"]) {
+        "CLI 正在检查目标文件\n"
+    } else if mentions(&["计划", "规划", "plan"]) {
+        "CLI 正在整理计划\n"
+    } else {
+        "CLI 正在分析\n"
+    };
+    (label.len() <= remaining).then(|| label.to_owned())
+}
+
+#[test]
+fn progress_is_bounded_and_redacted_before_truncation() {
+    let long = "正在检查".repeat(150);
+    let hidden = clean(&format!("{long} token=private-marker"));
+    assert!(progress_summary(&hidden, 8192).is_none());
+    assert!(progress_summary(r#"{"tool":"read_file","arguments":"#, 8192).is_none());
+    assert!(progress_summary(&long, 33).is_some_and(|s| s.len() <= 33 && s.ends_with('\n')));
+    assert!(progress_summary(&long, 1).is_none());
+    assert_eq!(
+        progress_summary("检查 `src.rs`\nextra", 512).as_deref(),
+        Some("CLI 正在检查目标文件\n")
+    );
+    for text in [
+        "HOME=private-marker",
+        "private-marker",
+        "检查 private-marker",
+        "private-marker\",",
+    ] {
+        assert!(!progress_summary(&clean(text), 512).is_some_and(|s| s.contains("private-marker")));
+    }
+}
+
+// Never echo native tool identifiers, commands, paths, arguments or results.
+// A reported command is not evidence that the workspace is unchanged.
+fn activity(name: &str) -> Option<(&'static str, &'static str)> {
+    match name {
+        "Read" | "read" | "read_file" | "read_many_files" => Some(("cli_read", "CLI 读取文件")),
+        "Grep" | "Glob" | "Find" | "grep" | "glob" | "search_file_content" => {
+            Some(("cli_search", "CLI 搜索项目"))
+        }
+        "LS" | "list_directory" => Some(("cli_list", "CLI 浏览目录")),
+        "command_execution" => Some(("cli_command", "CLI 运行命令")),
+        _ => None,
+    }
+}
+
+fn charge(bytes: &mut usize, len: usize) -> io::Result<()> {
+    *bytes = bytes.saturating_add(len);
+    if *bytes > crate::byok::MAX_OUTPUT_BYTES {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[test]
+fn output_limit_includes_earlier_steps_and_diagnostics() {
+    let mut bytes = crate::byok::MAX_OUTPUT_BYTES - 5;
+    assert!(charge(&mut bytes, 3).is_ok());
+    assert!(charge(&mut bytes, 2).is_ok());
+    assert!(charge(&mut bytes, 1).is_err());
+    assert!(charge(&mut bytes, usize::MAX).is_err());
+}
+
+impl<'a> Stream<'a> {
+    pub(super) fn new(
+        kind: CliEngineKind,
+        usage: Usage,
+        digest: [u8; 32],
+        bytes: &'a mut usize,
+    ) -> Self {
         let parser = CliStreamParser::new(match kind {
             CliEngineKind::Codex => Dialect::CodexJsonl,
             CliEngineKind::ClaudeCode => Dialect::ClaudeCodeStreamJson,
@@ -72,11 +161,12 @@ impl Stream {
             answer: String::new(),
             pending: String::new(),
             thinking: String::new(),
+            progress_bytes: 0,
             answer_hidden: false,
             thinking_hidden: false,
             calls: VecDeque::new(),
             count: 0,
-            bytes: 0,
+            bytes,
             complete: false,
             routed: None,
         }
@@ -118,18 +208,29 @@ impl Stream {
             }))
     }
 
-    pub(super) fn push(&mut self, channel: &mut Approval<'_, '_>, bytes: &[u8]) -> io::Result<()> {
-        self.bytes += bytes.len();
-        if self.bytes > 8 * 1024 * 1024 {
-            return Err(invalid());
-        }
-        let events = self.parser.push_chunk(bytes);
-        self.publish(channel, events)
+    pub(super) fn display_stderr(&mut self, len: usize) -> io::Result<bool> {
+        charge(self.bytes, len)?;
+        Ok(self.routed.is_none())
     }
 
-    pub(super) fn finish(&mut self, channel: &mut Approval<'_, '_>) -> io::Result<String> {
+    pub(super) fn push(
+        &mut self,
+        channel: &mut Approval<'_, '_>,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        charge(self.bytes, bytes.len())?;
+        let events = self.parser.push_chunk(bytes);
+        self.publish(channel, events, deadline)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        channel: &mut Approval<'_, '_>,
+        deadline: Instant,
+    ) -> io::Result<String> {
         let events = self.parser.finish();
-        self.publish(channel, events)?;
+        self.publish(channel, events, deadline)?;
         if self.kind != CliEngineKind::Custom && !self.complete {
             return Err(invalid());
         }
@@ -181,7 +282,8 @@ impl Stream {
         } else {
             &mut self.answer_hidden
         };
-        let text = clean_chunk(&pending.drain(..end).collect::<String>(), hidden);
+        let keys = self.routed.as_ref().map_or(&[][..], |r| r.keys.as_slice());
+        let text = clean_chunk(&pending.drain(..end).collect::<String>(), keys, hidden);
         if !thought {
             self.answer.push_str(&text);
             if self.answer.len() > MAX_TEXT {
@@ -189,7 +291,16 @@ impl Stream {
             }
         }
         if self.routed.is_some() {
-            return Ok(());
+            if !thought || self.usage.role == ModelRole::Summarizer {
+                return Ok(());
+            }
+            let Some(text) = progress_summary(&text, 8192 - self.progress_bytes) else {
+                return Ok(());
+            };
+            self.progress_bytes += text.len();
+            return channel
+                .publish(Payload::ThinkingDelta { text })
+                .map_err(|_| invalid());
         }
         let mut tail = text.as_str();
         while !tail.is_empty() {
@@ -211,9 +322,19 @@ impl Stream {
         channel: &mut Approval<'_, '_>,
         name: &str,
         detail: Option<String>,
-    ) -> io::Result<String> {
-        let id = format!("cli-step-{}", self.count);
-        let name = clean(name);
+    ) -> io::Result<Option<String>> {
+        let (id, name, detail) = if let Some(route) = &self.routed {
+            let Some((label, hint)) = activity(name) else {
+                return Ok(None);
+            };
+            (
+                format!("{}-step-{}", route.call, self.count),
+                label.into(),
+                Some(hint.into()),
+            )
+        } else {
+            (format!("cli-step-{}", self.count), clean(name), detail)
+        };
         channel
             .publish(Payload::ToolStarted {
                 call_id: id.clone(),
@@ -221,25 +342,47 @@ impl Stream {
                 detail,
             })
             .map_err(|_| invalid())?;
-        Ok(id)
+        Ok(Some(id))
     }
 
-    fn publish(&mut self, channel: &mut Approval<'_, '_>, events: Vec<Event>) -> io::Result<()> {
+    fn publish(
+        &mut self,
+        channel: &mut Approval<'_, '_>,
+        events: Vec<Event>,
+        deadline: Instant,
+    ) -> io::Result<()> {
         if self.routed.is_some() && self.parser.malformed {
             return Err(invalid());
         }
         for event in events {
             self.count += 1;
-            if self.count > 4096 || channel.cancellation.is_cancelled() || self.complete {
+            if self.count > 4096
+                || channel.cancellation.is_cancelled()
+                || Instant::now() >= deadline
+                || self.complete
+            {
                 return Err(invalid());
             }
             match event {
                 Event::SessionStarted { .. } => (),
                 Event::ThinkingDelta(text) => {
                     self.thinking.push_str(&text);
-                    self.flush(channel, true, false)?;
+                    // Codex completed items and Claude assistant blocks are
+                    // snapshots. Gemini may fragment a label over many rows.
+                    let snapshot = self.routed.is_some() && self.kind != CliEngineKind::Antigravity;
+                    self.flush(channel, true, snapshot)?;
                 }
                 Event::TextDelta(text) => {
+                    if self.routed.is_some() && !self.thinking.is_empty() {
+                        self.flush(channel, true, true)?;
+                    }
+                    if self.routed.is_some() && self.kind == CliEngineKind::Codex {
+                        // Codex emits complete messages, including intermediate
+                        // commentary. Only the last message can be a proposal.
+                        self.answer.clear();
+                        self.pending.clear();
+                        self.answer_hidden = false;
+                    }
                     self.pending.push_str(&text);
                     self.flush(channel, false, false)?;
                 }
@@ -261,14 +404,19 @@ impl Stream {
                     self.complete = true;
                 }
                 Event::ToolStarted { .. } | Event::ToolCompleted { .. }
-                    if self.routed.is_some() => {}
+                    if self.routed.is_some() && self.usage.role == ModelRole::Summarizer => {}
                 Event::ToolStarted {
                     call_id,
                     name,
                     summary,
                 } => {
-                    let id = self.start_tool(channel, &name, Some(clean(&summary)))?;
-                    self.calls.push_back((call_id, id));
+                    if self.routed.is_some() {
+                        self.flush(channel, true, true)?;
+                    }
+                    let detail = self.routed.is_none().then(|| clean(&summary));
+                    if let Some(id) = self.start_tool(channel, &name, detail)? {
+                        self.calls.push_back((call_id, id));
+                    }
                 }
                 Event::ToolCompleted {
                     call_id,
@@ -281,11 +429,24 @@ impl Stream {
                     {
                         self.calls.remove(index).ok_or_else(invalid)?.1
                     } else {
-                        self.start_tool(channel, &name, None)?
+                        let Some(id) = self.start_tool(channel, &name, None)? else {
+                            continue;
+                        };
+                        id
+                    };
+                    let result = if self.routed.is_some() {
+                        if success {
+                            "CLI 报告操作完成"
+                        } else {
+                            "CLI 报告操作失败"
+                        }
+                        .to_owned()
+                    } else {
+                        clean(&summary)
                     };
                     channel
                         .writer
-                        .record_tool_result(&id, success, &clean(&summary))
+                        .record_tool_result(&id, success, &result)
                         .map_err(|_| invalid())?;
                     channel.notify.send_replace(None);
                 }

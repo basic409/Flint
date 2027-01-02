@@ -475,6 +475,11 @@ fn definitions(route: &Route, mode: AgentMode, read_only: bool) -> ToolConversat
     tools
 }
 
+struct Answer {
+    text: String,
+    published: usize,
+}
+
 pub(super) fn run(
     mut turn: Turn<'_>,
     mut tools: NativeTools,
@@ -489,7 +494,23 @@ pub(super) fn run(
         Ok(_) | Err(ExecutionError::Byok(_)) if turn.cancellation.is_cancelled() => {
             AskOutcome::Cancelled
         }
-        Ok(answer) => AskOutcome::Answered(answer),
+        Ok(answer) => {
+            // After seal() a late Cancel cannot interrupt publication halfway
+            // through a verified answer. Live API text has already been sent.
+            let mut remaining = &answer.text[answer.published..];
+            if !remaining.is_empty() && Instant::now() >= turn.allowance.deadline {
+                AskOutcome::TimedOut
+            } else {
+                while !remaining.is_empty() {
+                    let (text, next) = remaining.split_at(remaining.floor_char_boundary(16 * 1024));
+                    turn.publish(Payload::TextDelta {
+                        text: text.to_owned(),
+                    })?;
+                    remaining = next;
+                }
+                AskOutcome::Answered(&answer.text)
+            }
+        }
         Err(ExecutionError::Byok(ByokError::BudgetExceeded)) if turn.loop_guard.blocked => {
             AskOutcome::FailedWith {
                 code: "ask_failed",
@@ -578,7 +599,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    fn drive(&mut self, native: &mut NativeTools, peers: &mut mcp::Catalog) -> Result<String> {
+    fn drive(&mut self, native: &mut NativeTools, peers: &mut mcp::Catalog) -> Result<Answer> {
         let mut work = None;
         let mut review = None;
         let result = self.drive_loop(native, peers, &mut work, &mut review);
@@ -600,7 +621,7 @@ impl Turn<'_> {
         peers: &mut mcp::Catalog,
         work: &mut Option<orchestration::Work>,
         review: &mut Option<orchestration::Review>,
-    ) -> Result<String> {
+    ) -> Result<Answer> {
         let mut audit = History::open(self.store)?;
         if audit.pending_checkout(&self.task.session_id)?.is_some() {
             self.bind_workspace(&audit, native)?;
@@ -765,9 +786,14 @@ impl Turn<'_> {
                 || verification.configured()
                 || edited
                 || !failed_operations.is_empty();
+            let detect_plan = executor.is_some()
+                && !delegated
+                && matches!(prepared, Prepared::Api(_))
+                && chat.format == flint_core::ProviderFormat::OpenAiCompatible;
             let stream::Completion {
                 text: mut step_text,
-                round,
+                mut round,
+                held,
                 usage: last_usage,
                 finish_reason,
             } = match prepared {
@@ -777,6 +803,13 @@ impl Turn<'_> {
                         cancellation: &self.cancellation,
                         writer: &mut self.writer,
                         notify: self.notify,
+                    };
+                    let phase = if delegated || executor.is_none() {
+                        TaskState::Running
+                    } else if review.is_some() {
+                        TaskState::Verifying
+                    } else {
+                        TaskState::Planning
                     };
                     let text = routed::Step {
                         driver,
@@ -790,17 +823,14 @@ impl Turn<'_> {
                             output: self.output,
                         },
                     }
-                    .run(
+                    .run_in_phase(
                         &mut channel,
                         &mut audit,
                         initial,
                         &input,
-                        format!("cli-role-{step}"),
+                        (format!("cli-role-{step}"), phase),
+                        &mut bytes,
                     )?;
-                    bytes = bytes.saturating_add(text.len());
-                    if bytes > super::super::MAX_OUTPUT_BYTES {
-                        return Err(ByokError::EventBurst.into());
-                    }
                     stream::Completion {
                         round: routed::reply(transcript, step, &text)?,
                         text,
@@ -823,9 +853,15 @@ impl Turn<'_> {
                         first: step == 0,
                         staged: delegated || staged,
                     }
-                    .run(&runtime, prepared, &mut bytes)?
+                    .run_with_plan_detection(
+                        &runtime,
+                        prepared,
+                        &mut bytes,
+                        detect_plan,
+                    )?
                 }
             };
+            let staged = staged || held;
             match (&mut chat.system, system_bytes) {
                 (Some(text), Some(len)) => text.truncate(len),
                 _ => chat.system = None,
@@ -867,6 +903,12 @@ impl Turn<'_> {
                 )
             {
                 return Err(ByokError::Incomplete.into());
+            }
+            if held && round.is_none() {
+                // Only after a complete, successful response. This path is
+                // limited to the coordinator's offered planning tools.
+                round = routed::decode_reply(transcript, step, &step_text, true)
+                    .map_err(|_| ByokError::Incomplete)?;
             }
             let usage = last_usage.as_deref();
             if allow_write {
@@ -960,10 +1002,11 @@ impl Turn<'_> {
                                 Outcome::NeedsRepair(correction)
                             }
                             Ok(Some(correction)) => {
-                                child
-                                    .step
-                                    .transcript
-                                    .append_revision(brief(&step_text), correction.message)?;
+                                child.step.repairs.push(correction.check_id);
+                                child.step.transcript.append_revision(
+                                    orchestration::report_summary(&step_text, &self.mcp.keys),
+                                    correction.message,
+                                )?;
                                 continue;
                             }
                             Ok(None) => {
@@ -980,11 +1023,6 @@ impl Turn<'_> {
                             }
                         }
                     };
-                    let stats = orchestration::diff_stat(
-                        &audit,
-                        &self.task.session_id,
-                        self.writer.number(),
-                    )?;
                     let child = work.take().ok_or(ExecutionError::State)?;
                     hooks.report(self, matches!(outcome, Outcome::Verified), &mut step_text);
                     *review = Some(child.report(
@@ -992,7 +1030,7 @@ impl Turn<'_> {
                         &mut conversation,
                         outcome,
                         &step_text,
-                        stats,
+                        &audit,
                         verification.configured(),
                     )?);
                     self.loop_guard = Default::default();
@@ -1059,22 +1097,14 @@ impl Turn<'_> {
                     continue;
                 }
                 self.publish_worktree()?;
+                let published = answer.len();
                 if staged {
                     answer.push_str(&step_text);
-                    let mut remaining = step_text.as_str();
-                    while !remaining.is_empty() {
-                        if self.cancellation.is_cancelled() {
-                            return Err(ByokError::Cancelled.into());
-                        }
-                        let (text, next) =
-                            remaining.split_at(remaining.floor_char_boundary(16 * 1024));
-                        self.publish(Payload::TextDelta {
-                            text: text.to_owned(),
-                        })?;
-                        remaining = next;
-                    }
                 }
-                return Ok(answer);
+                return Ok(Answer {
+                    text: answer,
+                    published,
+                });
             };
             // A child still needs its completion request and a parent review.
             let required_steps = if work.is_some() { 2 } else { 1 };
@@ -1102,6 +1132,7 @@ impl Turn<'_> {
                     review.as_ref(),
                     (self.task.mode == AgentMode::Plan).then_some(scope.as_slice()),
                     &delegations,
+                    &self.mcp.keys,
                 );
                 self.publish(Payload::ToolStarted {
                     call_id: id.clone(),
@@ -1265,7 +1296,7 @@ impl Turn<'_> {
                         failed_operations.remove(&operation);
                         edited |= edit;
                         if edit && let Some(child) = work {
-                            child.step.changed.insert(operation.1);
+                            child.step.changed.insert(PathBuf::from(operation.1));
                         }
                     } else {
                         failed_operations.insert(operation);

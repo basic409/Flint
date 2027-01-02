@@ -28,6 +28,7 @@ pub(super) struct Step<'a, 'w> {
 #[derive(Default)]
 pub(super) struct Completion {
     pub text: String,
+    pub held: bool,
     pub round: Option<ToolRound>,
     pub usage: Option<Box<Usage>>,
     pub finish_reason: Option<String>,
@@ -45,10 +46,20 @@ impl Step<'_, '_> {
     }
 
     pub fn run(
+        self,
+        runtime: &Runtime,
+        request: PreparedStep<'_>,
+        bytes: &mut usize,
+    ) -> Result<Completion> {
+        self.run_with_plan_detection(runtime, request, bytes, false)
+    }
+
+    pub fn run_with_plan_detection(
         mut self,
         runtime: &Runtime,
         request: PreparedStep<'_>,
         bytes: &mut usize,
+        detect_plan: bool,
     ) -> Result<Completion> {
         let mut budget = retry::Budget::default();
         loop {
@@ -60,7 +71,7 @@ impl Step<'_, '_> {
                     result = request.open_with_budget(self.client, self.cancellation.clone(), &mut budget) => result,
                 }
             })?;
-            let mut error = match self.consume(runtime, &mut stream, bytes) {
+            let mut error = match self.consume(runtime, &mut stream, bytes, detect_plan) {
                 Err(ExecutionError::Byok(error)) => error,
                 result => return result,
             };
@@ -88,6 +99,7 @@ impl Step<'_, '_> {
         runtime: &Runtime,
         stream: &mut ByokEventStream,
         bytes: &mut usize,
+        detect_plan: bool,
     ) -> Result<Completion> {
         let mut output = Completion::default();
         let mut thinking = Vec::new();
@@ -120,8 +132,14 @@ impl Step<'_, '_> {
                     self.flush(&mut thinking)?;
                 }
                 ProviderEvent::TextDelta(text) => {
+                    // Hold possible text-form plans from the first byte, even
+                    // if the opening fence spans SSE events. Prose stays live.
+                    if detect_plan && output.text.is_empty() {
+                        output.held = text.trim_start().is_empty()
+                            || text.trim_start().starts_with(['{', '`', '~', '\u{feff}']);
+                    }
                     output.text.push_str(&text);
-                    if !self.staged {
+                    if !self.staged && !output.held {
                         live = true;
                         self.flush(&mut thinking)?;
                         self.writer.record_delta(&Payload::TextDelta { text })?;
