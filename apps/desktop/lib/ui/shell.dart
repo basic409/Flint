@@ -2670,6 +2670,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                               ),
                         onOpenWorktreeSession: _openWorktreeSession,
                         onRequestFileChange: _attachFileQuote,
+                        onQuoteDiff: (excerpt) => _attachTextQuote(
+                          excerpt,
+                          label: excerpt
+                              .split('\n')
+                              .first
+                              .split(RegExp(r'[/\\]'))
+                              .last,
+                        ),
                         openedFiles: _openedFiles,
                         activeFileIndex: _activeFileIndex,
                         onSelectFile: (i) =>
@@ -3479,20 +3487,18 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     );
   }
 
-  void _attachTextQuote(String raw) {
+  void _attachTextQuote(String raw, {String? label}) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return;
-    final oneLine = trimmed.replaceAll(RegExp(r'\s+'), ' ');
-    final label = oneLine.length > 36
-        ? '${oneLine.substring(0, 36)}…'
-        : oneLine;
+    if (label == null) {
+      final oneLine = trimmed.replaceAll(RegExp(r'\s+'), ' ');
+      label = oneLine.length > 36 ? '${oneLine.substring(0, 36)}…' : oneLine;
+    }
+    final quote = PendingQuote(id: 'q-${++_quoteSeq}', label: label, text: raw);
     final key = _selectedSessionId;
     final current = List<PendingQuote>.of(_draftQuotes[key] ?? const []);
     setState(() {
-      _draftQuotes[key] = [
-        ...current,
-        PendingQuote(id: 'q-${++_quoteSeq}', label: label, text: raw),
-      ];
+      _draftQuotes[key] = [...current, quote];
     });
     _composerFocus.requestFocus();
   }

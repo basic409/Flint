@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -15,7 +16,8 @@ import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
 import 'package:flutter/gestures.dart';
-import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter/rendering.dart'
+    show RenderParagraph, RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -213,6 +215,26 @@ Future<void> _mount(
               DesktopCommandWorkspaceStatus() =>
                 const DesktopReplyWorkspaceStatus(branch: 'feat/retry-policy'),
               DesktopCommandChanges() => DesktopReplyChanges(files: _files),
+              DesktopCommandExportSession(sessionId: 's0') =>
+                DesktopReplyExported(
+                  through: 1,
+                  content: jsonEncode({
+                    'session_id': 's0',
+                    'title': _titles.first,
+                    'turns': [
+                      {
+                        'turn_no': 1,
+                        'user': '把网络层的固定间隔重试改成指数退避，补齐边界测试。',
+                        'assistant':
+                            '已更新 `RetryPolicy`，并补齐边界测试。\n\n'
+                            '只对 429 和 503 响应重试，最多重试 3 次。\n'
+                            '每次等待时间翻倍，最长等待 8 秒。\n\n'
+                            '```dart\nfinal seconds = min(1 << attempt, 8);\n```',
+                        'tools': [],
+                      },
+                    ],
+                  }),
+                ),
               _ => const DesktopReplyAccepted(),
             };
           },
@@ -616,14 +638,89 @@ void main() {
 
   if (const bool.fromEnvironment('FLINT_PREVIEW')) {
     setUpAll(() async {
-      for (final family in ['Segoe UI', 'Noto Sans SC', 'Cascadia Mono']) {
+      for (final family in {
+        FlintText.ui,
+        FlintText.mono,
+        ...FlintText.fallback,
+        ...FlintText.monoFallback,
+      }) {
         final file = File('../../TMP/preview_fonts/$family.ttf');
+        if (family != FlintText.ui &&
+            family != FlintText.mono &&
+            !await file.exists()) {
+          continue;
+        }
         await (FontLoader(
           family,
         )..addFont(file.readAsBytes().then(ByteData.sublistView))).load();
       }
     });
+
+    Future<void> capture(
+      WidgetTester tester,
+      String name, {
+      RenderParagraph? preview,
+    }) async {
+      final boundary = tester.renderObject<RenderRepaintBoundary>(
+        find.byKey(_boundary),
+      );
+      await tester.runAsync(() async {
+        final image = await boundary.toImage();
+        expect(image.width, 1440);
+        expect(image.height, 900);
+        if (preview != null) {
+          // Ahem draws solid squares even when Text.data is correct. Sample
+          // the actual glyphs at 1x so a partial CJK font fails the render.
+          final pixels = (await image.toByteData())!;
+          final text = preview.text.toPlainText();
+          for (final char in ['试', '测']) {
+            final start = text.indexOf(char);
+            final box = preview
+                .getBoxesForSelection(
+                  TextSelection(baseOffset: start, extentOffset: start + 1),
+                )
+                .single
+                .toRect()
+                .shift(preview.localToGlobal(Offset.zero));
+            final shades = {
+              for (int y = box.top.ceil(); y < box.bottom.floor(); y++)
+                for (int x = box.left.ceil(); x < box.right.floor(); x++)
+                  pixels.getUint8((y * image.width + x) * 4),
+            };
+            expect(shades.length, greaterThan(8), reason: '缺少字形 $char');
+          }
+        }
+        final data = await image.toByteData(format: ui.ImageByteFormat.png);
+        image.dispose();
+        final png = File('../../TMP/ui_preview_shots/$name.png');
+        await png.parent.create(recursive: true);
+        await png.writeAsBytes(data!.buffer.asUint8List());
+      });
+    }
+
     for (final tone in Brightness.values) {
+      testWidgets('1440 × 900 导出预览 ${tone.name}', (tester) async {
+        await _mount(tester, [], tone: tone);
+        _seed(await _select(tester, 0));
+        await _settle(tester);
+        await tester.tap(
+          _row(0),
+          kind: PointerDeviceKind.mouse,
+          buttons: kSecondaryMouseButton,
+        );
+        await _settle(tester);
+        await tester.tap(find.text('导出会话'));
+        await _settle(tester);
+        final preview = find.byKey(const ValueKey('session-export-preview'));
+        expect(tester.widget<Text>(preview).data, contains('重试策略'));
+        expect(tester.widget<Text>(preview).data, contains('边界测试'));
+        await capture(
+          tester,
+          'export_dialog_${tone.name}',
+          preview: tester.renderObject<RenderParagraph>(preview),
+        );
+      });
+
       testWidgets('1440 × 900 桌面预览 ${tone.name}', (tester) async {
         await _mount(tester, [], tone: tone);
         final waiting = await _select(tester, 1);
@@ -644,21 +741,7 @@ void main() {
         await _settle(tester);
         expect(find.text('回到最新'), findsOneWidget);
         expect(find.text('回退本轮'), findsOneWidget);
-        final boundary = tester.renderObject<RenderRepaintBoundary>(
-          find.byKey(_boundary),
-        );
-        await tester.runAsync(() async {
-          final image = await boundary.toImage();
-          expect(image.width, 1440);
-          expect(image.height, 900);
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          image.dispose();
-          final png = File(
-            '../../TMP/ui_preview_shots/flagship_command_${tone.name}.png',
-          );
-          await png.parent.create(recursive: true);
-          await png.writeAsBytes(data!.buffer.asUint8List());
-        });
+        await capture(tester, 'flagship_command_${tone.name}');
       });
     }
   }

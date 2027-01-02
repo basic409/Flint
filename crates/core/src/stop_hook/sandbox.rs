@@ -399,13 +399,19 @@ impl PinnedVerifier {
         stop: &NativeToolCancellationToken,
         deadline: Instant,
     ) -> Result<Self, &'static str> {
-        Self::bind_bounded(root, check, stop, deadline, 64 * 1024 * 1024)
+        Self::bind_bounded(
+            root,
+            check,
+            || stop.is_cancelled(),
+            deadline,
+            64 * 1024 * 1024,
+        )
     }
 
     fn bind_bounded(
         root: &Path,
         check: &CheckCommand,
-        stop: &NativeToolCancellationToken,
+        cancelled: impl Fn() -> bool,
         deadline: Instant,
         max_bytes: u64,
     ) -> Result<Self, &'static str> {
@@ -437,7 +443,7 @@ impl PinnedVerifier {
         let mut buffer = [0u8; 32768];
         let mut remaining = size;
         while remaining > 0 {
-            if stop.is_cancelled() || Instant::now() >= deadline {
+            if cancelled() || Instant::now() >= deadline {
                 return Err("verification admission stopped");
             }
             let n = buffer.len().min(remaining as usize);
