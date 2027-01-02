@@ -1,6 +1,6 @@
 //! One trusted engine, one bound session, one execution
 //! owner. The public backend trait never accepts a path, program or endpoint.
-use super::{Admitted, ByokAskRunner, Meter};
+use super::Meter;
 use crate::{ExecutionError, ExecutionWorker, Result, SessionHistory};
 use flint_core::{
     ApiKey, ByokClient, CancellationToken, ChatMessage, ChatRequest, CostConversion, MessageRole,
@@ -10,7 +10,7 @@ use flint_protocol::{
     AgentBackend, AgentMode, BackendCapabilities, BackendControl, BackendError, BackendFuture,
     EngineKind, EventStream, ModelRole, SessionCursor, StartTask,
 };
-use flint_storage::HistoryError;
+use flint_storage::{AskOutcome, HistoryError};
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -18,12 +18,13 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
 
 mod cli;
 pub(crate) use cli::capabilities as cli_capabilities;
 mod harness;
 mod reader;
+mod stream;
 mod summary;
 use reader::Reader;
 
@@ -114,6 +115,7 @@ type Admission = std::result::Result<u64, BackendError>;
 struct Job {
     task: StartTask,
     cancellation: CancellationToken,
+    retry_wake: Arc<Notify>,
     admitted: oneshot::Sender<Admission>,
     approval: harness::Inbox,
     trim: harness::Trim,
@@ -122,8 +124,18 @@ struct Job {
 struct Active {
     task_id: String,
     cancellation: CancellationToken,
+    retry_wake: Arc<Notify>,
     approval: harness::Port,
     trim: harness::Trim,
+}
+
+impl Active {
+    fn cancel(&self) {
+        self.cancellation.cancel();
+        // The transport owns the token's async waiter. Wake the single
+        // session worker too, including cancellation just before it sleeps.
+        self.retry_wake.notify_one();
+    }
 }
 
 type Slot = Arc<Mutex<Option<Active>>>;
@@ -271,9 +283,7 @@ impl SessionBackend {
                     None => ExecutionWorker::acquire(&store)?,
                 };
                 let runner = match engine {
-                    Engine::Byok(routes) => {
-                        Runner::Byok(ByokAskRunner::new(ByokClient::new()?), routes)
-                    }
+                    Engine::Byok(routes) => Runner::Byok(ByokClient::new()?, routes),
                     Engine::Cli {
                         directory,
                         digest,
@@ -359,7 +369,7 @@ impl SessionBackend {
             .map_err(|_| ExecutionError::Worker)
             .map(|slot| {
                 if let Some(active) = slot.as_ref() {
-                    active.cancellation.cancel();
+                    active.cancel();
                 }
             })
     }
@@ -393,12 +403,14 @@ impl SessionBackend {
             return Err(unavailable());
         }
         let cancellation = CancellationToken::new();
+        let retry_wake = Arc::new(Notify::new());
         let (port, approval) = harness::approval_channel();
         let trim = harness::Trim::default();
         let active = Active {
             trim: trim.clone(),
             task_id: task.task_id.clone(),
             cancellation: cancellation.clone(),
+            retry_wake: Arc::clone(&retry_wake),
             approval: port,
         };
         let (admitted, reply) = oneshot::channel();
@@ -407,6 +419,7 @@ impl SessionBackend {
                 trim,
                 task,
                 cancellation,
+                retry_wake,
                 admitted,
                 approval,
             })
@@ -429,7 +442,7 @@ struct DesktopTurn<'a> {
 }
 
 enum Runner {
-    Byok(ByokAskRunner, Box<TurnRoutes>),
+    Byok(ByokClient, Box<TurnRoutes>),
     Cli(cli::Adapter),
 }
 
@@ -441,7 +454,7 @@ fn run_job(
     notify: &watch::Sender<Option<u64>>,
     desktop: Option<DesktopTurn<'_>>,
 ) -> Result<()> {
-    let (runner, routes) = match runner {
+    let (client, routes) = match runner {
         Runner::Cli(adapter) => {
             return cli::run(
                 owner,
@@ -452,13 +465,14 @@ fn run_job(
                 adapter,
             );
         }
-        Runner::Byok(runner, routes) => (runner, routes),
+        Runner::Byok(client, routes) => (client, routes),
     };
     let include_context = desktop.is_some();
     let Job {
         trim,
         task,
         cancellation,
+        retry_wake,
         admitted,
         approval,
     } = job;
@@ -549,7 +563,7 @@ fn run_job(
                 routes,
                 capacity,
                 cancellation: &cancellation,
-                client: &runner.client,
+                client,
                 notify,
                 store: &owner.store,
             }
@@ -557,8 +571,7 @@ fn run_job(
         }
         Ok(())
     })();
-    // Serialize once on this blocking owner. The exact bytes reserved for
-    // a plain chat are sent unchanged, including large image parts.
+    // Freeze all request inputs on this blocking owner before admission.
     let prepared = summary.and_then(|()| -> Result<_> {
         if workspace.is_some() {
             return Ok(None);
@@ -593,6 +606,8 @@ fn run_job(
         let result = harness::run(
             harness::Turn {
                 allowance,
+                retry_wake,
+                loop_guard: Default::default(),
                 trim,
                 output: desktop.ok_or(ExecutionError::State)?.output,
                 workspace,
@@ -604,7 +619,7 @@ fn run_job(
                 executor,
                 chat,
                 approval,
-                client: &runner.client,
+                client,
                 writer,
                 meter: &meter,
                 cancellation,
@@ -618,23 +633,42 @@ fn run_job(
             result => result,
         };
     }
-    match runner.run_admitted(
-        Admitted {
-            writer,
+    notify.send_replace(None);
+    let result = (|| -> Result<_> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        stream::Step {
+            client,
+            cancellation: &cancellation,
+            retry_wake: &retry_wake,
+            deadline: tokio::time::Instant::from_std(allowance.deadline),
+            writer: &mut writer,
+            notify,
             meter: &meter,
-        },
-        Ok(plain.ok_or(ExecutionError::State)?),
-        allowance
-            .deadline
-            .saturating_duration_since(std::time::Instant::now()),
-        cancellation,
-        |_| {
-            notify.send_replace(None);
-            Ok(())
-        },
-        seal,
-    ) {
-        // The runner already committed a sanitized failure and the terminal state.
+            first: true,
+            staged: false,
+        }
+        .run(
+            &runtime,
+            plain.ok_or(ExecutionError::State)?,
+            || chat.prepare_step(&flint_core::ToolConversation::new(chat.format), None, false),
+            &mut 0,
+        )
+    })();
+    seal()?;
+    let outcome = match &result {
+        Ok(_) if cancellation.is_cancelled() => AskOutcome::Cancelled,
+        Ok(step) if step.round.is_none() && !step.text.trim().is_empty() => {
+            AskOutcome::Answered(&step.text)
+        }
+        Ok(_) => AskOutcome::Failed,
+        Err(error) => super::failure_outcome(error),
+    };
+    writer.finish(outcome, crate::now_ms()?)?;
+    notify.send_replace(None);
+    match result {
         Ok(_) | Err(ExecutionError::Byok(_)) => Ok(()),
         Err(error) => Err(error),
     }
@@ -722,7 +756,7 @@ impl AgentBackend for SessionBackend {
             }
             match command {
                 BackendControl::Cancel { .. } => {
-                    active.cancellation.cancel();
+                    active.cancel();
                     Ok(())
                 }
                 BackendControl::Reply {
