@@ -42,6 +42,19 @@ pub(super) fn add(db: &History, path: &str) -> Result<Workspace> {
         .filter(|s| s.len() <= 8192)
         .ok_or_else(|| rejected("项目路径过长或无效"))?;
     let workspaces = db.workspaces().map_err(unavailable)?;
+    if db
+        .desktop_settings()
+        .map_err(unavailable)?
+        .cli_engines
+        .iter()
+        .any(|p| {
+            Path::new(&p.program)
+                .parent()
+                .is_some_and(|dir| crate::worktree::overlaps(dir, &root))
+        })
+    {
+        return Err(rejected("项目与本地 CLI 程序目录不能重叠"));
+    }
     for workspace in &workspaces {
         if let Some((directory, _)) = db.cli(workspace.workspace_id).map_err(unavailable)? {
             let directory = Path::new(&directory);

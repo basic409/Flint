@@ -122,8 +122,7 @@ impl Fixture {
                     model_id: "local".into(),
                     reasoning_effort: None,
                 }),
-                planner: None,
-                summarizer: None,
+                ..RoleRouting::default()
             },
         })?;
         let Reply::WorkspaceAdded { workspace } = client.command(&Command::AddWorkspace {

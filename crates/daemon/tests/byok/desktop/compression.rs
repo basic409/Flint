@@ -290,6 +290,7 @@ fn automatic_trim_and_interrupted_summary_preserve_one_hundred_answers() -> Test
             executor: Some(reference("p", "local")),
             planner: Some(reference("p", "planner")),
             summarizer: Some(reference("p", "summary")),
+            ..RoleRouting::default()
         },
     })?;
     let (pending, ready) = std::sync::mpsc::sync_channel(1);

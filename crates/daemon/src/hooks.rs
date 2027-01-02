@@ -31,9 +31,15 @@ impl Lifecycle {
     pub fn freeze(turn: &Turn<'_>) -> Self {
         let hooks = Hooks::discover(turn.store, turn.workspace.root());
         let mut keys = turn.mcp.keys.clone();
-        keys.push(turn.config.api_key.clone());
-        if let Some((executor, _)) = &turn.executor {
-            keys.push(executor.api_key.clone());
+        if let Some(key) = turn.config.key() {
+            keys.push(key.clone());
+        }
+        if let Some(key) = turn
+            .executor
+            .as_ref()
+            .and_then(|(executor, _)| executor.key())
+        {
+            keys.push(key.clone());
         }
         Self {
             hooks,

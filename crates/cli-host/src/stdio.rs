@@ -201,12 +201,13 @@ impl StdioPeer {
     pub fn close(&mut self) -> io::Result<()> {
         #[cfg(unix)]
         self.closing.store(true, Ordering::Relaxed);
-        self.send.take();
         let Some(mut job) = self.job.take() else {
             return Ok(());
         };
-        // Signal descendants even if the leader has already closed its pipe.
+        // Keep the idle worker (and stdin) alive through group termination.
+        // Otherwise EOF can race the first signal as the leader exits on Darwin.
         let stopped = job.stop(Duration::from_secs(2));
+        self.send.take();
         drop(job);
         if let Some(worker) = self.worker.take() {
             match worker
