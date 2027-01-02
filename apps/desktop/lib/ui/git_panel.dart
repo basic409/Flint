@@ -694,7 +694,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     FlintButton(
                       size: FlintButtonSize.toolbar,
                       label: '清理工作树',
-                      danger: true,
+                      tonal: true,
                       disabledTooltip: _mutationBlock,
                       onPressed: _mutationBlock != null
                           ? null
@@ -887,20 +887,14 @@ class _GitBanner extends StatelessWidget {
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
-        color: danger ? p.dangerBg : p.surface,
+        color: danger ? p.elevated : p.surface,
         borderRadius: BorderRadius.circular(10),
       ),
       child: Row(
         spacing: 8,
         children: [
           Expanded(
-            child: Text(
-              text,
-              style: FlintText.style(
-                size: 12,
-                color: danger ? p.dangerFg : p.fg,
-              ),
-            ),
+            child: Text(text, style: FlintText.style(size: 12, color: p.fg)),
           ),
           if (actionLabel != null && onAction != null)
             FlintButton(
@@ -944,7 +938,8 @@ class _GitApprovalCard extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: p.dangerBg,
-        borderRadius: BorderRadius.circular(FlintButtonSize.radius + 12),
+        border: p.hairline,
+        borderRadius: BorderRadius.circular(14),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

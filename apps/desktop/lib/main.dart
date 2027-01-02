@@ -109,7 +109,11 @@ class _FlintState extends State<Flint> {
             'dark': dark,
             'captionColor': palette.bg.toARGB32(),
             'textColor': palette.fg.toARGB32(),
-            'borderColor': palette.divider.toARGB32(),
+            // DWM consumes opaque RGB and ignores the alpha channel.
+            'borderColor': Color.alphaBlend(
+              palette.divider,
+              palette.bg,
+            ).toARGB32(),
           })
           .catchError((Object _) {}),
     );
