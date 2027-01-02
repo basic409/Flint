@@ -116,6 +116,15 @@ fn sanitize(text: &str, keys: &[ApiKey]) -> String {
 // Inspect whole lines before taking a byte window. A segment can start in
 // the middle of a key, a folded header or a multiline private key block.
 fn sanitize_range(text: &str, range: Range<usize>, keys: &[ApiKey]) -> String {
+    sanitize_segment(text, range, keys, None)
+}
+
+fn sanitize_segment(
+    text: &str,
+    range: Range<usize>,
+    keys: &[ApiKey],
+    user_notes: Option<&mut Handoff>,
+) -> String {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}' | '\u{feff}')
@@ -128,6 +137,11 @@ fn sanitize_range(text: &str, range: Range<usize>, keys: &[ApiKey]) -> String {
     {
         return REDACTED.into();
     }
+    // Stage only the bounded quotes until the full output passes validation.
+    let mut staged = user_notes.as_ref().map(|notes| Handoff {
+        constraints: notes.constraints.clone(),
+        ..Handoff::default()
+    });
     let mut out = String::new();
     let (mut pem, mut continued, mut offset) = (false, false, 0);
     for line in text.split_inclusive('\n') {
@@ -158,6 +172,13 @@ fn sanitize_range(text: &str, range: Range<usize>, keys: &[ApiKey]) -> String {
                 out.push('\n');
             }
         } else if let Some(part) = line.get(start..end) {
+            // Only the requested bytes go on the wire. Quote a user line
+            // once, in the segment that consumes its final byte.
+            if end == line.len()
+                && let Some(notes) = &mut staged
+            {
+                notes.constraints(line);
+            }
             out.push_str(part);
         }
     }
@@ -166,6 +187,9 @@ fn sanitize_range(text: &str, range: Range<usize>, keys: &[ApiKey]) -> String {
     {
         REDACTED.into()
     } else {
+        if let (Some(notes), Some(staged)) = (user_notes, staged) {
+            notes.constraints = staged.constraints;
+        }
         out
     }
 }
@@ -351,6 +375,22 @@ impl Handoff {
         // A provider may echo an earlier preamble. Rebuild it from the
         // current host records, including any repaired checks.
         let body = Self::split_memo(&clean).1;
+        // An echoed checklist is attached separately. It cannot by itself
+        // authorize replacing a draft, even when we have local evidence.
+        let filtered;
+        let body = if self.goal.is_empty() {
+            body
+        } else {
+            filtered = body
+                .lines()
+                .filter(|line| {
+                    let line = line.trim();
+                    line.is_empty() || !self.goal.lines().any(|goal| goal.trim() == line)
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            filtered.as_str()
+        };
         if body
             .lines()
             .all(|s| matches!(s.trim(), "" | REDACTED | "[redacted sensitive output]"))
@@ -380,7 +420,7 @@ impl Handoff {
                 lines.push(format!("变更 {path}"));
             }
         }
-        let memo = if lines.is_empty() && self.goal.is_empty() {
+        let memo = if lines.is_empty() {
             body.to_owned()
         } else {
             let rest = body
@@ -388,18 +428,39 @@ impl Handoff {
                 .filter(|line| {
                     !lines.iter().any(|row| row == line)
                         && !self.constraints.iter().any(|quote| quote == line)
-                        && (line.is_empty() || !self.goal.lines().any(|goal| goal == *line))
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            if lines.is_empty() {
-                rest
-            } else {
-                format!("{LOCAL_HEADER}{}\n\n{rest}", lines.join("\n"))
-            }
+            format!("{LOCAL_HEADER}{}\n\n{rest}", lines.join("\n"))
         };
         let memo = sanitize(&memo, keys);
         batch.accepts_memo(&memo).then_some(memo)
+    }
+
+    fn publish(
+        &self,
+        db: &mut History,
+        batch: &SummaryBatch,
+        request: &str,
+        reply: &str,
+        keys: &[ApiKey],
+        cancellation: &CancellationToken,
+    ) -> Result<CompactionState> {
+        let memo = self.memo(batch, reply, keys);
+        // Both entry points must observe cancellation after validation and
+        // before storage compares the draft cursor under its write lock.
+        if cancellation.is_cancelled() {
+            return Err(ByokError::Cancelled.into());
+        }
+        let Some(memo) = memo else {
+            return Ok(CompactionState::Failed);
+        };
+        db.save_summary(batch, request, &memo)?;
+        Ok(if batch.next_byte().is_some() {
+            CompactionState::Partial
+        } else {
+            CompactionState::Completed
+        })
     }
 }
 
@@ -493,7 +554,12 @@ fn source(
                     if original.get(range.clone()) != Some(part) {
                         return Err(ExecutionError::State);
                     }
-                    item[field] = Value::String(sanitize_range(original, range, keys));
+                    item[field] = Value::String(sanitize_segment(
+                        original,
+                        range,
+                        keys,
+                        (field == "user").then_some(&mut notes),
+                    ));
                 }
             }
             if let Some(raw) = item["metadata_json"].as_str().filter(|s| !s.is_empty()) {
@@ -513,8 +579,8 @@ fn source(
             scrub(&mut item["user"], keys);
             scrub(&mut item["assistant"], keys);
             metadata(item, keys, &mut notes);
+            notes.constraints(item["user"].as_str().ok_or(ExecutionError::State)?);
         }
-        notes.constraints(item["user"].as_str().ok_or(ExecutionError::State)?);
     }
     chat.messages[0].content = input.to_string();
     if batch.next_byte().is_some() {
@@ -639,8 +705,7 @@ impl Job<'_> {
                     "cli-summary".into(),
                 )
             }
-        }
-        .map(|memo| notes.memo(&batch, &memo, keys));
+        };
         if !allowance.budget.settle(cost.as_deref())? {
             writer.record_tool_result(
                 "context-summary",
@@ -653,9 +718,17 @@ impl Job<'_> {
             writer.record_tool_result("context-summary", false, SummaryBatch::CANCELLED)?;
             return Err(ByokError::Cancelled.into());
         }
-        match result {
-            Ok(Some(memo)) => {
-                db.save_summary(&batch, &chat.request_id, &memo)?;
+        match result.and_then(|reply| {
+            notes.publish(
+                &mut db,
+                &batch,
+                &chat.request_id,
+                &reply,
+                keys,
+                self.cancellation,
+            )
+        }) {
+            Ok(CompactionState::Partial | CompactionState::Completed) => {
                 let target = batch.target();
                 let status = if batch.next_byte().is_some() {
                     format!("已保存第 {target} 轮的部分摘要，后续会继续整理。")
@@ -670,9 +743,10 @@ impl Job<'_> {
                 writer.record_tool_result("context-summary", true, &status)?;
             }
             Err(ExecutionError::Byok(ByokError::Cancelled)) => {
+                writer.record_tool_result("context-summary", false, SummaryBatch::CANCELLED)?;
                 return Err(ByokError::Cancelled.into());
             }
-            Ok(None) => {
+            Ok(_) => {
                 writer.record_tool_result(
                     "context-summary",
                     false,
@@ -833,15 +907,14 @@ impl SessionBackend {
         if cancellation.is_cancelled() || !allowance.budget.settle(cost.as_deref())? {
             return Ok(CompactionState::Failed);
         }
-        let Some(memo) = notes.memo(&batch, &result?, keys) else {
-            return Ok(CompactionState::Failed);
-        };
-        db.save_summary(&batch, &chat.request_id, &memo)?;
-        Ok(if batch.next_byte().is_some() {
-            CompactionState::Partial
-        } else {
-            CompactionState::Completed
-        })
+        notes.publish(
+            &mut db,
+            &batch,
+            &chat.request_id,
+            &result?,
+            keys,
+            cancellation,
+        )
     }
 }
 
@@ -1123,6 +1196,208 @@ mod tests {
         for bytes in 0..=256 {
             assert!(clipped(&long, bytes).len() <= bytes);
         }
+    }
+
+    #[test]
+    fn a_rule_split_between_unicode_segments_is_quoted_once_when_complete() -> Test {
+        let root = tempfile::tempdir()?;
+        let mut db = History::open(root.path())?;
+        db.init_desktop()?;
+        let rule = "Never discard 标记🍂或改变顺序。";
+        let prefix = "界🍂".repeat(115);
+        let question = format!("{prefix}\n{rule}\n{}", "文".repeat(200));
+        db.start_streamed_ask("s", "a", "a", &question, &usage("a")?, 1)?
+            .finish(AskOutcome::Answered("done"), 2)?;
+        let mut last = 0;
+        for i in 0..6 {
+            let batch = db.manual_summary_batch("s", 8192, 1024)?.ok_or("segment")?;
+            let mut req = chat("")?;
+            let notes = source(&mut req, &batch, &db, "s", &[])?;
+            let input: Value = serde_json::from_str(&req.messages[0].content)?;
+            let item = &input["turns"][0];
+            assert_eq!(item["segment"]["start_byte"], last);
+            if i == 0 {
+                let cut = batch.next_byte().ok_or("split")?;
+                assert!(
+                    (prefix.len() + 7..prefix.len() + 1 + rule.len()).contains(&cut),
+                    "{cut}"
+                );
+                assert!(question.is_char_boundary(cut));
+                assert!(notes.constraints.is_empty());
+            } else {
+                assert_eq!(notes.constraints, [rule]);
+                assert!(!req.messages[0].content.contains(&prefix));
+            }
+            let memo = notes.memo(&batch, "继续", &[]).ok_or("memo")?;
+            let bill = Usage {
+                role: ModelRole::Summarizer,
+                ..usage(&format!("compact:{i}"))?
+            };
+            db.record_manual_summary_usage(&batch, &bill)?;
+            db.save_summary(&batch, &bill.request_id, &memo)?;
+            let Some(next) = batch.next_byte() else {
+                assert_eq!(db.chat_context("s")?[0].1.matches(rule).count(), 1);
+                return Ok(());
+            };
+            assert!(next > last);
+            last = next;
+        }
+        Err("did not finish".into())
+    }
+
+    #[test]
+    fn changed_goal_and_invalid_retries_keep_the_published_memo_and_draft() -> Test {
+        use flint_storage::{GoalCriterion, GoalStatus, SessionGoalRecord};
+
+        let root = tempfile::tempdir()?;
+        let mut db = History::open(root.path())?;
+        db.init_desktop()?;
+        let session = db.create_chat()?.session_id;
+        let goal = |label: &str| SessionGoalRecord {
+            objective: format!("目标 {label}"),
+            criteria: vec![GoalCriterion {
+                id: "check".into(),
+                text: format!("核验 {label} 🚀"),
+                done: false,
+            }],
+            status: GoalStatus::Active,
+        };
+        let id = crate::desktop::chat_number(&session).ok_or("chat id")?;
+        let anchor = |db: &History| super::super::harness::goal_anchor(db, Some(id));
+        let active = CancellationToken::new();
+        let bill = |id: &str| -> serde_json::Result<Usage> {
+            Ok(Usage {
+                role: ModelRole::Summarizer,
+                ..usage(&format!("compact:{id}"))?
+            })
+        };
+        let manual = |db: &History| {
+            db.manual_summary_batch(&session, 8192, 1024)?
+                .ok_or(HistoryError::Invalid("missing batch"))
+        };
+        db.set_session_goal(id, Some(&goal("甲")))?;
+        let old = anchor(&db)?;
+        let rule = "Only edit 模块一。";
+        db.start_streamed_ask(&session, "a", "a", rule, &usage("a")?, 1)?
+            .finish(AskOutcome::Answered("初稿"), 2)?;
+        let first = manual(&db)?;
+        let notes = source(&mut chat(&old)?, &first, &db, &session, &[])?;
+        let memo = notes
+            .memo(&first, &format!("已核对{old}"), &[])
+            .ok_or("first")?;
+        let initial = bill("first")?;
+        db.record_manual_summary_usage(&first, &initial)?;
+        db.save_summary(&first, &initial.request_id, &memo)?;
+        assert!(!memo.contains('甲'));
+
+        let long = "片段🍂".repeat(175);
+        db.start_streamed_ask(&session, "b", "b", "检查分段", &usage("b")?, 3)?
+            .finish(AskOutcome::Answered(&long), 4)?;
+        let before = db.chat_context(&session)?;
+        let part = manual(&db)?;
+        let offset = part.next_byte().ok_or("first segment")?;
+        let notes = source(&mut chat(&old)?, &part, &db, &session, &[])?;
+        let draft = notes.memo(&part, "草稿", &[]).ok_or("draft")?;
+        let partial = bill("part")?;
+        db.record_manual_summary_usage(&part, &partial)?;
+        db.save_summary(&part, &partial.request_id, &draft)?;
+        let failed = manual(&db)?;
+        let old_notes = source(&mut chat(&old)?, &failed, &db, &session, &[])?;
+        let blank = bill("blank")?;
+        db.record_manual_summary_usage(&failed, &blank)?;
+        assert_eq!(
+            old_notes.publish(&mut db, &failed, &blank.request_id, "  \n", &[], &active)?,
+            CompactionState::Failed
+        );
+
+        db.set_session_goal(id, Some(&goal("乙")))?;
+        drop(db);
+        let mut db = History::open(root.path())?;
+        let live = anchor(&db)?;
+        let retry = db
+            .automatic_summary_batch(&session, 8192, 1024)?
+            .ok_or("resume")?;
+        assert_eq!(failed.input(), retry.input());
+        let mut req = chat(&live)?;
+        let notes = source(&mut req, &retry, &db, &session, &[])?;
+        let system = req.system.as_deref().ok_or("system")?;
+        assert_eq!(system.matches("目标 乙").count(), 1);
+        assert_eq!(system.matches("- [ ] check 核验 乙 🚀").count(), 1);
+        assert!(!system.contains('甲'));
+        let input: Value = serde_json::from_str(&req.messages[0].content)?;
+        assert_eq!(input["previous_through"], 1);
+        assert_eq!(input["previous"], draft);
+        assert_eq!(input["turns"][0]["segment"]["start_byte"], offset);
+        assert!(!retry.input().contains(['甲', '乙']));
+        let resumed = manual(&db)?;
+        assert_eq!(resumed.input(), retry.input());
+        for (name, invalid) in [
+            ("goal", &live[..]),
+            ("echo", "  - [ ] check 核验 乙 🚀  "),
+            ("large", &"🍂".repeat(1025)),
+        ] {
+            let attempt = bill(name)?;
+            db.record_manual_summary_usage(&resumed, &attempt)?;
+            assert_eq!(
+                notes.publish(
+                    &mut db,
+                    &resumed,
+                    &attempt.request_id,
+                    invalid,
+                    &[],
+                    &active
+                )?,
+                CompactionState::Failed
+            );
+            assert_eq!(manual(&db)?.input(), failed.input());
+        }
+        let cancel = CancellationToken::new();
+        let cancelled = bill("cancelled")?;
+        db.record_manual_summary_usage(&resumed, &cancelled)?;
+        cancel.cancel();
+        assert!(matches!(
+            notes.publish(
+                &mut db,
+                &resumed,
+                &cancelled.request_id,
+                "取消的草稿",
+                &[],
+                &cancel
+            ),
+            Err(ExecutionError::Byok(ByokError::Cancelled))
+        ));
+        drop(db);
+        let mut db = History::open(root.path())?;
+        assert_eq!(db.chat_context(&session)?, before);
+        assert_eq!(manual(&db)?.input(), failed.input());
+
+        for i in 0..8 {
+            let batch = manual(&db)?;
+            let notes = source(&mut chat(&live)?, &batch, &db, &session, &[])?;
+            let reply = "已整理\n  - [ ] check 核验 乙 🚀  ";
+            let memo = notes.memo(&batch, reply, &[]).ok_or("valid retry")?;
+            assert_eq!(memo.matches(rule).count(), 1);
+            assert!(!memo.contains(['甲', '乙']));
+            let usage = bill(&format!("retry-{i}"))?;
+            db.record_manual_summary_usage(&batch, &usage)?;
+            let mut publish =
+                || notes.publish(&mut db, &batch, &usage.request_id, reply, &[], &active);
+            let state = publish()?;
+            assert!(publish().is_err());
+            if batch.next_byte().is_none() {
+                assert_eq!(state, CompactionState::Completed);
+                let after = db.chat_context(&session)?;
+                assert_eq!(after.len(), 1);
+                assert!(after[0].0.contains("through #2."));
+                assert_eq!(after[0].1, memo);
+                assert!(db.manual_summary_batch(&session, 8192, 1024)?.is_none());
+                assert_eq!(db.next_export_turn(&session, 1, 2)?.assistant_text, long);
+                return Ok(());
+            }
+            assert_eq!(state, CompactionState::Partial);
+            assert_eq!(db.chat_context(&session)?, before);
+        }
+        Err("did not finish".into())
     }
 
     #[test]
