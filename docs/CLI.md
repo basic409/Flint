@@ -29,7 +29,7 @@ flint usage --days 7 --json
 
 | Command | Description |
 | --- | --- |
-| `flint doctor [--json] [--strict]` | Check local storage, SQLite, daemon connectivity, the system keyring, Git and counts of configured providers, models and MCP servers. |
+| `flint doctor [--json] [--strict]` | Check local storage, SQLite, daemon connectivity, the system keyring, Git, provider/model/MCP counts, plugin packages and local CLI engine paths. |
 | `flint completions bash\|zsh\|fish\|powershell` | Write a completion script for the selected shell to stdout. No daemon is required. |
 | `flint status` | Check daemon connectivity, CLI package version, unarchived session count and workspace count |
 | `flint server-info` | Print the running daemon’s package version, executable path and PID |
@@ -38,6 +38,11 @@ flint usage --days 7 --json
 `doctor` and aggregate usage reports read local history without starting the daemon or migrating the database. If the daemon is stopped, the connectivity check fails, but you can still get aggregate usage reports.
 
 `doctor --json` writes one JSON object to stdout even when a check fails. Each check reports `ok`, `warn` or `error`. A headless session may leave keyring availability unconfirmed (`warn`). The probe reads no stored credentials. Warnings alone return 0 by default and 1 with `--strict`. Errors return 1, with exit code 3 taking precedence when the daemon is unreachable. The top-level `ok` is true exactly when the exit code is 0. The `strict` field records which policy was used.
+
+Two read-only checks also provide top-level JSON summaries. An unavailable summary is `null` and the corresponding check reports `warn`.
+
+- `plugins` uses the same current-directory and global inventory as `flint plugins list`, including disabled packages. It reports package `count`, total `diagnostics` and the number of missing or malformed manifests in `invalid_manifests`. The `paths` array groups those failures by masked path pattern and count. Any diagnostic or a fallback to global plugins alone (`global_only: true`) triggers a warning.
+- `cli_engines` reads all configured profiles, including disabled ones, from a matching running daemon. It reports `count`, `available` and `unavailable` without printing names, paths or arguments. Missing or unusable executable paths trigger a warning. The check inspects local files without launching engines, contacting providers or testing login status.
 
 ### Workspaces and sessions
 
@@ -68,7 +73,7 @@ For example, run `flint sessions export chat-1 --format json --output conversati
 
 ### Worktrees and project memory
 
-These commands print a table by default. Add `--json` for one JSON object on stdout on success. For `list` and `prune`, `--workspace` accepts a numeric ID from `flint workspaces` or a relative or absolute path to the registered root. Use `--workspace .` at the project root. Only omitting the flag searches upwards for the nearest registered workspace. A missing or unmatched path returns 4.
+Add `--json` for one JSON object on stdout on success. For all `memory` commands, `worktrees list` and `worktrees prune`, `--workspace` accepts a numeric ID from `flint workspaces` or a relative or absolute path to the registered root. Use `--workspace .` at the project root. Only omitting the flag searches upwards for the nearest registered workspace. A missing or unmatched path returns 4.
 
 | Command | Result |
 | --- | --- |
@@ -76,6 +81,14 @@ These commands print a table by default. Add `--json` for one JSON object on std
 | `flint worktrees preflight <WORKTREE_ID> [--json]` | Read-only merge forecast with `target_branch`, `target_head`, `merge_check` and exact relative paths in `conflicts`. |
 | `flint worktrees prune [--workspace ID\|PATH] [--apply] [--json]` | Preview all `candidates` and their protection status. Only `--apply` requests removal. The `pruned` array lists confirmed removals by branch. |
 | `flint memory list [--workspace ID\|PATH] [--json]` | Include disabled notes. Each `memories[]` entry contains only `id`, redacted `title`, `pinned` and `enabled`. The table clips titles after 48 Unicode characters. JSON keeps the complete sanitized title. Note bodies are always omitted. An empty list returns 0 with just the table header or an empty array in `memories`. |
+| `flint memory add <TITLE> --content <TEXT> [--pinned] [--disabled] [--workspace ID\|PATH] [--json]` | Create an enabled, unpinned note by default. JSON contains `workspace_id` and a single `memory` with the same fields as a list entry. |
+| `flint memory pin\|unpin <ID> [--workspace ID\|PATH] [--json]` | Change only the pinned state. Returns the same summary as `add`. |
+| `flint memory enable\|disable <ID> [--workspace ID\|PATH] [--json]` | Include or exclude the note from project context without deleting it. Returns the same summary as `add`. |
+| `flint memory remove <ID> [--workspace ID\|PATH] [--json]` | **Delete immediately without a prompt.** JSON contains `workspace_id` and `removed_id`. |
+
+For example, run `flint memory add "Tests" --content "Run cargo test before merging" --pinned --json` and use the returned `memory.id` for later changes. Titles and bodies must contain non-whitespace text and are limited to 96 and 2048 Unicode characters respectively. Each workspace holds up to 32 notes. Keep secrets out of `--content` because shell history and process listings can record arguments.
+
+Memory commands omit bodies from results and errors. Invalid arguments return 2. A missing note or workspace returns 4. A rejected save (for example, sensitive text or a full workspace) returns 1. If the daemon masks the note, Flint refuses to overwrite it to change a flag. Errors go to stderr and leave stdout empty.
 
 Copy a `worktree_id` from the list, for example `flint worktrees preflight 1:chat-2:edit --json`. It identifies the workspace, session and turn, so the command works from any directory. A deleted chat or a masked turn ID yields `null` in the list. Both commands show up to 48 characters of the target branch in the table. Their JSON includes the full sanitized `target_branch` and full `target_head` commit ID.
 
@@ -203,4 +216,4 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 | `1` | A failed check, a warning under `doctor --strict`, a runtime error, or a synchronous task that failed, was cancelled or exceeded its budget |
 | `2` | Invalid arguments or flag combination |
 | `3` | Daemon unreachable or connection lost |
-| `4` | Requested session, workspace, plugin or local history store unavailable |
+| `4` | Requested session, workspace, memory entry, plugin or local history store unavailable |

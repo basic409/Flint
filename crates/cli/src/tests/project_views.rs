@@ -47,6 +47,95 @@ fn redacts_a_complete_memory_title_before_clipping_in_either_format() -> Result<
 }
 
 #[test]
+fn memory_updates_never_write_back_masked_or_ambiguous_rows() {
+    for (workspace_id, copies) in [(1, 1), (1, 2), (2, 1)] {
+        let mut out = Vec::new();
+        let error = project::run(
+            |command| {
+                assert!(matches!(
+                    command,
+                    Command::ListWorkspaceMemories { workspace_id: 1 }
+                ));
+                Ok(Reply::WorkspaceMemories {
+                    workspace_id,
+                    memories: (0..copies)
+                        .map(|_| WorkspaceMemory {
+                            id: 1,
+                            title: "[redacted]".into(),
+                            content: "[redacted]".into(),
+                            pinned: false,
+                            enabled: true,
+                            updated_at: WireU64(0),
+                        })
+                        .collect(),
+                })
+            },
+            options(&["memory", "pin", "1", "--workspace", "1", "--json"]),
+            &mut out,
+            &mut io::sink(),
+        )
+        .expect_err("must refuse the edit");
+        assert!(out.is_empty());
+        if copies == 1 && workspace_id == 1 {
+            assert!(error.to_string().contains("脱敏"));
+        } else {
+            assert!(error.is::<LocalIpcError>());
+        }
+    }
+}
+
+#[test]
+fn memory_add_rejects_unrelated_replies_and_hides_backend_details() {
+    for rejected in [false, true] {
+        let mut out = Vec::new();
+        let error = project::run(
+            |command| {
+                assert!(matches!(
+                    command,
+                    Command::UpsertWorkspaceMemory {
+                        workspace_id: 1,
+                        id: None,
+                        ..
+                    }
+                ));
+                if rejected {
+                    return Err(LocalIpcError::Backend(BackendError::Rejected {
+                        reason: "private body".into(),
+                    }));
+                }
+                Ok(Reply::WorkspaceMemorySaved {
+                    workspace_id: 2,
+                    memory: WorkspaceMemory {
+                        id: 1,
+                        title: "title".into(),
+                        content: "private body".into(),
+                        pinned: false,
+                        enabled: true,
+                        updated_at: WireU64(0),
+                    },
+                })
+            },
+            options(&[
+                "memory",
+                "add",
+                "title",
+                "--content",
+                "private body",
+                "--workspace",
+                "1",
+                "--json",
+            ]),
+            &mut out,
+            &mut io::sink(),
+        )
+        .expect_err("failed or mismatched save");
+        let (code, message) = diagnostic(error.as_ref(), project::message);
+        assert_eq!(code, 1);
+        assert!(out.is_empty() && !message.contains("private body"));
+    }
+}
+
+#[test]
 fn implicit_memory_uses_nearest_root_but_relative_selectors_are_exact() -> Result<()> {
     let here = env::current_dir()?.canonicalize()?;
     let parent = here.parent().ok_or("parent directory")?;

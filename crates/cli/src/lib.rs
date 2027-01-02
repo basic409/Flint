@@ -72,6 +72,12 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
                                             默认只读预览，--apply 逐棵批准回收，不再提示，保留分支和提交
   flint memory list [--workspace ID|PATH] [--json]
                                             查看项目记忆的脱敏标题、置顶和启用状态
+  flint memory add TITLE --content TEXT [--pinned] [--disabled] [--workspace ID|PATH] [--json]
+                                            新增记忆，标题最多 96 字符，正文最多 2048 字符
+  flint memory pin|unpin|enable|disable ID [--workspace ID|PATH] [--json]
+                                            置顶、取消置顶、启用或停用一条记忆
+  flint memory remove ID [--workspace ID|PATH] [--json]
+                                            立即删除一条记忆，不再提示
   flint sessions [--archived] [--before N]  会话和工作区
   flint sessions list [--workspace ID] [--limit N] [--archived] [--json]
                                             按最近事件倒序，默认 20 条，--archived 仅查归档
@@ -114,7 +120,7 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
   flint usage SESSION                       单个会话用量和费用
   flint usage [--days N] [--json]             本地用量、消息和已知费用汇总
   flint stats [--days N] [--json]             本地用量、消息和已知费用汇总
-  flint doctor [--json] [--strict]            离线检查本机环境，--strict 将警告也视为失败
+  flint doctor [--json] [--strict]            离线检查本机环境、插件和 CLI 引擎路径，--strict 将警告也视为失败
   flint completions bash|zsh|fish|powershell 输出对应 Shell 的补全脚本
   flint events SESSION [--after N] [--follow]
                                             读取一页事件或持续订阅
@@ -1103,6 +1109,12 @@ fn diagnostic(
         }
         Some(LocalIpcError::Backend(flint_protocol::BackendError::Rejected { reason })) => {
             match reason.as_str() {
+                "项目记忆不存在" => {
+                    return (
+                        MISSING,
+                        "项目记忆不存在，请运行 flint memory list 核对 ID 和工作区".into(),
+                    );
+                }
                 "会话不存在" => {
                     return (
                         MISSING,
@@ -1157,7 +1169,18 @@ fn dispatch(
         };
     }
     let Some(action) = parse(args) else {
-        let _ = writeln!(err, "参数无效。请运行 flint --help");
+        let hint = match args {
+            ["memory", "add", ..] => {
+                "新增记忆需要非空标题（最多 96 字符）和 --content 正文（最多 2048 字符），请检查参数并运行 flint --help"
+            }
+            [
+                "memory",
+                "pin" | "unpin" | "enable" | "disable" | "remove",
+                ..,
+            ] => "记忆 ID 必须是正整数，请检查参数并运行 flint --help",
+            _ => "参数无效。请运行 flint --help",
+        };
+        let _ = writeln!(err, "{hint}");
         return ExitCode::from(ARGUMENT);
     };
     let message = match action {

@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod inventory;
+
 const EXPECTED_SCHEMA_VERSION: u32 = 11;
 const DAY_MS: u64 = 86_400_000;
 const KEYRING_BACKEND: &str = if cfg!(windows) {
@@ -432,21 +434,28 @@ pub(super) fn doctor(
     strict: bool,
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
-    let storage = store_check(endpoint.and_then(LocalHistoryEndpoint::store_directory));
+    let store = endpoint.and_then(LocalHistoryEndpoint::store_directory);
+    let storage = store_check(store);
     let report = endpoint.and_then(|endpoint| LocalReport::open(endpoint).ok());
     let version = report.as_ref().map(LocalReport::schema_version);
     let sqlite = sqlite_check(version);
     let (catalog, catalog_value) = catalog_check(report.as_ref());
     drop(report);
-    let daemon_version = endpoint.and_then(|endpoint| {
-        LocalHistoryClient::connect(endpoint)
-            .and_then(|mut client| client.report_version())
-            .ok()
-    });
+    let mut client = endpoint.and_then(|endpoint| LocalHistoryClient::connect(endpoint).ok());
+    let daemon_version = client
+        .as_mut()
+        .and_then(|client| client.report_version().ok());
     let daemon = daemon_check(daemon_version.as_deref());
+    let (engines, engine_value) =
+        inventory::engines(client.as_mut().filter(|_| daemon.state == CheckState::Ok));
+    drop(client);
+    let (plugins, plugin_value) =
+        inventory::plugins(store, std::env::current_dir().ok().as_deref());
     let keyring = keyring_check(keyring_available());
     let git = git_check();
-    let checks = [storage, sqlite, daemon, keyring, git, catalog];
+    let checks = [
+        storage, sqlite, daemon, keyring, git, catalog, plugins, engines,
+    ];
     let (code, summary) = conclusion(&checks, strict);
     if json_output {
         line(
@@ -460,6 +469,8 @@ pub(super) fn doctor(
                 "keyring_backend": KEYRING_BACKEND,
                 "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
                 "catalog": catalog_value,
+                "plugins": plugin_value,
+                "cli_engines": engine_value,
                 "schema_version": version,
             }),
         )?;
