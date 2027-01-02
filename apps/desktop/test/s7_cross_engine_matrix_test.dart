@@ -12,6 +12,7 @@ import 'package:flint/ui/transcript.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'desktop_cursors.dart';
 import 's6_cli_engines_test.dart' show engine, pump, settings, tap;
 
 const other = CliEngineProfile(
@@ -64,15 +65,7 @@ void expectNeutral(WidgetTester tester, Finder root) {
     neutral(icon.color);
   }
   for (final region in descendants<MouseRegion>()) {
-    expect(
-      region.cursor,
-      isIn(const <MouseCursor>[
-        MouseCursor.defer,
-        SystemMouseCursors.basic,
-        SystemMouseCursors.click,
-        SystemMouseCursors.text,
-      ]),
-    );
+    expect(region.cursor, isIn(allowedDesktopCursors));
   }
 }
 
@@ -341,6 +334,7 @@ void main() {
     await tap(tester, find.text('One'));
     await tap(tester, find.text('Claude Code'));
     expect(composer().cliEngineId, 'second');
+    expect(find.text('本地 CLI · 每次审批'), findsOneWidget);
     await tap(tester, find.text('Claude Code'));
     await tap(tester, find.text('编排 · Codex → One'));
     expect(composer().useCli, isFalse);
@@ -500,6 +494,10 @@ void main() {
     await tap(tester, find.text('Codex'));
     await tap(tester, find.text('编排 · One → Codex'));
     expect(find.text('→ Codex'), findsOneWidget);
+    expect(
+      tester.widget(find.byKey(const ValueKey('orchestrator-executor-badge'))),
+      isA<FlintButton>(),
+    );
     await tester.enterText(find.byType(TextField).last, '规划');
     await tester.pump();
     await tap(tester, find.byTooltip('发送 (Enter)'));

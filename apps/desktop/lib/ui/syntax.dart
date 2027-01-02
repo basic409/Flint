@@ -2,6 +2,34 @@ import 'package:material_ui/material_ui.dart';
 
 import 'tokens.dart';
 
+/// Common fence info forms include a language, a filename, or both.
+/// Preserve the spelling of paths (including spaces in quoted filenames).
+({String language, String? path}) parseFenceInfo(String info) {
+  final raw = info.trim();
+  if (raw.isEmpty) return (language: 'code', path: null);
+  final first = raw.split(RegExp(r'\s+')).first;
+  final pathOnly =
+      first.contains('/') ||
+      first.contains(r'\') ||
+      first.contains('.') ||
+      first.contains('=');
+  final hint = pathOnly ? raw : raw.substring(first.length).trim();
+  final match = RegExp(
+    r'''^(?:(?:file(?:name)?|path|title)=)?(?:"([^"]+)"|'([^']+)'|(.+))$''',
+    caseSensitive: false,
+  ).firstMatch(hint);
+  final candidate = match?[1] ?? match?[2] ?? match?[3];
+  final path =
+      candidate != null &&
+          (candidate.contains(RegExp(r'[/\\.]')) ||
+              hint.contains('=') ||
+              const {'Makefile', 'Dockerfile'}.contains(candidate))
+      ? candidate
+      : null;
+  final language = pathOnly ? inferLanguageFromPath(path) ?? 'code' : first;
+  return (language: language, path: path);
+}
+
 /// Infer a normalized language identifier from a file path or fenced info string.
 String? inferLanguageFromPath(String? pathOrHint) {
   if (pathOrHint == null || pathOrHint.trim().isEmpty) return null;
@@ -30,6 +58,7 @@ String? inferLanguageFromPath(String? pathOrHint) {
     'html' || 'htm' || 'xml' || 'svg' => 'html',
     'md' || 'markdown' => 'md',
     'sql' => 'sql',
+    'patch' || 'diff' => 'diff',
     _ => null,
   };
 }
@@ -246,9 +275,6 @@ TextSpan buildHighlightedCodeSpan(
     if (comment != null && comment.startsWith('#') && !useHashComment) {
       continue;
     }
-    if (start > cursor) {
-      spans.add(TextSpan(text: code.substring(cursor, start)));
-    }
     final text = code.substring(start, end);
     Color? color;
     FontWeight? weight;
@@ -281,14 +307,19 @@ TextSpan buildHighlightedCodeSpan(
         weight = FontWeight.w500;
       }
     }
+    // Leave plain identifiers and surrounding whitespace in one run.
+    if (color == null) continue;
+    if (start > cursor) {
+      spans.add(TextSpan(text: code.substring(cursor, start)));
+    }
     spans.add(
-      color == null
-          ? TextSpan(text: text)
-          : TextSpan(
-              text: text,
-              style: TextStyle(color: color, fontWeight: weight),
-            ),
+      TextSpan(
+        text: text,
+        style: TextStyle(color: color, fontWeight: weight),
+      ),
     );
+    // Dense machine-generated input can be tiny in bytes but huge in spans.
+    if (spans.length >= 4096) return TextSpan(text: code, style: base);
     cursor = end;
   }
 
