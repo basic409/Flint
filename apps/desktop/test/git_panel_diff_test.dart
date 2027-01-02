@@ -39,7 +39,7 @@ $_second
    int delay(int attempt) {
 -    const base = 2;
 -    return base * attempt;
-+    final s = 1 << attempt;
++    final s = 1 << attempt; // base/cap
 +    return min(s, cap);
    }
  }
@@ -81,6 +81,76 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   expect(tester.takeException(), isNull);
 }
 
+Finder _inGit(Finder match) =>
+    find.descendant(of: find.byType(FlintGitPanel), matching: match);
+
+// Sample the rendered desktop at 1x. A theme change that paints outside the
+// rounded button (including on an ancestor Material) must fail this check.
+Future<ByteData> _pixels(WidgetTester tester) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(_boundary),
+  );
+  final data = await tester.runAsync(() async {
+    final image = await boundary.toImage();
+    try {
+      return await image.toByteData();
+    } finally {
+      image.dispose();
+    }
+  });
+  return data!;
+}
+
+void _checkHoverPixels(Rect rect, int stride, ByteData before, ByteData after) {
+  final clip = RRect.fromRectAndRadius(
+    rect,
+    const Radius.circular(8),
+  ).inflate(.75);
+  var changed = 0;
+  for (var y = rect.top.floor() - 5; y < rect.bottom.ceil() + 5; y++) {
+    for (var x = rect.left.floor() - 5; x < rect.right.ceil() + 5; x++) {
+      final offset = (y * stride + x) * 4;
+      if (before.getUint32(offset) == after.getUint32(offset)) continue;
+      changed++;
+      if (!clip.contains(Offset(x + .5, y + .5))) {
+        fail('Hover painted outside the hunk control at ($x, $y)');
+      }
+    }
+  }
+  expect(changed, greaterThan(0));
+}
+
+void _checkButton(WidgetTester tester, Finder control) {
+  final clip = find.descendant(of: control, matching: find.byType(ClipRRect));
+  expect(
+    tester.widget<ClipRRect>(clip.first).borderRadius,
+    BorderRadius.circular(8),
+  );
+  final button = tester.widget<TextButton>(
+    find.descendant(of: control, matching: find.byType(TextButton)),
+  );
+  final style = button.style!;
+  expect(style.splashFactory, NoSplash.splashFactory);
+  for (final state in [
+    WidgetState.hovered,
+    WidgetState.focused,
+    WidgetState.pressed,
+    WidgetState.selected,
+    WidgetState.disabled,
+  ]) {
+    final states = {state};
+    expect(style.elevation!.resolve(states), 0);
+    expect(style.shadowColor!.resolve(states), Colors.transparent);
+    expect(style.surfaceTintColor!.resolve(states), Colors.transparent);
+    expect(style.overlayColor!.resolve(states), Colors.transparent);
+    expect(style.side!.resolve(states)!.width, 1);
+    expect(
+      style.mouseCursor!.resolve(states),
+      anyOf(SystemMouseCursors.click, SystemMouseCursors.basic),
+    );
+  }
+}
+
 void main() {
   test(
     'word edits preserve identifiers, punctuation, and UTF-16 boundaries',
@@ -100,7 +170,7 @@ void main() {
   );
 
   testWidgets(
-    'split aligns unequal runs, context, wrapped lines and old/new gutters',
+    'split aligns unequal runs, context, long lines and old/new gutters',
     (tester) async {
       final wide = 'a' * 92;
       final patch =
@@ -123,6 +193,41 @@ void main() {
       expect(find.text('104'), findsNothing);
       await _tap(tester, find.text('统一'));
       expect(_code('same'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'long lines scroll horizontally without moving gutters or the opposite column',
+    (tester) async {
+      final long = '0123456789' * 1200;
+      final patch = '@@ -8,2 +9,2 @@\n-$long\n+short\n tail';
+      for (final width in [252.0, 452.0, 492.0, 640.0]) {
+        await _mount(tester, patch, width: width);
+        final split = width >= 492;
+        final toggle = find.widgetWithText(FlintButton, '并排');
+        expect(tester.widget<FlintButton>(toggle).onPressed != null, split);
+        if (split) await _tap(tester, toggle);
+        final line = _code(long);
+        final view = find.ancestor(
+          of: line,
+          matching: find.byType(SingleChildScrollView),
+        );
+        final start = tester.getTopLeft(line);
+        final gutter = tester.getTopLeft(find.text('8'));
+        final other = tester.getTopLeft(_code('short'));
+        expect(tester.getSize(line).height, lessThan(25));
+        expect(_code('tail'), findsNWidgets(split ? 2 : 1));
+        if (split) {
+          expect(start.dy, other.dy);
+          expect(tester.getRect(view).right, lessThan(other.dx));
+        }
+        await tester.drag(view, const Offset(-100, 0));
+        await tester.pumpAndSettle();
+        expect(tester.getTopLeft(line).dx, lessThan(start.dx - 40));
+        expect(tester.getTopLeft(find.text('8')), gutter);
+        expect(tester.getTopLeft(_code('short')), other);
+        expect(tester.takeException(), isNull);
+      }
     },
   );
 
@@ -242,21 +347,110 @@ void main() {
     });
   }
 
+  for (final (width, tone) in [
+    (280, Brightness.light),
+    (480, Brightness.dark),
+  ]) {
+    testWidgets('Git controls stay flat and unified at $width px', (
+      tester,
+    ) async {
+      await _openGit(tester, tone, width: width, undone: true);
+      final p = tone == Brightness.dark
+          ? FlintPalette.dark
+          : FlintPalette.light;
+      final mouse = await tester.createGesture(
+        kind: ui.PointerDeviceKind.mouse,
+      );
+      await mouse.addPointer();
+      addTearDown(mouse.removePointer);
+      Finder control(String text) =>
+          _inGit(find.widgetWithText(FlintButton, text)).first;
+      expect(tester.widget<FlintButton>(control('统一')).selected, isTrue);
+      expect(tester.widget<FlintButton>(control('并排')).onPressed, isNull);
+      expect(_code('  const RetryPolicy();'), findsOneWidget);
+      final refresh = _inGit(
+        find.byWidgetPredicate(
+          (w) => w is FlintButton && w.tooltip == '刷新 Git 状态',
+        ),
+      );
+      final header = control(_first);
+      for (final target in [
+        header,
+        refresh,
+        control(_path),
+        control('统一'),
+        control('并排'),
+        control('引用'),
+        control('新建分支'),
+      ]) {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        final before = target == header ? await _pixels(tester) : null;
+        await mouse.moveTo(tester.getCenter(target));
+        await tester.pumpAndSettle();
+        if (before != null) {
+          _checkHoverPixels(
+            tester.getRect(header),
+            tester.view.physicalSize.width.toInt(),
+            before,
+            await _pixels(tester),
+          );
+        }
+        _checkButton(tester, target);
+        final button = tester.widget<TextButton>(
+          find.descendant(of: target, matching: find.byType(TextButton)),
+        );
+        if (button.enabled) {
+          expect(button.statesController!.value, contains(WidgetState.hovered));
+          expect(
+            button.style!.backgroundColor!.resolve({WidgetState.hovered}),
+            tester.widget<FlintButton>(target).selected
+                ? p.accentSurface
+                : p.hover,
+          );
+        }
+        expect(tester.takeException(), isNull);
+      }
+      await _tap(tester, control('新建分支'));
+      final field = _inGit(find.widgetWithText(TextField, '新分支名称，例如 feat/ui'));
+      await tester.ensureVisible(field);
+      await mouse.moveTo(tester.getCenter(field));
+      await _tap(tester, field);
+      final input = tester.widget<TextField>(field);
+      expect(input.focusNode!.hasFocus, isTrue);
+      expect(input.decoration!.hoverColor, p.elevated);
+      expect(input.decoration!.focusColor, Colors.transparent);
+      expect(
+        find.ancestor(of: field, matching: find.byType(ClipRRect)),
+        findsWidgets,
+      );
+    });
+  }
+
   testWidgets('Git inspector attaches the selected hunk to the active draft', (
     tester,
   ) async {
-    await _openGit(tester, Brightness.light);
+    final prompts = <String>[];
+    await _openGit(tester, Brightness.light, prompts: prompts);
+    FlintComposer composer() =>
+        tester.widget<FlintComposer>(find.byType(FlintComposer));
+    composer().controller.text = '检查这段代码';
+    await tester.pumpAndSettle();
     await _tap(tester, find.text('并排'));
     await _tap(tester, find.text('引用').last);
-    final quotes = tester
-        .widget<FlintComposer>(find.byType(FlintComposer))
-        .attachedQuotes;
+    final quotes = composer().attachedQuotes;
+    expect(composer().controller.text, '检查这段代码');
+    expect(composer().focusNode.hasFocus, isTrue);
+    expect(quotes.single.label, 'retry_policy.dart:L23-L27');
+    expect(quotes.single.isFile, isFalse);
     expect(
       quotes.single.text,
       '$_path:L23-L27\n${_patch.substring(_patch.indexOf(_second)).trimRight()}',
     );
     expect(quotes.single.text, isNot(contains('limit')));
     expect(find.text('并排'), findsOneWidget);
+    await _tap(tester, find.byKey(const ValueKey('composer-send')));
+    expect(prompts.single, '[引用]\n${quotes.single.text}\n\n检查这段代码');
   });
 
   testWidgets(
@@ -266,13 +460,20 @@ void main() {
       await _openGit(tester, Brightness.dark, offsets: offsets);
       expect(offsets, isEmpty);
       await _tap(tester, find.text('并排'));
-      await _tap(
-        tester,
-        find.descendant(
-          of: find.byType(FlintGitPanel),
-          matching: find.text(_path),
+      await _tap(tester, _inGit(find.text(_path)));
+      expect(
+        find.ancestor(
+          of: find.text(_other),
+          matching: find.byWidgetPredicate(
+            (w) =>
+                w is ClipRRect && w.borderRadius == BorderRadius.circular(10),
+          ),
         ),
+        findsWidgets,
       );
+      final menu = _inGit(find.widgetWithText(FlintButton, _path));
+      _checkButton(tester, menu);
+      expect(tester.widget<FlintButton>(menu).selected, isTrue);
       await _tap(tester, find.text(_other));
       expect(offsets, [0]);
       expect(
@@ -283,6 +484,15 @@ void main() {
       );
       expect(_code('const label = "旧";'), findsOneWidget);
       expect(_code('const label = "新";'), findsNothing);
+      await _tap(tester, find.text('引用'));
+      expect(
+        tester
+            .widget<FlintComposer>(find.byType(FlintComposer))
+            .attachedQuotes
+            .single
+            .text,
+        '$_other:L4\n@@ -4 +4 @@\n-const label = "旧";\n…',
+      );
       await _tap(tester, find.text('继续读取'));
       expect(offsets, [0, utf8.encode(_page).length]);
       expect(_code('const label = "新";'), findsOneWidget);
@@ -326,8 +536,8 @@ void main() {
 
 const _boundary = ValueKey('review-desktop');
 const _model = ModelRef(providerId: 'local', modelId: 'atlas');
-const _settings = DesktopSettings(
-  providers: [
+DesktopSettings _settings(int width) => DesktopSettings(
+  providers: const [
     ProviderConfig(
       id: 'local',
       name: '本地',
@@ -336,7 +546,7 @@ const _settings = DesktopSettings(
       baseUrl: '',
     ),
   ],
-  models: [
+  models: const [
     ModelConfig(
       providerId: 'local',
       modelId: 'atlas',
@@ -347,9 +557,9 @@ const _settings = DesktopSettings(
       multiplier: '1',
     ),
   ],
-  routing: RoleRouting(executor: _model, planner: _model),
+  routing: const RoleRouting(executor: _model, planner: _model),
   leftWidth: 248,
-  rightWidth: 520,
+  rightWidth: width,
 );
 const _other = 'test/retry_policy_test.dart';
 const _page = '@@ -4 +4 @@\n-const label = "旧";\n+const lab';
@@ -365,17 +575,21 @@ Future<void> _openGit(
   WidgetTester tester,
   Brightness tone, {
   List<int>? offsets,
+  List<String>? prompts,
+  int width = 520,
+  bool undone = false,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1440, 900);
   addTearDown(tester.view.reset);
 
+  final number = undone ? 123456789 : 1;
   final files = [
     FileChange(
       turnId: 'edit',
-      number: 1,
+      number: number,
       path: _path,
-      undone: false,
+      undone: undone,
       diff: HistoryArtifact(
         callId: 'policy',
         kind: ArtifactKind.diff,
@@ -384,9 +598,9 @@ Future<void> _openGit(
     ),
     FileChange(
       turnId: 'edit',
-      number: 1,
+      number: number,
       path: _other,
-      undone: false,
+      undone: undone,
       diff: HistoryArtifact(
         callId: 'test',
         kind: ArtifactKind.diff,
@@ -421,7 +635,7 @@ Future<void> _openGit(
           },
           command: (cmd) async => switch (cmd) {
             DesktopCommandSessions() => DesktopReplySessions(
-              settings: _settings,
+              settings: _settings(width),
               workspaces: const [
                 Workspace(workspaceId: 1, name: 'Atlas SDK', rootPath: 'atlas'),
               ],
@@ -440,6 +654,10 @@ Future<void> _openGit(
             DesktopCommandWorkspaceStatus() =>
               const DesktopReplyWorkspaceStatus(branch: 'feat/retry-policy'),
             DesktopCommandChanges() => DesktopReplyChanges(files: files),
+            DesktopCommandSend(:final prompt) => () {
+              prompts?.add(prompt);
+              return const DesktopReplyAccepted();
+            }(),
             DesktopCommandGitBranches() => const DesktopReplyGitBranches(
               branches: [
                 GitBranch(
@@ -479,7 +697,7 @@ Future<void> _openGit(
       sessionId: 's0',
       turns: [
         HistoryTurn(
-          number: 1,
+          number: number,
           turnId: 'edit',
           askState: AskState.answered,
           userText: '把客户端的固定间隔重试换成指数退避，只重试限流和服务暂时不可用的请求。',
@@ -500,5 +718,8 @@ Future<void> _openGit(
   await _tap(tester, find.byKey(const ValueKey('inspector-panel-picker')));
   await _tap(tester, find.text('Git · 分支与远端推送'));
   expect(find.byType(FlintGitDiff), findsOneWidget);
-  expect(tester.getSize(find.byType(FlintGitPanel)).width, closeTo(520, 0.01));
+  expect(
+    tester.getSize(find.byType(FlintGitPanel)).width,
+    closeTo(width, 0.01),
+  );
 }

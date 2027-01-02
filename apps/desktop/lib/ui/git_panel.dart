@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -7,7 +8,6 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
-import 'inspector.dart' show FlintInspector;
 import 'primitives.dart';
 import 'syntax.dart';
 import 'tokens.dart';
@@ -26,6 +26,7 @@ class FlintGitPanel extends StatefulWidget {
     this.command,
     this.openPipe,
     this.onBranchChanged,
+    this.onQuoteDiff,
   });
 
   final Workspace? workspace;
@@ -35,6 +36,7 @@ class FlintGitPanel extends StatefulWidget {
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
+  final ValueChanged<String>? onQuoteDiff;
 
   @override
   State<FlintGitPanel> createState() => _FlintGitPanelState();
@@ -418,6 +420,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
               ),
             ),
             FlintButton(
+              outlined: true,
               size: FlintButtonSize.toolbar,
               icon: FlintGlyph.refresh,
               tooltip: '刷新 Git 状态',
@@ -479,9 +482,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       _reviewRefresh,
                     )),
                     session: session,
-                    onQuote: context
-                        .findAncestorWidgetOfExactType<FlintInspector>()
-                        ?.onRequestFileChange,
+                    onQuote: widget.onQuoteDiff,
                   )
                 : const SizedBox.shrink(),
           ),
@@ -506,6 +507,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     ),
                   ),
                   FlintButton(
+                    outlined: true,
                     size: FlintButtonSize.toolbar,
                     label: _showCreateBranch ? '收起' : '新建分支',
                     tonal: true,
@@ -524,6 +526,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   children: [
                     Flexible(
                       child: FlintPopoverMenu(
+                        outlined: true,
                         compact: true,
                         label: currentBranch?.name ?? '选择分支',
                         options: [for (final b in localBranches) b.name],
@@ -577,12 +580,14 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   spacing: 8,
                   children: [
                     FlintField(
+                      outlined: true,
                       controller: _newBranchCtrl,
                       focusNode: _newBranchFocus,
                       hint: '新分支名称，例如 feat/ui',
                       onRail: true,
                     ),
                     FlintButton(
+                      outlined: true,
                       label: '创建并切换',
                       primary: true,
                       disabledTooltip: _mutationBlock,
@@ -680,6 +685,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   children: [
                     Expanded(
                       child: FlintField(
+                        outlined: true,
                         controller: _commitMsgCtrl,
                         focusNode: _commitMsgFocus,
                         hint: '输入提交说明（Commit Message）',
@@ -687,6 +693,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       ),
                     ),
                     FlintButton(
+                      outlined: true,
                       label: '提交',
                       primary: true,
                       disabledTooltip: _mutationBlock,
@@ -713,6 +720,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   runSpacing: 6,
                   children: [
                     FlintButton(
+                      outlined: true,
                       size: FlintButtonSize.toolbar,
                       label: '合并回 ${currentBranch?.name ?? 'main'}',
                       tooltip: '合并回 ${currentBranch?.name ?? 'main'}',
@@ -731,6 +739,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                             ),
                     ),
                     FlintButton(
+                      outlined: true,
                       size: FlintButtonSize.toolbar,
                       label: '清理工作树',
                       tonal: true,
@@ -774,6 +783,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   ),
                   if (_remotes.isNotEmpty)
                     FlintButton(
+                      outlined: true,
                       size: FlintButtonSize.toolbar,
                       label: _showPushForm ? '收起' : '推送分支',
                       tonal: true,
@@ -825,6 +835,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     Align(
                       alignment: Alignment.centerLeft,
                       child: FlintPopoverMenu(
+                        outlined: true,
                         label:
                             _selectedRemote ?? _remotes.firstOrNull?.name ?? '',
                         options: [for (final r in _remotes) r.name],
@@ -836,12 +847,14 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       ),
                     ),
                     FlintField(
+                      outlined: true,
                       controller: _pushSourceCtrl,
                       focusNode: _pushSourceFocus,
                       hint: '源分支（例如 main）',
                       onRail: true,
                     ),
                     FlintField(
+                      outlined: true,
                       controller: _pushTargetCtrl,
                       focusNode: _pushTargetFocus,
                       hint: '目标分支（例如 main）',
@@ -850,6 +863,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     Align(
                       alignment: Alignment.centerRight,
                       child: FlintButton(
+                        outlined: true,
                         label: '发起推送审批',
                         primary: true,
                         disabledTooltip: _mutationBlock,
@@ -905,6 +919,9 @@ class _GitChangesState extends State<_GitChanges> {
   bool _loading = false;
   bool _failed = false;
 
+  String _revision(FileChange file) =>
+      '第 ${file.number} 轮${file.undone ? ' · 已撤销' : ''}';
+
   @override
   void initState() {
     super.initState();
@@ -940,16 +957,17 @@ class _GitChangesState extends State<_GitChanges> {
         children: [
           if (_files.isNotEmpty) ...[
             Row(
+              spacing: 6,
               children: [
                 Expanded(
                   child: FlintPopoverMenu(
+                    outlined: true,
                     compact: true,
                     icon: FlintGlyph.diff,
                     label: _files[_index].path,
                     options: [for (final f in _files) f.path],
                     subtitles: {
-                      for (final (i, f) in _files.indexed)
-                        i: '第 ${f.number} 轮${f.undone ? ' · 已撤销' : ''}',
+                      for (final (i, f) in _files.indexed) i: _revision(f),
                     },
                     index: _index,
                     onSelected: (i) => setState(() => _index = i),
@@ -962,9 +980,14 @@ class _GitChangesState extends State<_GitChanges> {
                           ),
                   ),
                 ),
-                Text(
-                  '第 ${_files[_index].number} 轮${_files[_index].undone ? ' · 已撤销' : ''}',
-                  style: FlintText.style(size: 12, color: p.muted),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 132),
+                  child: Text(
+                    _revision(_files[_index]),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FlintText.style(size: 12, color: p.muted),
+                  ),
                 ),
               ],
             ),
@@ -978,6 +1001,7 @@ class _GitChangesState extends State<_GitChanges> {
           ],
           if (_failed)
             FlintButton(
+              outlined: true,
               label: '读取变更失败，重试',
               size: FlintButtonSize.toolbar,
               onPressed: _load,
@@ -1050,6 +1074,7 @@ class _ReviewFileState extends State<_ReviewFile> {
           ),
         if (_next != null)
           FlintButton(
+            outlined: true,
             size: FlintButtonSize.toolbar,
             label: _loading
                 ? '读取中…'
@@ -1206,8 +1231,8 @@ List<_Hunk> _parsePatch(String patch) {
   return hunks;
 }
 
-/// One file, one vertical scroll position. Wrapped rows grow to the height of
-/// the longer side so a long line cannot push its counterpart out of view.
+/// Both sides share a vertical viewport. A long line scrolls independently
+/// inside its column, leaving the line numbers and opposite side in place.
 class FlintGitDiff extends StatefulWidget {
   const FlintGitDiff({
     super.key,
@@ -1300,19 +1325,31 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
       builder: (context, bounds) {
         final wide = bounds.maxWidth >= _splitWidth;
         final split = wide && _preferSplit;
-        final rows = <(int, _Pair?)>[
-          for (final (i, hunk) in _hunks.indexed) ...[
-            (i, null),
-            if (!_folded.contains(i))
-              if (split)
-                for (final pair in hunk.pairs) (i, pair)
-              else
-                for (final line in hunk.lines) (i, (line, null)),
-          ],
-        ];
-        final gutter =
-            (MediaQuery.textScalerOf(context).scale(11) * _digits * .66 + 9)
-                .clamp(22.0, bounds.maxWidth * .28);
+        // Index only headers on resize. Resolve code rows lazily, even for
+        // a single hunk with thousands of replacements.
+        final headers = SplayTreeMap<int, int>();
+        var rowCount = 0;
+        for (final (i, hunk) in _hunks.indexed) {
+          headers[rowCount++] = i;
+          if (!_folded.contains(i)) {
+            rowCount += split ? hunk.pairs.length : hunk.lines.length;
+          }
+        }
+        // Fallback fonts do not all have the same digit advance. Use one
+        // measurement for both sides so crossing a power of ten stays aligned.
+        final digits = TextPainter(
+          text: TextSpan(
+            text: '0' * _digits,
+            style: FlintText.style(size: 11, monospace: true),
+          ),
+          textDirection: TextDirection.ltr,
+          textScaler: MediaQuery.textScalerOf(context),
+        )..layout();
+        final gutter = (digits.width.ceilToDouble() + 8).clamp(
+          22.0,
+          bounds.maxWidth * .28,
+        );
+        digits.dispose();
         return ClipRRect(
           borderRadius: BorderRadius.circular(10),
           child: ColoredBox(
@@ -1328,12 +1365,17 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
                       primary: false,
                       shrinkWrap: true,
                       padding: EdgeInsets.zero,
-                      itemCount: rows.length,
+                      itemCount: rowCount,
                       itemBuilder: (context, index) {
-                        final (i, pair) = rows[index];
-                        if (pair == null) return _header(p, i);
-                        final (left, right) = pair;
-                        if (!split) return _cell(p, left!, gutter, null);
+                        final header = headers.lastKeyBefore(index + 1)!;
+                        final i = headers[header]!;
+                        if (index == header) return _header(p, i);
+                        final row = index - header - 1;
+                        final hunk = _hunks[i];
+                        if (!split) {
+                          return _cell(p, hunk.lines[row], gutter, null);
+                        }
+                        final (left, right) = hunk.pairs[row];
                         return IntrinsicHeight(
                           child: Row(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1401,29 +1443,35 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
               ),
             ),
           ),
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: p.surface,
-              borderRadius: BorderRadius.circular(FlintButtonSize.radius + 2),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.all(2),
-              child: Row(
-                children: [
-                  FlintButton(
-                    label: '统一',
-                    size: FlintButtonSize.compact,
-                    selected: !split,
-                    onPressed: () => _selectMode(false),
-                  ),
-                  FlintButton(
-                    label: '并排',
-                    size: FlintButtonSize.compact,
-                    selected: split,
-                    tooltip: wide ? '旧版在左，新版在右' : '将检查器拉宽至 520 像素以并排查看',
-                    onPressed: wide ? () => _selectMode(true) : null,
-                  ),
-                ],
+          ClipRRect(
+            borderRadius: BorderRadius.circular(10),
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: p.hairline,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.all(2),
+                child: Row(
+                  children: [
+                    FlintButton(
+                      outlined: true,
+                      label: '统一',
+                      size: FlintButtonSize.compact,
+                      selected: !split,
+                      onPressed: () => _selectMode(false),
+                    ),
+                    FlintButton(
+                      outlined: true,
+                      label: '并排',
+                      size: FlintButtonSize.compact,
+                      selected: split,
+                      tooltip: wide ? '旧版在左，新版在右' : '将检查器拉宽至 520 像素以并排查看',
+                      onPressed: wide ? () => _selectMode(true) : null,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -1439,19 +1487,28 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
     return ColoredBox(
       color: p.diffHunkBg,
       child: SelectionContainer.disabled(
-        child: Row(
-          children: [
-            Expanded(
-              child: Tooltip(
-                message: hunk.header,
+        child: Padding(
+          padding: const EdgeInsets.all(3),
+          child: Row(
+            spacing: 4,
+            children: [
+              Expanded(
                 child: Semantics(
                   expanded: !folded,
-                  child: TextButton(
-                    style: TextButton.styleFrom(
-                      foregroundColor: p.fg,
-                      minimumSize: const Size(0, 34),
-                      padding: const EdgeInsets.symmetric(horizontal: 7),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  child: FlintButton(
+                    outlined: true,
+                    size: FlintButtonSize.compact,
+                    icon: folded
+                        ? FlintGlyph.chevronRight
+                        : FlintGlyph.chevronDown,
+                    label: hunk.header,
+                    tooltip: hunk.header,
+                    alignment: Alignment.centerLeft,
+                    padding: const EdgeInsets.symmetric(horizontal: 6),
+                    labelStyle: FlintText.style(
+                      monospace: true,
+                      size: 11.5,
+                      color: p.muted,
                     ),
                     onPressed: () => setState(() {
                       if (folded) {
@@ -1460,48 +1517,25 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
                         _folded.add(i);
                       }
                     }),
-                    child: Row(
-                      spacing: 6,
-                      children: [
-                        FlintIcon(
-                          folded
-                              ? FlintGlyph.chevronRight
-                              : FlintGlyph.chevronDown,
-                          size: 14,
-                          color: p.muted,
-                        ),
-                        Expanded(
-                          child: Text(
-                            hunk.header,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(
-                              monospace: true,
-                              size: 11.5,
-                              color: p.muted,
-                            ),
-                          ),
-                        ),
-                      ],
+                  ),
+                ),
+              ),
+              if (quote != null)
+                FlintButton(
+                  outlined: true,
+                  label: '引用',
+                  icon: FlintGlyph.quote,
+                  tooltip: '引用此变更块到输入框',
+                  size: FlintButtonSize.compact,
+                  onPressed: () => quote(
+                    hunk.quote(
+                      widget.path,
+                      partial: widget.partial && i == _hunks.length - 1,
                     ),
                   ),
                 ),
-              ),
-            ),
-            if (quote != null)
-              FlintButton(
-                label: '引用',
-                icon: FlintGlyph.quote,
-                tooltip: '引用此变更块到输入框',
-                size: FlintButtonSize.compact,
-                onPressed: () => quote(
-                  hunk.quote(
-                    widget.path,
-                    partial: widget.partial && i == _hunks.length - 1,
-                  ),
-                ),
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -1528,15 +1562,19 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
         : '';
     Widget number(int? value) => SizedBox(
       width: gutter,
-      child: Text(
-        value?.toString() ?? '',
-        maxLines: 1,
-        textAlign: TextAlign.right,
-        style: FlintText.style(
-          size: 11,
-          monospace: true,
-          color: fg,
-          height: 1.75,
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        alignment: Alignment.topRight,
+        child: Text(
+          value?.toString() ?? '',
+          maxLines: 1,
+          textAlign: TextAlign.right,
+          style: FlintText.style(
+            size: 11,
+            monospace: true,
+            color: fg,
+            height: 1.75,
+          ),
         ),
       ),
     );
@@ -1549,6 +1587,7 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
           children: [
             SelectionContainer.disabled(
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   if (right != true) number(line.oldNumber),
                   if (right != false) number(line.newNumber),
@@ -1569,19 +1608,26 @@ class _FlintGitDiffState extends State<FlintGitDiff> {
               ),
             ),
             Expanded(
-              child: Text.rich(
-                buildHighlightedCodeSpan(
-                  line.code,
-                  language: widget.path,
-                  dark: Theme.of(context).brightness == Brightness.dark,
-                  palette: p,
-                  fontSize: 12,
-                  height: 1.6,
-                  changes:
-                      (line.added ? edits?.added : edits?.removed) ?? const [],
-                  changeBackground: Color.lerp(bg, fg, .22),
+              child: SingleChildScrollView(
+                key: ObjectKey(line),
+                primary: false,
+                scrollDirection: Axis.horizontal,
+                child: Text.rich(
+                  buildHighlightedCodeSpan(
+                    line.code,
+                    language: widget.path,
+                    dark: Theme.of(context).brightness == Brightness.dark,
+                    palette: p,
+                    fontSize: 12,
+                    height: 1.6,
+                    changes:
+                        (line.added ? edits?.added : edits?.removed) ??
+                        const [],
+                    changeBackground: Color.lerp(bg, fg, .22),
+                  ),
+                  textDirection: TextDirection.ltr,
+                  softWrap: false,
                 ),
-                textDirection: TextDirection.ltr,
               ),
             ),
           ],
@@ -1603,7 +1649,7 @@ class _GitCard extends StatelessWidget {
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(FlintButtonSize.radius + 12),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: child,
     );
@@ -1643,12 +1689,14 @@ class _GitBanner extends StatelessWidget {
           ),
           if (actionLabel != null && onAction != null)
             FlintButton(
+              outlined: true,
               size: FlintButtonSize.compact,
               label: actionLabel!,
               tonal: true,
               onPressed: onAction,
             ),
           FlintButton(
+            outlined: true,
             size: FlintButtonSize.compact,
             icon: FlintGlyph.close,
             tooltip: '关闭',
@@ -1684,7 +1732,7 @@ class _GitApprovalCard extends StatelessWidget {
       decoration: BoxDecoration(
         color: p.dangerBg,
         border: p.hairline,
-        borderRadius: BorderRadius.circular(14),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1756,12 +1804,14 @@ class _GitApprovalCard extends StatelessWidget {
             spacing: 8,
             children: [
               FlintButton(
+                outlined: true,
                 label: '拒绝',
                 tonal: true,
                 disabledTooltip: '正在处理 Git 操作，请稍候',
                 onPressed: busy ? null : onDeny,
               ),
               FlintButton(
+                outlined: true,
                 label: '批准执行',
                 danger: true,
                 disabledTooltip: approveDisabledTooltip,
