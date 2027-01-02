@@ -750,6 +750,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _newSession();
       case SlashCommand.mode:
         _openSettings(page: SettingsPage.routing);
+      case SlashCommand.model:
+        _openSettings();
       case SlashCommand.diff:
         _focusChangePath = null;
         _setRightOpen(true, tab: 1);

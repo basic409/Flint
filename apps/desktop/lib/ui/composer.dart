@@ -201,7 +201,6 @@ class _FlintComposerState extends State<FlintComposer> {
   final _menu = GlobalKey<_ComposerMenuState>();
   bool _focused = false;
   bool _pasting = false;
-  bool _pickingSnippet = false;
   bool get _running => widget.busy || widget.session?.generating.value != null;
   bool get _locked =>
       _running || _blocked || widget.session?.compacting == true;
@@ -342,49 +341,6 @@ class _FlintComposerState extends State<FlintComposer> {
     widget.focusNode.requestFocus();
   }
 
-  Future<void> _insertSnippet() async {
-    final controller = widget.controller;
-    final before = controller.value;
-    if (isComposingText(before)) return;
-    final session = widget.session;
-    final range = before.selection.isValid
-        ? before.selection
-        : TextSelection.collapsed(offset: before.text.length);
-    if (_pickingSnippet) return;
-    _pickingSnippet = true;
-    final String? text;
-    try {
-      text = await pickPromptSnippet(
-        context,
-        store: widget.snippetStore,
-        selection: range.textInside(before.text),
-        file: widget.activeFile,
-      );
-    } finally {
-      _pickingSnippet = false;
-    }
-    if (!mounted ||
-        widget.controller != controller ||
-        widget.session != session ||
-        controller.text != before.text ||
-        isComposingText(controller.value)) {
-      return;
-    }
-    if (text != null && text.isNotEmpty) {
-      // Preserve EditableText's undo history and replace even a reversed selection
-      // in one update, without a transient empty value or clipboard write.
-      controller.value = before
-          .replaced(range, text)
-          .copyWith(
-            selection: TextSelection.collapsed(
-              offset: range.start + text.length,
-            ),
-            composing: TextRange.empty,
-          );
-    }
-    widget.focusNode.requestFocus();
-  }
-
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     // Never steal keys while Windows Chinese IME is composing!
@@ -493,31 +449,30 @@ class _FlintComposerState extends State<FlintComposer> {
     final executorLabel = currentConfig?.displayName ?? '未选执行模型';
     final hasPlannerOption = activePlanner != null || models.isNotEmpty;
 
-    final options = <String>[];
-    final actions = <VoidCallback>[];
+    final choices = <_ModelChoice>[];
     var selectedIdx = -1;
 
     if (hasPlannerOption) {
-      final idx = options.length;
-      options.add('双模型编排');
-      actions.add(
-        activePlanner == null
+      final idx = choices.length;
+      choices.add((
+        label: '双模型编排',
+        select: activePlanner == null
             ? widget.onOpenRouting ?? widget.onOpenSettings
             : () => widget.onToggleOrchestration(true),
-      );
+      ));
       if (widget.orchestrating && !widget.useCli) selectedIdx = idx;
     }
 
     for (final m in models) {
-      final idx = options.length;
-      options.add(widget.settings.displayModel(m));
-      actions.add(
-        () => widget.onSelectModel(
+      final idx = choices.length;
+      choices.add((
+        label: widget.settings.displayModel(m),
+        select: () => widget.onSelectModel(
           m.matchesRef(widget.selectedModel)
               ? widget.selectedModel!
               : m.modelRef,
         ),
-      );
+      ));
       if (!widget.useCli &&
           !widget.orchestrating &&
           m.matchesRef(widget.selectedModel)) {
@@ -526,9 +481,8 @@ class _FlintComposerState extends State<FlintComposer> {
     }
 
     if (widget.canUseCli) {
-      final idx = options.length;
-      options.add('只读 CLI · 每轮审批');
-      actions.add(widget.onSelectCli);
+      final idx = choices.length;
+      choices.add((label: '只读 CLI · 每轮审批', select: widget.onSelectCli));
       if (widget.useCli) selectedIdx = idx;
     }
 
@@ -616,6 +570,9 @@ class _FlintComposerState extends State<FlintComposer> {
                       ? _compactReason ?? '当前会话无法压缩上下文'
                       : null,
                   modeDisabledTooltip: _lockReason('切换协作模式'),
+                  modelDisabledTooltip: _lockReason('切换模型'),
+                  modelChoices: choices,
+                  selectedModel: selectedIdx,
                 ),
                 Container(
                   key: const ValueKey('composer-card'),
@@ -706,7 +663,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                 border: InputBorder.none,
                                 hintText: _running
                                     ? '正在执行中… 点击右侧停止，或等待本轮完成'
-                                    : '描述任务或提出问题',
+                                    : '描述任务，输入 / 选命令、模板或技能，@ 引用文件',
                                 hintStyle: FlintText.body.copyWith(
                                   color: p.muted.withValues(alpha: 0.72),
                                   fontSize: 15,
@@ -760,7 +717,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                       label: '重新同步引擎',
                                       onPressed: widget.onResync,
                                     )
-                                  else if (options.isEmpty)
+                                  else if (choices.isEmpty)
                                     FlintButton(
                                       size: FlintButtonSize.toolbar,
                                       label: '配置模型',
@@ -799,7 +756,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                               if (models.isNotEmpty) 1: '单独模型',
                                               if (widget.canUseCli &&
                                                   models.isNotEmpty)
-                                                options.length - 1: '其他',
+                                                choices.length - 1: '其他',
                                             },
                                             subtitles: {
                                               if (hasPlannerOption)
@@ -816,7 +773,10 @@ class _FlintComposerState extends State<FlintComposer> {
                                                 : widget.useCli
                                                 ? FlintGlyph.terminal
                                                 : null,
-                                            options: options,
+                                            options: [
+                                              for (final choice in choices)
+                                                choice.label,
+                                            ],
                                             index: selectedIdx,
                                             above: true,
                                             compact: true,
@@ -829,8 +789,8 @@ class _FlintComposerState extends State<FlintComposer> {
                                                 ? null
                                                 : (i) {
                                                     if (i >= 0 &&
-                                                        i < actions.length) {
-                                                      actions[i]();
+                                                        i < choices.length) {
+                                                      choices[i].select();
                                                     }
                                                   },
                                           ),
@@ -911,13 +871,6 @@ class _FlintComposerState extends State<FlintComposer> {
                                                   ),
                                       ),
                                     ),
-                                  FlintButton(
-                                    key: const ValueKey('composer-snippets'),
-                                    size: FlintButtonSize.toolbar,
-                                    icon: FlintGlyph.quote,
-                                    tooltip: '插入提示模板',
-                                    onPressed: _insertSnippet,
-                                  ),
                                   usage,
                                 ],
                               ),

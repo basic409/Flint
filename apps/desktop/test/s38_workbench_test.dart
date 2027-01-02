@@ -26,11 +26,20 @@ TextEditingController _input(WidgetTester tester) =>
     tester.widget<TextField>(_field).controller!;
 
 class _Snippets extends PromptSnippetStore {
+  final pending = Completer<PromptSnippets>();
+  bool delay = false;
+  int reads = 0;
+
   @override
-  Future<PromptSnippets> load() async => PromptSnippets.defaults;
+  Future<PromptSnippets> load() async {
+    reads++;
+    if (delay) return pending.future;
+    return PromptSnippets.defaults;
+  }
 }
 
 class _Workbench {
+  final snippets = _Snippets();
   final commands = <DesktopCommand>[];
   bool failGoalOnce = false;
   bool damagedGoal = false;
@@ -124,7 +133,9 @@ class _Workbench {
         );
       case DesktopCommandPromptTemplates():
         return const DesktopReplyPromptTemplates(
-          templates: [PromptTemplate(name: 'review', content: '请审阅变更')],
+          templates: [
+            PromptTemplate(name: 'review', content: '请审阅变更', workspaceId: 1),
+          ],
         );
       case DesktopCommandGetSessionGoal(:final chatId):
         if (damagedGoal) {
@@ -171,7 +182,7 @@ class _Workbench {
         home: FlintShell(
           dark: false,
           onToggleTheme: () {},
-          snippetStore: _Snippets(),
+          snippetStore: snippets,
           command: command,
           feedFactory: (meta) {
             final feed = SessionFeed(
@@ -259,6 +270,21 @@ void main() {
       await _type(tester, '/');
       await _press(tester, LogicalKeyboardKey.arrowDown);
       height('slash-goal', 28);
+      surface(_key('slash-goal'), FlintPalette.light.popover);
+      final rim = tester
+          .widgetList<Container>(
+            find.ancestor(
+              of: _key('slash-goal'),
+              matching: find.byType(Container),
+            ),
+          )
+          .map((c) => c.foregroundDecoration)
+          .whereType<ShapeDecoration>()
+          .single;
+      final edge = (rim.shape as RoundedRectangleBorder).side;
+      expect(edge.width, lessThanOrEqualTo(1));
+      expect(edge.color.a, inExclusiveRange(0, .1));
+      flat();
       expect(
         find.ancestor(of: _key('slash-goal'), matching: ring),
         findsOneWidget,
@@ -463,7 +489,7 @@ void main() {
     expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
   });
 
-  testWidgets('斜杠补全与快捷键速查、提示模板库分别处理输入和退出', (tester) async {
+  testWidgets('统一面板与快捷键速查分别处理输入和退出', (tester) async {
     final app = _Workbench();
     await app.mount(tester);
     await _type(tester, '/rev');
@@ -481,18 +507,121 @@ void main() {
     await _press(tester, LogicalKeyboardKey.tab);
     expect(_input(tester).text, '请审阅变更');
 
+    expect(_key('composer-snippets'), findsNothing);
+    await _type(tester, '/调试');
+    await _press(tester, LogicalKeyboardKey.tab);
+    expect(_input(tester).text, PromptSnippets.defaults.items[1].body);
     await _type(tester, '/goal');
-    await _tap(tester, _key('composer-snippets'));
-    expect(find.text('插入提示模板'), findsOneWidget);
-    await _press(tester, LogicalKeyboardKey.escape);
-    expect(_input(tester).text, '/goal');
     expect(_key('slash-goal'), findsOneWidget);
     await _press(tester, LogicalKeyboardKey.escape);
+    expect(_input(tester).text, '/goal');
     expect(_key('slash-goal'), findsNothing);
     expect(_key('goal-title'), findsNothing);
     expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
     expect(app.commands.whereType<DesktopCommandCreate>(), isEmpty);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
+  testWidgets('一个斜杠面板跨组循环选择命令、工作区模板、片段与技能', (tester) async {
+    final app = _Workbench();
+    await app.mount(tester);
+    expect(app.snippets.reads, 0);
+    await _type(tester, '/');
+    void selected(String id) {
+      expect(
+        tester.widget<FlintButton>(_key(id).hitTestable()).selected,
+        isTrue,
+      );
+      expect(
+        tester.widget<TextField>(_field).focusNode!.hasPrimaryFocus,
+        isTrue,
+      );
+    }
+
+    for (final group in ['内置命令', '提示模板', '本地技能']) {
+      expect(find.text(group).hitTestable(), findsOneWidget);
+    }
+    await _tap(tester, find.text('本地技能'));
+    selected('slash-skill-check');
+    await _tap(tester, find.text('提示模板'));
+    selected('slash-tpl-review');
+    await _tap(tester, find.text('内置命令'));
+    for (final id in [
+      'compact',
+      'goal',
+      'newChat',
+      'mode',
+      'model',
+      'diff',
+      'skills',
+    ]) {
+      selected('slash-$id');
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+    }
+    selected('slash-tpl-review');
+    expect(find.text('/review · 工作区').hitTestable(), findsOneWidget);
+    expect(find.text('提示模板').hitTestable(), findsOneWidget);
+    await _press(tester, LogicalKeyboardKey.arrowDown);
+    selected('slash-snippet-code-review');
+    for (var i = 0; i < 3; i++) {
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+    }
+    selected('slash-skill-check');
+    expect(find.text('本地技能').hitTestable(), findsOneWidget);
+    await _press(tester, LogicalKeyboardKey.arrowDown);
+    await _press(tester, LogicalKeyboardKey.arrowDown);
+    selected('slash-compact');
+    await _type(tester, '/模板');
+    await _press(tester, LogicalKeyboardKey.arrowDown);
+    await _press(tester, LogicalKeyboardKey.arrowDown);
+    await _press(tester, LogicalKeyboardKey.tab);
+    expect(_input(tester).text, PromptSnippets.defaults.items[1].body);
+    expect(app.snippets.reads, 1);
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('模板库迟到时保留技能高亮并滚动到该行', (tester) async {
+    final app = _Workbench();
+    app.snippets.delay = true;
+    await app.mount(tester);
+    await _type(tester, '/');
+    await _press(tester, LogicalKeyboardKey.arrowUp);
+    final row = _key('slash-skill-检查 文档').hitTestable();
+    expect(tester.widget<FlintButton>(row).selected, isTrue);
+    app.snippets.pending.complete(
+      PromptSnippets([
+        for (var i = 0; i < 100; i++)
+          PromptSnippet(title: '片段$i', category: '测试', body: '内容$i'),
+      ]),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.widget<FlintButton>(row).selected, isTrue);
+    await _press(tester, LogicalKeyboardKey.enter);
+    expect(_input(tester).text, '/skill:"检查 文档" ');
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('等待片段时回车不会发送查询，关闭后忽略旧结果', (tester) async {
+    final app = _Workbench();
+    app.snippets.delay = true;
+    await app.mount(tester);
+    await _type(tester, '/调试');
+    await _press(tester, LogicalKeyboardKey.enter);
+    expect(_input(tester).text, '/调试');
+    await _press(tester, LogicalKeyboardKey.escape);
+    app.snippets.pending.complete(PromptSnippets.defaults);
+    await tester.pumpAndSettle();
+    expect(_key('slash-snippet-root-cause'), findsNothing);
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('新手可从 /model 直接配置模型', (tester) async {
+    final app = _Workbench();
+    await app.mount(tester);
+    await _type(tester, '/model');
+    await _press(tester, LogicalKeyboardKey.enter);
+    expect(find.text('厂商与密钥'), findsWidgets);
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
 
   testWidgets('损坏的目标可重新设置，保存前不覆盖原记录', (tester) async {
     final app = _Workbench()..damagedGoal = true;
