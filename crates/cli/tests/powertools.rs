@@ -1,0 +1,411 @@
+//! Exercise the production parser, transport, rendering and exit status against
+//! an isolated desktop owner. Never connect to a developer's default endpoint.
+use flint_cli::run_cli;
+use flint_daemon::{LocalHistoryClient, LocalHistoryEndpoint, LocalHistoryServer};
+use flint_protocol::{AgentMode, DesktopCommand};
+use serde_json::{Value, json};
+use std::{
+    fs, io,
+    process::{Command, ExitCode},
+};
+
+type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+fn invoke(endpoint: &LocalHistoryEndpoint, args: &[&str], expected: u8) -> String {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = run_cli(
+        args,
+        Some(endpoint),
+        &mut io::empty(),
+        false,
+        &mut out,
+        &mut err,
+    );
+    let stdout = String::from_utf8(out).expect("UTF-8 stdout");
+    let stderr = String::from_utf8(err).expect("UTF-8 stderr");
+    assert_eq!(code, ExitCode::from(expected), "{args:?} {stderr}");
+    if expected == 0 || args.first() == Some(&"doctor") {
+        assert!(stderr.is_empty(), "{stderr}");
+        stdout
+    } else {
+        assert!(stdout.is_empty(), "diagnostics must stay off stdout");
+        assert!(!stderr.trim().is_empty());
+        stderr
+    }
+}
+
+fn report(endpoint: &LocalHistoryEndpoint, args: &[&str], code: u8) -> Value {
+    let output = invoke(endpoint, args, code);
+    assert_eq!(output.lines().count(), 1, "one complete JSON document");
+    let value: Value = serde_json::from_str(&output).expect("parse JSON");
+    assert!(value.is_object());
+    assert_eq!(value["ok"], code == 0);
+    value
+}
+
+#[test]
+fn invalid_command_lines_fail_before_resolving_a_service() -> Result {
+    for args in [
+        &["sessions", "list", "--workspace"][..],
+        &["sessions", "list", "--workspace", "0"],
+        &["sessions", "list", "--limit", "-2"],
+        &["sessions", "list", "--limit", "0"],
+        &["sessions", "list", "--limit", "01"],
+        &["sessions", "list", "--limit", "4294967296"],
+        &["sessions", "list", "--limit", "2", "--limit", "3"],
+        &["sessions", "list", "--workspace", "1", "--workspace", "2"],
+        &["sessions", "list", "--json", "--json"],
+        &["sessions", "list", "--archived", "--archived"],
+        &["sessions", "list", "--before", "1"],
+        &["sessions", "show"],
+        &["sessions", "show", "--json"],
+        &["sessions", "show", "  "],
+        &["sessions", "show", "chat-\n1"],
+        &["sessions", "show", "chat-1", "--json", "--json"],
+        &["sessions", "show", "chat-1", "--force"],
+        &["doctor", "--json", "unexpected"],
+        &["doctor", "--strict", "--json", "--strict"],
+        &["doctor", "--strict", "--json", "--json"],
+        &["usage", "--days", "0", "--json"],
+        &["completions"],
+        &["completions", "sh"],
+        &["completions", "bash", "--json"],
+    ] {
+        let result = Command::new(env!("CARGO_BIN_EXE_flint"))
+            .args(args)
+            .output()?;
+        assert_eq!(result.status.code(), Some(2), "{args:?}");
+        assert!(result.stdout.is_empty());
+        assert!(String::from_utf8(result.stderr)?.contains("flint --help"));
+    }
+    Ok(())
+}
+
+#[test]
+fn workspace_filter_reaches_later_pages_and_limit_applies_after_filtering() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    let project = tmp.path().join("项目");
+    fs::create_dir(&project)?;
+    invoke(
+        endpoint,
+        &["add-workspace", project.to_str().expect("project")],
+        0,
+    );
+    let mut client = LocalHistoryClient::connect(endpoint)?;
+    for n in 1..=55 {
+        client.command(&DesktopCommand::Create {
+            workspace_id: (n <= 3).then_some(1),
+        })?;
+    }
+    client.command(&DesktopCommand::SelectMode {
+        session_id: "chat-3".into(),
+        mode: AgentMode::Plan,
+    })?;
+    drop(client);
+
+    let full = report(endpoint, &["sessions", "list", "--json"], 0);
+    assert_eq!(full["total"], 55);
+    assert_eq!(full["sessions"].as_array().expect("rows").len(), 20);
+    let rows = report(
+        endpoint,
+        &[
+            "sessions",
+            "list",
+            "--json",
+            "--limit",
+            "1",
+            "--workspace",
+            "1",
+        ],
+        0,
+    );
+    assert_eq!(
+        rows,
+        json!({
+            "ok": true, "total": 3,
+            "sessions": [{
+                "session_id": "chat-3", "workspace_id": 1, "mode": "plan", "title": "新对话",
+                "pinned": false, "archived": false, "planner": false, "updated_at_ms": null
+            }]
+        })
+    );
+    let all = report(
+        endpoint,
+        &["sessions", "list", "--limit", "4294967295", "--json"],
+        0,
+    );
+    assert_eq!(all["sessions"].as_array().expect("rows").len(), 55);
+    let text = invoke(
+        endpoint,
+        &["sessions", "list", "--workspace", "1", "--limit", "1"],
+        0,
+    );
+    for label in [
+        "ID",
+        "MODE",
+        "UPDATED (UTC)",
+        "chat-3",
+        "plan",
+        "暂无",
+        "新对话",
+        "1 / 3",
+    ] {
+        assert!(text.contains(label), "{text}");
+    }
+    assert!(!text.contains("chat-2"));
+    assert!(
+        invoke(
+            endpoint,
+            &["sessions", "list", "--workspace", "9", "--json"],
+            4
+        )
+        .contains("flint workspaces")
+    );
+    // Exact IDs must win over matching prefixes even on the last catalog page.
+    let exact = report(endpoint, &["sessions", "show", "chat-1", "--json"], 0);
+    assert_eq!(exact["session"]["session_id"], "chat-1");
+    assert_eq!(exact["session"]["workspace_id"], 1);
+    let ambiguous = invoke(endpoint, &["sessions", "show", "chat-", "--json"], 2);
+    let ids = (1..=55)
+        .map(|n| format!("chat-{n}"))
+        .collect::<Vec<_>>()
+        .join("、");
+    assert!(
+        ambiguous.contains(&ids),
+        "every catalog page must contribute candidates"
+    );
+    assert!(!ambiguous.contains("新对话"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn show_resolves_archived_ids_and_rejects_cross_catalog_ambiguity() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--json"], 0),
+        json!({"ok":true, "sessions":[], "total":0})
+    );
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--archived", "--json"], 0),
+        json!({"ok":true, "sessions":[], "total":0})
+    );
+    assert!(invoke(endpoint, &["sessions", "list"], 0).contains("暂无会话"));
+    assert!(invoke(endpoint, &["sessions", "show", "chat-", "--json"], 4).contains("会话不存在"));
+    invoke(endpoint, &["new"], 0);
+    invoke(endpoint, &["rename", "chat-1", "终端🦀"], 0);
+    invoke(endpoint, &["archive", "chat-1"], 0);
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--json"], 0)["total"],
+        0
+    );
+    let archived = report(endpoint, &["sessions", "list", "--json", "--archived"], 0);
+    assert_eq!(archived["total"], 1);
+    assert_eq!(archived["sessions"][0]["archived"], true);
+    let detail = report(endpoint, &["sessions", "show", "cha", "--json"], 0);
+    assert_eq!(
+        detail,
+        json!({
+            "ok": true, "session": archived["sessions"][0],
+            "turns": [], "next_before": null, "changed_files": []
+        })
+    );
+    assert_eq!(detail["session"]["mode"], "ask");
+    let text = invoke(endpoint, &["sessions", "show", "chat-"], 0);
+    for label in ["chat-1", "终端🦀", "已归档", "最近轮次", "变更文件"] {
+        assert!(text.contains(label));
+    }
+
+    invoke(endpoint, &["new"], 0);
+    let err = invoke(endpoint, &["sessions", "show", "chat-", "--json"], 2);
+    assert!(err.contains("歧义") && err.contains("完整 ID"));
+    assert!(err.contains("chat-1、chat-2") && !err.contains("终端"));
+    assert_eq!(invoke(endpoint, &["sessions", "show", "cha"], 2), err);
+    let active = report(endpoint, &["sessions", "list", "--json"], 0);
+    assert_eq!(active["total"], 1);
+    assert_eq!(active["sessions"][0]["session_id"], "chat-2");
+    assert_eq!(
+        report(endpoint, &["sessions", "show", "chat-1", "--json"], 0),
+        detail
+    );
+    invoke(endpoint, &["archive", "chat-1", "--undo"], 0);
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--json"], 0)["total"],
+        2
+    );
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--archived", "--json"], 0)["total"],
+        0
+    );
+    for args in [
+        &["sessions", "show", "chat-99", "--json"][..],
+        &["history", "chat-99"],
+        &["sessions", "export", "chat-99", "--format", "json"],
+        &["usage", "chat-99"],
+        &["changes", "chat-99"],
+    ] {
+        assert!(invoke(endpoint, args, 4).contains("flint sessions list"));
+    }
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn terminal_preview_clips_on_character_boundaries_and_json_keeps_full_title() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    invoke(endpoint, &["new"], 0);
+    let head = format!("{}🦀", "x".repeat(47));
+    let title = format!("{head}中文尾部");
+    invoke(endpoint, &["rename", "chat-1", &title], 0);
+    let table = invoke(endpoint, &["sessions", "list"], 0);
+    assert!(table.contains(&format!("{head}…")));
+    assert!(!table.contains("尾部"));
+    assert_eq!(
+        report(endpoint, &["sessions", "list", "--json"], 0)["sessions"][0]["title"],
+        title
+    );
+    invoke(endpoint, &["rename", "chat-1", "a\u{202e}b\u{2069}c"], 0);
+    let text = invoke(endpoint, &["sessions", "show", "chat-1"], 0);
+    assert!(!text.contains(['\u{202e}', '\u{2069}']));
+    let digest = "abcdef01".repeat(8);
+    invoke(endpoint, &["rename", "chat-1", &digest], 0);
+    let shown = report(endpoint, &["sessions", "show", "chat-1", "--json"], 0);
+    assert_eq!(shown["session"]["title"], "abcdef01");
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path().join("uninitialized");
+    fs::create_dir(&dir)?;
+    let endpoint = LocalHistoryEndpoint::for_directory(&dir)?;
+    for args in [
+        &["status"][..],
+        &["sessions", "list", "--json"],
+        &["sessions", "show", "cha", "--json"],
+        &["sessions", "export", "chat-1", "--format", "json"],
+    ] {
+        let message = invoke(&endpoint, args, 3);
+        assert!(message.contains("flint-daemon desktop-serve"));
+        assert!(!message.contains("uninitialized"));
+    }
+    invoke(&endpoint, &["usage", "--json"], 4);
+    let data = report(&endpoint, &["doctor", "--json"], 3);
+    let strict = report(&endpoint, &["doctor", "--strict", "--json"], 3);
+    assert_eq!(strict["strict"], true);
+    assert_eq!(strict["daemon_connected"], false);
+    assert_eq!(data["cli_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(data["daemon_connected"], false);
+    assert!(data["keyring_backend"].is_string());
+    assert!(data["daemon_version"].is_null() && data["schema_version"].is_null());
+    let checks = data["checks"].as_array().expect("checks");
+    for name in ["storage", "sqlite", "daemon", "keyring", "git", "catalog"] {
+        let check = checks
+            .iter()
+            .find(|item| item["name"] == name)
+            .expect("named check");
+        assert!(matches!(
+            check["status"].as_str(),
+            Some("ok" | "warn" | "error")
+        ));
+        assert!(check["detail"].is_string());
+        if check["status"] != "ok" {
+            assert!(check["suggestion"].is_string());
+        }
+        if name == "daemon" {
+            assert_eq!(check["status"], "error");
+            assert_eq!(check["repair_command"], "flint-daemon desktop-serve");
+        }
+    }
+    for private in [
+        "uninitialized",
+        "history.sqlite3",
+        "SystemRoot",
+        "LOCALAPPDATA",
+        "HOME=",
+        "PATH=",
+    ] {
+        assert!(!data.to_string().contains(private));
+    }
+    assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
+fn connected_daemon_without_a_store_path_reports_errors_in_both_modes() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    // An address-only endpoint connects but cannot infer a history directory.
+    let address = LocalHistoryEndpoint::new(server.endpoint().path())?;
+    for args in [&["doctor", "--json"][..], &["doctor", "--strict", "--json"]] {
+        let data = report(&address, args, 1);
+        assert_eq!(data["daemon_connected"], true);
+        assert_eq!(data["strict"], args.contains(&"--strict"));
+        let checks = data["checks"].as_array().expect("checks");
+        for name in ["storage", "sqlite"] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c["name"] == name && c["status"] == "error")
+            );
+        }
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "daemon" && c["status"] == "ok")
+        );
+    }
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn reachable_daemon_reports_versions_and_closed_store_still_supports_usage() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("private-history"))?;
+    let endpoint = server.endpoint().clone();
+    invoke(&endpoint, &["new"], 0);
+    // The empty provider catalog is a warning, distinct from an unreachable daemon.
+    let default = report(&endpoint, &["doctor", "--json"], 0);
+    let doctor = report(&endpoint, &["doctor", "--json", "--strict"], 1);
+    assert_eq!(default["strict"], false);
+    assert_eq!(doctor["strict"], true);
+    for data in [&default, &doctor] {
+        let checks = data["checks"].as_array().expect("checks");
+        assert!(checks.iter().all(|c| c["status"] != "error"));
+        assert!(
+            checks
+                .iter()
+                .any(|c| c["name"] == "catalog" && c["status"] == "warn")
+        );
+        for core in ["storage", "sqlite", "daemon"] {
+            assert!(
+                checks
+                    .iter()
+                    .any(|c| c["name"] == core && c["status"] == "ok")
+            );
+        }
+    }
+    assert!(invoke(&endpoint, &["doctor"], 0).contains("体检结果：通过（有警告）"));
+    assert_eq!(doctor["cli_version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doctor["daemon_connected"], true);
+    assert_eq!(doctor["daemon_version"], env!("CARGO_PKG_VERSION"));
+    assert!(doctor["schema_version"].is_number());
+    assert_eq!(doctor["catalog"]["models"]["count"], 0);
+    assert!(!doctor.to_string().contains("private-history"));
+    server.shutdown()?;
+    let stats = report(&endpoint, &["stats", "--json"], 0);
+    assert_eq!(report(&endpoint, &["usage", "--json"], 0), stats);
+    assert_eq!(stats["sessions"], 1);
+    assert_eq!(stats["messages"], 0);
+    assert!(stats["tokens"].is_object() && stats["costs"].is_object());
+    Ok(())
+}

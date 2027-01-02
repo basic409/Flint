@@ -9,6 +9,7 @@ mod path_guard;
 mod permission;
 mod price_book;
 mod provider;
+pub mod retry;
 mod runtime_env;
 mod sse;
 pub use conversation::{ModelCall, ToolConversation, ToolRound};

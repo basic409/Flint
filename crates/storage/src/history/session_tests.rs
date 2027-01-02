@@ -2,6 +2,96 @@ use super::*;
 use crate::{Artifact, ArtifactKind, SnapshotFile, SnapshotRecord, StoredText};
 
 #[test]
+fn desktop_indexes_survive_every_supported_upgrade_and_reopen() -> Result<()> {
+    let upgrades = [
+        include_str!("../snapshot_schema.sql"),
+        include_str!("../approval_schema.sql"),
+        include_str!("../stop_hook_schema.sql"),
+        include_str!("../execution_schema.sql"),
+        include_str!("../revocation_schema.sql"),
+        include_str!("../native_effect_schema.sql"),
+        include_str!("../ask_schema.sql"),
+        include_str!("../event_schema.sql"),
+        include_str!("../plan_schema.sql"),
+    ];
+    for version in 1_u32..=12 {
+        let temp = tempfile::tempdir()?;
+        let old = rusqlite::Connection::open(temp.path().join("history.sqlite3"))?;
+        old.execute_batch(include_str!("../schema.sql"))?;
+        // v1 and v2 share the original turns and artifacts definitions.
+        if version < 3 {
+            old.execute_batch("DROP TABLE usage_snapshots; PRAGMA user_version=2")?;
+        }
+        if version == 1 {
+            old.execute_batch("DROP TABLE blob_refs; DROP TABLE blobs; PRAGMA user_version=1")?;
+        }
+        for schema in upgrades.iter().take(version.saturating_sub(3) as usize) {
+            old.execute_batch(schema)?;
+        }
+        old.execute_batch(
+            "CREATE TABLE desktop_sessions(id INTEGER PRIMARY KEY) STRICT;
+             INSERT INTO desktop_sessions VALUES(41);
+             INSERT INTO turns VALUES('chat-41',1,'legacy','answer')",
+        )?;
+        assert_eq!(crate::history::version(&old)?, version);
+        drop(old);
+
+        for pass in 0..2 {
+            let mut history = History::open(temp.path())?;
+            if pass == 0 {
+                history.init_desktop()?;
+                history.init_desktop()?;
+            }
+            history.enable_code_tasks()?;
+            let db = &history.db;
+            assert_eq!(history.schema_version(), 12);
+            assert_eq!(history.chat_title(41)?, "legacy");
+            assert_eq!(
+                db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))?,
+                "wal"
+            );
+            assert!(db.query_row("PRAGMA foreign_keys", [], |r| r.get::<_, bool>(0))?);
+            assert!(
+                db.prepare("PRAGMA foreign_key_check")?
+                    .query([])?
+                    .next()?
+                    .is_none()
+            );
+            for name in [
+                "desktop_catalog",
+                "desktop_turn_events",
+                "desktop_change_page",
+                "live_permissions",
+                "live_hook_runs",
+                "snapshots_by_session_time",
+                "usage_by_recorded_at",
+            ] {
+                assert!(
+                    db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?1)",
+                        [name],
+                        |row| row.get::<_, bool>(0),
+                    )?,
+                    "missing {name} after v{version}, pass {pass}"
+                );
+            }
+            // A reopened catalog must never recycle the last deleted ID.
+            assert_eq!(
+                history.create_chat()?.session_id,
+                format!("chat-{}", 42 + pass)
+            );
+            history.delete_session(42 + pass)?;
+            if pass == 0 {
+                db.execute_batch(
+                    "DROP INDEX usage_by_recorded_at; DROP INDEX desktop_turn_events",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn workspace_alias_migrates_reopens_and_preserves_directory_identity() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let db = History::open(temp.path())?;
