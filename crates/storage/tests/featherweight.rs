@@ -87,7 +87,11 @@ fn read_plans() -> Test {
             "sessions",
             include_str!("../src/history/chat_sessions.sql"),
             params![false, 2, i64::MAX, i64::MAX],
-            &["desktop_catalog", "desktop_turn_events"],
+            &[
+                "desktop_catalog",
+                "desktop_turn_events",
+                "SEARCH session_tags",
+            ],
         )
     };
     catalog()?;

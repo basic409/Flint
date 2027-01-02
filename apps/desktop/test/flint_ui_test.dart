@@ -3658,6 +3658,79 @@ void main() {
     },
   );
 
+  testWidgets('session menu saves normalized tags and filters the sidebar', (
+    tester,
+  ) async {
+    var tags = <String>[];
+    await _pumpShell(tester, (cmd) async {
+      switch (cmd) {
+        case DesktopCommandSessions():
+          return DesktopReplySessions(
+            settings: _sampleSettings(withPlanner: false),
+            workspaces: const [],
+            sessions: [
+              ChatSession(
+                sessionId: 's-1',
+                label: '第一条',
+                after: WireU64('0'),
+                tags: tags,
+              ),
+              ChatSession(sessionId: 's-2', label: '第二条', after: WireU64('0')),
+            ],
+          );
+        case DesktopCommandListSessionTags():
+          expect(cmd.workspaceId, isNull);
+          return DesktopReplySessionTags(tags: tags);
+        case DesktopCommandSetSessionTags():
+          expect(cmd.sessionId, 's-1');
+          tags = cmd.tags;
+          return const DesktopReplyAccepted();
+        default:
+          return const DesktopReplyAccepted();
+      }
+    });
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    final sidebar = find.byType(FlintSidebar);
+    Finder row(String text) =>
+        find.descendant(of: sidebar, matching: find.text(text));
+    await mouse.moveTo(tester.getCenter(row('第一条')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('编辑标签'));
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(field, '  项目   A  ');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '项目 A');
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '调试');
+    await tester.tap(find.text('保存'));
+    await tester.pumpAndSettle();
+    expect(tags, ['项目 A', '调试']);
+    expect(row('#项目 A'), findsOneWidget);
+    expect(row('调试'), findsNothing);
+    expect(find.byTooltip('项目 A · 调试'), findsOneWidget);
+    await tester.tap(row('全部标签'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('项目 A'));
+    await tester.pumpAndSettle();
+    expect(row('第一条'), findsOneWidget);
+    expect(row('第二条'), findsNothing);
+    await tester.tap(row('项目 A'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全部标签'));
+    await tester.pumpAndSettle();
+    expect(row('第二条'), findsOneWidget);
+  });
+
   testWidgets(
     'T4 Sidebar supports session rename, pin, paged export, archive/restore, guarded delete, and top-bar double-click rename',
     (tester) async {
@@ -4045,10 +4118,16 @@ void main() {
                     ),
                   ],
                 ),
-                DesktopCommandSearchHistory() =>
-                  const DesktopReplySearchResults(
+                DesktopCommandSearchSessions() =>
+                  DesktopReplySessionSearchResults(
                     results: [
-                      SearchHit(
+                      SessionSearchHit(
+                        matchOffset: 3,
+                        updatedAt: WireU64('42'),
+                        workspaceId: 1,
+                        tags: const [],
+                        pinned: false,
+                        archived: false,
                         sessionId: 's-found',
                         turnNo: 3,
                         title: '历史命中会话',
@@ -4078,7 +4157,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 180));
       await tester.pumpAndSettle();
 
-      expect(cmds.whereType<DesktopCommandSearchHistory>(), hasLength(1));
+      expect(cmds.whereType<DesktopCommandSearchSessions>(), hasLength(1));
       expect(find.text('历史命中会话'), findsOneWidget);
       expect(find.text('第 3 轮'), findsOneWidget);
 

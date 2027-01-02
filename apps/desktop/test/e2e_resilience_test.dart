@@ -111,6 +111,8 @@ class _Desktop {
           downloaded: 0,
           total: 0,
         );
+      case DesktopCommandListSessionTags():
+        return const DesktopReplySessionTags(tags: []);
       case DesktopCommandSessions():
         return DesktopReplySessions(
           settings: settings,
