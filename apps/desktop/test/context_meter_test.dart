@@ -777,7 +777,7 @@ void main() {
       expect(find.text('实测 USD 0.12'), findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
-      expect(find.text('上下文水位'), findsNothing);
+      expect(find.text('上下文用量'), findsNothing);
       expect(find.text('250K / 1M'), findsOneWidget);
     },
   );

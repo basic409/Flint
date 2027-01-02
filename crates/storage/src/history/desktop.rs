@@ -113,6 +113,8 @@ impl History {
                 system BLOB NOT NULL, rules BLOB NOT NULL, tools BLOB NOT NULL,
                 changes TEXT NOT NULL) STRICT;
              CREATE INDEX IF NOT EXISTS desktop_previous_prefix ON desktop_prompt_prefixes(session_id,role,sequence);
+             CREATE INDEX IF NOT EXISTS snapshots_by_session_time
+                ON snapshots(session_id, created_at_ms DESC, snapshot_id DESC);
              CREATE TABLE IF NOT EXISTS desktop_changes (
                 session_id TEXT NOT NULL, turn_no INTEGER NOT NULL, path TEXT NOT NULL,
                 original TEXT NOT NULL REFERENCES snapshots(snapshot_id),

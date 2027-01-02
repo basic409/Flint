@@ -439,20 +439,20 @@ void main() {
         position.jumpTo(position.maxScrollExtent - 121);
         await advance();
         expect(jump, findsOneWidget);
-        final ring = tester
+        final surface = tester
             .widgetList<DecoratedBox>(
               find.ancestor(of: jump, matching: find.byType(DecoratedBox)),
             )
             .map((box) => box.decoration)
             .whereType<BoxDecoration>()
             .singleWhere(
-              (box) => box.shape == BoxShape.circle && box.border != null,
+              (box) => box.shape == BoxShape.circle && box.color != null,
             );
-        expect(ring.border!.top.width, 1);
-        final color = ring.border!.top.color;
+        expect(surface.border, isNull);
+        final color = surface.color!;
         expect(color.r, color.g);
         expect(color.g, color.b);
-        expect(ring.boxShadow, isNull);
+        expect(surface.boxShadow, isNull);
         position.jumpTo(200);
         await advance();
         expect(find.text('最新提问'), findsNothing);
@@ -470,6 +470,7 @@ void main() {
           );
           final decoration =
               tester.widget<Container>(dot).decoration! as BoxDecoration;
+          expect(decoration.border, isNull);
           expect(decoration.boxShadow, isNull);
           return decoration.color!.a;
         }
@@ -1104,8 +1105,9 @@ void main() {
                   w is DecoratedBox &&
                   w.position == DecorationPosition.foreground &&
                   w.decoration is BoxDecoration &&
-                  (w.decoration as BoxDecoration).border ==
-                      Border.all(color: palette.fg),
+                  (w.decoration as BoxDecoration).border == null &&
+                  (w.decoration as BoxDecoration).color ==
+                      palette.fg.withValues(alpha: 0.18),
             ),
           ),
           findsOneWidget,
@@ -2882,10 +2884,10 @@ void main() {
       // Usage popover opens and closes with zero sticky focus highlight.
       await tester.tap(find.byTooltip('本轮用量与费用'));
       await tester.pumpAndSettle();
-      expect(find.text('上下文水位'), findsOneWidget);
+      expect(find.text('上下文用量'), findsOneWidget);
       await tester.tap(find.byTooltip('本轮用量与费用'));
       await tester.pumpAndSettle();
-      expect(find.text('上下文水位'), findsNothing);
+      expect(find.text('上下文用量'), findsNothing);
       final usageBtn = tester.widget<TextButton>(
         find.descendant(
           of: find.byTooltip('本轮用量与费用'),
@@ -2912,12 +2914,18 @@ void main() {
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
       final tabs = find.byType(FlintPillTabs).first;
-      final labels = tester.widget<FlintPillTabs>(tabs).labels;
+      final navigation = tester.widget<FlintPillTabs>(tabs);
+      final labels = navigation.labels;
+      expect(labels, contains('常用提示模板'));
       expect(labels, containsAll(['工作区运行环境', '预算与上下文', '项目验证']));
-      // Allow 4px between rows and 3px of padding at each edge.
+      expect(navigation.itemHeight, FlintButtonSize.compact.height);
       expect(
         tester.getSize(tabs).height,
-        lessThanOrEqualTo(32 * labels.length + 4 * (labels.length - 1) + 6),
+        lessThanOrEqualTo(
+          FlintButtonSize.compact.height * labels.length +
+              4 * (labels.length - 1) +
+              6,
+        ),
       );
 
       // Editing an existing provider expands downward directly below its card.
@@ -5495,7 +5503,7 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 1. User turn ruler is visible and shows a border-only preview on hover.
+      // 1. User turn ruler is visible and shows a flat preview on hover.
       final ruler = find.byKey(const ValueKey('user-turn-ruler'));
       expect(ruler, findsOneWidget);
       final rulerRect = tester.getRect(ruler);

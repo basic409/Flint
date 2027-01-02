@@ -228,13 +228,13 @@ TextSpan buildHighlightedCodeSpan(
   final lang = inferLanguageFromPath(language);
   final useHashComment = lang == 'py' || lang == 'sh' || lang == 'yaml';
 
-  // Tasteful low-glare syntax tones calibrated for Light (#F5F5F5) & Dark (#141414).
-  final commentColor = dark ? const Color(0xFF7D8590) : const Color(0xFF6E7781);
-  final keywordColor = dark ? const Color(0xFFD2A8FF) : const Color(0xFF8250DF);
-  final stringColor = dark ? const Color(0xFF7EE787) : const Color(0xFF116329);
-  final numberColor = dark ? const Color(0xFF79C0FF) : const Color(0xFF0550AE);
-  final typeColor = dark ? const Color(0xFFFFA657) : const Color(0xFF953800);
-  final fnColor = dark ? const Color(0xFFA5D6FF) : const Color(0xFF0969DA);
+  // Preserve the token hierarchy in monochrome using tone and weight.
+  final commentColor = palette.muted;
+  final keywordColor = palette.fg;
+  final stringColor = Color.lerp(palette.fg, palette.muted, 0.7)!;
+  final numberColor = dark ? Colors.white : Colors.black;
+  final typeColor = Color.lerp(palette.fg, palette.muted, 0.25)!;
+  final fnColor = Color.lerp(palette.fg, palette.muted, 0.45)!;
 
   final spans = <TextSpan>[];
   var cursor = 0;
@@ -270,7 +270,7 @@ TextSpan buildHighlightedCodeSpan(
         weight = FontWeight.w500;
       } else if (_keywords.contains(text)) {
         color = keywordColor;
-        weight = FontWeight.w500;
+        weight = FontWeight.w600;
       } else if (text.isNotEmpty &&
           text.codeUnitAt(0) >= 65 &&
           text.codeUnitAt(0) <= 90) {
@@ -278,6 +278,7 @@ TextSpan buildHighlightedCodeSpan(
       } else if (end < code.length && code.codeUnitAt(end) == 40) {
         // Followed by '(' -> function call / definition
         color = fnColor;
+        weight = FontWeight.w500;
       }
     }
     spans.add(

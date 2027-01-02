@@ -23,12 +23,6 @@ class FlintDisplay extends InheritedNotifier<DisplayPrefs> {
       compactOf(context) ? 31 : 38;
 }
 
-abstract final class FlintControl {
-  static const regular = 36.0;
-  static const toolbar = 32.0;
-  static const compact = 28.0;
-}
-
 /// Platform-aware typography with balanced Regular (w400) weight across
 /// Windows, macOS, and Linux.
 abstract final class FlintText {
@@ -119,6 +113,34 @@ abstract final class FlintText {
   );
 }
 
+/// Logical pixels, independent of Material's platform density adjustment.
+enum FlintButtonSize {
+  standard(height: 36, minWidth: 72, maxWidth: 320, inset: 14, fontSize: 14),
+  toolbar(height: 32, maxWidth: 256, fontSize: 13),
+  compact(height: 28, maxWidth: 224, fontSize: 12.5, iconSize: 14);
+
+  const FlintButtonSize({
+    required this.height,
+    this.minWidth = 48,
+    required this.maxWidth,
+    this.inset = 10,
+    required this.fontSize,
+    this.iconSize = 16,
+  });
+
+  final double height;
+  final double minWidth;
+  final double maxWidth;
+  final double inset;
+  final double fontSize;
+  final double iconSize;
+
+  static const expandedPrimaryHeight = 38.0;
+  static const radius = 8.0;
+  static const toolbarGap = 6.0;
+  static const actionGap = 8.0;
+}
+
 /// Shared motion vocabulary — zero artificial bounce, distinct timing per role.
 abstract final class FlintMotion {
   static Duration resolve(BuildContext context, Duration duration) =>
@@ -203,7 +225,7 @@ double snapToPixel(BuildContext context, double value) {
   return (value * dpr).roundToDouble() / dpr;
 }
 
-/// Monochrome controls and surfaces. Only diffs and danger use semantic color.
+/// Monochrome surfaces. Diff signs and contrasting tones distinguish changes.
 @immutable
 class FlintPalette extends ThemeExtension<FlintPalette> {
   const FlintPalette({
@@ -276,13 +298,13 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     fg: Color(0xFF141414),
     muted: Color(0xFF4F4F4F),
     divider: Color(0xFFE5E5E5),
-    diffAddBg: Color(0xFFECFDF3),
-    diffAddFg: Color(0xFF067647),
-    diffDelBg: Color(0xFFFEF3F2),
-    diffDelFg: Color(0xFFB42318),
+    diffAddBg: Color(0xFFEBEBEB),
+    diffAddFg: Color(0xFF373737),
+    diffDelBg: Color(0xFFDADADA),
+    diffDelFg: Color(0xFF101010),
     diffHunkBg: Color(0xFFF0F0F0),
-    dangerBg: Color(0xFFFEF2F2),
-    dangerFg: Color(0xFFB42318),
+    dangerBg: Color(0xFFCECECE),
+    dangerFg: Color(0xFF080808),
   );
 
   static const dark = FlintPalette(
@@ -300,13 +322,13 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     muted: Color(0xFFBBBBBB),
     divider: Color(0xFF272727),
     accentSurface: Color(0xFF424242),
-    diffAddBg: Color(0xFF142A20),
-    diffAddFg: Color(0xFF6EE7B7),
-    diffDelBg: Color(0xFF2E171C),
-    diffDelFg: Color(0xFFFCA5A5),
+    diffAddBg: Color(0xFF292929),
+    diffAddFg: Color(0xFFCCCCCC),
+    diffDelBg: Color(0xFF3B3B3B),
+    diffDelFg: Color(0xFFFFFFFF),
     diffHunkBg: Color(0xFF232323),
-    dangerBg: Color(0xFF2D171C),
-    dangerFg: Color(0xFFF5A3AC),
+    dangerBg: Color(0xFF494949),
+    dangerFg: Color(0xFFFAFAFA),
   );
 
   static FlintPalette of(BuildContext context) {
@@ -389,6 +411,10 @@ ThemeData buildFlintTheme(Brightness brightness) {
         primaryContainer: p.accentSurface,
         onPrimaryContainer: p.accent,
         outlineVariant: p.divider,
+        error: p.dangerFg,
+        onError: p.dangerBg,
+        errorContainer: p.dangerBg,
+        onErrorContainer: p.dangerFg,
       );
   final base = ThemeData(
     colorScheme: scheme,
@@ -400,7 +426,7 @@ ThemeData buildFlintTheme(Brightness brightness) {
     highlightColor: Colors.transparent,
     focusColor: Colors.transparent,
     shadowColor: Colors.transparent,
-    visualDensity: VisualDensity.compact,
+    visualDensity: VisualDensity.standard,
     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
     tooltipTheme: TooltipThemeData(
       waitDuration: const Duration(milliseconds: 480),

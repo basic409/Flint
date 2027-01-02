@@ -563,9 +563,9 @@ class FlintSidebarState extends State<FlintSidebar>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 16, 12, 12),
+            padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
             child: Row(
-              spacing: 9,
+              spacing: 8,
               children: [
                 FlintIcon(FlintGlyph.logo, size: 20, color: p.fg),
                 Expanded(
@@ -581,8 +581,6 @@ class FlintSidebarState extends State<FlintSidebar>
                 FlintButton(
                   icon: FlintGlyph.folder,
                   tooltip: '添加项目工作区',
-                  height: 32,
-                  iconSize: 16,
                   onPressed: widget.onAddWorkspace,
                 ),
               ],
@@ -605,9 +603,6 @@ class FlintSidebarState extends State<FlintSidebar>
               prefix: FlintGlyph.search,
               clearable: true,
               onRail: true,
-              fontSize: 14,
-              radius: 10,
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
             ),
           ),
           const SizedBox(height: 12),
@@ -625,27 +620,18 @@ class FlintSidebarState extends State<FlintSidebar>
                 if (hint == null) return const SizedBox.shrink();
                 return Padding(
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                  child: DecoratedBox(
-                    position: DecorationPosition.foreground,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: p.divider),
-                    ),
-                    child: FlintButton(
-                      icon: switch (updates.state?.phase) {
-                        UpdatePhase.ready => FlintGlyph.refresh,
-                        UpdatePhase.verifying => FlintGlyph.shield,
-                        _ => FlintGlyph.download,
-                      },
-                      label: hint,
-                      tooltip: '查看应用更新',
-                      tonal: true,
-                      expand: true,
-                      alignment: Alignment.centerLeft,
-                      height: FlintControl.regular,
-                      fontSize: 13,
-                      onPressed: widget.onOpenUpdates,
-                    ),
+                  child: FlintButton(
+                    icon: switch (updates.state?.phase) {
+                      UpdatePhase.ready => FlintGlyph.refresh,
+                      UpdatePhase.verifying => FlintGlyph.shield,
+                      _ => FlintGlyph.download,
+                    },
+                    label: hint,
+                    tooltip: '查看应用更新',
+                    tonal: true,
+                    expand: true,
+                    alignment: Alignment.centerLeft,
+                    onPressed: widget.onOpenUpdates,
                   ),
                 );
               },
@@ -667,17 +653,12 @@ class FlintSidebarState extends State<FlintSidebar>
                     tooltip: '设置 (${widget.settingsShortcut})',
                     expand: true,
                     alignment: Alignment.centerLeft,
-                    height: FlintControl.regular,
-                    fontSize: 14,
-                    iconSize: 16,
                     onPressed: widget.onOpenSettings,
                   ),
                 ),
                 FlintButton(
                   icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
                   tooltip: widget.dark ? '切换到亮色主题' : '切换到暗色主题',
-                  height: FlintControl.regular,
-                  iconSize: 16,
                   onPressed: widget.onToggleTheme,
                 ),
               ],
@@ -812,12 +793,11 @@ class FlintSidebarState extends State<FlintSidebar>
               if (widget.hasMoreSessions)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
-                  child: FlintButton(
-                    label: widget.loadingMore ? '加载中…' : '加载更早会话',
-                    height: 32,
-                    fontSize: 13,
-                    expand: true,
-                    onPressed: widget.loadingMore ? null : widget.onLoadMore,
+                  child: Center(
+                    child: FlintButton(
+                      label: widget.loadingMore ? '加载中…' : '加载更早会话',
+                      onPressed: widget.loadingMore ? null : widget.onLoadMore,
+                    ),
                   ),
                 ),
               if (showArchivedSection)
@@ -874,10 +854,7 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
     return Center(
       child: Material(
         color: p.popover,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: p.divider),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         child: SizedBox(
           width: 380,
           child: Padding(
@@ -902,7 +879,12 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
                   onChanged: (text) => setState(() => _value = text),
                   onFieldSubmitted: (_) => save(),
                   style: FlintText.style(size: 14, color: p.fg),
+                  textAlignVertical: TextAlignVertical.center,
                   decoration: InputDecoration(
+                    constraints: BoxConstraints.tightFor(
+                      height: FlintButtonSize.standard.height,
+                    ),
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
                     filled: true,
                     fillColor: p.surface,
                     hintText: widget.workspace.name,
@@ -1049,8 +1031,8 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final screen = MediaQuery.sizeOf(context);
-    const width = 168.0;
-    final estHeight = widget.items.length * 34.0 + 10.0;
+    const width = 192.0;
+    final estHeight = widget.items.length * 35.0 + 7.0;
     final left = widget.anchor.dx
         .clamp(8.0, math.max(8.0, screen.width - width - 8.0))
         .toDouble();
@@ -1109,7 +1091,9 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
                 opacity: _curved,
                 child: Material(
                   color: p.popover,
-                  borderRadius: BorderRadius.circular(11),
+                  borderRadius: BorderRadius.circular(
+                    FlintButtonSize.radius + 5,
+                  ),
                   clipBehavior: Clip.antiAlias,
                   child: Padding(
                     padding: const EdgeInsets.all(5),
@@ -1159,10 +1143,9 @@ class _ActionMenuRow extends StatelessWidget {
         final reason = availability.reason();
         if (reason == null) return _enabled(context);
         return FlintButton(
+          size: FlintButtonSize.toolbar,
           label: item.label,
           icon: item.icon,
-          iconSize: 14,
-          fontSize: 13,
           alignment: Alignment.centerLeft,
           showLockBadge: true,
           disabledTooltip: reason,
@@ -1186,7 +1169,9 @@ class _ActionMenuRow extends StatelessWidget {
             EdgeInsets.symmetric(horizontal: 10),
           ),
           shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(borderRadius: BorderRadius.circular(7)),
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+            ),
           ),
           overlayColor: const WidgetStatePropertyAll(Colors.transparent),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -1219,7 +1204,7 @@ class _ActionMenuRow extends StatelessWidget {
         ),
       ),
     );
-    return FlintFocusRing(radius: 7, child: row);
+    return FlintFocusHighlight(radius: 7, child: row);
   }
 }
 
@@ -1232,16 +1217,18 @@ class _NewSessionButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final button = SizedBox(
-      height: FlintControl.regular,
+      height: FlintButtonSize.standard.height,
       child: TextButton(
         onPressed: onPressed,
         style: ButtonStyle(
           animationDuration: FlintMotion.instant,
           padding: const WidgetStatePropertyAll(
-            EdgeInsets.symmetric(horizontal: 12),
+            EdgeInsets.symmetric(horizontal: 14),
           ),
           shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+            ),
           ),
           overlayColor: const WidgetStatePropertyAll(Colors.transparent),
           backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -1258,6 +1245,7 @@ class _NewSessionButton extends StatelessWidget {
           children: [
             FlintIcon(FlintGlyph.plus, color: p.fg),
             Expanded(
+              flex: 3,
               child: Text(
                 '新建会话',
                 style: FlintText.style(
@@ -1268,6 +1256,7 @@ class _NewSessionButton extends StatelessWidget {
               ),
             ),
             Flexible(
+              flex: 2,
               child: Text(
                 shortcut,
                 maxLines: 1,
@@ -1283,7 +1272,7 @@ class _NewSessionButton extends StatelessWidget {
         ),
       ),
     );
-    return FlintFocusRing(radius: 10, child: button);
+    return FlintFocusHighlight(radius: 10, child: button);
   }
 }
 
@@ -1335,7 +1324,7 @@ class _SidebarAction extends StatelessWidget {
     selected: selected,
     expanded: expanded,
     hint: onMenu == null ? null : '按 Shift+F10 打开操作菜单',
-    child: FlintFocusRing(
+    child: FlintFocusHighlight(
       radius: expanded == null ? 9 : 7,
       child: Focus(
         onKeyEvent: _onKey,
@@ -1481,7 +1470,11 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
               onTap: widget.onToggle,
               onMenu: hasMenu || canCreate ? _openWorkspaceMenu : null,
               child: Container(
-                height: compact ? 28 : 32,
+                height:
+                    (compact
+                            ? FlintButtonSize.compact
+                            : FlintButtonSize.standard)
+                        .height,
                 clipBehavior: Clip.antiAlias,
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
@@ -1494,10 +1487,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                       padding: EdgeInsets.only(
                         left: 6,
                         right: _hovered
-                            ? 6 +
-                                  (canCreate ? 28.0 : 0.0) +
-                                  (hasMenu ? 28.0 : 0.0)
-                            : 6,
+                            ? _actionInset(
+                                (canCreate ? 1 : 0) + (hasMenu ? 1 : 0),
+                              )
+                            : 8,
                       ),
                       child: Row(
                         spacing: 6,
@@ -1566,14 +1559,11 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                             child: ColoredBox(
                               color: p.hover,
                               child: Padding(
-                                padding: const EdgeInsets.only(
-                                  left: 4,
-                                  right: 4,
-                                ),
+                                padding: const EdgeInsets.only(right: 6),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.center,
-                                  spacing: 2,
+                                  spacing: FlintButtonSize.toolbarGap,
                                   children: [
                                     if (canCreate)
                                       _MiniIconAction(
@@ -1712,7 +1702,11 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
               expanded: widget.expanded,
               onTap: widget.onToggle,
               child: Container(
-                height: compact ? 28 : 32,
+                height:
+                    (compact
+                            ? FlintButtonSize.compact
+                            : FlintButtonSize.standard)
+                        .height,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
@@ -1801,14 +1795,13 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
                     if (widget.hasMore && widget.onLoadMore != null)
                       Padding(
                         padding: const EdgeInsets.fromLTRB(4, 4, 4, 4),
-                        child: FlintButton(
-                          label: widget.loadingMore ? '加载中…' : '加载更多已归档',
-                          height: 32,
-                          fontSize: 13,
-                          expand: true,
-                          onPressed: widget.loadingMore
-                              ? null
-                              : widget.onLoadMore,
+                        child: Center(
+                          child: FlintButton(
+                            label: widget.loadingMore ? '加载中…' : '加载更多已归档',
+                            onPressed: widget.loadingMore
+                                ? null
+                                : widget.onLoadMore,
+                          ),
                         ),
                       ),
                   ],
@@ -1881,7 +1874,7 @@ class _SessionTileState extends State<_SessionTile> {
         widget.renameFocus != null) {
       return Container(
         height: FlintDisplay.sessionHeight(context),
-        padding: EdgeInsets.only(left: compact ? 10 : 14, right: 8),
+        padding: EdgeInsets.only(left: compact ? 10 : 16, right: 8),
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: p.elevated,
@@ -1941,7 +1934,9 @@ class _SessionTileState extends State<_SessionTile> {
                 padding: EdgeInsets.only(
                   left: compact ? 12 : 16,
                   right: _hovered && hasActions
-                      ? (widget.onQuickArchiveOrRestore == null ? 36 : 64)
+                      ? _actionInset(
+                          widget.onQuickArchiveOrRestore == null ? 1 : 2,
+                        )
                       : 8,
                 ),
                 child: Row(
@@ -2024,7 +2019,7 @@ class _SessionTileState extends State<_SessionTile> {
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.center,
-                          spacing: 2,
+                          spacing: FlintButtonSize.toolbarGap,
                           children: [
                             if (widget.onQuickArchiveOrRestore != null)
                               _MiniIconAction(
@@ -2057,6 +2052,10 @@ class _SessionTileState extends State<_SessionTile> {
     );
   }
 }
+
+// Reserve matching insets for the hover controls and the session label.
+double _actionInset(int count) =>
+    6 + count * (FlintButtonSize.compact.height + FlintButtonSize.toolbarGap);
 
 class _MiniIconAction extends StatefulWidget {
   const _MiniIconAction({
@@ -2091,12 +2090,12 @@ class _MiniIconActionState extends State<_MiniIconAction> {
           behavior: HitTestBehavior.opaque,
           onTap: widget.onTap,
           child: Container(
-            width: FlintControl.compact,
-            height: FlintControl.compact,
+            width: FlintButtonSize.compact.height,
+            height: FlintButtonSize.compact.height,
             alignment: Alignment.center,
             decoration: BoxDecoration(
               color: _hovered ? p.pressed : null,
-              borderRadius: BorderRadius.circular(7),
+              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
             ),
             child: FlintIcon(
               widget.glyph,
@@ -2110,7 +2109,7 @@ class _MiniIconActionState extends State<_MiniIconAction> {
   }
 }
 
-class _MiniMenuTrigger extends StatefulWidget {
+class _MiniMenuTrigger extends StatelessWidget {
   const _MiniMenuTrigger({
     super.key,
     required this.tooltip,
@@ -2121,48 +2120,13 @@ class _MiniMenuTrigger extends StatefulWidget {
   final ValueChanged<Offset> onOpen;
 
   @override
-  State<_MiniMenuTrigger> createState() => _MiniMenuTriggerState();
-}
-
-class _MiniMenuTriggerState extends State<_MiniMenuTrigger> {
-  bool _hovered = false;
-
-  void _trigger() {
-    final box = context.findRenderObject() as RenderBox?;
-    if (box == null || !box.attached) return;
-    final pos = box.localToGlobal(Offset(0, box.size.height + 4));
-    widget.onOpen(pos);
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    return Tooltip(
-      message: widget.tooltip,
-      waitDuration: const Duration(milliseconds: 500),
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _trigger,
-          child: Container(
-            width: FlintControl.compact,
-            height: FlintControl.compact,
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: _hovered ? p.pressed : null,
-              borderRadius: BorderRadius.circular(7),
-            ),
-            child: FlintIcon(
-              FlintGlyph.more,
-              size: 14,
-              color: _hovered ? p.fg : p.muted,
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => _MiniIconAction(
+    glyph: FlintGlyph.more,
+    tooltip: tooltip,
+    onTap: () {
+      final box = context.findRenderObject() as RenderBox?;
+      if (box == null || !box.attached) return;
+      onOpen(box.localToGlobal(Offset(0, box.size.height + 4)));
+    },
+  );
 }

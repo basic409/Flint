@@ -261,17 +261,15 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
                     style: FlintText.style(size: 11.5, color: p.muted),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     key: const ValueKey('ai-choice-dismiss'),
                     icon: FlintGlyph.close,
                     tooltip: '收起选项 (Esc)',
-                    height: FlintControl.compact,
-                    iconSize: 13,
                     onPressed: widget.onDismiss,
                   ),
                 ],
               ),
             ),
-            ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
             Padding(
               padding: const EdgeInsets.all(6),
               child: Column(
@@ -311,8 +309,6 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
                     if (_picked.isNotEmpty)
                       FlintButton(
                         label: '清空',
-                        height: 28,
-                        fontSize: 12,
                         onPressed: () => setState(_picked.clear),
                       ),
                     FlintButton(
@@ -321,8 +317,6 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
                           ? '请选择至少一项'
                           : '发送已选 (${_picked.length})',
                       primary: _picked.isNotEmpty,
-                      height: FlintControl.compact,
-                      fontSize: 12.5,
                       onPressed: _picked.isEmpty ? null : _sendSelectedMultiple,
                     ),
                   ],
@@ -468,9 +462,9 @@ class _ChoiceOptionRowState extends State<_ChoiceOptionRow> {
                               behavior: HitTestBehavior.opaque,
                               onTap: widget.onFill,
                               child: Container(
-                                height: FlintControl.compact,
+                                height: FlintButtonSize.compact.height,
                                 padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
+                                  horizontal: 10,
                                 ),
                                 alignment: Alignment.center,
                                 decoration: BoxDecoration(
@@ -482,7 +476,7 @@ class _ChoiceOptionRowState extends State<_ChoiceOptionRow> {
                                 child: Text(
                                   '填入',
                                   style: FlintText.style(
-                                    size: 11.5,
+                                    size: 12.5,
                                     weight: FontWeight.w500,
                                     color: p.fg,
                                   ),

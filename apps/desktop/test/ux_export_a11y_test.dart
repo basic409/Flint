@@ -16,6 +16,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
+import 'control_matchers.dart';
+
 SessionController _session() {
   final session = SessionController(
     '会话',
@@ -126,6 +128,7 @@ void _checkControls(WidgetTester tester) {
     find.byType(DecoratedBox),
   )) {
     if (box.decoration case final BoxDecoration decoration) {
+      expect(decoration.border, isNull);
       expect(decoration.boxShadow, isNull);
       expect(decoration.gradient, isNull);
     }
@@ -133,16 +136,17 @@ void _checkControls(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isControlCursor);
   }
 }
 
-Finder _ring(Color color) => find.byWidgetPredicate(
+Finder _highlight(Color color) => find.byWidgetPredicate(
   (w) =>
       w is DecoratedBox &&
       w.position == DecorationPosition.foreground &&
       w.decoration is BoxDecoration &&
-      (w.decoration as BoxDecoration).border == Border.all(color: color),
+      (w.decoration as BoxDecoration).border == null &&
+      (w.decoration as BoxDecoration).color == color.withValues(alpha: 0.18),
 );
 
 Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
@@ -611,25 +615,28 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('弹窗格式、开关与操作按钮可键盘遍历，鼠标切换后清除焦点环', (tester) async {
+  testWidgets('弹窗格式、开关与操作按钮可键盘遍历，鼠标切换后清除焦点高亮', (tester) async {
     await tester.pumpWidget(_host(_dialog(), Brightness.light));
     await tester.tap(find.text('打开'), kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
-    final ring = _ring(FlintPalette.light.fg);
-    final inverse = _ring(FlintPalette.light.bg);
-    expect(ring, findsNothing);
+    final highlight = _highlight(FlintPalette.light.fg);
+    final inverse = _highlight(FlintPalette.light.bg);
+    expect(highlight, findsNothing);
     await _key(tester, LogicalKeyboardKey.tab);
     expect(
-      find.ancestor(of: find.byTooltip('关闭导出窗口'), matching: ring),
+      find.ancestor(of: find.byTooltip('关闭导出窗口'), matching: highlight),
       findsOneWidget,
     );
     await _key(tester, LogicalKeyboardKey.tab);
     expect(
-      find.ancestor(of: find.text('Markdown'), matching: ring),
+      find.ancestor(of: find.text('Markdown'), matching: highlight),
       findsOneWidget,
     );
     await _key(tester, LogicalKeyboardKey.arrowRight);
-    expect(find.ancestor(of: find.text('纯文本'), matching: ring), findsOneWidget);
+    expect(
+      find.ancestor(of: find.text('纯文本'), matching: highlight),
+      findsOneWidget,
+    );
     final keyboardFill = find.ancestor(
       of: find.text('纯文本'),
       matching: find.byWidgetPredicate(
@@ -639,7 +646,7 @@ void main() {
     expect(keyboardFill, findsOneWidget);
     await tester.tap(find.text('导出会话'), kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
-    expect(ring, findsNothing);
+    expect(highlight, findsNothing);
     expect(keyboardFill, findsNothing);
     await _key(tester, LogicalKeyboardKey.arrowLeft);
     await _key(tester, LogicalKeyboardKey.arrowRight);
@@ -659,7 +666,7 @@ void main() {
     await _key(tester, LogicalKeyboardKey.tab);
     await _key(tester, LogicalKeyboardKey.tab);
     expect(
-      find.ancestor(of: find.text('保存到文件夹'), matching: ring),
+      find.ancestor(of: find.text('保存到文件夹'), matching: highlight),
       findsOneWidget,
     );
     await _key(tester, LogicalKeyboardKey.tab);
@@ -669,11 +676,11 @@ void main() {
     );
     await tester.tap(find.text('Markdown'), kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
-    expect(ring, findsNothing);
+    expect(highlight, findsNothing);
     expect(inverse, findsNothing);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
-  testWidgets('唯一控件重建时保留键盘焦点环，鼠标按下立即清除', (tester) async {
+  testWidgets('唯一控件重建时保留键盘焦点高亮，鼠标按下立即清除', (tester) async {
     final focus = FocusNode();
     addTearDown(focus.dispose);
     Widget host(String label) => _host(
@@ -682,15 +689,15 @@ void main() {
     );
     await tester.pumpWidget(host('更新前'));
     await _key(tester, LogicalKeyboardKey.tab);
-    final ring = _ring(FlintPalette.light.fg);
-    expect(ring, findsOneWidget);
+    final highlight = _highlight(FlintPalette.light.fg);
+    expect(highlight, findsOneWidget);
     await tester.pumpWidget(host('更新后'));
     await tester.pumpAndSettle();
     expect(focus.hasPrimaryFocus, isTrue);
-    expect(ring, findsOneWidget);
+    expect(highlight, findsOneWidget);
     await tester.tapAt(const Offset(300, 300), kind: PointerDeviceKind.mouse);
     await tester.pump();
-    expect(ring, findsNothing);
+    expect(highlight, findsNothing);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   for (final brightness in Brightness.values) {
@@ -805,30 +812,33 @@ void main() {
         ),
       );
       _checkControls(tester);
-      final ring = _ring(p.fg);
-      expect(ring, findsNothing);
+      final highlight = _highlight(p.fg);
+      expect(highlight, findsNothing);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.descendant(of: find.byType(FlintButton).first, matching: ring),
+        find.descendant(
+          of: find.byType(FlintButton).first,
+          matching: highlight,
+        ),
         findsOneWidget,
       );
       final field = find.byType(FlintField);
       final bounds = tester.getRect(field);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(focus.hasFocus, isTrue);
-      expect(find.descendant(of: field, matching: ring), findsOneWidget);
+      expect(find.descendant(of: field, matching: highlight), findsOneWidget);
       expect(tester.getRect(field), bounds);
       await tester.tap(field, kind: PointerDeviceKind.mouse);
       await tester.pumpAndSettle();
       expect(focus.hasFocus, isTrue);
-      expect(ring, findsNothing);
+      expect(highlight, findsNothing);
       await tester.enterText(field, '测试');
       await tester.pumpAndSettle();
       _checkControls(tester);
       await _key(tester, LogicalKeyboardKey.tab);
-      expect(ring, findsOneWidget);
+      expect(highlight, findsOneWidget);
       expect(
-        find.ancestor(of: find.byTooltip('清空搜索'), matching: ring),
+        find.ancestor(of: find.byTooltip('清空搜索'), matching: highlight),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.enter);
@@ -836,7 +846,7 @@ void main() {
       expect(focus.hasPrimaryFocus, isTrue);
       await tester.tap(find.byTooltip('复制内容'), kind: PointerDeviceKind.mouse);
       await tester.pumpAndSettle();
-      expect(ring, findsNothing);
+      expect(highlight, findsNothing);
     }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
     testWidgets('会话列表键盘选择、方向键与操作菜单 $brightness', (tester) async {
@@ -883,7 +893,7 @@ void main() {
       await tester.pumpAndSettle();
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.ancestor(of: find.text('自由对话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('自由对话'), matching: _highlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowLeft);
@@ -891,12 +901,12 @@ void main() {
       await _key(tester, LogicalKeyboardKey.arrowRight);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.ancestor(of: find.text('会话 1'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 1'), matching: _highlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(
-        find.ancestor(of: find.text('会话 2'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 2'), matching: _highlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.enter);
@@ -907,13 +917,13 @@ void main() {
       expect(find.text('导出会话'), findsOneWidget);
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(
-        find.ancestor(of: find.text('导出会话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('导出会话'), matching: _highlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.escape);
       expect(find.text('导出会话'), findsNothing);
       expect(
-        find.ancestor(of: find.text('会话 2'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 2'), matching: _highlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.contextMenu);
@@ -922,11 +932,11 @@ void main() {
       expect(exported, sessions.last);
       await tester.tap(find.text('会话 1'), kind: PointerDeviceKind.mouse);
       await tester.pumpAndSettle();
-      expect(_ring(p.fg), findsNothing);
+      expect(_highlight(p.fg), findsNothing);
       expect(selected, sessions.first);
       await _key(tester, LogicalKeyboardKey.contextMenu);
       expect(
-        find.ancestor(of: find.text('置顶会话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('置顶会话'), matching: _highlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowDown);

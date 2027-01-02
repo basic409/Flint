@@ -11,6 +11,7 @@ import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/remote_daemon_panel.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/shortcuts_overlay.dart';
 import 'package:flint/ui/status_strip.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flutter/services.dart';
@@ -156,6 +157,7 @@ void _expectFlat(WidgetTester tester, Finder root) {
     } else if (widget is DecoratedBox) {
       final decoration = widget.decoration;
       if (decoration is BoxDecoration) {
+        expect(decoration.border, isNull);
         expect(decoration.boxShadow, anyOf(isNull, isEmpty));
         expect(decoration.gradient, isNull);
       } else if (decoration is ShapeDecoration) {
@@ -351,6 +353,66 @@ void main() {
     expect(server.connections, 2);
     expect(server.peers, hasLength(2));
     expect(_state(tester).status.phase, ConnectionPhase.connected);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _until(tester, () => server.peers.isEmpty);
+  });
+
+  testWidgets('远端会话从排版菜单打开快捷键速查，再通过命令面板读取当前会话的快照', (tester) async {
+    final catalog = DesktopReplySessions(
+      settings: _catalog.settings,
+      sessions: [
+        ChatSession(sessionId: 'remote', label: '远端会话', after: WireU64('0')),
+      ],
+    );
+    var subscriptions = 0;
+    final server = (await tester.runAsync(
+      () => LoopbackTestServer.bind((peer, request) {
+        if (request.containsKey('cursor')) {
+          if (++subscriptions == 1) {
+            peer.add(testFrame(EventPage(head: WireU64('0'), events: [])));
+          }
+          return;
+        }
+        final response = switch (request['type']) {
+          'Sessions' => catalog,
+          'PromptTemplates' => _templates,
+          'ListSessionSnapshots' => const DesktopReplySessionSnapshots(
+            snapshots: [],
+            truncated: false,
+          ),
+          _ => const HistoryPage(sessionId: 'remote', turns: []),
+        };
+        peer.add(testFrame(response));
+      }),
+    ))!;
+    addTearDown(server.close);
+    await _mount(tester, command: null, port: server.port);
+    await _until(tester, () => _templatesReceived(tester));
+    await _tap(tester, find.text('远端会话'));
+    await _until(tester, () => subscriptions == 2);
+    await tester.pumpAndSettle();
+    await _tap(tester, _reading);
+    await _tap(tester, find.text('紧凑'));
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(_popup, findsNothing);
+    expect(find.byType(FlintShortcutsOverlay), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    await _run(tester, 'rollback');
+    await _until(
+      tester,
+      () => find.textContaining('暂无快照').evaluate().isNotEmpty,
+    );
+    await tester.pumpAndSettle();
+    final requests = server.requests.where(
+      (r) => r['type'] == 'ListSessionSnapshots',
+    );
+    expect(requests.single['session_id'], 'remote');
+    expect(_state(tester).display.density, DisplayDensity.compact);
+    expect(server.connections, 2);
     await tester.pumpWidget(const SizedBox.shrink());
     await _until(tester, () => server.peers.isEmpty);
   });

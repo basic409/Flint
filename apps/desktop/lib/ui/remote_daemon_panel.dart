@@ -89,7 +89,7 @@ class DaemonConnectionPill extends StatelessWidget {
               if (latency != null) '最近一次请求往返 $latency',
             ].join('\n'),
             tonal: true,
-            height: FlintControl.compact,
+            size: FlintButtonSize.compact,
             fontSize: 12,
             padding: EdgeInsets.symmetric(horizontal: tight ? 4 : 10),
             onPressed: status.canRetry ? onRetry : onManage,
@@ -123,9 +123,6 @@ class DaemonStatusButton extends StatelessWidget {
         tooltip: '管理连接与检测结果\n$label',
         expand: true,
         alignment: Alignment.centerLeft,
-        height: FlintControl.compact,
-        fontSize: 12,
-        iconSize: 14,
         onPressed: onPressed,
       );
     },

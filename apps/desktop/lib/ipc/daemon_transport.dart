@@ -99,10 +99,17 @@ final class DaemonTransport {
 
   Future<void> _connect() async {
     final pipes = _pipes;
-    if (commandOverride == null &&
-        profile.kind == DaemonEndpointKind.loopbackTcp) {
+    if (commandOverride != null) {
+      // Embedded clients use the same destination rules as the wire transport.
+      final error = validateDaemonEndpointProfile(profile);
+      if (error != null) throw FormatException(error);
+      if (!profile.enabled) throw const FormatException('连接已停用。');
+      if (profile.kind == DaemonEndpointKind.unixSocket) {
+        throw UnsupportedError('Unix socket');
+      }
+    } else if (profile.kind == DaemonEndpointKind.loopbackTcp) {
       final pipe = await _open();
-      if (pipes != _pipes) throw const PipeDisconnected();
+      if (pipes != _pipes || pipe.isClosed) throw const PipeDisconnected();
       _control = pipe;
     }
     // Only the read-only session catalog is repeated on reconnect.
@@ -159,7 +166,11 @@ final class DaemonTransport {
 
   Future<DesktopReply> _send(DesktopCommand request) async {
     if (commandOverride case final command?) return command(request);
-    if (_control case final pipe?) {
+    if (profile.kind == DaemonEndpointKind.loopbackTcp) {
+      // A listener may run during teardown before the next status is visible.
+      // Never open a one-shot connection in place of a lost control channel.
+      final pipe = _control;
+      if (pipe == null || pipe.isClosed) throw const PipeDisconnected();
       final clock = Stopwatch()..start();
       final reply = await pipe.send(request);
       if (pipe == _control && !pipe.isClosed) {
@@ -192,10 +203,10 @@ final class DaemonTransport {
     _startupWait?.complete();
     _startupWait = null;
     _control = null;
-    if (!_disposed) _latencyMs.value = null;
     for (final pipe in pipes) {
       unawaited(pipe.close());
     }
+    if (!_disposed) _latencyMs.value = null;
   }
 
   void dispose() {

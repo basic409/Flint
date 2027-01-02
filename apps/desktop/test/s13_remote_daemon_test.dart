@@ -383,6 +383,66 @@ void main() {
   });
 
   group('Reachability', () {
+    for (final delayed in [false, true]) {
+      testWidgets(
+        'window disposal, edit and deletion cancel probe tasks (delayed start: $delayed)',
+        (tester) async {
+          for (final change in ['dispose', 'edit', 'delete']) {
+            final store = DaemonProfileStore.memory();
+            final profile = _tcp(host: 'localhost');
+            await store.upsert(profile);
+            final start = Completer<ConnectionTask<Socket>>();
+            final delivery = Completer<Socket>();
+            final socket = _ProbeSocket();
+            var cancellations = 0;
+            final task = ConnectionTask.fromSocket(
+              delivery.future,
+              () => cancellations++,
+            );
+            if (!delayed) start.complete(task);
+            var completed = false;
+            final check = IOOverrides.runZoned(
+              () => store.probe(profile.id).then((_) => completed = true),
+              socketStartConnect:
+                  (host, port, {sourceAddress, sourcePort = 0}) {
+                    expect(host, InternetAddress.loopbackIPv4);
+                    return start.future;
+                  },
+            );
+            await tester.pump();
+            expect(
+              store.healthFor(profile.id).state,
+              DaemonHealthState.checking,
+            );
+            switch (change) {
+              case 'dispose':
+                store.dispose();
+              case 'edit':
+                await store.upsert(_tcp(port: 9002));
+              case 'delete':
+                await store.remove(profile.id);
+            }
+            await tester.pump();
+            expect(completed, isTrue, reason: change);
+            await check;
+            if (delayed) start.complete(task);
+            delivery.complete(socket);
+            await tester.pump();
+            expect(cancellations, 1);
+            expect(socket.destroys, 1);
+            if (change != 'dispose') {
+              expect(
+                store.healthFor(profile.id).state,
+                DaemonHealthState.untested,
+              );
+              store.dispose();
+            }
+          }
+          // No time advance. The binding also checks for orphaned deadlines.
+        },
+      );
+    }
+
     test(
       'invalid and disabled endpoints stop before socket creation',
       () async {

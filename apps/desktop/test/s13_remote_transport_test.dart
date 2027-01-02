@@ -236,6 +236,105 @@ void main() {
     },
   );
 
+  testWidgets('invalid destinations never dial, dispatch or schedule retries', (
+    tester,
+  ) async {
+    var calls = 0;
+    Future<DesktopReply> dispatch(DesktopCommand command) async {
+      calls++;
+      return _catalog;
+    }
+
+    for (final profile in [
+      for (final host in [
+        '0.0.0.0',
+        '192.0.2.1',
+        '127.1',
+        '127.0.0.1:80',
+        'localhost.',
+        'localhost\u0000',
+        'localhost.example',
+        '::ffff:127.0.0.1',
+        '::1%1',
+        '[::1]',
+      ])
+        _profile(1234, host: host),
+      _profile(0),
+      _profile(65536),
+      _profile(1234, enabled: false),
+    ]) {
+      for (final override in [false, true]) {
+        final transport = DaemonTransport(
+          profile,
+          commandOverride: override ? dispatch : null,
+          onChanged: () {},
+        );
+        IOOverrides.runZoned(
+          transport.supervisor.reconnectNow,
+          socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) {
+            calls++;
+            throw const SocketException('unexpected connection');
+          },
+        );
+        await tester.pump();
+        expect(transport.status.phase, ConnectionPhase.disconnected);
+        expect(transport.status.reason, isA<FormatException>());
+        expect(transport.status.nextRetryIn, Duration.zero);
+        transport.dispose();
+      }
+    }
+    expect(calls, 0);
+  });
+
+  testWidgets('disposal during a retry cancels the dial and its deadline', (
+    tester,
+  ) async {
+    final delivery = Completer<Socket>();
+    final socket = _LateSocket();
+    final dials = <(Object, int)>[];
+    var cancellations = 0;
+    var notifications = 0;
+    final transport = DaemonTransport(
+      _profile(65535, host: '::1'),
+      onChanged: () => notifications++,
+    );
+    await IOOverrides.runZoned(
+      () async {
+        transport.supervisor.reconnectNow();
+        await tester.pump();
+        expect(transport.status.nextRetryIn, const Duration(milliseconds: 500));
+        await tester.pump(const Duration(milliseconds: 499));
+        expect(dials, hasLength(1));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(dials, hasLength(2));
+        expect(transport.status.nextRetryIn, const Duration(seconds: 1));
+        await tester.pump(const Duration(milliseconds: 999));
+        expect(dials, hasLength(2));
+        await tester.pump(const Duration(milliseconds: 1));
+        expect(transport.status.phase, ConnectionPhase.connecting);
+        expect(dials, hasLength(3));
+        final last = notifications;
+        transport.dispose();
+        transport.dispose();
+        transport.supervisor.reconnectNow();
+        expect(cancellations, 1);
+        delivery.complete(socket);
+        await tester.pump();
+        expect(socket.destroys, 1);
+        expect(notifications, last);
+        expect(dials, List.filled(3, (InternetAddress.loopbackIPv6, 65535)));
+      },
+      socketStartConnect: (host, port, {sourceAddress, sourcePort = 0}) async {
+        dials.add((host, port));
+        if (dials.length <= 2) throw const SocketException('closed');
+        return ConnectionTask.fromSocket(
+          delivery.future,
+          () => cancellations++,
+        );
+      },
+    );
+  });
+
   test('big-endian FIFO frames survive split headers, split UTF-8 and coalesced replies', () async {
     final ready = Completer<Socket>();
     var count = 0;
@@ -367,6 +466,14 @@ void main() {
     await review.send(_sessions);
     expect(server.connections, 2);
     final lost = throwsA(isA<PipeDisconnected>());
+    // Latency resets before the disconnected frame is rendered. A listener
+    // must not be able to issue a mutation on a fresh, unsupervised socket.
+    late Future<void> duringTeardown;
+    transport.latencyMs.addListener(() {
+      if (transport.latencyMs.value == null) {
+        duringTeardown = expectLater(transport.command(_cancel), lost);
+      }
+    });
     await Future.wait([
       expectLater(transport.command(_cancel), lost),
       expectLater(
@@ -375,6 +482,7 @@ void main() {
       ),
     ]).timeout(_timeout);
     expect(transport.status.nextRetryIn, const Duration(milliseconds: 500));
+    await duringTeardown.timeout(_timeout);
     await expectLater(review.send(_sessions), lost);
     await second.future.timeout(_timeout);
     expect(states, [

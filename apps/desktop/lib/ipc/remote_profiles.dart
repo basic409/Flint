@@ -195,116 +195,125 @@ Directory? _desktopDirectory() {
 Future<DaemonHealth> probeDaemonProfile(
   DaemonEndpointProfile profile, {
   Duration timeout = const Duration(seconds: 2),
-}) async {
-  final error = validateDaemonEndpointProfile(profile);
-  if (error != null) {
-    return DaemonHealth(DaemonHealthState.invalid, reason: error);
+}) => _ProbeOperation().run(profile, timeout: timeout);
+
+/// The window owns checks across settings navigation. Replacing a profile or
+/// closing the window also cancels checks waiting for a connection task.
+final class _ProbeOperation {
+  final _cancelled = Completer<void>();
+  ConnectionTask<Socket>? _pending;
+
+  void cancel() {
+    if (_cancelled.isCompleted) return;
+    _cancelled.complete();
+    _pending?.cancel();
   }
-  if (!profile.enabled) return const DaemonHealth(DaemonHealthState.disabled);
-  const timedOut = DaemonHealth(
-    DaemonHealthState.timedOut,
-    reason: '连接超时，请检查服务是否正在运行。',
-  );
-  if (timeout <= Duration.zero) return timedOut;
-  final watch = Stopwatch()..start();
-  try {
-    if (profile.kind == DaemonEndpointKind.localDefault && Platform.isWindows) {
-      // Close even if the native pipe finishes connecting after our deadline.
-      await HistoryPipe.connect(HistoryPipe.desktop)
-          .then((pipe) => pipe.close())
-          .timeout(timeout);
-    } else {
-      final InternetAddress address;
-      if (profile.kind == DaemonEndpointKind.loopbackTcp) {
-        address = loopbackAddressFor(profile);
-      } else {
-        if (Platform.isWindows) throw UnsupportedError('Unix socket');
-        final path =
-            profile.socketPath ??
-            _desktopDirectory()?.uri.resolve('history.sock').toFilePath();
-        if (path == null) {
-          return const DaemonHealth(
-            DaemonHealthState.unreachable,
-            reason: '无法确定本机套接字路径。',
-          );
-        }
-        address = InternetAddress(path, type: InternetAddressType.unix);
-      }
-      await _probeSocket(address, profile.port ?? 0, timeout);
+
+  Future<void> _wait(Future<void> connection, Duration timeout) async {
+    await Future.any([connection, _cancelled.future])
+        .timeout(timeout, onTimeout: cancel);
+    if (_cancelled.isCompleted) throw TimeoutException('connect');
+  }
+
+  Future<DaemonHealth> run(
+    DaemonEndpointProfile profile, {
+    Duration timeout = const Duration(seconds: 2),
+  }) async {
+    final error = validateDaemonEndpointProfile(profile);
+    if (error != null) {
+      return DaemonHealth(DaemonHealthState.invalid, reason: error);
     }
-    return DaemonHealth(
-      DaemonHealthState.reachable,
-      latencyMs: watch.elapsedMilliseconds,
+    if (!profile.enabled) return const DaemonHealth(DaemonHealthState.disabled);
+    const timedOut = DaemonHealth(
+      DaemonHealthState.timedOut,
+      reason: '连接超时，请检查服务是否正在运行。',
     );
-  } on TimeoutException {
-    return timedOut;
-  } on UnsupportedError {
-    return const DaemonHealth(
-      DaemonHealthState.unsupported,
-      reason: '当前平台不支持 Unix 套接字，请使用本机端口转发。',
-    );
-  } on DesktopDaemonMismatch {
-    return const DaemonHealth(
-      DaemonHealthState.unreachable,
-      reason: '本机服务与当前应用不匹配。',
-    );
-  } on DesktopDaemonMissing {
-    return const DaemonHealth(
-      DaemonHealthState.unreachable,
-      reason: '未找到本机内置服务。',
-    );
-  } on Object {
-    return DaemonHealth(
-      DaemonHealthState.unreachable,
-      reason: switch (profile.kind) {
-        DaemonEndpointKind.localDefault => '无法连接本机服务，请检查服务是否正在运行。',
-        DaemonEndpointKind.loopbackTcp => '无法连接本机端口，请检查端口号和 SSH 端口转发。',
-        DaemonEndpointKind.unixSocket => '无法连接套接字，请检查路径和访问权限。',
-      },
-    );
-  }
-}
-
-Future<void> _probeSocket(InternetAddress address, int port, Duration timeout) {
-  ConnectionTask<Socket>? pending;
-  var expired = false;
-
-  // Keep ownership of the socket inside the timed operation. Cancellation
-  // can race with either startConnect or a successful socket delivery.
-  Future<void> connectAndClose() async {
-    final task = await Socket.startConnect(address, port);
-    pending = task;
-    Socket? socket;
+    if (timeout <= Duration.zero) return timedOut;
+    final watch = Stopwatch()..start();
     try {
-      if (expired) task.cancel();
-      socket = await task.socket;
-    } finally {
-      socket?.destroy();
+      if (profile.kind == DaemonEndpointKind.localDefault &&
+          Platform.isWindows) {
+        // Close even if the native pipe finishes connecting after our deadline.
+        await _wait(
+          HistoryPipe.connect(HistoryPipe.desktop).then((pipe) => pipe.close()),
+          timeout,
+        );
+      } else {
+        final InternetAddress address;
+        if (profile.kind == DaemonEndpointKind.loopbackTcp) {
+          address = loopbackAddressFor(profile);
+        } else {
+          if (Platform.isWindows) throw UnsupportedError('Unix socket');
+          final path =
+              profile.socketPath ??
+              _desktopDirectory()?.uri.resolve('history.sock').toFilePath();
+          if (path == null) {
+            return const DaemonHealth(
+              DaemonHealthState.unreachable,
+              reason: '无法确定本机套接字路径。',
+            );
+          }
+          address = InternetAddress(path, type: InternetAddressType.unix);
+        }
+        await _wait(_connectAndClose(address, profile.port ?? 0), timeout);
+      }
+      return DaemonHealth(
+        DaemonHealthState.reachable,
+        latencyMs: watch.elapsedMilliseconds,
+      );
+    } on TimeoutException {
+      return timedOut;
+    } on UnsupportedError {
+      return const DaemonHealth(
+        DaemonHealthState.unsupported,
+        reason: '当前平台不支持 Unix 套接字，请使用本机端口转发。',
+      );
+    } on DesktopDaemonMismatch {
+      return const DaemonHealth(
+        DaemonHealthState.unreachable,
+        reason: '本机服务与当前应用不匹配。',
+      );
+    } on DesktopDaemonMissing {
+      return const DaemonHealth(
+        DaemonHealthState.unreachable,
+        reason: '未找到本机内置服务。',
+      );
+    } on Object {
+      return DaemonHealth(
+        DaemonHealthState.unreachable,
+        reason: switch (profile.kind) {
+          DaemonEndpointKind.localDefault => '无法连接本机服务，请检查服务是否正在运行。',
+          DaemonEndpointKind.loopbackTcp => '无法连接本机端口，请检查端口号和 SSH 端口转发。',
+          DaemonEndpointKind.unixSocket => '无法连接套接字，请检查路径和访问权限。',
+        },
+      );
     }
   }
 
-  return connectAndClose().timeout(
-    timeout,
-    onTimeout: () {
-      expired = true;
-      pending?.cancel();
-      throw TimeoutException('connect');
-    },
-  );
+  Future<void> _connectAndClose(InternetAddress address, int port) async {
+    final task = await Socket.startConnect(address, port);
+    _pending = task;
+    try {
+      if (_cancelled.isCompleted) task.cancel();
+      // Cancellation may race a successful delivery. Always own that socket.
+      final socket = await task.socket;
+      socket.destroy();
+    } finally {
+      _pending = null;
+    }
+  }
 }
 
 /// One owner per desktop window. Only the selected profile and user-defined
 /// endpoints go to disk. Reachability is transient and specific to an edit.
 final class DaemonProfileStore extends ChangeNotifier {
-  DaemonProfileStore({File? file, this._probe = probeDaemonProfile})
+  DaemonProfileStore({File? file, this._probe})
     : _file = file ?? _defaultFile(),
       _memory = false {
     ready = _enqueue(_load);
   }
 
-  DaemonProfileStore.memory({this._probe = probeDaemonProfile})
-    : _file = null,
-      _memory = true {
+  DaemonProfileStore.memory({this._probe}) : _file = null, _memory = true {
     ready = Future.value();
   }
 
@@ -318,7 +327,8 @@ final class DaemonProfileStore extends ChangeNotifier {
   static const _local = DaemonEndpointProfile.local;
   final File? _file;
   final bool _memory;
-  final DaemonProbe _probe;
+  final DaemonProbe? _probe;
+  final _checks = <String, _ProbeOperation>{};
   final _health = <String, DaemonHealth>{};
   bool _disposed = false;
   late final Future<void> ready;
@@ -347,7 +357,16 @@ final class DaemonProfileStore extends ChangeNotifier {
     if (_disposed) return;
     DaemonHealth result;
     try {
-      result = await _probe(profile);
+      if (_probe case final probe?) {
+        result = await probe(profile);
+      } else {
+        final check = _checks[id] = _ProbeOperation();
+        try {
+          result = await check.run(profile);
+        } finally {
+          if (_checks[id] == check) _checks.remove(id);
+        }
+      }
     } on Object {
       result = const DaemonHealth(
         DaemonHealthState.unreachable,
@@ -478,6 +497,7 @@ final class DaemonProfileStore extends ChangeNotifier {
       }
     }
     _warning = null;
+    _checks.remove(changed)?.cancel();
     _health.remove(changed);
     _publish(next, id);
     if (!_disposed) notifyListeners();
@@ -486,6 +506,10 @@ final class DaemonProfileStore extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    for (final check in _checks.values) {
+      check.cancel();
+    }
+    _checks.clear();
     super.dispose();
   }
 }

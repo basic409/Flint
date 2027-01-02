@@ -261,6 +261,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
                   ? '保存中…'
                   : '保存运行环境',
               primary: true,
+              expand: true,
               onPressed: _busy
                   ? null
                   : _loaded

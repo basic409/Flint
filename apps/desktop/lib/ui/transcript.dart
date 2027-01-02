@@ -271,7 +271,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
           backgroundColor: palette.fg,
           content: Text(
             '未能定位到第 $turnNumber 轮，请重试',
-            style: TextStyle(color: palette.bg),
+            style: FlintText.style(color: palette.bg),
           ),
         ),
       );
@@ -424,7 +424,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                     final anchor = regionState.contextMenuAnchors.primaryAnchor;
                     final screen = MediaQuery.sizeOf(context);
                     final left = (anchor.dx - 80)
-                        .clamp(12.0, math.max(12.0, screen.width - 230.0))
+                        .clamp(12.0, math.max(12.0, screen.width - 260.0))
                         .toDouble();
                     final top = (anchor.dy - 48)
                         .clamp(12.0, math.max(12.0, screen.height - 56.0))
@@ -436,20 +436,18 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                           top: top,
                           child: Material(
                             color: palette.popover,
-                            borderRadius: BorderRadius.circular(11),
+                            borderRadius: BorderRadius.circular(12),
                             child: Padding(
                               padding: const EdgeInsets.all(4),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
-                                spacing: 4,
+                                spacing: FlintButtonSize.toolbarGap,
                                 children: [
                                   if (hasText)
                                     FlintButton(
+                                      size: FlintButtonSize.toolbar,
                                       icon: FlintGlyph.copy,
                                       label: '复制',
-                                      height: FlintControl.compact,
-                                      fontSize: 12.5,
-                                      iconSize: 14,
                                       onPressed: () {
                                         unawaited(
                                           Clipboard.setData(
@@ -462,23 +460,20 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                   if (hasText &&
                                       widget.onQuoteSelection != null)
                                     FlintButton(
+                                      size: FlintButtonSize.toolbar,
                                       key: const ValueKey(
                                         'selection-quote-btn',
                                       ),
                                       icon: FlintGlyph.quote,
                                       label: '引用',
-                                      height: FlintControl.compact,
-                                      fontSize: 12.5,
-                                      iconSize: 14,
                                       onPressed: () {
                                         regionState.hideToolbar();
                                         widget.onQuoteSelection!(selected);
                                       },
                                     ),
                                   FlintButton(
+                                    size: FlintButtonSize.toolbar,
                                     label: '全选',
-                                    height: FlintControl.compact,
-                                    fontSize: 12.5,
                                     onPressed: () => regionState.selectAll(
                                       SelectionChangedCause.toolbar,
                                     ),
@@ -545,10 +540,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                         ),
                                       ),
                                       FlintButton(
+                                        size: FlintButtonSize.compact,
                                         label: '重试',
                                         tonal: true,
-                                        height: FlintControl.compact,
-                                        fontSize: 12,
                                         onPressed: () =>
                                             unawaited(session.older()),
                                       ),
@@ -799,7 +793,6 @@ class _UserTurnRulerState extends State<_UserTurnRuler> {
                           decoration: BoxDecoration(
                             color: p.bg,
                             borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: p.divider),
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -853,19 +846,14 @@ class _JumpButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return DecoratedBox(
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: p.elevated,
-        border: Border.all(color: p.muted),
-      ),
+      decoration: BoxDecoration(shape: BoxShape.circle, color: p.elevated),
       child: Stack(
         children: [
           FlintButton(
             icon: FlintGlyph.arrowDown,
             tooltip: '回到底部',
             circular: true,
-            height: 36,
-            iconSize: 16,
+            tonal: true,
             onPressed: onPressed,
           ),
           if (unread)
@@ -968,9 +956,9 @@ class _CompactionRowState extends State<_CompactionRow> {
                           ValueListenableBuilder(
                             valueListenable: session.generating,
                             builder: (context, _, _) => FlintButton(
+                              size: FlintButtonSize.compact,
                               label: '重试',
-                              height: 28,
-                              fontSize: 12,
+
                               tonal: true,
                               onPressed: session.canCompact
                                   ? session.compactContext
@@ -980,10 +968,9 @@ class _CompactionRowState extends State<_CompactionRow> {
                           ),
                         if (!running)
                           FlintButton(
+                            size: FlintButtonSize.compact,
                             icon: FlintGlyph.close,
                             tooltip: '关闭压缩提示',
-                            height: 28,
-                            iconSize: 13,
                             onPressed: session.dismissCompaction,
                           ),
                       ],
@@ -1813,42 +1800,49 @@ class _ModelActorBanner extends StatelessWidget {
       child: Row(
         spacing: 6,
         children: [
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
-            decoration: BoxDecoration(
-              color: active ? p.active : p.hover,
-              borderRadius: BorderRadius.circular(6),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              spacing: 5,
-              children: [
-                if (active)
-                  FlintSpinner(size: 11, strokeWidth: 1.4, color: p.fg)
-                else
-                  FlintIcon(icon, size: 11.5, color: p.fg),
-                Text(
-                  roleLabel,
-                  style: FlintText.style(
-                    size: 11.5,
-                    weight: FontWeight.w600,
-                    color: p.fg,
-                  ),
-                ),
-                if (model != null && model!.isNotEmpty)
+          Flexible(
+            flex: 4,
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2.5),
+              decoration: BoxDecoration(
+                color: active ? p.active : p.hover,
+                borderRadius: BorderRadius.circular(6),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  if (active)
+                    FlintSpinner(size: 11, strokeWidth: 1.4, color: p.fg)
+                  else
+                    FlintIcon(icon, size: 11.5, color: p.fg),
                   Text(
-                    model!,
+                    roleLabel,
                     style: FlintText.style(
                       size: 11.5,
-                      color: p.muted,
-                      monospace: true,
+                      weight: FontWeight.w600,
+                      color: p.fg,
                     ),
                   ),
-              ],
+                  if (model != null && model!.isNotEmpty)
+                    Flexible(
+                      child: Tooltip(
+                        message: model!,
+                        child: Text(
+                          model!,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FlintText.style(
+                            size: 11.5,
+                            color: p.muted,
+                            monospace: true,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
             ),
-          ),
-          Expanded(
-            child: ColoredBox(color: p.divider, child: SizedBox(height: 1)),
           ),
         ],
       ),
@@ -1910,7 +1904,7 @@ class _ThinkingStageState extends State<_ThinkingStage> {
       slivers: [
         PinnedHeaderSliver(
           child: SelectionContainer.disabled(
-            child: FlintFocusRing(
+            child: FlintFocusHighlight(
               child: TextButton(
                 onPressed: _toggle,
                 style: ButtonStyle(
@@ -1921,11 +1915,11 @@ class _ThinkingStageState extends State<_ThinkingStage> {
                   mouseCursor: const WidgetStatePropertyAll(
                     SystemMouseCursors.click,
                   ),
-                  minimumSize: const WidgetStatePropertyAll(Size.zero),
+                  minimumSize: const WidgetStatePropertyAll(Size(48, 28)),
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                   visualDensity: VisualDensity.standard,
                   padding: const WidgetStatePropertyAll(
-                    EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                    EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   ),
                   shape: WidgetStatePropertyAll(
                     RoundedRectangleBorder(
@@ -1989,7 +1983,8 @@ class _ThinkingStageState extends State<_ThinkingStage> {
               margin: const EdgeInsets.only(top: 4, bottom: 4, left: 4),
               padding: const EdgeInsets.only(left: 12, top: 4, bottom: 4),
               decoration: BoxDecoration(
-                border: Border(left: BorderSide(color: p.divider, width: 2)),
+                color: p.surface,
+                borderRadius: BorderRadius.circular(8),
               ),
               child: DefaultTextStyle.merge(
                 style: FlintText.style(size: 13, height: 1.55, color: p.muted),
@@ -2124,7 +2119,11 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
               child: AnimatedContainer(
                 duration: FlintMotion.resolve(context, FlintMotion.fast),
                 curve: FlintMotion.easeOut,
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                constraints: const BoxConstraints(minHeight: 28),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : Colors.transparent,
                   borderRadius: BorderRadius.circular(8),
@@ -2168,7 +2167,8 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
             padding: const EdgeInsets.only(left: 10, top: 4, bottom: 4),
             child: DecoratedBox(
               decoration: BoxDecoration(
-                border: Border(left: BorderSide(color: p.divider, width: 1.5)),
+                color: p.surface,
+                borderRadius: BorderRadius.circular(8),
               ),
               child: Padding(
                 padding: const EdgeInsets.only(left: 12),
@@ -2611,12 +2611,10 @@ class _ToolActivityRowState extends State<_ToolActivityRow> {
                           Align(
                             alignment: Alignment.centerRight,
                             child: FlintButton(
+                              size: FlintButtonSize.compact,
                               icon: FlintGlyph.sidebarRight,
                               label: '在变更栏查看',
                               tonal: true,
-                              height: 28,
-                              fontSize: 12,
-                              iconSize: 13,
                               onPressed: () => widget.onOpenFilePreview!(
                                 InspectorFilePreview(
                                   title: displayTarget,
@@ -2895,7 +2893,11 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
               onTap: _toggle,
               child: AnimatedContainer(
                 duration: FlintMotion.resolve(context, FlintMotion.fast),
-                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+                constraints: const BoxConstraints(minHeight: 28),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 10,
+                  vertical: 5,
+                ),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
                   borderRadius: BorderRadius.circular(8),
@@ -2955,10 +2957,9 @@ class _HistoryArtifactRowState extends State<_HistoryArtifactRow> {
                       ),
                     if (widget.onOpenFilePreview != null)
                       FlintButton(
+                        size: FlintButtonSize.compact,
                         icon: FlintGlyph.sidebarRight,
                         tooltip: '在右侧检查器查看',
-                        height: FlintControl.compact,
-                        iconSize: 13,
                         onPressed: () {
                           final raw =
                               inlineText ??
@@ -3122,7 +3123,10 @@ class _ExternalArtifactBody extends StatelessWidget {
             onOpenInInspector: onOpenInInspector,
           ),
         SelectionContainer.disabled(
-          child: Row(
+          child: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            alignment: WrapAlignment.spaceBetween,
+            runSpacing: 6,
             spacing: 10,
             children: [
               Text(
@@ -3144,13 +3148,11 @@ class _ExternalArtifactBody extends StatelessWidget {
                   error!,
                   style: FlintText.style(size: 11.5, color: p.dangerFg),
                 ),
-              const Spacer(),
               if (!complete && !full)
                 FlintButton(
+                  size: FlintButtonSize.compact,
                   label: loading ? '读取中…' : '继续读取',
                   tonal: true,
-                  height: FlintControl.compact,
-                  fontSize: 12,
                   onPressed: loading ? null : onLoadMore,
                 ),
             ],
@@ -3223,9 +3225,7 @@ Widget buildFlintCodeBody({
         child: Container(
           width: gutterWidth,
           padding: const EdgeInsets.only(right: 10),
-          decoration: BoxDecoration(
-            border: Border(right: BorderSide(color: p.divider)),
-          ),
+          decoration: BoxDecoration(color: p.surface),
           child: Text(
             nums.join('\n'),
             softWrap: false,
@@ -3333,10 +3333,7 @@ class _PatchDiagnostic extends StatelessWidget {
     return Container(
       key: const ValueKey('patch-diagnostic'),
       padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(
-        color: p.bg,
-        border: Border(bottom: BorderSide(color: p.divider)),
-      ),
+      decoration: BoxDecoration(color: p.bg),
       child: Column(
         spacing: 5,
         children: [
@@ -3409,7 +3406,6 @@ class _OutputBoxState extends State<_OutputBox> {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3420,10 +3416,7 @@ class _OutputBoxState extends State<_OutputBox> {
                     lang != null ||
                     widget.onOpenInInspector != null))
               DecoratedBox(
-                decoration: BoxDecoration(
-                  color: p.surface,
-                  border: Border(bottom: BorderSide(color: p.divider)),
-                ),
+                decoration: BoxDecoration(color: p.surface),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -3433,13 +3426,17 @@ class _OutputBoxState extends State<_OutputBox> {
                     spacing: 6,
                     children: [
                       if (lang != null)
-                        Text(
-                          lang.toUpperCase(),
-                          style: FlintText.style(
-                            size: 10.5,
-                            weight: FontWeight.w600,
-                            color: p.muted,
-                            monospace: true,
+                        Flexible(
+                          child: Text(
+                            lang.toUpperCase(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FlintText.style(
+                              size: 10.5,
+                              weight: FontWeight.w600,
+                              color: p.muted,
+                              monospace: true,
+                            ),
                           ),
                         ),
                       if (headerLabel != null &&
@@ -3460,22 +3457,16 @@ class _OutputBoxState extends State<_OutputBox> {
                         const Spacer(),
                       if (widget.onOpenInInspector != null)
                         FlintButton(
+                          size: FlintButtonSize.compact,
                           icon: FlintGlyph.sidebarRight,
                           label: '侧栏查看',
                           tooltip: '在右侧检查器展开查看完整内容',
-                          height: FlintControl.compact,
-                          fontSize: 11.5,
-                          iconSize: 12.5,
-                          padding: const EdgeInsets.symmetric(horizontal: 7),
                           onPressed: widget.onOpenInInspector,
                         ),
                       FlintButton(
+                        size: FlintButtonSize.compact,
                         icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
                         label: _copied ? '已复制' : '复制',
-                        height: FlintControl.compact,
-                        fontSize: 11.5,
-                        iconSize: 12.5,
-                        padding: const EdgeInsets.symmetric(horizontal: 7),
                         onPressed: _copy,
                       ),
                     ],
@@ -3544,12 +3535,10 @@ class _ErrorNotice extends StatelessWidget {
           ),
           if (onRetry != null)
             FlintButton(
+              size: FlintButtonSize.compact,
               icon: FlintGlyph.refresh,
               label: '重试',
               tonal: true,
-              height: FlintControl.compact,
-              fontSize: 12.5,
-              iconSize: 13.5,
               onPressed: onRetry,
             ),
         ],
@@ -3581,14 +3570,17 @@ class _QuietLinkState extends State<_QuietLink> {
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: widget.onTap,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+        child: Container(
+          constraints: BoxConstraints(
+            minHeight: FlintButtonSize.compact.height,
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
           child: Row(
             mainAxisSize: MainAxisSize.min,
-            spacing: 4,
+            spacing: 6,
             children: [
               if (widget.icon case final g?)
-                FlintIcon(g, size: 12, color: _hovered ? p.fg : p.muted),
+                FlintIcon(g, size: 14, color: _hovered ? p.fg : p.muted),
               Flexible(
                 child: Text(
                   widget.label,
@@ -3748,7 +3740,7 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
       child: DecoratedBox(
         decoration: BoxDecoration(
           color: highRisk ? p.dangerBg : p.surface,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(FlintButtonSize.radius + 14),
         ),
         child: Padding(
           padding: const EdgeInsets.all(14),
@@ -3873,9 +3865,10 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                 ),
               if (notice != null)
                 Text(notice, style: FlintText.style(size: 12, color: p.muted)),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                spacing: 8,
+              Wrap(
+                runSpacing: FlintButtonSize.actionGap,
+                alignment: WrapAlignment.end,
+                spacing: FlintButtonSize.actionGap,
                 children: [
                   FlintButton(
                     label: '拒绝',
@@ -4003,10 +3996,9 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                     Align(
                       alignment: Alignment.centerRight,
                       child: FlintButton(
+                        size: FlintButtonSize.compact,
                         label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
                         tonal: true,
-                        height: FlintControl.compact,
-                        fontSize: 11,
                         onPressed: _loadingDiffs.contains(key)
                             ? null
                             : () => unawaited(_loadExternalDiff(file)),
@@ -4093,9 +4085,9 @@ class _TurnWorktreeState extends State<_TurnWorktree> {
               ),
             ),
             FlintButton(
+              size: FlintButtonSize.compact,
               icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
               tooltip: _copied ? '已复制工作树路径' : '复制工作树路径',
-              height: FlintControl.compact,
               onPressed: _copy,
             ),
           ],
@@ -4167,6 +4159,7 @@ class _CliArgumentsState extends State<_CliArguments> {
             style: FlintText.style(size: 12, color: p.muted),
           ),
         Row(
+          spacing: 6,
           children: [
             Expanded(
               child: Text(
@@ -4179,14 +4172,13 @@ class _CliArgumentsState extends State<_CliArguments> {
               ),
             ),
             FlintButton(
+              size: FlintButtonSize.compact,
               label: _expanded ? '收起' : '展开',
-              height: FlintControl.compact,
-              fontSize: 12,
               onPressed: () => setState(() => _expanded = !_expanded),
             ),
             FlintButton(
+              size: FlintButtonSize.compact,
               icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
-              height: FlintControl.compact,
               tooltip: '按顺序复制全部参数（JSON）',
               onPressed: _copyArgs,
             ),
@@ -4266,7 +4258,7 @@ class _CommandDisclosure extends StatelessWidget {
         ),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: 10,
+          spacing: 16,
           children: [
             SizedBox(
               width: 56,
@@ -4344,12 +4336,18 @@ class _ApprovalField extends StatelessWidget {
     final p = FlintPalette.of(context);
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
-      spacing: 10,
+      spacing: 16,
       children: [
-        SizedBox(
-          width: label.length > 2 ? 56 : 34,
-          child: Text(label, style: FlintText.style(size: 12, color: p.muted)),
-        ),
+        if (label.length > 2)
+          SizedBox(
+            width: 56,
+            child: Text(
+              label,
+              style: FlintText.style(size: 12, color: p.muted),
+            ),
+          )
+        else
+          Text(label, style: FlintText.style(size: 12, color: p.muted)),
         Expanded(
           child: Text(
             value,
@@ -4593,7 +4591,6 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
         decoration: BoxDecoration(
           color: p.surface,
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4915,7 +4912,6 @@ class _PlanStepRowState extends State<_PlanStepRow> {
                       decoration: BoxDecoration(
                         color: p.bg,
                         borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: p.divider),
                       ),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
@@ -4991,7 +4987,6 @@ class _ExecutionRecord extends StatelessWidget {
       decoration: BoxDecoration(
         color: p.bg,
         borderRadius: BorderRadius.circular(8),
-        border: Border.all(color: p.divider),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5016,7 +5011,6 @@ class _ExecutionRecord extends StatelessWidget {
             ),
           ),
           if (summary != null || activity.toolBlob(callId) != null) ...[
-            ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
             Padding(
               padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
               child: summary != null
@@ -5067,7 +5061,6 @@ class _TurnChangesCard extends StatelessWidget {
           decoration: BoxDecoration(
             color: p.surface,
             borderRadius: BorderRadius.circular(12),
-            border: Border.all(color: p.divider),
           ),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),
@@ -5123,14 +5116,13 @@ class _TurnChangesCard extends StatelessWidget {
                         ),
                         if (firstLive != null && !undone)
                           FlintButton(
+                            size: FlintButtonSize.compact,
                             key: ValueKey('turn-undo-${turn.number}'),
                             disabledTooltip: session.generating.value != null
                                 ? runningHint('撤销更改')
                                 : '请等待更改同步完成',
                             label: '撤销',
                             tonal: true,
-                            height: FlintControl.compact,
-                            fontSize: 12.5,
                             onPressed: session.canUndo
                                 ? () => unawaited(
                                     session.undoTurn(
@@ -5142,14 +5134,13 @@ class _TurnChangesCard extends StatelessWidget {
                           )
                         else if (firstLive != null && canRedo)
                           FlintButton(
+                            size: FlintButtonSize.compact,
                             key: ValueKey('turn-redo-${turn.number}'),
                             disabledTooltip: session.generating.value != null
                                 ? runningHint('恢复更改')
                                 : '请等待更改同步完成',
                             label: '恢复更改',
                             tonal: true,
-                            height: FlintControl.compact,
-                            fontSize: 12.5,
                             onPressed: session.canUndo
                                 ? () => unawaited(
                                     session.redoTurn(
@@ -5161,13 +5152,11 @@ class _TurnChangesCard extends StatelessWidget {
                           ),
                         if (onReview != null)
                           FlintButton(
+                            size: FlintButtonSize.compact,
                             key: const ValueKey('turn-review-changes'),
                             icon: FlintGlyph.fileCode,
                             label: '审查',
                             tonal: true,
-                            height: FlintControl.compact,
-                            fontSize: 13,
-                            iconSize: 14,
                             onPressed: onReview,
                           ),
                       ],

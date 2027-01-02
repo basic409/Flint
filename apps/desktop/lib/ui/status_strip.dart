@@ -60,7 +60,7 @@ class FlintStatusStrip extends StatelessWidget {
             key: const ValueKey('status-manage'),
             icon: FlintGlyph.link,
             iconSize: 14,
-            height: FlintControl.compact,
+            size: FlintButtonSize.compact,
             tooltip: '切换连接配置',
             onPressed: onManage,
           ),
@@ -106,14 +106,14 @@ class _ReadingMenuState extends State<_ReadingMenu> {
         builder: (context, _) {
           final prefs = widget.display;
           return SizedBox(
-            width: FlintControl.toolbar,
+            width: FlintButtonSize.toolbar.height,
             child: FlintButton(
               key: const ValueKey('status-reading'),
               label: 'Aa',
               tooltip: '阅读排版 · ${prefs.density.label} · ${prefs.size.percent}%',
               focusNode: _trigger,
               selected: _portal.isShowing,
-              height: FlintControl.toolbar,
+              size: FlintButtonSize.toolbar,
               padding: EdgeInsets.zero,
               onPressed: () {
                 if (_portal.isShowing) {
@@ -167,7 +167,6 @@ class _ReadingMenuState extends State<_ReadingMenu> {
               decoration: BoxDecoration(
                 color: p.popover,
                 borderRadius: BorderRadius.circular(12),
-                border: Border.all(color: p.divider),
               ),
               padding: const EdgeInsets.all(14),
               child: ListenableBuilder(
@@ -184,7 +183,7 @@ class _ReadingMenuState extends State<_ReadingMenu> {
                     FlintPillTabs(
                       labels: [for (final d in DisplayDensity.values) d.label],
                       index: prefs.density.index,
-                      itemHeight: FlintControl.compact,
+                      itemHeight: FlintButtonSize.compact.height,
                       onChanged: (i) =>
                           prefs.update(density: DisplayDensity.values[i]),
                     ),
@@ -197,7 +196,7 @@ class _ReadingMenuState extends State<_ReadingMenu> {
                         for (final s in ReadingSize.values) '${s.percent}%',
                       ],
                       index: prefs.size.index,
-                      itemHeight: FlintControl.compact,
+                      itemHeight: FlintButtonSize.compact.height,
                       onChanged: (i) =>
                           prefs.update(size: ReadingSize.values[i]),
                     ),

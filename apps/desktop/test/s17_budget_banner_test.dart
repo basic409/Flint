@@ -25,6 +25,7 @@ void _expectFlat(WidgetTester tester, Finder root) {
   for (final box in tester.widgetList<DecoratedBox>(descendants)) {
     final decoration = box.decoration;
     if (decoration is BoxDecoration) {
+      expect(decoration.border, isNull);
       expect(decoration.boxShadow, anyOf(isNull, isEmpty));
       expect(decoration.gradient, isNull);
     }
@@ -305,7 +306,7 @@ void main() {
       );
       final surface =
           tester.widget<DecoratedBox>(boxes.first).decoration as BoxDecoration;
-      expect((surface.border as Border).top.width, 1);
+      expect(surface.border, isNull);
       expect(surface.color, FlintPalette.of(tester.element(banner)).popover);
       _expectFlat(tester, banner);
 
@@ -337,7 +338,7 @@ void main() {
         expect(find.textContaining(alert.subtitle), findsOneWidget);
         final dialog = tester.widget<Dialog>(find.byType(Dialog));
         expect(dialog.elevation, 0);
-        expect((dialog.shape as RoundedRectangleBorder).side.width, 1);
+        expect((dialog.shape as RoundedRectangleBorder).side, BorderSide.none);
         _expectFlat(tester, find.byType(FlintNextTurnBudgetDialog));
         if (action == 'Escape') {
           await tester.sendKeyEvent(LogicalKeyboardKey.escape);
