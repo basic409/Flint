@@ -2,7 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart' show listEquals, mapEquals;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
@@ -15,6 +15,7 @@ import 'display_prefs.dart';
 import 'image_lightbox.dart';
 import 'line_delta.dart';
 import 'markdown.dart';
+import 'orchestration_handoff.dart';
 import 'primitives.dart';
 import 'sent_images.dart';
 import 'syntax.dart';
@@ -126,6 +127,7 @@ class FlintTranscript extends StatefulWidget {
     super.key,
     required this.session,
     this.settings,
+    this.selectedModel,
     this.readingPosition,
     this.workspaceRunning = false,
     this.workspaceVersions,
@@ -141,6 +143,7 @@ class FlintTranscript extends StatefulWidget {
   });
 
   final DesktopSettings? settings;
+  final ModelRef? selectedModel;
   final SessionController session;
   final TranscriptPosition? readingPosition;
   final bool workspaceRunning;
@@ -484,7 +487,12 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => Theme(
+    data: orchestrationTheme(context, widget.orchestrating),
+    child: Builder(builder: _buildTranscript),
+  );
+
+  Widget _buildTranscript(BuildContext context) {
     final p = FlintPalette.of(context);
     return ListenableBuilder(
       listenable: Listenable.merge([
@@ -700,6 +708,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                         workspaceRunning:
                                             widget.workspaceRunning,
                                         orchestrating: widget.orchestrating,
+                                        selectedModel: widget.selectedModel,
                                         onOpenInspector: widget.onOpenInspector,
                                         onOpenChanges: widget.onOpenChanges,
                                         onOpenFilePreview:
@@ -1124,6 +1133,7 @@ class _TurnSection extends StatelessWidget {
     super.key,
     required this.session,
     this.settings,
+    this.selectedModel,
     required this.turn,
     required this.isHead,
     required this.workspaceRunning,
@@ -1137,6 +1147,7 @@ class _TurnSection extends StatelessWidget {
   });
 
   final DesktopSettings? settings;
+  final ModelRef? selectedModel;
   final SessionController session;
   final HistoryTurn turn;
   final bool isHead;
@@ -1185,6 +1196,7 @@ class _TurnSection extends StatelessWidget {
             isHead: isHead,
             workspaceRunning: workspaceRunning,
             orchestrating: orchestrating,
+            selectedModel: selectedModel,
             onOpenInspector: onOpenInspector,
             onOpenChanges: onOpenChanges,
             onOpenFilePreview: onOpenFilePreview,
@@ -1509,6 +1521,7 @@ class _LiveTurnBody extends StatefulWidget {
   const _LiveTurnBody({
     required this.session,
     this.settings,
+    this.selectedModel,
     required this.turn,
     required this.live,
     required this.isHead,
@@ -1521,6 +1534,7 @@ class _LiveTurnBody extends StatefulWidget {
   });
 
   final DesktopSettings? settings;
+  final ModelRef? selectedModel;
   final SessionController session;
   final HistoryTurn turn;
   final TurnActivity live;
@@ -1545,6 +1559,89 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
   int _changeRevision = -1;
   int _artifactRevision = -1;
   bool _animateFirstReply = false;
+  FlintPlanCard? _plan;
+  Object? _planRevision;
+  List<PayloadToolCompleted?>? _reports;
+
+  Widget _planFor(TurnActivity live, bool running, String? duration) {
+    // The turn rebuilds on every token. Keep the same plan widget until a
+    // step, actor or tool changes. Only the progress line subscribes to text.
+    final steps = live.steps.values.toList(growable: false);
+    // The delegate can finish after its nested CLI and verification tools.
+    // Its completion then replaces an earlier entry in the tool map.
+    final reports = [
+      for (final step in steps)
+        if (live.stepCalls(step.stepId).lastOrNull case final id?)
+          live.toolCompletion(id),
+    ];
+    final revision = (
+      live,
+      live.state,
+      live.tools.length,
+      live.tools.values.lastOrNull,
+      live.executorModel,
+      live.latestUsage,
+      widget.selectedModel,
+      widget.settings,
+      widget.orchestrating,
+      widget.isHead,
+      running,
+      duration,
+    );
+    if (_planRevision == revision &&
+        listEquals(steps, _plan?.steps) &&
+        listEquals(reports, _reports)) {
+      return _plan!;
+    }
+    _planRevision = revision;
+    _reports = reports;
+    final settings = widget.settings;
+    final planner = live.usage.values
+        .where((u) => u.role == ModelRole.planner)
+        .lastOrNull;
+    final executor = live.usage.values
+        .where((u) => u.role == ModelRole.executor)
+        .lastOrNull;
+    final useDefaults = widget.isHead && !live.terminal && widget.orchestrating;
+    RouteEngine? engine(Usage? usage, String? fallback, String? cli) {
+      if (usage != null) {
+        final name =
+            _actorName(settings, live, usage.role, usage.model) ?? usage.model;
+        return RouteEngine(
+          name,
+          cli: usage.provider == 'local-cli' ? usage.model : null,
+        );
+      }
+      if (!useDefaults || fallback == null) return null;
+      return RouteEngine(fallback, cli: cli);
+    }
+
+    final from = engine(
+      planner,
+      settings?.plannerName,
+      settings?.routing.plannerCli,
+    );
+    final to = engine(
+      executor,
+      settings?.routing.executorCli == null
+          ? settings?.resolveModel(widget.selectedModel)?.displayName ??
+                settings?.executorName
+          : settings?.executorName,
+      settings?.routing.executorCli,
+    );
+    return _plan = FlintPlanCard(
+      key: ObjectKey(live),
+      activity: live,
+      steps: steps,
+      engines: from != null && to != null
+          ? (planner: from, executor: to)
+          : null,
+      executorName: to?.name ?? live.executorModel,
+      toolCount: live.tools.length,
+      durationLabel: duration,
+      running: running,
+    );
+  }
 
   @override
   void initState() {
@@ -1664,21 +1761,7 @@ class _LiveTurnBodyState extends State<_LiveTurnBody> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           spacing: 10,
           children: [
-            if (live.steps.isNotEmpty)
-              FlintPlanCard(
-                key: ObjectKey(live),
-                activity: live,
-                executorName: _actorName(
-                  widget.settings,
-                  live,
-                  ModelRole.executor,
-                  live.executorModel,
-                ),
-                steps: live.steps.values.toList(growable: false),
-                toolCount: live.tools.length,
-                durationLabel: durationLabel,
-                running: running,
-              ),
+            if (live.steps.isNotEmpty) _planFor(live, running, durationLabel),
             if (waiting)
               _DurationHeader(
                 label: switch (live.activeRole) {
@@ -4828,6 +4911,7 @@ class FlintPlanCard extends StatefulWidget {
   const FlintPlanCard({
     super.key,
     required this.steps,
+    this.engines,
     this.activity,
     this.executorName,
     this.toolCount = 0,
@@ -4837,6 +4921,7 @@ class FlintPlanCard extends StatefulWidget {
   });
 
   final List<PayloadPlanUpdated> steps;
+  final EnginePair? engines;
   final TurnActivity? activity;
   final String? executorName;
   final int toolCount;
@@ -4870,6 +4955,25 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
     final p = FlintPalette.of(context);
     final steps = widget.steps;
     if (steps.isEmpty) return const SizedBox.shrink();
+    if ((widget.engines, widget.activity) case (
+      final engines?,
+      final activity?,
+    )) {
+      return FlintHandoffCard(
+        engines: engines,
+        activity: activity,
+        steps: steps,
+        initiallyExpanded: widget.initiallyExpanded,
+        durationLabel: widget.durationLabel,
+        summary: summarizePlanStep,
+        details: (detail, calls) => _PlanDetails(
+          detail: detail,
+          calls: calls,
+          activity: activity,
+          executorName: widget.executorName,
+        ),
+      );
+    }
 
     final done = steps.where((s) => s.state == StepState.completed).length;
     final total = steps.length;
@@ -5200,48 +5304,72 @@ class _PlanStepRowState extends State<_PlanStepRow> {
           expanded: widget.expanded,
           child: Padding(
             padding: const EdgeInsets.fromLTRB(22, 4, 4, 6),
-            child: SelectionArea(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 8,
-                children: [
-                  if (parsed.detail case final detail?)
-                    DecoratedBox(
-                      decoration: BoxDecoration(
-                        color: p.bg,
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          spacing: 4,
-                          children: [
-                            Text(
-                              '任务说明',
-                              style: FlintText.style(
-                                size: 11,
-                                weight: FontWeight.w600,
-                                color: p.muted,
-                              ),
-                            ),
-                            FlintMarkdown(text: detail, compact: true),
-                          ],
-                        ),
-                      ),
-                    ),
-                  for (final id in calls)
-                    _ExecutionRecord(
-                      activity: widget.activity!,
-                      callId: id,
-                      executorName: widget.executorName,
-                    ),
-                ],
-              ),
+            child: _PlanDetails(
+              detail: parsed.detail,
+              calls: calls,
+              activity: widget.activity,
+              executorName: widget.executorName,
             ),
           ),
         ),
       ],
+    );
+  }
+}
+
+class _PlanDetails extends StatelessWidget {
+  const _PlanDetails({
+    required this.detail,
+    required this.calls,
+    this.activity,
+    this.executorName,
+  });
+  final String? detail;
+  final List<String> calls;
+  final TurnActivity? activity;
+  final String? executorName;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return SelectionArea(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 8,
+        children: [
+          if (detail case final detail?)
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.bg,
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 4,
+                  children: [
+                    Text(
+                      '任务说明',
+                      style: FlintText.style(
+                        size: 11,
+                        weight: FontWeight.w600,
+                        color: p.muted,
+                      ),
+                    ),
+                    FlintMarkdown(text: detail, compact: true),
+                  ],
+                ),
+              ),
+            ),
+          for (final id in calls)
+            _ExecutionRecord(
+              activity: activity!,
+              callId: id,
+              executorName: executorName,
+            ),
+        ],
+      ),
     );
   }
 }
@@ -5257,21 +5385,6 @@ class _ExecutionRecord extends StatelessWidget {
 
   final TurnActivity activity;
   final String callId;
-
-  // Delegation reports are bounded inline JSON. External bodies stay in the
-  // workflow viewer, where they are fetched only on an explicit request.
-  String? _summary() {
-    final output = activity.toolInlineOutput(callId);
-    if (output == null || !output.startsWith('{')) return output;
-    try {
-      return switch (jsonDecode(output)) {
-        {'summary': final String summary} => summary,
-        _ => null,
-      };
-    } on FormatException {
-      return null;
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -5289,7 +5402,8 @@ class _ExecutionRecord extends StatelessWidget {
       statusLabel,
       ?duration,
     ].join(' · ');
-    final summary = _summary();
+    final report = HandoffReport(activity, callId);
+    final summary = report.summary;
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -5318,6 +5432,14 @@ class _ExecutionRecord extends StatelessWidget {
               ],
             ),
           ),
+          if (report.results.isNotEmpty || report.correction != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 6),
+              child: Text(
+                [...report.results, ?report.correction].join(' · '),
+                style: FlintText.style(size: 12, color: p.muted),
+              ),
+            ),
           if (summary != null || activity.toolBlob(callId) != null) ...[
             ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
             Padding(
