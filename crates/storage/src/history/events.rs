@@ -4,6 +4,9 @@ use super::{AskState, History, HistoryError, PermissionRevocation, Result};
 use flint_protocol::{EventDelta, Payload, WireU64};
 use rusqlite::{Connection, params};
 
+pub(super) const TURN_INDEX: &str =
+    "CREATE INDEX IF NOT EXISTS desktop_turn_events ON session_events(session_id,turn_no,sequence)";
+
 impl History {
     /// Concatenate only recorded display deltas for one exported turn. The
     /// caller must redact the joined text before publishing it, because a
@@ -20,8 +23,11 @@ impl History {
         let mut rows = stmt.query(params![session, turn])?;
         let mut result = String::new();
         while let Some(row) = rows.next()? {
-            let json: String = row.get(0)?;
-            let Payload::ThinkingDelta { text } = serde_json::from_str(&json)
+            let json = row
+                .get_ref(0)?
+                .as_str()
+                .map_err(|_| HistoryError::Invalid("invalid thinking delta"))?;
+            let Payload::ThinkingDelta { text } = serde_json::from_str(json)
                 .map_err(|_| HistoryError::Invalid("invalid thinking delta"))?
             else {
                 return Err(HistoryError::Invalid("unexpected thinking event"));
@@ -52,16 +58,17 @@ impl History {
         if self.schema_version < 11 {
             return Ok(Vec::new());
         }
-        let owners = if self.schema_version >= 12 {
-            "turn_owners"
+        let sql = if self.schema_version >= 12 {
+            // turn_owners is a UNION ALL. During the ordered merge an empty
+            // branch could otherwise walk the entire remaining journal. Bound
+            // both branches by the actual Nth key so gaps are still detected.
+            include_str!("replay.sql")
         } else {
-            "ask_requests"
-        };
-        let mut query = self.db.prepare_cached(&format!(
             "SELECT e.sequence,e.timestamp_ms,a.stream_task,a.stream_turn,e.payload_json
-             FROM session_events e JOIN {owners} a USING(session_id,turn_no)
-             WHERE e.session_id=?1 AND e.sequence>?2 ORDER BY e.sequence LIMIT ?3",
-        ))?;
+             FROM session_events e JOIN ask_requests a USING(session_id,turn_no)
+             WHERE e.session_id=?1 AND e.sequence>?2 ORDER BY e.sequence LIMIT ?3"
+        };
+        let mut query = self.db.prepare_cached(sql)?;
         let mut rows = query.query(params![session, cursor, limit])?;
         let mut result = Vec::new();
         let mut bytes = 0;
@@ -78,6 +85,11 @@ impl History {
             bytes += json.len();
             if bytes > 256 * 1024 && !result.is_empty() {
                 break;
+            }
+            // An idle subscriber retains the returned iterator until the
+            // next wakeup. Keep empty pages allocation-free.
+            if result.is_empty() {
+                result.reserve_exact(limit as usize);
             }
             result.push(EventDelta {
                 event_id: format!("{}:{session}:{sequence}", session.len()),

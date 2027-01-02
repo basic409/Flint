@@ -49,7 +49,14 @@ impl History {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         match version(&tx)? {
-            11 => tx.execute_batch(include_str!("../plan_schema.sql"))?,
+            11 => {
+                tx.execute_batch(include_str!("../plan_schema.sql"))?;
+                // v12 replaces session_events. Restore the catalog's head-turn
+                // lookup before any existing desktop reader can see the swap.
+                if tx.table_exists(None, "desktop_sessions")? {
+                    tx.execute_batch(events::TURN_INDEX)?;
+                }
+            }
             12 => (),
             other => return Err(HistoryError::Version(other)),
         }

@@ -9,9 +9,9 @@ use flint_core::{
     ProviderFormat, chat_endpoint,
 };
 use flint_protocol::{
-    AgentBackend, AgentMode, BackendControl, BackendError, ByokFormat, CompactionState,
-    DesktopCommand, DesktopReply, DesktopSettings, ModelConfig, ModelRef, ModelRole,
-    ProviderConfig, RemoteModel, SessionUsageTotals, StartTask, UsageEntry, WireU64,
+    AgentBackend, AgentMode, BackendControl, BackendError, BudgetSummary, ByokFormat,
+    CompactionState, DesktopCommand, DesktopReply, DesktopSettings, ModelConfig, ModelRef,
+    ModelRole, ProviderConfig, RemoteModel, SessionUsageTotals, StartTask, UsageEntry, WireU64,
 };
 use flint_storage::{CliAdapter, History, StoredText, UsageScope, VerifiedBlob};
 use std::{
@@ -606,6 +606,12 @@ fn routes(
     })
 }
 
+struct LastBudget {
+    chat: Option<u32>,
+    revision: (i64, i64, i64),
+    summary: BudgetSummary,
+}
+
 pub(crate) struct Desktop {
     #[cfg(windows)]
     updater: updater::Updater,
@@ -619,6 +625,7 @@ pub(crate) struct Desktop {
     terminals: VecDeque<(String, String, flint_cli_host::Terminal)>,
     runtime: Runtime,
     page_blob: Option<VerifiedBlob>,
+    last_budget: Option<LastBudget>,
 }
 
 pub(crate) struct Probe {
@@ -697,6 +704,7 @@ impl Desktop {
             compactions: compaction::Jobs::default(),
             terminals: VecDeque::new(),
             page_blob: None,
+            last_budget: None,
             runtime: Builder::new_current_thread()
                 .enable_all()
                 .max_blocking_threads(2)
@@ -798,11 +806,11 @@ impl Desktop {
             .ok_or_else(|| rejected("此轮次中没有该结果"))?;
         let invalid = || rejected("无效的 UTF-8 字节偏移");
         let start = u64::from(offset);
-        let (mut data, total) = match body {
+        let (text, total) = match body {
             StoredText::Inline(text) => {
                 let value = text.as_str();
                 let tail = value.get(offset as usize..).ok_or_else(invalid)?;
-                (tail.as_bytes().to_vec(), value.len() as u64)
+                (tail.to_owned(), value.len() as u64)
             }
             StoredText::External { hash, bytes, .. } => {
                 if start >= bytes || bytes > u64::from(u32::MAX) {
@@ -822,24 +830,32 @@ impl Desktop {
                     .as_mut()
                     .filter(|blob| blob.len() == bytes)
                     .ok_or_else(|| rejected("结果长度校验失败"))?;
-                (blob.read_range(start, PAGE).map_err(unavailable)?, bytes)
+                let data = blob.read_range(start, PAGE).map_err(unavailable)?;
+                let text = match String::from_utf8(data) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let utf8 = error.utf8_error();
+                        if utf8.error_len().is_some()
+                            || start + error.as_bytes().len() as u64 >= bytes
+                        {
+                            return Err(invalid());
+                        }
+                        // A code point may straddle two pages. Retry only the
+                        // complete prefix, retaining the original allocation.
+                        let mut data = error.into_bytes();
+                        data.truncate(utf8.valid_up_to());
+                        String::from_utf8(data).map_err(|_| invalid())?
+                    }
+                };
+                (text, bytes)
             }
         };
-        if let Err(error) = std::str::from_utf8(&data) {
-            if error.error_len().is_some() || start + data.len() as u64 >= total {
-                return Err(invalid());
-            }
-            data.truncate(error.valid_up_to());
-        }
-        let end = start + data.len() as u64;
+        let end = start + text.len() as u64;
         let next_offset = (end < total).then_some(end as u32);
         if next_offset.is_none() {
             self.page_blob = None;
         }
-        Ok(DesktopReply::ArtifactPage {
-            text: String::from_utf8(data).map_err(|_| invalid())?,
-            next_offset,
-        })
+        Ok(DesktopReply::ArtifactPage { text, next_offset })
     }
 
     fn update(&mut self, command: DesktopCommand) -> Result<DesktopReply> {
@@ -1228,12 +1244,31 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::GetBudgetSummary { session_id } => {
-                if let Some(id) = &session_id {
-                    self.chat_id(id)?;
-                }
-                let summary = db
-                    .budget_summary(session_id.as_deref(), cancelled)
-                    .map_err(unavailable)?;
+                let chat = session_id.as_deref().map(|s| self.chat_id(s)).transpose()?;
+                let revision = db.budget_revision().map_err(unavailable)?;
+                let summary = if let Some(last) = &self.last_budget
+                    && last.chat == chat
+                    && last.revision == revision
+                {
+                    if cancelled() {
+                        return Err(unavailable(()));
+                    }
+                    last.summary
+                } else {
+                    let summary = db
+                        .budget_summary(session_id.as_deref(), cancelled)
+                        .map_err(unavailable)?;
+                    // A concurrent commit or UTC rollover during the cursor
+                    // must never publish a stale subtotal under the new key.
+                    if db.budget_revision().map_err(unavailable)? == revision {
+                        self.last_budget = Some(LastBudget {
+                            chat,
+                            revision,
+                            summary,
+                        });
+                    }
+                    summary
+                };
                 Ok(DesktopReply::BudgetSummary {
                     session_id,
                     summary,
@@ -1503,13 +1538,9 @@ impl Desktop {
                 let (sessions, next_before) = db
                     .chat_sessions_in(before, archived.unwrap_or(false))
                     .map_err(unavailable)?;
-                let mut workspaces = db.workspaces().map_err(unavailable)?;
-                let registered = db.cli_workspaces().map_err(unavailable)?;
-                for project in &mut workspaces {
-                    if registered.contains(&project.workspace_id) {
-                        project.cli = Some(cli_capabilities());
-                    }
-                }
+                let workspaces = db
+                    .desktop_workspaces(cli_capabilities)
+                    .map_err(unavailable)?;
                 Ok(DesktopReply::Sessions {
                     sessions,
                     next_before,
@@ -1821,6 +1852,46 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn budget_rechecks_local_writes_day_changes_and_session_access()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        desktop.owner.history.create_chat()?;
+        let query = || DesktopCommand::GetBudgetSummary {
+            session_id: Some("chat-1".into()),
+        };
+        let read = |desktop: &mut Desktop| {
+            let DesktopReply::BudgetSummary { summary, .. } =
+                desktop.execute(query(), || false).expect("budget")
+            else {
+                panic!("unexpected budget reply")
+            };
+            summary
+        };
+        assert!(!read(&mut desktop).session_has_unknown_cost);
+        let tx = desktop.owner.history.begin()?;
+        tx.add_turn("chat-1", 1, "question", "answer")?;
+        let usage = serde_json::from_value(serde_json::json!({
+            "request_id":"first","provider":"local","model":"m","role":"Executor","confidence":"Unknown"
+        }))?;
+        tx.upsert_usage("chat-1", "t", 1, &usage)?;
+        tx.commit()?;
+        assert!(desktop.execute(query(), || true).is_err());
+        assert!(read(&mut desktop).session_has_unknown_cost);
+        let last = desktop.last_budget.as_mut().expect("cached");
+        last.revision.2 -= 86400;
+        last.summary.session_has_unknown_cost = false;
+        assert!(read(&mut desktop).session_has_unknown_cost);
+        desktop.owner.history.delete_session(1)?;
+        assert!(matches!(
+            desktop.execute(query(), || false),
+            Err(BackendError::Rejected { .. })
+        ));
+        desktop.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn reporting_does_not_revoke_disconnected_approvals() -> crate::Result<()> {

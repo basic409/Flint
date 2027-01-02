@@ -81,6 +81,19 @@ fn usd(cost: &CostSnapshot) -> Option<&str> {
 }
 
 impl History {
+    /// A stamp is comparable only on this connection. data_version sees
+    /// commits by other workers, total_changes sees our own, and the UTC
+    /// bucket changes even if the store stays idle across midnight.
+    pub fn budget_revision(&self) -> Result<(i64, i64, i64)> {
+        Ok(self
+            .db
+            .prepare_cached(
+                "SELECT data_version,total_changes(),unixepoch('now','start of day')
+             FROM pragma_data_version",
+            )?
+            .query_row([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+    }
+
     /// Freeze midnight once for the whole cursor, including scans crossing
     /// into tomorrow. A cumulative update keeps the first request timestamp.
     pub fn budget_summary(
@@ -88,18 +101,7 @@ impl History {
         session: Option<&str>,
         cancelled: impl Fn() -> bool,
     ) -> Result<BudgetSummary> {
-        let mut query = self.db.prepare_cached(
-            "WITH day(start_ms) AS MATERIALIZED (
-                SELECT unixepoch('now','start of day')*1000
-             )
-             SELECT session_id IS ?1,
-                    coalesce(recorded_at_ms>=start_ms AND recorded_at_ms<start_ms+86400000,0),
-                    json_extract(snapshot_json,'$.cost'),
-                    request_id IS json_extract(snapshot_json,'$.request_id')
-             FROM day CROSS JOIN usage_snapshots
-             WHERE session_id=?1 OR
-                (recorded_at_ms>=start_ms AND recorded_at_ms<start_ms+86400000)",
-        )?;
+        let mut query = self.db.prepare_cached(include_str!("budget_summary.sql"))?;
         let mut rows = query.query(params![session])?;
         let mut current = Spend::default();
         let mut today = Spend::default();
@@ -111,8 +113,9 @@ impl History {
                 return Err(HistoryError::Invalid("usage request id mismatch"));
             }
             let cost: Option<CostSnapshot> = row
-                .get::<_, Option<String>>(2)?
-                .as_deref()
+                .get_ref(2)?
+                .as_str_or_null()
+                .map_err(|_| INVALID)?
                 .map(serde_json::from_str)
                 .transpose()
                 .map_err(|_| INVALID)?;
