@@ -436,6 +436,33 @@ pub enum UpdatePhase {
     Failed,
 }
 
+#[derive(Serialize, Deserialize)]
+pub enum PluginScope {
+    Workspace,
+    Global,
+}
+
+/// The selected copy only. Hooks and MCP count configuration files, not commands.
+#[derive(Serialize, Deserialize)]
+pub struct PluginInfo {
+    pub dir_name: String,
+    pub name: String,
+    pub scope: PluginScope,
+    pub shadows_global: bool,
+    pub enabled: bool,
+    pub enabled_override: Option<bool>,
+    pub hooks: u8,
+    pub skills: u32,
+    pub rules: u32,
+    pub mcp: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PluginDiagnostic {
+    pub path: String,
+    pub reason: String,
+}
+
 /// Deliberately no Debug. The credential only travels toward the daemon.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
@@ -455,6 +482,15 @@ pub enum DesktopCommand {
     },
     ClearStopHook {
         workspace_id: u32,
+    },
+    /// Without a workspace, inspect global bundles alone.
+    ListPlugins {
+        workspace_id: Option<u32>,
+    },
+    /// A private preference shared by directory ID. None restores the default.
+    SetPluginEnabled {
+        dir_name: String,
+        enabled: Option<bool>,
     },
     McpServers {},
     InspectMcpServer {
@@ -1056,6 +1092,10 @@ pub enum DesktopReply {
         preset: Option<Box<StopHookPresetInfo>>,
         /// Registration alone never grants approval for a launch.
         verifier_registered: bool,
+    },
+    Plugins {
+        plugins: Vec<PluginInfo>,
+        diagnostics: Vec<PluginDiagnostic>,
     },
     UpdateState {
         phase: UpdatePhase,

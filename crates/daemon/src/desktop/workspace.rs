@@ -1,7 +1,9 @@
 use super::{ExecutionWorker, History, Result, rejected, unavailable};
 use crate::worktree::{read_text, text_length};
 use flint_core::{NativeToolCancellationToken, NativeToolContext, NativeTools};
-use flint_protocol::{AgentMode, Workspace};
+use flint_protocol::{
+    AgentMode, DesktopReply, PluginDiagnostic, PluginInfo, PluginScope, Workspace,
+};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -117,6 +119,59 @@ impl ExecutionWorker {
     }
 }
 
+pub(super) fn list_plugins(owner: &ExecutionWorker, id: Option<u32>) -> Result<DesktopReply> {
+    let project = id.map(|id| root(&owner.history, id)).transpose()?;
+    let inventory = owner
+        .plugin_inventory(project.as_deref())
+        .map_err(|_| rejected("无法读取插件，请检查插件目录和个人配置"))?;
+    let plugins = inventory
+        .plugins
+        .into_iter()
+        .map(|plugin| PluginInfo {
+            name: plugin
+                .manifest
+                .map_or_else(|| plugin.dir_name.clone(), |manifest| manifest.name),
+            dir_name: plugin.dir_name,
+            scope: match plugin.scope {
+                flint_core::plugins::Scope::Workspace => PluginScope::Workspace,
+                flint_core::plugins::Scope::Global => PluginScope::Global,
+            },
+            shadows_global: plugin.shadows_global,
+            enabled: plugin.enabled,
+            enabled_override: plugin.enabled_override,
+            hooks: u8::from(plugin.has_hooks),
+            skills: plugin.skills.len() as u32,
+            rules: plugin.rules.len() as u32,
+            mcp: u8::from(plugin.has_mcp_config),
+        })
+        .collect();
+    let diagnostics = inventory
+        .diagnostics
+        .into_iter()
+        .map(|issue| {
+            // As in the CLI, distinguish .flint/plugins from plugins without exposing host roots.
+            let path = issue
+                .path
+                .strip_prefix(&owner.store)
+                .ok()
+                .or_else(|| {
+                    project
+                        .as_ref()
+                        .and_then(|p| issue.path.strip_prefix(p).ok())
+                })
+                .unwrap_or(Path::new("plugins"));
+            PluginDiagnostic {
+                path: path.to_string_lossy().replace('\\', "/"),
+                reason: issue.reason,
+            }
+        })
+        .collect();
+    Ok(DesktopReply::Plugins {
+        plugins,
+        diagnostics,
+    })
+}
+
 pub(super) fn rules(owner: &ExecutionWorker, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
     let Some(workspace_id) = owner.history.chat_workspace(id).map_err(unavailable)? else {
         return Ok(Vec::new());
@@ -191,6 +246,97 @@ fn load_rules(root: &Path, store: &Path, id: u32) -> Result<Vec<flint_core::Pref
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_lists_selected_bundles_and_restores_manifest_defaults()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::super::Desktop;
+        use flint_protocol::DesktopCommand::{ListPlugins, SetPluginEnabled};
+
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let project = temp.path().join("repo");
+        let global = store.join("plugins/style");
+        let local = project.join(".flint/plugins/style");
+        let broken = project.join(".flint/plugins/broken");
+        let mut desktop = Desktop::open(&store)?;
+        fs::create_dir_all(&global)?;
+        fs::create_dir_all(local.join("rules"))?;
+        fs::create_dir_all(local.join("skills/check"))?;
+        fs::create_dir_all(&broken)?;
+        fs::write(global.join("plugin.json"), "{}")?;
+        fs::write(broken.join("plugin.json"), "{")?;
+        fs::write(
+            local.join("plugin.json"),
+            r#"{"name":"Style","disabled":true}"#,
+        )?;
+        fs::write(local.join("hooks.json"), "{}")?;
+        fs::write(local.join("mcp_config.json"), "{}")?;
+        fs::write(local.join("rules/style.md"), "rule")?;
+        fs::write(local.join("skills/check/SKILL.md"), "skill")?;
+        let workspace = add(&desktop.owner.history, &project.to_string_lossy())
+            .map_err(|_| "failed to register plugin workspace")?;
+        let mut execute = |cmd| desktop.execute(cmd, || false);
+        let Ok(DesktopReply::Plugins {
+            plugins,
+            diagnostics,
+        }) = execute(ListPlugins { workspace_id: None })
+        else {
+            panic!("expected global inventory");
+        };
+        assert!(diagnostics.is_empty());
+        assert_eq!(plugins.len(), 1);
+        assert!(matches!(plugins[0].scope, PluginScope::Global));
+        assert!(plugins[0].enabled);
+        assert!(
+            execute(ListPlugins {
+                workspace_id: Some(u32::MAX)
+            })
+            .is_err()
+        );
+        assert!(
+            execute(SetPluginEnabled {
+                dir_name: "../style".into(),
+                enabled: Some(true)
+            })
+            .is_err()
+        );
+
+        for enabled in [Some(true), Some(false), None] {
+            assert!(matches!(
+                execute(SetPluginEnabled {
+                    dir_name: "style".into(),
+                    enabled
+                }),
+                Ok(DesktopReply::Accepted {})
+            ));
+            let Ok(DesktopReply::Plugins {
+                plugins,
+                diagnostics,
+            }) = execute(ListPlugins {
+                workspace_id: Some(workspace.workspace_id),
+            })
+            else {
+                panic!("expected workspace inventory");
+            };
+            assert_eq!(plugins.len(), 1);
+            let plugin = &plugins[0];
+            assert_eq!(plugin.name, "Style");
+            assert!(matches!(plugin.scope, PluginScope::Workspace));
+            assert!(plugin.shadows_global);
+            assert_eq!(plugin.enabled, enabled.unwrap_or(false));
+            assert_eq!(plugin.enabled_override, enabled);
+            assert_eq!(
+                (plugin.hooks, plugin.skills, plugin.rules, plugin.mcp),
+                (1, 1, 1, 1)
+            );
+            assert_eq!(diagnostics.len(), 1);
+            assert_eq!(diagnostics[0].path, ".flint/plugins/broken/plugin.json");
+            assert!(diagnostics[0].reason.contains("invalid JSON"));
+        }
+        desktop.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn worker_lists_and_resets_plugin_overrides() -> crate::Result<()> {

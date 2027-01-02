@@ -23,6 +23,7 @@ import 'updates.dart';
 
 part 'mcp_workbench.dart';
 part 'settings_memory.dart';
+part 'settings_plugins.dart';
 part 'settings_stop_hook.dart';
 
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
@@ -89,6 +90,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   static const _stopHookSection = 9;
   static const _snippetsSection = 10;
   static const _connectionsSection = 11;
+  static const _pluginsSection = 12;
 
   static const _sections = [
     (
@@ -151,6 +153,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       label: '连接与远端服务',
       icon: FlintGlyph.link,
       keywords: 'remote daemon ssh tcp unix socket 连接管理 本机 端口 转发 套接字 连通性',
+    ),
+    (
+      label: '插件',
+      icon: FlintGlyph.bolt,
+      keywords: 'plugins hooks skills rules mcp 插件包 钩子 技能 规则 启用 停用',
     ),
   ];
 
@@ -1153,6 +1160,11 @@ class _FlintSettingsState extends State<FlintSettings> {
                               _connectionsSection => RemoteDaemonPanel(
                                 store: _profiles,
                                 transport: widget.transport,
+                              ),
+                              _pluginsSection => _PluginsSection(
+                                workspaces: widget.workspaces,
+                                activeWorkspaceId: widget.activeWorkspaceId,
+                                onCommand: widget.onCommand,
                               ),
                               _ => _buildGeneralSection(p),
                             },

@@ -85,6 +85,20 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     }
     cases.valid::<EventPage>(json!({"head":u64::MAX.to_string(), "events":events}))?;
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
+    for workspace_id in [Some(7), None] {
+        cases.valid::<DesktopCommand>(json!({"type":"ListPlugins","workspace_id":workspace_id}))?;
+    }
+    for enabled in [Some(true), Some(false), None] {
+        cases.valid::<DesktopCommand>(
+            json!({"type":"SetPluginEnabled","dir_name":"style","enabled":enabled}),
+        )?;
+    }
+    cases.valid::<DesktopReply>(json!({
+        "type":"Plugins",
+        "plugins":[{"dir_name":"style","name":"格式","scope":"Workspace","shadows_global":true,
+            "enabled":false,"enabled_override":false,"hooks":1,"skills":2,"rules":3,"mcp":0}],
+        "diagnostics":[{"path":"plugins/broken/plugin.json","reason":"missing plugin.json"}]
+    }))?;
     let mut note = json!({"title":"构建","content":"本地验证","pinned":true,"enabled":false});
     let mut save_note = json!({"type":"UpsertWorkspaceMemory","workspace_id":7,"memory":note});
     cases.valid::<DesktopCommand>(save_note.clone())?;

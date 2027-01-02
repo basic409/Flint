@@ -1999,6 +1999,88 @@ enum UpdatePhase {
   String toJson() => _wire;
 }
 
+enum PluginScope {
+  workspace('Workspace'),
+  global('Global');
+
+  const PluginScope(this._wire);
+  final String _wire;
+  factory PluginScope.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('PluginScope'),
+  );
+  String toJson() => _wire;
+}
+
+final class PluginInfo {
+  final String dirName;
+  final String name;
+  final PluginScope scope;
+  final bool shadowsGlobal;
+  final bool enabled;
+  final bool? enabledOverride;
+  final int hooks;
+  final int skills;
+  final int rules;
+  final int mcp;
+  const PluginInfo({
+    required this.dirName,
+    required this.name,
+    required this.scope,
+    required this.shadowsGlobal,
+    required this.enabled,
+    this.enabledOverride,
+    required this.hooks,
+    required this.skills,
+    required this.rules,
+    required this.mcp,
+  });
+  factory PluginInfo.fromJson(Object? value) {
+    final json = _object(value);
+    return PluginInfo(
+      dirName: _string(json['dir_name']),
+      name: _string(json['name']),
+      scope: PluginScope.fromJson(json['scope']),
+      shadowsGlobal: _boolean(json['shadows_global']),
+      enabled: _boolean(json['enabled']),
+      enabledOverride: _optional(json['enabled_override'], _boolean),
+      hooks: _u8(json['hooks']),
+      skills: _u32(json['skills']),
+      rules: _u32(json['rules']),
+      mcp: _u8(json['mcp']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'dir_name': _string(dirName),
+    'name': _string(name),
+    'scope': scope.toJson(),
+    'shadows_global': _boolean(shadowsGlobal),
+    'enabled': _boolean(enabled),
+    'enabled_override': _optional(enabledOverride, _boolean),
+    'hooks': _u8(hooks),
+    'skills': _u32(skills),
+    'rules': _u32(rules),
+    'mcp': _u8(mcp),
+  };
+}
+
+final class PluginDiagnostic {
+  final String path;
+  final String reason;
+  const PluginDiagnostic({required this.path, required this.reason});
+  factory PluginDiagnostic.fromJson(Object? value) {
+    final json = _object(value);
+    return PluginDiagnostic(
+      path: _string(json['path']),
+      reason: _string(json['reason']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'path': _string(path),
+    'reason': _string(reason),
+  };
+}
+
 sealed class DesktopCommand {
   const DesktopCommand();
   Map<String, Object?> toJson();
@@ -2012,6 +2094,8 @@ sealed class DesktopCommand {
     'GetStopHook' => DesktopCommandGetStopHook._decode(value),
     'SaveStopHook' => DesktopCommandSaveStopHook._decode(value),
     'ClearStopHook' => DesktopCommandClearStopHook._decode(value),
+    'ListPlugins' => DesktopCommandListPlugins._decode(value),
+    'SetPluginEnabled' => DesktopCommandSetPluginEnabled._decode(value),
     'McpServers' => DesktopCommandMcpServers._decode(value),
     'InspectMcpServer' => DesktopCommandInspectMcpServer._decode(value),
     'SetMcpToolPolicy' => DesktopCommandSetMcpToolPolicy._decode(value),
@@ -2203,6 +2287,41 @@ final class DesktopCommandClearStopHook extends DesktopCommand {
   Map<String, Object?> toJson() => {
     'type': 'ClearStopHook',
     'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandListPlugins extends DesktopCommand {
+  final int? workspaceId;
+  const DesktopCommandListPlugins({this.workspaceId});
+  factory DesktopCommandListPlugins._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandListPlugins(
+      workspaceId: _optional(json['workspace_id'], _u32),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListPlugins',
+    'workspace_id': _optional(workspaceId, _u32),
+  };
+}
+
+final class DesktopCommandSetPluginEnabled extends DesktopCommand {
+  final String dirName;
+  final bool? enabled;
+  const DesktopCommandSetPluginEnabled({required this.dirName, this.enabled});
+  factory DesktopCommandSetPluginEnabled._decode(Object? value) {
+    final json = _object(value, const {'type', 'dir_name', 'enabled'});
+    return DesktopCommandSetPluginEnabled(
+      dirName: _string(json['dir_name']),
+      enabled: _optional(json['enabled'], _boolean),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetPluginEnabled',
+    'dir_name': _string(dirName),
+    'enabled': _optional(enabled, _boolean),
   };
 }
 
@@ -4758,6 +4877,7 @@ sealed class DesktopReply {
     'PriceCatalog' => DesktopReplyPriceCatalog._decode(value),
     'StopHookPresets' => DesktopReplyStopHookPresets._decode(value),
     'StopHook' => DesktopReplyStopHook._decode(value),
+    'Plugins' => DesktopReplyPlugins._decode(value),
     'UpdateState' => DesktopReplyUpdateState._decode(value),
     'McpServers' => DesktopReplyMcpServers._decode(value),
     'McpServerHealth' => DesktopReplyMcpServerHealth._decode(value),
@@ -4873,6 +4993,25 @@ final class DesktopReplyStopHook extends DesktopReply {
     'type': 'StopHook',
     'preset': preset?.toJson(),
     'verifier_registered': _boolean(verifierRegistered),
+  };
+}
+
+final class DesktopReplyPlugins extends DesktopReply {
+  final List<PluginInfo> plugins;
+  final List<PluginDiagnostic> diagnostics;
+  const DesktopReplyPlugins({required this.plugins, required this.diagnostics});
+  factory DesktopReplyPlugins._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyPlugins(
+      plugins: _list(json['plugins'], PluginInfo.fromJson),
+      diagnostics: _list(json['diagnostics'], PluginDiagnostic.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'Plugins',
+    'plugins': plugins.map((v) => v.toJson()).toList(growable: false),
+    'diagnostics': diagnostics.map((v) => v.toJson()).toList(growable: false),
   };
 }
 
