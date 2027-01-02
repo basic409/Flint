@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -6,7 +7,9 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
+import 'inspector.dart' show FlintInspector;
 import 'primitives.dart';
+import 'syntax.dart';
 import 'tokens.dart';
 
 /// Borderless Git & GitHub delivery panel inside the right Inspector drawer.
@@ -39,6 +42,7 @@ class FlintGitPanel extends StatefulWidget {
 
 class _FlintGitPanelState extends State<FlintGitPanel> {
   bool _loading = false;
+  int _reviewRefresh = 0;
   bool _busy = false;
   String? get _mutationBlock {
     if (_busy) return '正在处理 Git 操作，请稍候';
@@ -418,7 +422,12 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
               icon: FlintGlyph.refresh,
               tooltip: '刷新 Git 状态',
               disabledTooltip: '正在更新 Git 状态，请稍候',
-              onPressed: _loading || _busy ? null : () => unawaited(_refresh()),
+              onPressed: _loading || _busy
+                  ? null
+                  : () {
+                      _reviewRefresh++;
+                      unawaited(_refresh());
+                    },
             ),
           ],
         ),
@@ -459,6 +468,23 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   onDeny: () => unawaited(_resolveApproval(false)),
                 ),
         ),
+        if (widget.session case final session?)
+          ValueListenableBuilder(
+            valueListenable: session.reviewRevision,
+            builder: (context, _, _) => session.changesReady
+                ? _GitChanges(
+                    key: ValueKey((
+                      session,
+                      session.changesVersion,
+                      _reviewRefresh,
+                    )),
+                    session: session,
+                    onQuote: context
+                        .findAncestorWidgetOfExactType<FlintInspector>()
+                        ?.onRequestFileChange,
+                  )
+                : const SizedBox.shrink(),
+          ),
         // Section 1: Branches
         _GitCard(
           child: Column(
@@ -855,6 +881,712 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Use the same validated changes and byte cursors as the Changes tab. The
+/// parent keys this state by session and review version, invalidating in-flight
+/// reads on resync or undo without disturbing the Git approval connection.
+class _GitChanges extends StatefulWidget {
+  const _GitChanges({super.key, required this.session, required this.onQuote});
+
+  final SessionController session;
+  final ValueChanged<String>? onQuote;
+
+  @override
+  State<_GitChanges> createState() => _GitChangesState();
+}
+
+class _GitChangesState extends State<_GitChanges> {
+  final _files = <FileChange>[];
+  int? _before;
+  int _index = 0;
+  bool _loading = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  Future<void> _load() async {
+    if (_loading) return;
+    setState(() {
+      _loading = true;
+      _failed = false;
+    });
+    try {
+      final page = await widget.session.loadChanges(before: _before);
+      if (!mounted) return;
+      _files.addAll(page.files);
+      _before = page.nextBefore;
+    } on Object {
+      _failed = true;
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    if (_files.isEmpty && !_failed) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (_files.isNotEmpty) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: FlintPopoverMenu(
+                    compact: true,
+                    icon: FlintGlyph.diff,
+                    label: _files[_index].path,
+                    options: [for (final f in _files) f.path],
+                    subtitles: {
+                      for (final (i, f) in _files.indexed)
+                        i: '第 ${f.number} 轮${f.undone ? ' · 已撤销' : ''}',
+                    },
+                    index: _index,
+                    onSelected: (i) => setState(() => _index = i),
+                    footer: _before == null || _loading
+                        ? null
+                        : (
+                            label: '加载更早变更',
+                            icon: FlintGlyph.chevronDown,
+                            action: _load,
+                          ),
+                  ),
+                ),
+                Text(
+                  '第 ${_files[_index].number} 轮${_files[_index].undone ? ' · 已撤销' : ''}',
+                  style: FlintText.style(size: 12, color: p.muted),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            _ReviewFile(
+              key: ValueKey(_index),
+              file: _files[_index],
+              session: widget.session,
+              onQuote: widget.onQuote,
+            ),
+          ],
+          if (_failed)
+            FlintButton(
+              label: '读取变更失败，重试',
+              size: FlintButtonSize.toolbar,
+              onPressed: _load,
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ReviewFile extends StatefulWidget {
+  const _ReviewFile({
+    super.key,
+    required this.file,
+    required this.session,
+    required this.onQuote,
+  });
+  final FileChange file;
+  final SessionController session;
+  final ValueChanged<String>? onQuote;
+
+  @override
+  State<_ReviewFile> createState() => _ReviewFileState();
+}
+
+class _ReviewFileState extends State<_ReviewFile> {
+  String _text = '';
+  int? _next;
+  bool _loading = false;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    switch (widget.file.diff.body) {
+      case HistoryBodyInline(:final text):
+        _text = text.value;
+      case HistoryBodyExternal():
+        _next = 0;
+        unawaited(_read());
+    }
+  }
+
+  Future<void> _read() async {
+    setState(() => _loading = true);
+    try {
+      final page = await widget.session.readDiff(widget.file, _next!);
+      if (!mounted) return;
+      _text += page.text;
+      _next = page.nextOffset;
+      _failed = false;
+    } on Object {
+      _failed = true;
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (_text.isNotEmpty)
+          FlintGitDiff(
+            path: widget.file.path,
+            text: _text,
+            onQuote: widget.onQuote,
+            partial: _next != null,
+          ),
+        if (_next != null)
+          FlintButton(
+            size: FlintButtonSize.toolbar,
+            label: _loading
+                ? '读取中…'
+                : _failed
+                ? '读取失败，重试'
+                : '继续读取',
+            onPressed: _loading ? null : _read,
+          ),
+      ],
+    );
+  }
+}
+
+final _hunkHeader = RegExp(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@');
+
+class _Line {
+  _Line(this.raw, this.oldNumber, this.newNumber);
+
+  final String raw;
+  final int? oldNumber;
+  final int? newNumber;
+  bool get added => raw.startsWith('+');
+  bool get removed => raw.startsWith('-');
+  bool get annotation => raw.startsWith(r'\');
+  String get code =>
+      added || removed || raw.startsWith(' ') ? raw.substring(1) : raw;
+
+  _Replacement? replacement;
+}
+
+class _Replacement {
+  _Replacement(this.before, this.after);
+  final _Line before;
+  final _Line after;
+  late final words = changedWordRanges(before.code, after.code);
+}
+
+typedef _Pair = (_Line?, _Line?);
+
+class _Hunk {
+  _Hunk(this.header, this.location);
+
+  final String header;
+  final String location;
+  final lines = <_Line>[];
+  final pairs = <_Pair>[];
+
+  // Pair only adjacent removal/addition runs. Context anchors both columns,
+  // including after a pure insertion or a deletion of unequal length.
+  void align() {
+    var i = 0;
+    while (i < lines.length) {
+      if (!lines[i].added && !lines[i].removed) {
+        pairs.add((lines[i], lines[i]));
+        i++;
+        continue;
+      }
+      final start = i;
+      while (i < lines.length && lines[i].removed) {
+        i++;
+      }
+      // Git can annotate either side with "\ No newline at end of file".
+      // The annotation belongs below that side, not between the two runs.
+      final endOld = i;
+      final oldNote = i < lines.length && lines[i].annotation
+          ? lines[i++]
+          : null;
+      final startNew = i;
+      while (i < lines.length && lines[i].added) {
+        i++;
+      }
+      for (var n = 0; start + n < endOld || startNew + n < i; n++) {
+        final left = start + n < endOld ? lines[start + n] : null;
+        final right = startNew + n < i ? lines[startNew + n] : null;
+        if (left != null && right != null) {
+          left.replacement = right.replacement = _Replacement(left, right);
+        }
+        pairs.add((left, right));
+      }
+      final newNote = i < lines.length && lines[i].annotation
+          ? lines[i++]
+          : null;
+      if (oldNote != null || newNote != null) pairs.add((oldNote, newNote));
+    }
+  }
+
+  String quote(String path, {required bool partial}) {
+    // Keep both sides even when a long deletion precedes the first addition.
+    var removed = 0, added = 0;
+    final excerpt = lines.length <= 12
+        ? lines
+        : lines
+              .where(
+                (line) =>
+                    (line.removed && removed++ < 6) ||
+                    (line.added && added++ < 6),
+              )
+              .toList();
+    String clip(String line) =>
+        line.length > 180 ? '${line.characters.take(180)}…' : line;
+    return [
+      '$path$location',
+      clip(header),
+      for (final line in excerpt) clip(line.raw),
+      if (partial || excerpt.length < lines.length) '…',
+    ].join('\n');
+  }
+}
+
+List<_Hunk> _parsePatch(String patch) {
+  final hunks = <_Hunk>[];
+  final preamble = <String>[];
+  int? oldLine, newLine;
+  for (final raw in const LineSplitter().convert(patch)) {
+    final match = _hunkHeader.firstMatch(raw);
+    if (match != null) {
+      oldLine = int.tryParse(match[1]!);
+      newLine = int.tryParse(match[3]!);
+      final deleted = match[4] == '0';
+      final start = deleted ? oldLine : newLine;
+      final count = int.tryParse(match[deleted ? 2 : 4] ?? '1');
+      final location = start == null || count == null || count <= 0
+          ? ''
+          : count == 1
+          ? ':L$start'
+          : ':L$start-L${start + count - 1}';
+      hunks.add(_Hunk(raw, location));
+    } else if (hunks.isEmpty) {
+      preamble.add(raw);
+    } else if (raw.startsWith(r'\')) {
+      hunks.last.lines.add(_Line(raw, null, null));
+    } else {
+      final old = raw.startsWith('+') ? null : oldLine;
+      final next = raw.startsWith('-') ? null : newLine;
+      hunks.last.lines.add(_Line(raw, old, next));
+      if (old != null) oldLine = old + 1;
+      if (next != null) newLine = next + 1;
+    }
+  }
+  if (hunks.isEmpty && preamble.isNotEmpty) {
+    final fallback = _Hunk('变更片段', '');
+    for (final raw in preamble) {
+      if (!raw.startsWith('--- ') &&
+          !raw.startsWith('+++ ') &&
+          !raw.startsWith('diff --git ')) {
+        fallback.lines.add(_Line(raw, null, null));
+      }
+    }
+    if (fallback.lines.isNotEmpty) hunks.add(fallback);
+  }
+  for (final hunk in hunks) {
+    hunk.align();
+  }
+  return hunks;
+}
+
+/// One file, one vertical scroll position. Wrapped rows grow to the height of
+/// the longer side so a long line cannot push its counterpart out of view.
+class FlintGitDiff extends StatefulWidget {
+  const FlintGitDiff({
+    super.key,
+    required this.path,
+    required this.text,
+    required this.onQuote,
+    this.partial = false,
+  });
+
+  final String path;
+  final String text;
+  final ValueChanged<String>? onQuote;
+  final bool partial;
+
+  @override
+  State<FlintGitDiff> createState() => _FlintGitDiffState();
+}
+
+class _FlintGitDiffState extends State<FlintGitDiff> {
+  // The inspector caps at 520 and the Git list has 14px insets on each side.
+  static const _splitWidth = 520 - 2 * 14;
+  final _folded = <int>{};
+  late bool _preferSplit;
+  late List<_Hunk> _hunks;
+  late int _digits;
+  late int _added;
+  late int _removed;
+
+  @override
+  void initState() {
+    super.initState();
+    // Changing files replaces the patch state. Keep the layout choice on this
+    // route, without persisting a narrow panel's automatic fallback.
+    _preferSplit =
+        PageStorage.maybeOf(context)
+            ?.readState(context, identifier: FlintGitDiff) ==
+        true;
+    _parse();
+  }
+
+  void _selectMode(bool split) {
+    PageStorage.maybeOf(context)
+        ?.writeState(context, split, identifier: FlintGitDiff);
+    setState(() => _preferSplit = split);
+  }
+
+  @override
+  void didUpdateWidget(FlintGitDiff oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.path != oldWidget.path ||
+        widget.text != oldWidget.text ||
+        widget.partial != oldWidget.partial) {
+      if (widget.path != oldWidget.path ||
+          !widget.text.startsWith(oldWidget.text)) {
+        _folded.clear();
+      }
+      _parse();
+    }
+  }
+
+  void _parse() {
+    // A byte page can end halfway through a hunk header or code line.
+    final text = widget.text;
+    _hunks = _parsePatch(
+      widget.partial ? text.substring(0, text.lastIndexOf('\n') + 1) : text,
+    );
+    _added = _removed = 0;
+    var largest = 99;
+    for (final h in _hunks) {
+      for (final line in h.lines) {
+        if (line.added) _added++;
+        if (line.removed) _removed++;
+        if ((line.oldNumber ?? 0) > largest) largest = line.oldNumber!;
+        if ((line.newNumber ?? 0) > largest) largest = line.newNumber!;
+      }
+    }
+    _digits = largest.toString().length;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    if (_hunks.isEmpty) {
+      return Text(
+        widget.partial ? '变更片段尚未读完' : '无文本变更',
+        style: FlintText.style(size: 12, color: p.muted),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        final wide = bounds.maxWidth >= _splitWidth;
+        final split = wide && _preferSplit;
+        final rows = <(int, _Pair?)>[
+          for (final (i, hunk) in _hunks.indexed) ...[
+            (i, null),
+            if (!_folded.contains(i))
+              if (split)
+                for (final pair in hunk.pairs) (i, pair)
+              else
+                for (final line in hunk.lines) (i, (line, null)),
+          ],
+        ];
+        final gutter =
+            (MediaQuery.textScalerOf(context).scale(11) * _digits * .66 + 9)
+                .clamp(22.0, bounds.maxWidth * .28);
+        return ClipRRect(
+          borderRadius: BorderRadius.circular(10),
+          child: ColoredBox(
+            color: p.bg,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _toolbar(p, wide, split),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 460),
+                  child: SelectionArea(
+                    child: ListView.builder(
+                      primary: false,
+                      shrinkWrap: true,
+                      padding: EdgeInsets.zero,
+                      itemCount: rows.length,
+                      itemBuilder: (context, index) {
+                        final (i, pair) = rows[index];
+                        if (pair == null) return _header(p, i);
+                        final (left, right) = pair;
+                        if (!split) return _cell(p, left!, gutter, null);
+                        return IntrinsicHeight(
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Expanded(child: _cell(p, left, gutter, false)),
+                              VerticalDivider(
+                                width: 1,
+                                thickness: 1,
+                                color: p.divider,
+                              ),
+                              Expanded(child: _cell(p, right, gutter, true)),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _toolbar(FlintPalette p, bool wide, bool split) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+      child: Row(
+        children: [
+          Expanded(
+            child: FittedBox(
+              fit: BoxFit.scaleDown,
+              alignment: Alignment.centerLeft,
+              child: Row(
+                spacing: 10,
+                children: [
+                  if (wide)
+                    Text(
+                      '${_hunks.length} 个变更块',
+                      style: FlintText.style(
+                        size: 12,
+                        weight: FontWeight.w500,
+                        color: p.fg,
+                      ),
+                    ),
+                  Text(
+                    '+$_added',
+                    style: FlintText.style(
+                      size: 12,
+                      monospace: true,
+                      color: p.diffAddFg,
+                    ),
+                  ),
+                  Text(
+                    '−$_removed',
+                    style: FlintText.style(
+                      size: 12,
+                      monospace: true,
+                      color: p.diffDelFg,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.surface,
+              borderRadius: BorderRadius.circular(FlintButtonSize.radius + 2),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.all(2),
+              child: Row(
+                children: [
+                  FlintButton(
+                    label: '统一',
+                    size: FlintButtonSize.compact,
+                    selected: !split,
+                    onPressed: () => _selectMode(false),
+                  ),
+                  FlintButton(
+                    label: '并排',
+                    size: FlintButtonSize.compact,
+                    selected: split,
+                    tooltip: wide ? '旧版在左，新版在右' : '将检查器拉宽至 520 像素以并排查看',
+                    onPressed: wide ? () => _selectMode(true) : null,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _header(FlintPalette p, int i) {
+    final hunk = _hunks[i];
+    final folded = _folded.contains(i);
+    final quote = widget.onQuote;
+    return ColoredBox(
+      color: p.diffHunkBg,
+      child: SelectionContainer.disabled(
+        child: Row(
+          children: [
+            Expanded(
+              child: Tooltip(
+                message: hunk.header,
+                child: Semantics(
+                  expanded: !folded,
+                  child: TextButton(
+                    style: TextButton.styleFrom(
+                      foregroundColor: p.fg,
+                      minimumSize: const Size(0, 34),
+                      padding: const EdgeInsets.symmetric(horizontal: 7),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    onPressed: () => setState(() {
+                      if (folded) {
+                        _folded.remove(i);
+                      } else {
+                        _folded.add(i);
+                      }
+                    }),
+                    child: Row(
+                      spacing: 6,
+                      children: [
+                        FlintIcon(
+                          folded
+                              ? FlintGlyph.chevronRight
+                              : FlintGlyph.chevronDown,
+                          size: 14,
+                          color: p.muted,
+                        ),
+                        Expanded(
+                          child: Text(
+                            hunk.header,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FlintText.style(
+                              monospace: true,
+                              size: 11.5,
+                              color: p.muted,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (quote != null)
+              FlintButton(
+                label: '引用',
+                icon: FlintGlyph.quote,
+                tooltip: '引用此变更块到输入框',
+                size: FlintButtonSize.compact,
+                onPressed: () => quote(
+                  hunk.quote(
+                    widget.path,
+                    partial: widget.partial && i == _hunks.length - 1,
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  // null = unified gutters, false = old column, true = new column.
+  Widget _cell(FlintPalette p, _Line? line, double gutter, bool? right) {
+    if (line == null) return ColoredBox(color: p.sidebar);
+    final bg = line.added
+        ? p.diffAddBg
+        : line.removed
+        ? p.diffDelBg
+        : p.bg;
+    final fg = line.added
+        ? p.diffAddFg
+        : line.removed
+        ? p.diffDelFg
+        : p.muted;
+    final edits = line.replacement?.words;
+    final mark = line.added
+        ? '+'
+        : line.removed
+        ? '−'
+        : '';
+    Widget number(int? value) => SizedBox(
+      width: gutter,
+      child: Text(
+        value?.toString() ?? '',
+        maxLines: 1,
+        textAlign: TextAlign.right,
+        style: FlintText.style(
+          size: 11,
+          monospace: true,
+          color: fg,
+          height: 1.75,
+        ),
+      ),
+    );
+    return ColoredBox(
+      color: bg,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(0, 1, 6, 1),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SelectionContainer.disabled(
+              child: Row(
+                children: [
+                  if (right != true) number(line.oldNumber),
+                  if (right != false) number(line.newNumber),
+                  SizedBox(
+                    width: 18,
+                    child: Text(
+                      mark,
+                      textAlign: TextAlign.center,
+                      style: FlintText.style(
+                        size: 12,
+                        monospace: true,
+                        color: fg,
+                        height: 1.6,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: Text.rich(
+                buildHighlightedCodeSpan(
+                  line.code,
+                  language: widget.path,
+                  dark: Theme.of(context).brightness == Brightness.dark,
+                  palette: p,
+                  fontSize: 12,
+                  height: 1.6,
+                  changes:
+                      (line.added ? edits?.added : edits?.removed) ?? const [],
+                  changeBackground: Color.lerp(bg, fg, .22),
+                ),
+                textDirection: TextDirection.ltr,
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

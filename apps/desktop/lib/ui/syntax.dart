@@ -216,6 +216,8 @@ TextSpan buildHighlightedCodeSpan(
   required FlintPalette palette,
   double fontSize = 13,
   double height = 1.55,
+  List<TextRange> changes = const [],
+  Color? changeBackground,
 }) {
   final base = FlintText.code.copyWith(
     fontSize: fontSize,
@@ -238,6 +240,35 @@ TextSpan buildHighlightedCodeSpan(
 
   final spans = <TextSpan>[];
   var cursor = 0;
+  var change = 0;
+
+  // Intersect ordered word edits with syntax tokens in one pass. A changed
+  // substring can start mid-string or span several differently styled tokens.
+  void emit(int start, int end, [TextStyle? style]) {
+    while (change < changes.length && changes[change].start < end) {
+      final range = changes[change];
+      if (start < range.start) {
+        spans.add(
+          TextSpan(text: code.substring(start, range.start), style: style),
+        );
+        start = range.start;
+      }
+      final until = range.end.clamp(start, end);
+      spans.add(
+        TextSpan(
+          text: code.substring(start, until),
+          style: (style ?? const TextStyle()).copyWith(
+            color: palette.fg,
+            backgroundColor: changeBackground,
+          ),
+        ),
+      );
+      start = until;
+      if (range.end <= end) change++;
+      if (start == end) return;
+    }
+    spans.add(TextSpan(text: code.substring(start, end), style: style));
+  }
 
   for (final m in _tokenPattern.allMatches(code)) {
     final start = m.start;
@@ -247,7 +278,7 @@ TextSpan buildHighlightedCodeSpan(
       continue;
     }
     if (start > cursor) {
-      spans.add(TextSpan(text: code.substring(cursor, start)));
+      emit(cursor, start);
     }
     final text = code.substring(start, end);
     Color? color;
@@ -281,19 +312,72 @@ TextSpan buildHighlightedCodeSpan(
         weight = FontWeight.w500;
       }
     }
-    spans.add(
-      color == null
-          ? TextSpan(text: text)
-          : TextSpan(
-              text: text,
-              style: TextStyle(color: color, fontWeight: weight),
-            ),
+    emit(
+      start,
+      end,
+      color == null ? null : TextStyle(color: color, fontWeight: weight),
     );
     cursor = end;
   }
 
   if (cursor < code.length) {
-    spans.add(TextSpan(text: code.substring(cursor)));
+    emit(cursor, code.length);
   }
   return TextSpan(style: base, children: spans);
+}
+
+final _diffWord = RegExp(r'[\w$]+|[ \t]+|.', unicode: true);
+
+/// Longest common subsequence of whole tokens. Limit both the initial scan and
+/// the matrix so generated lines degrade to the ordinary line tint.
+({List<TextRange> removed, List<TextRange> added}) changedWordRanges(
+  String before,
+  String after,
+) {
+  const none = (removed: <TextRange>[], added: <TextRange>[]);
+  if (before == after || before.length > 2048 || after.length > 2048) {
+    return none;
+  }
+  final a = _diffWord.allMatches(before).take(129).toList();
+  final b = _diffWord.allMatches(after).take(129).toList();
+  if (a.length > 128 || b.length > 128) return none;
+  final lengths = List.generate(
+    a.length + 1,
+    (_) => List.filled(b.length + 1, 0),
+  );
+  final oldWords = [for (final m in a) m[0]];
+  final newWords = [for (final m in b) m[0]];
+  for (var i = a.length - 1; i >= 0; i--) {
+    for (var j = b.length - 1; j >= 0; j--) {
+      final skipOld = lengths[i + 1][j];
+      final skipNew = lengths[i][j + 1];
+      lengths[i][j] = oldWords[i] == newWords[j]
+          ? 1 + lengths[i + 1][j + 1]
+          : skipOld > skipNew
+          ? skipOld
+          : skipNew;
+    }
+  }
+  void mark(List<TextRange> ranges, Match word) {
+    final start = ranges.isNotEmpty && ranges.last.end == word.start
+        ? ranges.removeLast().start
+        : word.start;
+    ranges.add(TextRange(start: start, end: word.end));
+  }
+
+  final removed = <TextRange>[];
+  final added = <TextRange>[];
+  var i = 0, j = 0;
+  while (i < a.length || j < b.length) {
+    if (i < a.length && j < b.length && oldWords[i] == newWords[j]) {
+      i++;
+      j++;
+    } else if (j == b.length ||
+        (i < a.length && lengths[i + 1][j] >= lengths[i][j + 1])) {
+      mark(removed, a[i++]);
+    } else {
+      mark(added, b[j++]);
+    }
+  }
+  return (removed: removed, added: added);
 }
