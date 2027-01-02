@@ -59,6 +59,14 @@ class DocumentationTests(unittest.TestCase):
         del self.pages["docs/zh-CN/More.md"], self.pages["docs/More.md"]
         self.assertIn("docs/More.md: missing translation", self.inspect("")[0])
 
+    def test_benchmark_guides_require_the_same_commands(self):
+        self.pages["benches/perf-gate.md"] = "[中文](perf-gate.zh-CN.md)\n`--check`"
+        self.assertIn("benches/perf-gate.zh-CN.md: missing translation", self.inspect("")[0])
+        self.pages["benches/perf-gate.zh-CN.md"] = "[English](perf-gate.md)\n`--check`"
+        self.assertEqual(self.inspect("")[:2], ([], 2))
+        self.pages["benches/perf-gate.zh-CN.md"] += " `--json`"
+        self.assertTrue(any("different inline code" in e for e in self.inspect("")[0]))
+
     def test_identical_omissions_and_non_clickable_links_do_not_pass(self):
         for pattern in ("", "<!-- [link]({}) -->", "![image]({})", "[unused]: {}", "`[link]({})`"):
             with self.subTest(pattern=pattern):
