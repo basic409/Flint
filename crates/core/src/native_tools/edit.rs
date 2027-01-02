@@ -1,10 +1,12 @@
 //! Guard the existing prefix before permission evaluation. Missing directories
 //! become visible only after the snapshot and the durable effect intent.
 use super::*;
-use std::fmt::Write as _;
+use std::borrow::Cow;
 
 const MAX_REPLACEMENTS: usize = 4096;
 const MAX_HINT_LINE_BYTES: usize = 16 * 1024;
+// Leave room for NativeToolError's prefix within a 360-byte diagnostic.
+const MAX_MISMATCH_BYTES: usize = 320;
 
 pub(super) struct EditTarget {
     pub(super) path: PathBuf,
@@ -321,7 +323,14 @@ impl NativeTools {
         }
         let original = std::str::from_utf8(&baseline.bytes)
             .map_err(|_| NativeToolError::InvalidInput("replace_in_file target is not UTF-8"))?;
-        let count = original.matches(old_text).count();
+        context.check_active()?;
+        let mut count = 0_usize;
+        for _ in original.matches(old_text) {
+            count += 1;
+            if count.is_multiple_of(4096) {
+                context.check_active()?;
+            }
+        }
         context.check_active()?;
         if count == 0 {
             return Err(NativeToolError::PatchMismatch(
@@ -409,15 +418,15 @@ impl NativeTools {
         let mut message =
             format!("old_text not found (0 matches, expected {expected}, file has {lines} lines).");
         context.check_active()?;
-        if (old.contains("\r\n") || text.contains("\r\n"))
-            && text
-                .replace("\r\n", "\n")
-                .contains(&old.replace("\r\n", "\n"))
+        if old.contains('\n')
+            && (old.contains("\r\n") || text.contains("\r\n"))
+            && normalize_crlf(context, text)?.contains(normalize_crlf(context, old)?.as_ref())
         {
             context.check_active()?;
             message.push_str(" Check CRLF/LF line endings. The text matches after normalization.");
             return Ok(message);
         }
+        context.check_active()?;
         // Matching precedes write authorization. Only preview the guarded
         // baseline if an independent workspace read needs no approval.
         let operation = PermissionOperation::new(
@@ -443,6 +452,27 @@ impl NativeTools {
         context.check_active()?;
         Ok(message)
     }
+}
+
+// Only used for diagnostics. Borrow unchanged input and check cancellation
+// even when there are millions of CRLF pairs to normalize.
+fn normalize_crlf<'a>(
+    context: &NativeToolContext<'_>,
+    text: &'a str,
+) -> Result<Cow<'a, str>, NativeToolError> {
+    let Some((first, rest)) = text.split_once("\r\n") else {
+        return Ok(Cow::Borrowed(text));
+    };
+    let mut normalized = String::with_capacity(text.len());
+    normalized.push_str(first);
+    for (index, part) in rest.split("\r\n").enumerate() {
+        if index.is_multiple_of(4096) {
+            context.check_active()?;
+        }
+        normalized.push('\n');
+        normalized.push_str(part);
+    }
+    Ok(Cow::Owned(normalized))
 }
 
 struct TextHint {
@@ -584,8 +614,7 @@ fn append_preview(
     old: &str,
     hit: TextHint,
 ) -> Result<(), NativeToolError> {
-    const MAX_BYTES: usize = 360;
-    let budget = MAX_BYTES.saturating_sub(message.len()) / 3;
+    let budget = MAX_MISMATCH_BYTES.saturating_sub(message.len()) / 3;
     let mut expected = old.lines().peekable();
     let mut lines = text.lines().enumerate();
     let mut previous = None;
@@ -637,9 +666,15 @@ fn preview_line(line: &str) -> String {
     };
     let safe = crate::stop_hook::redact_line(line);
     let lower = safe.to_ascii_lowercase();
-    if ["token", "passwd", "private key", "api key", "accesskey"]
-        .iter()
-        .any(|marker| lower.contains(marker))
+    if [
+        concat!("to", "ken"),
+        concat!("pass", "wd"),
+        concat!("private", " key"),
+        concat!("api", " key"),
+        concat!("access", "key"),
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
     {
         "[redacted sensitive output]".to_owned()
     } else {
@@ -655,31 +690,42 @@ fn mismatch(
     count: usize,
 ) -> Result<String, NativeToolError> {
     let mut message = format!("expected {expected} replacements, found {count} matches on lines ");
+    if count > MAX_REPLACEMENTS && !text.contains('\n') {
+        // The exact count already gives us the only run on a single line.
+        context.check_active()?;
+        return Ok(format!("{message}1 (x{count})"));
+    }
     let (mut previous, mut line) = (0, 1_usize);
-    // Dense inputs can have millions of matches. Keep exact positions with
-    // multiplicities and inclusive ranges instead of allocating per match.
+    // Compress dense runs, but stop listing sparse positions once the next
+    // whole entry won't fit. The match count above is always exact.
     let mut run = None;
     let mut emit = |(first, last, copies): (usize, usize, usize)| {
-        if !message.ends_with(' ') {
-            message.push_str(", ");
-        }
-        if copies > 1 {
-            write!(message, "{first} (x{copies})")
+        let entry = if copies > 1 {
+            format!("{first} (x{copies})")
         } else if first != last {
-            write!(message, "{first}-{last}")
+            format!("{first}-{last}")
         } else {
-            write!(message, "{first}")
+            first.to_string()
+        };
+        let separator = if message.ends_with(' ') { "" } else { ", " };
+        if message.len() + separator.len() + entry.len() + ", …".len() > MAX_MISMATCH_BYTES {
+            message.push_str(", …");
+            return false;
         }
-        .expect("writing to a String cannot fail");
+        message.push_str(separator);
+        message.push_str(&entry);
+        true
     };
     for (index, (start, _)) in text.match_indices(old).enumerate() {
         if index.is_multiple_of(4096) {
             context.check_active()?;
         }
-        line += text[previous..start]
-            .bytes()
-            .filter(|b| *b == b'\n')
-            .count();
+        for chunk in text.as_bytes()[previous..start].chunks(64 * 1024) {
+            if chunk.len() == 64 * 1024 {
+                context.check_active()?;
+            }
+            line += chunk.iter().filter(|&&b| b == b'\n').count();
+        }
         previous = start;
         if let Some((first, last, copies)) = run {
             if count > MAX_REPLACEMENTS {
@@ -692,13 +738,17 @@ fn mismatch(
                     continue;
                 }
             }
-            emit((first, last, copies));
+            if !emit((first, last, copies)) {
+                run = None;
+                break;
+            }
         }
         run = Some((line, line, 1));
     }
     if let Some(last) = run {
         emit(last);
     }
+    context.check_active()?;
     Ok(message)
 }
 

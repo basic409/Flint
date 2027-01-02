@@ -246,6 +246,7 @@ struct Scanner {
     owners: Vec<(usize, String)>,
     pending_owner: Option<String>,
     heredocs: VecDeque<(String, bool)>,
+    arithmetic_depth: usize,
 }
 
 impl Scanner {
@@ -262,6 +263,7 @@ impl Scanner {
             owners: Vec::new(),
             pending_owner: None,
             heredocs: VecDeque::new(),
+            arithmetic_depth: 0,
         }
     }
 
@@ -358,7 +360,11 @@ impl Scanner {
             } else if quote.is_none() && matches!(c, '"' | '\'') {
                 quote = Some(c);
             } else if c == '\\' && quote != Some('\'') {
-                delimiter.extend(chars.next());
+                if quote == Some('"') && !chars.as_str().starts_with(['$', '"', '\\', '\u{60}']) {
+                    delimiter.push(c);
+                } else {
+                    delimiter.extend(chars.next());
+                }
             } else {
                 delimiter.push(c);
             }
@@ -430,33 +436,52 @@ impl Scanner {
             return None;
         }
         let cs = self.language == Language::CSharp;
-        let s = decorated(text, cs)?;
-        let s = skip(
-            s,
-            &[
-                "public",
-                "private",
-                "protected",
-                "internal",
-                "static",
-                "final",
-                "abstract",
-                "sealed",
-                "non-sealed",
-                "strictfp",
-                "synchronized",
-                "native",
-                "default",
-                "partial",
-                "virtual",
-                "override",
-                "readonly",
-                "async",
-                "unsafe",
-                "extern",
-                "file",
-            ],
-        );
+        // Java annotations can occur between modifiers and type parameters.
+        let mut s = text;
+        let mut can_be_constructor = true;
+        loop {
+            let rest = skip(
+                decorated(s, cs)?,
+                &[
+                    "public",
+                    "private",
+                    "protected",
+                    "internal",
+                    "static",
+                    "final",
+                    "abstract",
+                    "sealed",
+                    "non-sealed",
+                    "strictfp",
+                    "synchronized",
+                    "native",
+                    "default",
+                    "partial",
+                    "virtual",
+                    "override",
+                    "readonly",
+                    "async",
+                    "unsafe",
+                    "extern",
+                    "file",
+                ],
+            );
+            let rest = if cs {
+                // None of these may modify a constructor. In particular,
+                // a wrapped field initializer can begin with "new Owner()".
+                let next = skip(rest, &["new", "ref", "required"]);
+                if next.len() != rest.len() {
+                    can_be_constructor = false;
+                }
+                next
+            } else {
+                rest
+            };
+            if rest.len() == s.len() {
+                break;
+            }
+            s = rest;
+        }
         if cs && let Some(namespace) = after(s, "namespace") {
             return Some(("namespace", qualified(namespace)?));
         }
@@ -477,7 +502,10 @@ impl Scanner {
         if owner.is_some_and(|(depth, _)| *depth != level) {
             return None;
         }
-        member(s, owner.map(|(_, name)| name.as_str()), cs)
+        let constructor = owner
+            .filter(|_| can_be_constructor)
+            .map(|(_, name)| name.as_str());
+        member(s, constructor, cs)
     }
 
     fn heading(&mut self, line: usize, raw: &str) -> Option<Symbol> {
@@ -551,7 +579,6 @@ impl Scanner {
             return String::new();
         }
         let mut out = String::with_capacity(text.len());
-        let mut arithmetic = false;
         while !text.is_empty() {
             if let Some(rest) = self.skip_literal(text) {
                 text = rest;
@@ -561,15 +588,23 @@ impl Scanner {
             if boundary && text.starts_with('#') {
                 break;
             }
-            if text.starts_with("<<<") {
+            if let Some(rest) = text.strip_prefix("$'") {
+                // ANSI-C quoting allows an escaped apostrophe.
+                self.multiline = Some(Literal::Escaped("'"));
+                out.push('_');
+                text = rest;
+            } else if text.starts_with("<<<") {
                 text = &text[3..];
                 out.push(' ');
-            } else if !arithmetic && let Some(rest) = text.strip_prefix("<<") {
+            } else if self.arithmetic_depth == 0
+                && let Some(rest) = text.strip_prefix("<<")
+            {
                 text = self.heredoc(rest);
                 out.push('_');
-            } else if text.starts_with("((") || text.starts_with("))") {
-                arithmetic = text.starts_with("((");
-                out.push_str(&text[..2]);
+            } else if self.arithmetic_depth == 0 && text.starts_with("((") {
+                // A shift in a multiline arithmetic expression is not a heredoc.
+                self.arithmetic_depth = 2;
+                out.push('_');
                 text = &text[2..];
             } else if let Some(c) = text.chars().next() {
                 text = &text[c.len_utf8()..];
@@ -584,6 +619,14 @@ impl Scanner {
                     }
                     '\\' => {
                         text = skip_char(text);
+                        out.push('_');
+                    }
+                    _ if self.arithmetic_depth > 0 => {
+                        match c {
+                            '(' => self.arithmetic_depth += 1,
+                            ')' => self.arithmetic_depth -= 1,
+                            _ => (),
+                        }
                         out.push('_');
                     }
                     // Only standalone braces are shell group delimiters.
@@ -750,16 +793,27 @@ fn decorated(mut s: &str, cs: bool) -> Option<&str> {
 fn member<'a>(s: &'a str, owner: Option<&str>, cs: bool) -> Option<Declaration<'a>> {
     let s = skip_group(s, '<', '>')?;
     if [
-        "return", "throw", "new", "using", "import", "package", "case", "yield", "await",
+        "return", "throw", "new", "using", "import", "package", "case", "yield", "await", "where",
     ]
     .iter()
     .any(|word| after(s, word).is_some())
     {
         return None;
     }
-    let end = s.find(['(', '{', '=', ';', '}']).unwrap_or(s.len());
-    let (head, tail) = s.split_at(end);
-    let mut head = head.trim_end();
+    // Parentheses in a C# tuple return type (including Task<(T, U)>) do
+    // not introduce the method's parameter list.
+    let mut tail = if cs { skip_group(s, '(', ')')? } else { s };
+    loop {
+        let end = tail
+            .find(['<', '(', '{', '=', ';', '}'])
+            .unwrap_or(tail.len());
+        tail = &tail[end..];
+        if !tail.starts_with('<') {
+            break;
+        }
+        tail = skip_group(tail, '<', '>')?;
+    }
+    let mut head = s[..s.len() - tail.len()].trim_end();
     if tail.starts_with('(') && head.ends_with('>') {
         head = head.rsplit_once('<')?.0.trim_end();
     }

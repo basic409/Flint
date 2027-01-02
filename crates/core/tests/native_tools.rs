@@ -670,6 +670,41 @@ fn outline_has_exact_symbols_and_levels_on_utf8_crlf_and_lf() -> TestResult {
             "outer()\n{\ncat <<EOF\nfake() {\nEOF\ninner() { :; }\n}\nfunction finish() { :; }",
             "1\tfunction\touter\t0\n6\tfunction\tinner\t1\n8\tfunction\tfinish\t0\n",
         ),
+        (
+            "go",
+            "type Srv struct {}\nfunc (s *Srv) Handle(w Writer) {\n  data := `}\nfunc Hidden() {\n`\n}\nfunc Ready() bool { return true }",
+            "1\tstruct\tSrv\t0\n2\tfunc\tHandle\t0\n7\tfunc\tReady\t0\n",
+        ),
+        (
+            "java",
+            "public final class Repo<T> {\n  public static @SuppressWarnings(\"unchecked\") <U extends Comparable<U>> List<U> sort(List<U> xs) {\n    return xs;\n  }\n  protected synchronized T load() { return null; }\n}",
+            "1\tclass\tRepo\t0\n2\tmethod\tsort\t1\n5\tmethod\tload\t1\n",
+        ),
+        (
+            "cs",
+            "public partial class Repo<T> {\n  public new virtual Task<List<T>> Fetch<U>()\n    where U : class, new()\n  {\n    return default;\n  }\n  public readonly ref struct Cursor {}\n  public (int Count, T Value) Read() => default;\n}",
+            "1\tclass\tRepo\t0\n2\tmethod\tFetch\t1\n7\tstruct\tCursor\t1\n8\tmethod\tRead\t1\n",
+        ),
+        (
+            "cs",
+            "class Repo {\n  static readonly Repo Default =\n    new Repo();\n  private Repo() {}\n  public Task<(int Count, string Value)> LoadAsync() => default;\n}",
+            "1\tclass\tRepo\t0\n4\tconstructor\tRepo\t1\n5\tmethod\tLoadAsync\t1\n",
+        ),
+        (
+            "kt",
+            "data class Item(val id: Int)\nclass Repo {\n  private suspend fun <T> List<T>.fetch(): String = \"\"\"\n    fun hidden() {\n  \"\"\"\n  suspend fun load() {}\n}",
+            "1\tclass\tItem\t0\n2\tclass\tRepo\t0\n3\tfun\tfetch\t1\n6\tfun\tload\t1\n",
+        ),
+        (
+            "swift",
+            "public actor Store {\n  let raw = \"\"\"\n  extension Fake {\n  \"\"\"\n}\nextension Store {\n  nonisolated func read() {}\n}",
+            "1\tactor\tStore\t0\n6\textension\tStore\t0\n7\tfunc\tread\t1\n",
+        ),
+        (
+            "bash",
+            "outer() {\n  bits=$((\n    1 << 4\n  ))\n  cat <<-EOF <<'END'\n\tfake() {\n\tEOF\nfunction hidden {\nEND\n  inner() { :; }\n}\nafter() { :; }",
+            "1\tfunction\touter\t0\n10\tfunction\tinner\t1\n12\tfunction\tafter\t0\n",
+        ),
     ] {
         let count = rows.lines().count();
         let expected = format!(
@@ -738,10 +773,22 @@ fn outline_masks_multiline_literals_comments_and_sensitive_titles() -> TestResul
             "text.sh",
             "# fake() {\necho 'quoted\nfunction fake {\n}'\necho \"a <<EOF\nfake() {\"\ncat <<'FIRST' <<-\"NEXT\"\nfake() {\nFIRST\n\tfunction fake { }\n\tNEXT\ncat <<\\END\nfake() { :; }\nEND\ncat <<< 'not heredoc'\nreal() { :; }",
         ),
+        (
+            "quotes.bash",
+            "printf $'can\\'t'\ncat <<\"E\\OF\"\nfake() {\nE\\OF\nreal() { :; }",
+        ),
+        (
+            "quotes.cs",
+            "var a = @$\"a \"\"quoted\"\" line\nclass Fake {\n\";\nvar b = $$\"\"\"\npublic void Fake() {\n\"\"\";\nclass real {}",
+        ),
+        (
+            "quotes.java",
+            "String s = \"\"\"\n\\\"\"\"\nclass Fake {\n\"\"\";\n/*\ninterface Hidden {\n*/\nclass real {}",
+        ),
     ] {
         fs::write(root.join(name), text)?;
         let output = read_only(tools.symbol_outline(&ctx, Path::new(name), 10)?)?;
-        assert!(output.contains("\treal\t0\n"));
+        assert!(output.contains("\treal\t0\n"), "{name}");
         assert!(
             output.ends_with("[symbol_outline symbols=1 truncated=false]"),
             "{name}"
@@ -754,6 +801,35 @@ fn outline_masks_multiline_literals_comments_and_sensitive_titles() -> TestResul
     let output = read_only(tools.symbol_outline(&ctx, Path::new("heading.md"), 10)?)?;
     assert!(output.contains("\t[redacted sensitive output]\t0\n"));
     assert!(!output.contains("handling"));
+    Ok(())
+}
+
+#[test]
+fn outline_redacts_full_identifiers_before_clipping_in_all_six_languages() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root)?;
+    let mut tools = tools(&root, &temp.path().join("history"))?;
+    let ctx = context(AgentMode::SandboxAuto, false, None, 100);
+    let name = format!("{}{}", "名".repeat(60), concat!("pass", "word"));
+    for (file, text) in [
+        ("names.go", format!("func {name}() {{}}")),
+        ("names.java", format!("class {name} {{}}")),
+        ("names.kt", format!("suspend fun {name}() {{}}")),
+        ("names.cs", format!("public class {name} {{}}")),
+        ("names.swift", format!("actor {name} {{}}")),
+        ("names.sh", format!("{name}() {{ :; }}")),
+    ] {
+        fs::write(root.join(file), text)?;
+        let output = read_only(tools.symbol_outline(&ctx, Path::new(file), 1)?)?;
+        assert!(
+            output.ends_with(
+                "\t[redacted sensitive output]\t0\n[symbol_outline symbols=1 truncated=false]"
+            ),
+            "{file}"
+        );
+        assert!(!output.contains('名'));
+    }
     Ok(())
 }
 
