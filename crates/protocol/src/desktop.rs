@@ -123,9 +123,64 @@ pub struct McpServer {
 }
 
 impl McpServer {
+    pub const MAX_DISABLED_TOOLS: usize = 256;
+
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 20
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+
+    /// Tool names are case-sensitive identifiers. Keep the exact spelling from
+    /// discovery through policy storage and dispatch, including the wire limit.
+    pub fn valid_tool_name(id: &str, name: &str) -> bool {
+        Self::valid_id(id)
+            && !name.is_empty()
+            && name.len() <= 64 - "mcp__".len() - id.len() - "__".len()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    }
+
     pub fn target(&self) -> &str {
         self.endpoint.as_deref().unwrap_or(&self.program)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The server's declaration, independent of the user's approval.
+    #[serde(default)]
+    pub read_only_hint: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpServerStatus {
+    Online,
+    Offline,
+    ConfigError,
+    PendingApproval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerHealth {
+    pub id: String,
+    pub status: McpServerStatus,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub tool_count: u32,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    /// Keep exclusions even when a tool is temporarily absent from tools/list.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 /// With neither threshold specified, retain the original automatic waterline.
@@ -297,6 +352,13 @@ pub enum DesktopCommand {
         workspace_id: u32,
     },
     McpServers {},
+    InspectMcpServer {
+        id: String,
+    },
+    SetMcpToolPolicy {
+        server_id: String,
+        disabled_tools: Vec<String>,
+    },
     RegisterMcp {
         server: McpServer,
     },
@@ -717,6 +779,9 @@ pub enum DesktopReply {
     },
     McpServers {
         servers: Vec<McpServer>,
+    },
+    McpServerHealth {
+        health: McpServerHealth,
     },
     McpApproval {
         request_id: String,

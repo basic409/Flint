@@ -35,7 +35,7 @@ mod presets;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
-pub(crate) use mcp::Registrations;
+pub(crate) use mcp::{Registrations, mcp_filter};
 mod workspace;
 
 use credentials::key_for;
@@ -500,6 +500,7 @@ fn output_limit(context_limit: Option<u32>, thinking: u32) -> Result<u32> {
 
 fn routes(
     owner: &ExecutionWorker,
+    permits: &mcp::CallPermits,
     id: u32,
     role: ModelRole,
     policy: AgentMode,
@@ -582,7 +583,7 @@ fn routes(
     } else {
         None
     };
-    let mut mcp = mcp::Registrations::load(db, id, policy)?;
+    let mut mcp = mcp::Registrations::load(db, id, policy, permits)?;
     if (summarizer.is_some() || primary.role == ModelRole::Summarizer) && mcp.keys.is_empty() {
         mcp.keys = mcp::keys(db)?;
     }
@@ -610,6 +611,7 @@ pub(crate) struct Desktop {
     owner: ExecutionWorker,
     git: git::Pending,
     mcp: mcp::Pending,
+    mcp_permits: mcp::CallPermits,
     uploads: images::Uploads,
     active: HashMap<String, SessionBackend>,
     compactions: compaction::Jobs,
@@ -688,6 +690,7 @@ impl Desktop {
             updater: updater::Updater::default(),
             git: git::Pending::default(),
             mcp: mcp::Pending::default(),
+            mcp_permits: mcp::CallPermits::default(),
             uploads: images::Uploads::default(),
             active: HashMap::new(),
             compactions: compaction::Jobs::default(),
@@ -1149,6 +1152,11 @@ impl Desktop {
                 approved,
             } => self.resolve_mcp(&request_id, approved, connection, &cancelled),
             DesktopCommand::RemoveMcp { id } => self.remove_mcp(&id),
+            DesktopCommand::InspectMcpServer { id } => self.probe_mcp(id, &cancelled),
+            DesktopCommand::SetMcpToolPolicy {
+                server_id,
+                disabled_tools,
+            } => self.set_mcp_tool_policy(&server_id, disabled_tools),
             DesktopCommand::McpServers {} => Ok(DesktopReply::McpServers {
                 servers: db
                     .mcp_servers()
@@ -1769,7 +1777,7 @@ impl Desktop {
                         kind: db.cli_adapter(workspace).map_err(unavailable)?,
                     }
                 } else {
-                    let mut routes = routes(&self.owner, id, role, policy)?;
+                    let mut routes = routes(&self.owner, &self.mcp_permits, id, role, policy)?;
                     if let Some(ids) = images {
                         routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
                     }

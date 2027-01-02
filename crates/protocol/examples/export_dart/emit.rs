@@ -111,6 +111,7 @@ impl Codec {
             "f64" => Ok(Self::Primitive("double", "_double")),
             "u8" => Ok(Self::Primitive("int", "_u8")),
             "u32" => Ok(Self::Primitive("int", "_u32")),
+            "u64" => Ok(Self::Primitive("int", "_u64")),
             "i32" => Ok(Self::Primitive("int", "_i32")),
             _ if name.starts_with(char::is_uppercase) => Ok(Self::Model(name)),
             _ => Err(format!("unsupported primitive {name}").into()),
@@ -234,7 +235,15 @@ fn record(
             ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
             ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
             ("CompressionConfig", "auto_enabled") => Some("true"),
-            _ => None,
+            _ if field.attrs.default().is_none() => None,
+            _ => match &codec {
+                Codec::Optional(_) => None,
+                Codec::List(_) => Some("const []"),
+                Codec::Primitive("bool", _) => Some("false"),
+                Codec::Primitive("String", _) => Some("''"),
+                Codec::Primitive("int", _) => Some("0"),
+                _ => return Err(format!("unsupported default {name}.{key}").into()),
+            },
         };
         if let Some(value) = default {
             write!(params, "this.{ident} = {value},")?;

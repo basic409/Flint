@@ -15,6 +15,7 @@ import 'primitives.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
+part 'mcp_workbench.dart';
 part 'settings_stop_hook.dart';
 
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
@@ -193,6 +194,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   bool _mcpLoaded = false;
   bool _loadingMcp = false;
   bool _addingMcp = false;
+  final _mcpInFlight = <String>{};
   final _mcpId = TextEditingController();
   final _mcpIdFocus = FocusNode();
   final _mcpProgram = TextEditingController();
@@ -2505,8 +2507,24 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
+  bool get _mcpLocked => _busy || _loadingMcp || _pendingMcpApproval != null;
+  bool get _mcpListLocked => _mcpLocked || _mcpInFlight.isNotEmpty;
+
+  Future<DesktopReply> _workbenchCommand(String id, DesktopCommand cmd) async {
+    // The section can be rebuilt while a row is awaiting a reply.
+    if (_mcpLocked || _mcpInFlight.contains(id)) {
+      throw StateError('MCP operation in progress');
+    }
+    setState(() => _mcpInFlight.add(id));
+    try {
+      return await widget.onCommand(cmd);
+    } finally {
+      if (mounted) setState(() => _mcpInFlight.remove(id));
+    }
+  }
+
   Future<void> _loadMcpServers() async {
-    if (_loadingMcp) return;
+    if (_loadingMcp || _mcpInFlight.isNotEmpty) return;
     setState(() => _loadingMcp = true);
     try {
       final reply = await widget.onCommand(const DesktopCommandMcpServers());
@@ -2527,6 +2545,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _openMcpTemplates() async {
+    if (_mcpListLocked) return;
     final draft = await showDialog<FlintMcpTemplate>(
       context: context,
       builder: (context) {
@@ -2574,9 +2593,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         );
       },
     );
-    if (!mounted || draft == null || _busy || _pendingMcpApproval != null) {
-      return;
-    }
+    if (!mounted || draft == null || _mcpListLocked) return;
     setState(() {
       _addingMcp = true;
       _mcpUseSse = draft.useSse;
@@ -2592,7 +2609,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   Future<void> _proposeRegisterMcp() async {
     // The approval belongs to the open review pipe. A second proposal
     // would close that pipe and invalidate the pending request.
-    if (_busy || _pendingMcpApproval != null) return;
+    if (_mcpListLocked) return;
     final id = _mcpId.text.trim();
     final program = _mcpUseSse ? '' : _mcpProgram.text.trim();
     final endpoint = _mcpUseSse ? _mcpEndpoint.text.trim() : null;
@@ -2718,6 +2735,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _removeMcp(McpServer server) async {
+    if (_mcpListLocked) return;
     final reply = await _run(
       DesktopCommandRemoveMcp(id: server.id),
       okMessage: '已解绑 MCP 服务「${server.id}」',
@@ -2750,6 +2768,12 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildMcpSection(FlintPalette p) {
+    final listLocked = _mcpListLocked;
+    final disabledReason = _pendingMcpApproval != null
+        ? '请先处理待确认的登记'
+        : _mcpInFlight.isNotEmpty || _loadingMcp
+        ? '正在更新 MCP 服务，请稍候'
+        : '正在更新设置，请稍候';
     final wsNames = {
       for (final w in widget.workspaces) w.workspaceId: w.displayName,
     };
@@ -2768,7 +2792,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         _SectionHeader(
           title: 'MCP 服务',
-          subtitle: '可从预设模板填写本地 stdio 或回环 SSE 服务。请核对配置后再发起审批。',
+          subtitle: '可用预设模板填写配置，请核对后再发起审批。测试连接会启动本地程序或连接回环 SSE，只读取工具清单。',
           trailing: Wrap(
             runSpacing: 6,
             spacing: 8,
@@ -2777,25 +2801,25 @@ class _FlintSettingsState extends State<FlintSettings> {
                 icon: FlintGlyph.refresh,
                 tooltip: '刷新 MCP 列表',
                 tonal: true,
-                onPressed: _loadingMcp
+                disabledTooltip: disabledReason,
+                onPressed: listLocked
                     ? null
                     : () => unawaited(_loadMcpServers()),
               ),
               FlintButton(
                 label: '预设模板',
                 tonal: true,
-                disabledTooltip: _pendingMcpApproval != null
-                    ? '请先处理待确认的登记'
-                    : '正在更新设置，请稍候',
-                onPressed: _busy || _pendingMcpApproval != null
-                    ? null
-                    : _openMcpTemplates,
+                disabledTooltip: disabledReason,
+                onPressed: listLocked ? null : _openMcpTemplates,
               ),
               FlintButton(
                 icon: FlintGlyph.plus,
                 label: '添加服务',
                 primary: true,
-                onPressed: () => setState(() => _addingMcp = !_addingMcp),
+                disabledTooltip: disabledReason,
+                onPressed: listLocked
+                    ? null
+                    : () => setState(() => _addingMcp = !_addingMcp),
               ),
             ],
           ),
@@ -2983,10 +3007,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                     FlintButton(
                       label: '发起审批登记',
                       primary: true,
-                      disabledTooltip: _pendingMcpApproval != null
-                          ? '请先处理待确认的登记'
-                          : '正在更新设置，请稍候',
-                      onPressed: _busy || _pendingMcpApproval != null
+                      disabledTooltip: disabledReason,
+                      onPressed: listLocked
                           ? null
                           : () => unawaited(_proposeRegisterMcp()),
                     ),
@@ -3001,84 +3023,19 @@ class _FlintSettingsState extends State<FlintSettings> {
         else if (_mcpServers.isEmpty)
           _EmptySettingsCard(
             title: '尚未登记任何 MCP 服务',
-            subtitle: '点击右上角「添加服务」登记受控本地 stdio 工具服务（最多 16 个）。',
+            subtitle: '点击「添加服务」登记本地程序或回环 SSE 服务，最多可登记 16 个。',
           )
         else
           for (final srv in _mcpServers)
-            _SettingsCard(
-              child: Row(
-                spacing: 12,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 3,
-                      children: [
-                        Row(
-                          spacing: 8,
-                          children: [
-                            Text(
-                              srv.id,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: FontWeight.w500,
-                                color: p.fg,
-                              ),
-                            ),
-                            Flexible(
-                              child: Text(
-                                srv.workspaceId == null
-                                    ? '全局'
-                                    : (wsNames[srv.workspaceId] ??
-                                          '工作区 #${srv.workspaceId}'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FlintText.style(
-                                  size: 11,
-                                  color: p.muted,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              srv.endpoint != null ? 'SSE' : 'stdio',
-                              style: FlintText.style(size: 11, color: p.muted),
-                            ),
-                            if (srv.readOnly)
-                              Text(
-                                '只读',
-                                style: FlintText.style(
-                                  size: 11,
-                                  color: p.muted,
-                                ),
-                              ),
-                          ],
-                        ),
-                        Text(
-                          srv.endpoint != null
-                              ? srv.endpoint!
-                              : srv.arguments.isEmpty
-                              ? srv.program
-                              : '${srv.program} ${srv.arguments.join(' ')}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(
-                            size: 12,
-                            color: p.muted,
-                            monospace: true,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  FlintButton(
-                    icon: FlintGlyph.trash,
-                    tooltip: '解绑 MCP 服务',
-                    height: 32,
-                    iconSize: 15,
-                    onPressed: _busy ? null : () => unawaited(_removeMcp(srv)),
-                  ),
-                ],
-              ),
+            _McpWorkbench(
+              key: ObjectKey(srv),
+              server: srv,
+              scope: srv.workspaceId == null
+                  ? '全局'
+                  : (wsNames[srv.workspaceId] ?? '工作区 #${srv.workspaceId}'),
+              locked: _mcpLocked || _mcpInFlight.contains(srv.id),
+              onCommand: (cmd) => _workbenchCommand(srv.id, cmd),
+              onRemove: listLocked ? null : () => unawaited(_removeMcp(srv)),
             ),
       ],
     );

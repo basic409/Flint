@@ -188,6 +188,11 @@ impl History {
                  CHECK(transport IN ('stdio','sse'))",
             )?;
         }
+        if !tx.column_exists(None, "desktop_mcp", "disabled_tools")? {
+            tx.execute_batch(
+                "ALTER TABLE desktop_mcp ADD COLUMN disabled_tools TEXT NOT NULL DEFAULT '[]'",
+            )?;
+        }
         super::sessions::migrate(&tx)?;
         super::search::migrate(&tx)?;
         super::images::migrate(&tx)?;
