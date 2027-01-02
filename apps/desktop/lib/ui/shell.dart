@@ -25,6 +25,7 @@ import 'primitives.dart';
 import 'prompt_snippets.dart';
 import 'search_palette.dart';
 import 'session_export.dart';
+import 'session_tags.dart';
 import 'settings.dart';
 import 'shortcuts_overlay.dart';
 import 'sidebar.dart';
@@ -309,6 +310,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   bool _archivedExpanded = false;
   bool _loadingArchived = false;
   bool _loadingMoreArchived = false;
+  int _tagRevision = 0;
+  List<String> _sessionTags = const [];
+  String? _selectedSessionTag;
 
   bool _renamingTopTitle = false;
   String? _notice;
@@ -715,6 +719,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     if (_draftWorkspace case final ws?) {
       unawaited(_refreshBranch(ws.workspaceId));
     }
+    unawaited(_loadSessionTags());
     unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
     if (_local) _updates.check();
   }
@@ -1248,6 +1253,62 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> _loadSessionTags() async {
+    final revision = ++_tagRevision;
+    try {
+      final reply = await _exec(const DesktopCommandListSessionTags());
+      if (!mounted ||
+          revision != _tagRevision ||
+          reply is! DesktopReplySessionTags) {
+        return;
+      }
+      setState(() {
+        _sessionTags = reply.tags;
+        _selectedSessionTag = matchingSessionTag(
+          _sessionTags,
+          _selectedSessionTag,
+        );
+      });
+    } on Object {
+      // Keep the sidebar usable with a daemon from before the tag API.
+    }
+  }
+
+  Future<void> _editSessionTags(ChatSession session) async {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tags = await showDialog<List<String>>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: dark ? 0.52 : 0.26),
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : const AnimationStyle(
+              duration: FlintMotion.overlayOpen,
+              reverseDuration: FlintMotion.overlayClose,
+              curve: FlintMotion.easeOut,
+            ),
+      builder: (_) => FlintSessionTagsDialog(initial: session.tags ?? const []),
+    );
+    if (!mounted || tags == null) return;
+    try {
+      final reply = await _exec(
+        DesktopCommandSetSessionTags(sessionId: session.sessionId, tags: tags),
+      );
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      await _loadSessionTags();
+      _showNotice('已更新会话标签');
+    } on BackendErrorRejected catch (error) {
+      if (mounted) setState(() => _sendError = error.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '更新标签失败，请检查本地服务连接');
+    }
+  }
+
+  void _selectSessionTag(String? tag) {
+    if (_selectedSessionTag == tag) return;
+    setState(() => _selectedSessionTag = tag);
+  }
+
   Future<void> _archiveSession(ChatSession s, bool archived) async {
     try {
       await _exec(
@@ -1305,6 +1366,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         setState(() => _showSession(null));
       }
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      await _loadSessionTags();
       _usageChanged();
       _showNotice('已删除会话「${target.label}」');
     } on BackendErrorRejected catch (e) {
@@ -1703,6 +1765,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     mode: mode,
     pinned: current.pinned,
     archived: current.archived,
+    tags: current.tags,
   );
 
   void _updateSelection(
@@ -2232,6 +2295,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                             unawaited(_pinSession(s, pinned)),
                         onArchiveSession: (s, archived) =>
                             unawaited(_archiveSession(s, archived)),
+                        onEditSessionTags: (s) =>
+                            unawaited(_editSessionTags(s)),
+                        availableTags: _sessionTags,
+                        selectedTag: _selectedSessionTag,
+                        onTagSelected: _selectSessionTag,
                         onExportSession: _exportSession,
                         onRequestDeleteSession: (s) =>
                             unawaited(_deleteSessionNow(s)),
@@ -2502,7 +2570,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   child: FlintSearchPalette(
                     activeWorkspace: activeWs,
                     commands: _quickPaletteCommands(),
-                    onSearch: _searchHistory,
+                    tags: _sessionTags,
+                    onSearch: _searchSessions,
                     onSelectHit: _openSearchHit,
                     onClose: _closeSearchPalette,
                   ),
@@ -3282,21 +3351,29 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     ),
   ];
 
-  Future<List<SearchHit>> _searchHistory(String query, int? workspaceId) async {
+  Future<List<SessionSearchHit>?> _searchSessions(
+    String query,
+    int? workspaceId,
+    String? tag,
+    bool pinnedOnly,
+  ) async {
     final reply = await _exec(
-      DesktopCommandSearchHistory(
+      DesktopCommandSearchSessions(
         query: query,
         workspaceId: workspaceId,
+        tag: tag,
+        pinnedOnly: pinnedOnly,
         limit: 25,
       ),
     );
-    if (reply is DesktopReplySearchResults) {
-      return reply.results;
+    if (reply is DesktopReplySearchIndexing) return null;
+    if (reply is! DesktopReplySessionSearchResults) {
+      throw const FormatException();
     }
-    return const [];
+    return reply.results;
   }
 
-  void _openSearchHit(SearchHit hit) {
+  void _openSearchHit(SessionSearchHit hit) {
     final existing = _metaFor(hit.sessionId);
     if (existing != null) {
       _selectSession(existing);
@@ -3306,8 +3383,18 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       sessionId: hit.sessionId,
       label: hit.title,
       after: WireU64('0'),
+      workspaceId: hit.workspaceId,
+      tags: hit.tags,
+      pinned: hit.pinned,
+      archived: hit.archived,
     );
-    setState(() => _sessions = [fallback, ..._sessions]);
+    setState(() {
+      if (hit.archived) {
+        _archivedSessions = [fallback, ..._archivedSessions];
+      } else {
+        _sessions = [fallback, ..._sessions];
+      }
+    });
     _selectSession(fallback);
     unawaited(_reconnect(hit.sessionId));
   }

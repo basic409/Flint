@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import 'primitives.dart';
+import 'session_tags.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
@@ -49,6 +50,7 @@ class FlintSidebar extends StatefulWidget {
     this.onRenameWorkspace,
     this.onPinSession,
     this.onArchiveSession,
+    this.onEditSessionTags,
     this.onExportSession,
     this.onRequestDeleteSession,
     this.onRequestRemoveWorkspace,
@@ -56,6 +58,9 @@ class FlintSidebar extends StatefulWidget {
     this.updates,
     this.onOpenUpdates,
     required this.onToggleTheme,
+    this.availableTags = const [],
+    this.selectedTag,
+    this.onTagSelected,
   });
 
   final List<Workspace> workspaces;
@@ -90,6 +95,7 @@ class FlintSidebar extends StatefulWidget {
   onRenameWorkspace;
   final void Function(ChatSession session, bool pinned)? onPinSession;
   final void Function(ChatSession session, bool archived)? onArchiveSession;
+  final ValueChanged<ChatSession>? onEditSessionTags;
   final ValueChanged<ChatSession>? onExportSession;
   final ValueChanged<ChatSession>? onRequestDeleteSession;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
@@ -97,6 +103,9 @@ class FlintSidebar extends StatefulWidget {
   final FlintUpdates? updates;
   final VoidCallback? onOpenUpdates;
   final VoidCallback onToggleTheme;
+  final List<String> availableTags;
+  final String? selectedTag;
+  final ValueChanged<String?>? onTagSelected;
 
   @override
   FlintSidebarState createState() => FlintSidebarState();
@@ -168,6 +177,7 @@ class FlintSidebarState extends State<FlintSidebar>
 
   final _renameCtrl = TextEditingController();
   final _renameFocus = FocusNode();
+  String _committedQuery = '';
 
   late final AnimationController _pillY = AnimationController.unbounded(
     vsync: this,
@@ -186,6 +196,7 @@ class FlintSidebarState extends State<FlintSidebar>
   @override
   void initState() {
     super.initState();
+    _readCommittedQuery();
     widget.searchController.addListener(_onSearchChanged);
     _scheduleMeasure(animate: false);
   }
@@ -224,11 +235,23 @@ class FlintSidebarState extends State<FlintSidebar>
     if (oldWidget.searchController != widget.searchController) {
       oldWidget.searchController.removeListener(_onSearchChanged);
       widget.searchController.addListener(_onSearchChanged);
+      _committedQuery = '';
+      _readCommittedQuery();
+      _scheduleMeasure(animate: false);
     }
     final selectionChanged =
         oldWidget.selectedSessionId != widget.selectedSessionId;
     final orderChanged = _orderSignature(oldWidget) != _orderSignature(widget);
-    if (selectionChanged) {
+    final tagsChanged =
+        oldWidget.selectedTag != widget.selectedTag ||
+        (widget.selectedTag != null &&
+            (oldWidget.sessions != widget.sessions ||
+                oldWidget.archivedSessions != widget.archivedSessions)) ||
+        oldWidget.availableTags.isEmpty != widget.availableTags.isEmpty;
+    if (tagsChanged) {
+      if (!_isSelectedSessionVisible()) _hidePill();
+      _scheduleMeasure(animate: false);
+    } else if (selectionChanged) {
       _scheduleMeasure(animate: true);
     } else if (orderChanged) {
       _scheduleMeasure(animate: _hasPill);
@@ -253,7 +276,17 @@ class FlintSidebarState extends State<FlintSidebar>
     super.dispose();
   }
 
-  void _onSearchChanged() => _scheduleMeasure(animate: false);
+  void _readCommittedQuery() {
+    final value = widget.searchController.value;
+    if (!isComposingText(value)) {
+      _committedQuery = value.text.trim().toLowerCase();
+    }
+  }
+
+  void _onSearchChanged() {
+    _readCommittedQuery();
+    _scheduleMeasure(animate: false);
+  }
 
   void _startInlineRename(ChatSession session) {
     setState(() {
@@ -290,9 +323,11 @@ class FlintSidebarState extends State<FlintSidebar>
     String query,
   })
   get _catalog {
-    final query = widget.searchController.text.trim().toLowerCase();
+    final query = _committedQuery;
     bool matches(ChatSession s) =>
-        query.isEmpty || s.label.toLowerCase().contains(query);
+        (query.isEmpty || s.label.toLowerCase().contains(query)) &&
+        (widget.selectedTag == null ||
+            matchingSessionTag(s.tags, widget.selectedTag) != null);
     final groups = <int?, List<ChatSession>>{
       for (final w in widget.workspaces) w.workspaceId: [],
       null: [],
@@ -301,7 +336,9 @@ class FlintSidebarState extends State<FlintSidebar>
       groups.putIfAbsent(session.workspaceId, () => []).add(session);
     }
     groups.removeWhere(
-      (id, rows) => rows.isEmpty && (id == null || query.isNotEmpty),
+      (id, rows) =>
+          rows.isEmpty &&
+          (id == null || query.isNotEmpty || widget.selectedTag != null),
     );
     return (
       groups: groups,
@@ -311,7 +348,9 @@ class FlintSidebarState extends State<FlintSidebar>
   }
 
   bool _expanded(int? id, String query) =>
-      query.isNotEmpty || !_collapsed.contains(id);
+      query.isNotEmpty ||
+      widget.selectedTag != null ||
+      !_collapsed.contains(id);
 
   bool selectAdjacent({required bool forward}) {
     if (_renamingId != null) return false;
@@ -355,24 +394,15 @@ class FlintSidebarState extends State<FlintSidebar>
   bool _isSelectedSessionVisible() {
     final id = widget.selectedSessionId;
     if (id == null) return false;
-    final query = widget.searchController.text.trim().toLowerCase();
-    for (final s in widget.sessions) {
-      if (s.sessionId != id) continue;
-      if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
-        return false;
-      }
-      return _expanded(s.workspaceId, query);
-    }
-    if (widget.archivedExpanded) {
-      for (final s in widget.archivedSessions) {
-        if (s.sessionId != id) continue;
-        if (query.isNotEmpty && !s.label.toLowerCase().contains(query)) {
-          return false;
-        }
-        return true;
-      }
-    }
-    return false;
+    final (:groups, :archived, :query) = _catalog;
+    return groups.entries.any(
+          (entry) =>
+              _expanded(entry.key, query) &&
+              entry.value.any((s) => s.sessionId == id),
+        ) ||
+        (widget.archivedExpanded &&
+            !widget.loadingArchived &&
+            archived.any((s) => s.sessionId == id));
   }
 
   void _hidePill() {
@@ -497,6 +527,15 @@ class FlintSidebarState extends State<FlintSidebar>
         ),
       );
     }
+    if (widget.onEditSessionTags != null) {
+      items.add(
+        _ActionItem(
+          label: '编辑标签',
+          icon: FlintGlyph.edit,
+          onTap: () => widget.onEditSessionTags!(s),
+        ),
+      );
+    }
     if (widget.onArchiveSession != null) {
       items.add(
         _ActionItem(
@@ -591,6 +630,18 @@ class FlintSidebarState extends State<FlintSidebar>
               onRail: true,
             ),
           ),
+          if (widget.availableTags.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: FlintSessionTagFilter(
+                  tags: widget.availableTags,
+                  selected: widget.selectedTag,
+                  onSelected: widget.onTagSelected,
+                ),
+              ),
+            ),
           const SizedBox(height: 12),
           Expanded(
             child: ValueListenableBuilder<TextEditingValue>(
@@ -1856,6 +1907,9 @@ class _SessionTileState extends State<_SessionTile> {
         ),
         child: Focus(
           onKeyEvent: (_, event) {
+            if (isComposingText(widget.renameController!.value)) {
+              return KeyEventResult.skipRemainingHandlers;
+            }
             if (event is KeyDownEvent &&
                 event.logicalKey == LogicalKeyboardKey.escape) {
               widget.onCancelRename?.call();
@@ -1925,21 +1979,45 @@ class _SessionTileState extends State<_SessionTile> {
                         ),
                       ),
                     Expanded(
-                      child: Text(
-                        widget.session.label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 14,
-                          weight: widget.selected
-                              ? FontWeight.w600
-                              : FontWeight.w500,
-                          color: widget.selected
-                              ? p.accent
-                              : _hovered
-                              ? p.fg
-                              : p.muted,
-                        ),
+                      child: Row(
+                        spacing: 5,
+                        children: [
+                          Flexible(
+                            flex: 3,
+                            child: Text(
+                              widget.session.label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 14,
+                                weight: widget.selected
+                                    ? FontWeight.w600
+                                    : FontWeight.w500,
+                                color: widget.selected
+                                    ? p.accent
+                                    : _hovered
+                                    ? p.fg
+                                    : p.muted,
+                              ),
+                            ),
+                          ),
+                          if (widget.session.tags case final tags?
+                              when tags.isNotEmpty)
+                            Flexible(
+                              child: Tooltip(
+                                message: tags.join(' · '),
+                                child: Text(
+                                  '#${tags.first}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 12,
+                                    color: p.muted,
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
                     ),
                     if (widget.pending || widget.running)
