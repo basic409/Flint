@@ -1,14 +1,16 @@
-use super::{Hooks, Kind, invalid, matcher::Matcher};
-use crate::path_guard::{lock_directories, lock_parent};
+use super::{
+    Hooks, Kind, invalid,
+    matcher::Matcher,
+    trust::{Config, Trust, local_path, overlaps},
+};
+use crate::lock_directories;
 use serde_json::Value;
 use std::{
-    fs,
-    io::{self, Read},
+    fs, io,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-const CONFIG_LIMIT: u64 = 64 * 1024;
 const HANDLER_LIMIT: usize = 64;
 
 pub(super) struct Handler {
@@ -18,37 +20,8 @@ pub(super) struct Handler {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub timeout: Duration,
+    pub local: Option<Config>,
     pub plugin: Option<(PathBuf, PathBuf)>,
-}
-
-fn read_config(dir: &Path, expected: Option<&str>) -> io::Result<Value> {
-    let path = dir.join("hooks.json");
-    let _locks = lock_parent(&path)?;
-    #[cfg(unix)]
-    let file = {
-        use flint_cli_host::unix_fs;
-        let file = unix_fs::open_file(&unix_fs::pin(dir)?, "hooks.json".as_ref(), false)?;
-        if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
-            return Err(invalid());
-        }
-        file
-    };
-    #[cfg(windows)]
-    let file = {
-        let file = crate::path_guard::open_regular(fs::File::options().read(true), &path)?;
-        if winapi_util::file::information(&file)?.number_of_links() != 1 {
-            return Err(invalid());
-        }
-        file
-    };
-    let mut bytes = Vec::new();
-    file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > CONFIG_LIMIT
-        || expected.is_some_and(|hash| blake3::hash(&bytes).to_hex().as_str() != hash)
-    {
-        return Err(invalid());
-    }
-    serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
 fn identifier(name: &str) -> bool {
@@ -67,10 +40,6 @@ fn same_path(path: &str, root: &Path) -> bool {
     #[cfg(windows)]
     let canonical = canonical.strip_prefix(r"\\?\").unwrap_or(canonical);
     path == canonical
-}
-
-pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
-    a.starts_with(b) || b.starts_with(a)
 }
 
 impl Hooks {
@@ -96,12 +65,17 @@ impl Hooks {
         if overlaps(&root, &store) {
             return Err(invalid());
         }
-        let global = read_config(&store, None)?;
+        let (private, mut global) = Config::load(&store, None)?;
+        let files = global
+            .get_mut("trustedFiles")
+            .map(Value::take)
+            .unwrap_or_default();
         let mut hooks = Self {
             root,
+            trust: Trust { private, files },
             ..Self::default()
         };
-        hooks.append(&global, None)?;
+        hooks.append(&global, None, None)?;
         let Some(grants) = global["trustedWorkspaces"].as_array() else {
             return Ok(hooks);
         };
@@ -148,17 +122,23 @@ impl Hooks {
                 .join(id.finalize().to_hex().as_str());
             (root.clone(), Some((root, data)))
         };
-        self.append(&read_config(&dir, Some(hash))?, plugin)
+        let (local, source) = Config::load(&dir, Some(hash))?;
+        self.append(&source, Some(local), plugin)
     }
 
-    fn append(&mut self, source: &Value, plugin: Option<(PathBuf, PathBuf)>) -> io::Result<()> {
+    fn append(
+        &mut self,
+        source: &Value,
+        local: Option<Config>,
+        plugin: Option<(PathBuf, PathBuf)>,
+    ) -> io::Result<()> {
         let events = source
             .get("hooks")
             .unwrap_or(source)
             .as_object()
             .ok_or_else(invalid)?;
         for (key, groups) in events {
-            if key == "trustedWorkspaces" {
+            if matches!(key.as_str(), "trustedWorkspaces" | "trustedFiles") {
                 continue;
             }
             let Some(kind) = Kind::parse(key) else {
@@ -193,7 +173,7 @@ impl Hooks {
                     if item.get("enabled").is_some_and(|v| v != true) {
                         continue;
                     }
-                    match Handler::parse(kind, name, group, item, plugin.clone()) {
+                    match Handler::parse(kind, name, group, item, local.clone(), plugin.clone()) {
                         Ok(handler) => self.handlers.push(handler),
                         Err(_) => eprintln!("Flint hooks: invalid handler for {name}"),
                     }
@@ -210,6 +190,7 @@ impl Handler {
         name: &str,
         group: &Value,
         item: &Value,
+        local: Option<Config>,
         plugin: Option<(PathBuf, PathBuf)>,
     ) -> io::Result<Self> {
         if item["type"] != "command" {
@@ -221,19 +202,7 @@ impl Handler {
             _ => return Err(invalid()),
         };
         let program = PathBuf::from(item["command"].as_str().ok_or_else(invalid)?);
-        if !program.is_absolute()
-            || program
-                .components()
-                .any(|p| p == std::path::Component::ParentDir)
-        {
-            return Err(invalid());
-        }
-        #[cfg(windows)]
-        if !matches!(program.components().next(), Some(std::path::Component::Prefix(p))
-            if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))
-        {
-            return Err(invalid());
-        }
+        local_path(&program)?;
         let args = match item.get("args") {
             Some(Value::Array(args)) if args.len() <= 64 => args
                 .iter()
@@ -264,6 +233,7 @@ impl Handler {
             program,
             args,
             timeout,
+            local,
             plugin,
         })
     }

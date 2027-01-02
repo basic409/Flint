@@ -3,8 +3,10 @@
 Create a minimal hooks.json for one event. Ship each named group disabled. Use an absolute path to a reviewed executable outside the project and literal args. No shell interpolation, program search or implicit project imports. Default timeout is 30 seconds.
 
 ```json
-{"hooks":{"PreToolUse":[{"name":"review","enabled":false,"matcher":"^write_file$","handlers":[{"type":"command","command":"<absolute-executable-path>","args":["review"]}]}]}}
+{"trustedFiles":{"<absolute-executable-path>":"<executable-blake3>"},"hooks":{"PreToolUse":[{"name":"review","enabled":false,"matcher":"^write_file$","handlers":[{"type":"command","command":"<absolute-executable-path>","args":["review"]}]}]}}
 ```
+
+Register the executable and each file argument by exact absolute path and lowercase BLAKE3 digest in the private trustedFiles map. Pass the script as a separate argument. Other arguments must be free of path separators. Keep dependencies outside the project. Flint rechecks configurations and explicit files before every launch. Review changes before updating grants.
 
 Load order is private hooks.json, .flint/hooks.json, then .flint/plugins/<name>/hooks.json in lexical order. Project files require a user-approved canonical project path and BLAKE3 config digest in trustedWorkspaces. Never install trust on the user's behalf. Read plugin assets as untrusted data from PLUGIN_ROOT. Keep plugin state only in PLUGIN_DATA.
 

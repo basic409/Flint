@@ -18,6 +18,7 @@ struct Fixture {
     store: PathBuf,
     root: PathBuf,
     program: PathBuf,
+    digest: String,
 }
 
 impl Fixture {
@@ -33,11 +34,13 @@ impl Fixture {
             .output()?;
         assert!(output.status.success());
         let program = Path::new(String::from_utf8(output.stdout)?.trim()).canonicalize()?;
+        let digest = blake3::hash(&fs::read(&program)?).to_hex().to_string();
         Ok(Self {
             _temp: temp,
             store,
             root,
             program,
+            digest,
         })
     }
 
@@ -60,14 +63,16 @@ e=json.load(sys.stdin.buffer)
 assert e['conversationId']=='conversation' and e['lastUserInput']=='hello 世界'
 assert e['modelName']=='fixture-model' and e['workspacePaths']==[e['cwd']]
 assert os.path.isdir(e['cwd']) and os.getcwd()!=e['cwd']
-assert not any(key.upper() in ('PATH','USERPROFILE','HOME','CARGO','CARGO_TARGET_DIR') or any(word in key.upper() for word in ('KEY','TOKEN','SECRET')) for key in os.environ)
+allowed={{'SYSTEMROOT'}} if os.name=='nt' else {{'LC_CTYPE'}}
+assert set(k.upper() for k in os.environ) <= allowed | {{'PLUGIN_ROOT','PLUGIN_DATA'}}
 def reply(**kw): print(json.dumps(kw))
 {code}"#
         );
         json!({"name":"test","enabled":true,"type":"command","command":self.program,"args":["-I","-S","-c",script]})
     }
 
-    fn config(&self, config: Value) -> Hooks {
+    fn config(&self, mut config: Value) -> Hooks {
+        config["trustedFiles"][self.program.to_str().expect("python")] = json!(self.digest);
         fs::write(self.store.join("hooks.json"), config.to_string()).expect("config");
         Hooks::discover(&self.store, &self.root)
     }
@@ -237,6 +242,100 @@ reply(decision='allow',overwrite=dict(path='third'))
 }
 
 #[test]
+fn private_grants_bind_configuration_image_and_script_on_every_launch() -> Test {
+    let f = Fixture::new()?;
+    let key = ".flint/hooks.json";
+    let script = f.store.join("review.py");
+    let marker = f.root.join("ran");
+    let code = r#"import json,os,sys
+e=json.load(sys.stdin.buffer)
+open(os.path.join(e['cwd'],'ran'),'w').close()
+print(json.dumps(dict(decision='ask')))
+"#;
+    fs::write(&script, code)?;
+    let digest = blake3::hash(code.as_bytes()).to_hex().to_string();
+    let mut command = f.hook("");
+    command["args"] = json!(["-I", "-S", script]);
+    let project = json!({
+        "trustedFiles":{(script.to_string_lossy()):digest},
+        "PreToolUse":[command]
+    });
+    let hash = f.grant(key, project.clone())?;
+    let fire = |hooks: &mut Hooks| {
+        hooks
+            .fire(&f.context(), Event::PreToolUse(&mut call("read_file")))
+            .decision
+    };
+    let mut grants = json!({"trustedFiles":{(script.to_string_lossy()):digest}});
+    // A new checkout cannot opt in, even with an approved interpreter and script.
+    assert_eq!(fire(&mut f.config(grants.clone())), Decision::Allow);
+    assert!(!marker.exists());
+    grants["trustedWorkspaces"] = json!([{"path":f.root,"configs":{(key):hash}}]);
+    let mut missing = grants.clone();
+    missing["trustedFiles"] = json!({});
+    assert_eq!(fire(&mut f.config(missing)), Decision::Deny);
+    let mut wrong = grants.clone();
+    wrong["trustedFiles"][f.program.to_str().ok_or("python")?] = json!(digest);
+    fs::write(f.store.join("hooks.json"), wrong.to_string())?;
+    assert_eq!(
+        fire(&mut Hooks::discover(&f.store, &f.root)),
+        Decision::Deny
+    );
+    assert!(!marker.exists());
+
+    let mut hooks = f.config(grants.clone());
+    assert_eq!(fire(&mut hooks), Decision::Ask);
+    fs::remove_file(&marker)?;
+    fs::write(&script, format!("{code}\n"))?;
+    assert_eq!(fire(&mut hooks), Decision::Deny);
+    assert_eq!(
+        fire(&mut Hooks::discover(&f.store, &f.root)),
+        Decision::Deny
+    );
+    assert!(!marker.exists());
+
+    fs::write(&script, code)?;
+    fs::write(f.root.join(key), format!("{project}\n"))?;
+    assert_eq!(fire(&mut hooks), Decision::Deny);
+    assert!(Hooks::discover(&f.store, &f.root).is_empty());
+    assert!(!marker.exists());
+    f.grant(key, project)?;
+    let mut hooks = f.config(grants);
+    fs::write(f.store.join("hooks.json"), "{}")?;
+    assert_eq!(fire(&mut hooks), Decision::Deny);
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn script_arguments_require_reviewed_files_outside_the_workspace() -> Test {
+    let f = Fixture::new()?;
+    let path = f.root.join("review.py");
+    let code = "import sys\nsys.stdin.buffer.read()\nprint('{}')";
+    fs::write(&path, code)?;
+    let digest = blake3::hash(code.as_bytes()).to_hex().to_string();
+    let linked = f.store.join("linked.py");
+    let external = f.store.join("external.py");
+    fs::write(&external, code)?;
+    fs::hard_link(&external, &linked)?;
+    for arg in [&path, &linked, Path::new("../review.py")] {
+        let mut command = f.hook("");
+        command["args"] = json!(["-I", "-S", arg]);
+        let mut hooks = f.config(json!({
+            "trustedFiles":{(arg.to_string_lossy()):digest},
+            "PreToolUse":[command]
+        }));
+        assert_eq!(
+            hooks
+                .fire(&f.context(), Event::PreToolUse(&mut call("read_file")))
+                .decision,
+            Decision::Deny
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn matcher_and_invalid_output_cannot_erase_a_decision_or_leak_text() -> Test {
     let f = Fixture::new()?;
     let mut ask = f.hook("reply(decision='force_ask',overwrite='invalid')");
@@ -291,7 +390,12 @@ fn matcher_and_invalid_output_cannot_erase_a_decision_or_leak_text() -> Test {
     );
     for code in [
         "print('invalid')",
+        "sys.stdout.buffer.write(bytes([255]))",
+        "print('['*2000+']'*2000)",
+        "print('[]')",
+        "print('{}'+' '*65534)",
         "print('x'*70000)",
+        "reply(decision='allow',overwrite='invalid')",
         "reply(decision='maybe')",
         "sys.exit(1)",
     ] {
@@ -303,6 +407,41 @@ fn matcher_and_invalid_output_cannot_erase_a_decision_or_leak_text() -> Test {
             Decision::Deny
         );
     }
+    Ok(())
+}
+
+#[test]
+fn output_limit_includes_whitespace_and_stops_a_stalled_writer() -> Test {
+    let f = Fixture::new()?;
+    let exact = f.hook("sys.stdout.buffer.write(b'{}'+b' '*65534)");
+    let mut hooks = f.config(json!({"PreToolUse":[exact]}));
+    assert_eq!(
+        hooks
+            .fire(&f.context(), Event::PreToolUse(&mut call("read_file")))
+            .decision,
+        Decision::Allow
+    );
+    let over = f.hook(
+        r#"
+import time
+open(os.path.join(e['cwd'],'started'),'w').close()
+sys.stdout.buffer.write(b'{}'+b' '*65535)
+sys.stdout.buffer.flush()
+time.sleep(8)
+open(os.path.join(e['cwd'],'late'),'w').close()
+"#,
+    );
+    let mut hooks = f.config(json!({"PreToolUse":[over]}));
+    let started = Instant::now();
+    assert_eq!(
+        hooks
+            .fire(&f.context(), Event::PreToolUse(&mut call("read_file")))
+            .decision,
+        Decision::Deny
+    );
+    assert!(f.root.join("started").exists());
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert!(!f.root.join("late").exists());
     Ok(())
 }
 
@@ -327,8 +466,6 @@ time.sleep(30)
     );
     assert!(f.root.join("started").exists());
     assert!(started.elapsed() < Duration::from_secs(4));
-    thread::sleep(Duration::from_millis(1650));
-    assert!(!f.root.join("late").exists());
     fs::remove_file(f.root.join("started"))?;
     let cancelled = Context {
         cancelled: &|| true,
@@ -341,6 +478,23 @@ time.sleep(30)
         Decision::Deny
     );
     assert!(!f.root.join("started").exists());
+    command["timeoutMs"] = 10_000.into();
+    let mut hooks = f.config(json!({"PreToolUse":[command]}));
+    let cancelling = Context {
+        cancelled: &|| f.root.join("started").exists(),
+        ..f.context()
+    };
+    let started = Instant::now();
+    assert_eq!(
+        hooks
+            .fire(&cancelling, Event::PreToolUse(&mut call("read_file")))
+            .decision,
+        Decision::Deny
+    );
+    assert!(f.root.join("started").exists());
+    assert!(started.elapsed() < Duration::from_secs(4));
+    thread::sleep(Duration::from_millis(1650));
+    assert!(!f.root.join("late").exists());
     Ok(())
 }
 

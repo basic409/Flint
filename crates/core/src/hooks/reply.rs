@@ -36,7 +36,7 @@ impl Outcome {
                     || fields.get("overwrite").is_some_and(|v| !v.is_object())
                 {
                     eprintln!("Flint hooks: invalid PreToolUse reply fields");
-                    if !fields.contains_key("decision") {
+                    if decision == Decision::Allow {
                         return Err(invalid());
                     }
                     return Ok(());

@@ -145,9 +145,14 @@ impl Fixture {
         let code = format!(
             "import json,sys\ne=json.load(sys.stdin.buffer)\nevent=e['hookEventName']\nr={{}}\n{script}\nprint(json.dumps(r))"
         );
-        let mut config = json!({});
+        let script = store.canonicalize()?.join("review.py");
+        fs::write(&script, &code)?;
+        let mut config = json!({"trustedFiles":{
+            (python.to_string_lossy()):blake3::hash(&fs::read(&python)?).to_hex().to_string(),
+            (script.to_string_lossy()):blake3::hash(code.as_bytes()).to_hex().to_string()
+        }});
         for event in events {
-            config[event] = json!([{"name":"test","enabled":true,"type":"command","command":python,"args":["-I","-S","-c",code]}]);
+            config[event] = json!([{"name":"test","enabled":true,"type":"command","command":python,"args":["-I","-S",script]}]);
         }
         fs::write(store.join("hooks.json"), config.to_string())?;
         Ok(Self {
@@ -355,6 +360,92 @@ if path=='delete': r=dict(decision='allow')
         assert!(!f.root.join(path).exists());
     }
     assert_eq!(fs::read_to_string(f.root.join("delete"))?, "keep");
+    f.close()
+}
+
+#[test]
+fn hook_confirmation_is_separate_from_native_review_of_rewritten_calls() -> Test {
+    let mut f = Fixture::new(
+        &["PreToolUse"],
+        r#"
+if e['toolCall']['name']=='delete_file':
+    r=dict(decision='ask',overwrite=dict(path='reviewed'))
+else:
+    r=dict(decision='allow',overwrite=dict(program='sh',args=[]))
+"#,
+    )?;
+    fs::write(f.root.join("reviewed"), "keep")?;
+    let listener = f.listener.try_clone()?;
+    let provider = thread::spawn(move || {
+        respond(
+            &listener,
+            &[
+                ("delete_file", json!({"path":"original"})),
+                (
+                    "run_workspace_command",
+                    json!({"program":"git","args":["--version"]}),
+                ),
+            ],
+        );
+        let last = respond(&listener, &[]).to_string();
+        assert!(last.contains("ApprovalRejected") && last.contains("UnknownImpact"));
+    });
+    let events = f.run(
+        TaskState::Failed,
+        &[("hook_approval", true), ("delete_file", false)],
+    )?;
+    provider.join().expect("provider");
+    assert!(events.iter().any(|event| matches!(event,
+        Payload::ApprovalRequested { operation, arguments, .. }
+            if operation == "hook_approval" && arguments.iter().any(|a| a.contains("reviewed")))));
+    assert!(events.iter().any(|event| matches!(event,
+        Payload::ApprovalRequested { operation, target, .. }
+            if operation == "delete_file" && target.ends_with("reviewed"))));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        Payload::CheckpointSaved { .. } | Payload::ToolCompleted { success: true, .. }
+    )));
+    assert_eq!(fs::read_to_string(f.root.join("reviewed"))?, "keep");
+    f.close()
+}
+
+#[test]
+fn continuation_budget_is_shared_by_all_events_and_publishes_only_the_final_answer() -> Test {
+    let mut f = Fixture::new(
+        &["SessionStart", "PreInvocation", "PostInvocation", "Stop"],
+        "r=dict(terminationBehavior='force_continue')",
+    )?;
+    let listener = f.listener.try_clone()?;
+    let provider = thread::spawn(move || {
+        for _ in 0..3 {
+            respond(&listener, &[]);
+        }
+    });
+    let events = f.run(TaskState::Completed, &[])?;
+    provider.join().expect("provider");
+    assert!(f.listener.accept().is_err());
+    let visible: String = events
+        .iter()
+        .filter_map(|event| match event {
+            Payload::TextDelta { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(visible, "complete");
+    f.close()
+}
+
+#[test]
+fn stop_termination_clears_an_earlier_continuation_request() -> Test {
+    let mut f = Fixture::new(
+        &["PreInvocation", "Stop"],
+        "r=dict(terminationBehavior='terminate' if event=='Stop' else 'force_continue')",
+    )?;
+    let listener = f.listener.try_clone()?;
+    let provider = thread::spawn(move || respond(&listener, &[]));
+    f.run(TaskState::Completed, &[])?;
+    provider.join().expect("provider");
+    assert!(f.listener.accept().is_err());
     f.close()
 }
 

@@ -68,7 +68,7 @@ impl Lifecycle {
     fn inject(&mut self, chat: &mut ChatRequest, outcome: Outcome) -> Result<()> {
         match outcome.termination {
             Termination::Terminate => return Err(ByokError::Cancelled.into()),
-            Termination::ForceContinue => self.pending = true,
+            Termination::ForceContinue => self.pending = self.continuations < MAX_CONTINUATIONS,
             Termination::Default => {}
         }
         for step in outcome.inject_steps {
@@ -139,6 +139,7 @@ impl Lifecycle {
             return Err(ByokError::TimedOut.into());
         }
         if result.termination == Termination::Terminate {
+            self.pending = false;
             return Ok(false);
         }
         self.inject(&mut turn.chat, result)?;

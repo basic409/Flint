@@ -6,10 +6,13 @@ Use a hook to request review, filter a result or add context to a model request.
 
 ## Configure a command
 
-Place the example in the private Flint store as `hooks.json`. The default location is `%LOCALAPPDATA%/Flint` on Windows and `~/.flint` on Unix. Replace the placeholder with a reviewed executable outside the project. Check the arguments before changing `enabled` to `true`. Global hooks apply to every workspace.
+Place the example in the private Flint store as `hooks.json`. The default location is `%LOCALAPPDATA%/Flint` on Windows and `~/.flint` on Unix. Replace both path placeholders with the same reviewed executable outside the project. Enter its lowercase BLAKE3 digest and check the arguments before changing `enabled` to `true`. Global hooks apply to every workspace.
 
 ```json
 {
+  "trustedFiles": {
+    "<absolute-executable-path>": "<executable-blake3>"
+  },
   "hooks": {
     "PreToolUse": [
       {
@@ -34,12 +37,18 @@ Each event has an ordered array of named hooks. Use 1–64 ASCII letters, digits
 
 Set `command` to one absolute, local executable path. Windows requires an `.exe`. Pass up to 64 literal strings in `args`. Flint performs no shell expansion or program search. The process starts in the executable directory to avoid implicit project imports. The workspace is available in the input. Use `timeout` in seconds or `timeoutMs` in milliseconds, which takes precedence. The default is 30 seconds, the maximum is 120 seconds and the turn deadline still applies.
 
+For existing configurations, add `trustedFiles` to the private file before enabling hooks. Include the executable (up to 128 MiB) and each file argument (up to 4 MiB) under its exact absolute path. For example, with a Python interpreter as `command`, use `"args": ["-I", "-S", "<absolute-script-path>"]` and register both files. Pass paths as separate arguments. Relative paths, separators in other arguments and bare file names beside the executable are rejected. Changes to an interpreter or script require a new review and digest.
+
 ## Authorize a workspace or plugin
 
-A repository cannot authorize itself. To load project hooks, review the full configuration and all code it invokes. Put the following grant in the same private file as the global hooks. Match the canonical project path exactly. For each approved file, enter the lowercase BLAKE3 digest of its exact bytes, for example from `b3sum .flint/hooks.json`. Review again after a change. The grant covers the configuration bytes only. Keep executables, scripts and imports in a trusted installation outside editable projects.
+A repository cannot authorize itself. Review the full configuration and all code it invokes. Add `trustedWorkspaces` alongside `trustedFiles` in the private file. Match the canonical project path exactly. For each approved file, enter the lowercase BLAKE3 digest of its exact bytes, for example from `b3sum .flint/hooks.json`. Review again after a change. Keep executables, scripts and dependencies in a trusted installation outside editable projects. Flint checks the entry points and explicit file arguments. It cannot track arbitrary imports or files loaded by the program.
 
 ```json
 {
+  "trustedFiles": {
+    "<absolute-interpreter-path>": "<interpreter-blake3>",
+    "<absolute-script-path>": "<script-blake3>"
+  },
   "trustedWorkspaces": [
     {
       "path": "<canonical-project-path>",
@@ -52,7 +61,7 @@ A repository cannot authorize itself. To load project hooks, review the full con
 }
 ```
 
-Flint freezes the commands at the start of a turn. For each event it runs global hooks, then `.flint/hooks.json`, then approved `.flint/plugins/<name>/hooks.json` files in lexical order. Same-name hooks do not replace one another. Limits are 64 KiB per file, 32 approved local paths and 64 active handlers. Missing grants and changed files do not load project commands.
+Flint freezes the commands at the start of a turn. For each event it runs global hooks, then `.flint/hooks.json`, then approved `.flint/plugins/<name>/hooks.json` files in lexical order. Same-name hooks do not replace one another. Limits are 64 KiB per configuration, 32 approved local configurations and 64 active handlers. Project configurations with missing or outdated grants are skipped. Before each launch Flint rechecks the private and applicable project configurations, executable and file arguments. A mismatch or missing file grant fails that handler without starting a process.
 
 Only plugin commands receive `PLUGIN_ROOT` (the approved plugin directory) and `PLUGIN_DATA` (a per-project, per-plugin directory under `hook-data` in the private store). Treat plugin files as untrusted input. Flint checks directories for links and rejects linked configuration files and executables. It clears inherited variables, retaining only `SystemRoot` on Windows. Commands run with the user's operating-system privileges. Process supervision does not isolate filesystem or network access. Never use a hook to execute repository scripts or perform edits outside the tool flow.
 
@@ -93,6 +102,6 @@ Write one UTF-8 JSON object to standard output and exit successfully. Return `{}
 
 ## Test and diagnose
 
-Standard input is limited to 4 MiB and standard output to 64 KiB. On timeout or cancellation Flint stops the Windows job or Unix process group. Handlers must keep descendants in that group. Invalid configurations and responses produce diagnostics without dumping streams. A failed pre-tool handler denies the call. A valid decision survives malformed optional fields. A failed post-tool handler masks the text. Other malformed replies contribute no instructions.
+Standard input is limited to 4 MiB and standard output to 64 KiB. On timeout or cancellation Flint stops the Windows job or Unix process group. Handlers must keep descendants in that group. Invalid configurations and responses produce diagnostics without dumping streams. A failed pre-tool handler denies the call. Malformed optional fields preserve a denial or review request and invalidate an allow decision. A failed post-tool handler masks the text. Other malformed replies contribute no instructions.
 
 Use `flint_core::hooks::development_guide()` to read the embedded Markdown authoring guide. Test with a disposable workspace, an unapproved configuration, rewritten paths, rejected approvals, repeated continuations and a stalled child. Keep all diagnostics off standard output.

@@ -4,6 +4,7 @@ mod config;
 mod matcher;
 mod process;
 mod reply;
+mod trust;
 
 use crate::ModelCall;
 use serde_json::{Value, json};
@@ -235,6 +236,7 @@ pub struct Outcome {
 #[derive(Default)]
 pub struct Hooks {
     root: PathBuf,
+    trust: trust::Trust,
     handlers: Vec<config::Handler>,
     injected: usize,
 }
@@ -265,7 +267,7 @@ impl Hooks {
             }
             let result = event
                 .input(ctx)
-                .and_then(|input| handler.run(&self.root, ctx, input))
+                .and_then(|input| handler.run(self, ctx, input))
                 .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(|_| invalid()))
                 .and_then(|value| out.merge(ctx, &mut event, value, &mut self.injected));
             if let Err(error) = result {
