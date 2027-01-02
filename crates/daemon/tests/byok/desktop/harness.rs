@@ -1,7 +1,7 @@
 use super::*;
 use flint_protocol::{AgentMode, BackendControl};
 use serde_json::{Value, json};
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::LazyLock};
 
 #[cfg(windows)]
 #[path = "cli.rs"]
@@ -41,6 +41,45 @@ mod snapshots;
 
 #[path = "shell_policy.rs"]
 mod shell_policy;
+
+// Don't run a linker per parallel test alongside time-bounded MCP discovery.
+// Share only the bytes. Each test needs a fresh executable for pinning, mutation
+// and process cleanup, even after another test's temporary directory is gone.
+struct Fixture(Vec<u8>);
+
+impl Fixture {
+    fn compile(source: &str) -> Self {
+        let dir = tempfile::tempdir().expect("fixture build directory");
+        let program = dir.path().join("fixture.exe");
+        assert!(
+            std::process::Command::new("rustc")
+                .args(["--edition=2024", source, "-o"])
+                .arg(&program)
+                .status()
+                .expect("compile fixture")
+                .success(),
+            "failed to build {source}"
+        );
+        Self(fs::read(program).expect("read fixture"))
+    }
+
+    fn install(&self, path: &Path) -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o700);
+        }
+        options
+            .write(true)
+            .create_new(true)
+            .open(path)?
+            .write_all(&self.0)
+    }
+}
+
+static ENGINE_FIXTURE: LazyLock<Fixture> =
+    LazyLock::new(|| Fixture::compile("tests/fixtures/engines.rs"));
 
 fn workspace(
     client: &mut LocalHistoryClient,

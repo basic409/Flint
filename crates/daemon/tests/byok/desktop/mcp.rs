@@ -35,15 +35,11 @@ fn propose(
 }
 
 fn calculator(bin: &Path) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+    static CALCULATOR: LazyLock<Fixture> =
+        LazyLock::new(|| Fixture::compile("tests/fixtures/mcp.rs"));
     fs::create_dir(bin)?;
     let program = bin.join("calculator.exe");
-    assert!(
-        std::process::Command::new("rustc")
-            .args(["--edition=2024", "tests/fixtures/mcp.rs", "-o"])
-            .arg(&program)
-            .status()?
-            .success()
-    );
+    CALCULATOR.install(&program)?;
     Ok(fs::canonicalize(program)?)
 }
 
@@ -288,10 +284,39 @@ fn sse_registration_is_offline_single_use_and_connection_bound() -> Test {
         approved: false,
     })?;
     assert!(client.command(&approve(denied)).is_err());
-    let pending = approve(propose_sse(&mut client, &url, true)?);
+    let pending_id = propose_sse(&mut client, &url, true)?;
+    let pending = approve(pending_id.clone());
     let mut other = LocalHistoryClient::connect(server.endpoint())?;
     assert!(other.command(&pending).is_err());
+    assert!(
+        other
+            .command(&Command::RegisterMcp {
+                server: sse_server(&url, false)
+            })
+            .is_err()
+    );
     drop(client);
+    assert!(other.command(&pending).is_err());
+    // EOF and the other connection's requests are scheduled independently.
+    // A rejected foreign reply doesn't tell us whether the owner is gone.
+    let audit = flint_storage::History::read_only(&store)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some((reason, _)) = audit.permission_revocation(&pending_id)? {
+            assert_eq!(reason, flint_storage::PermissionRevocation::Disconnected);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "MCP owner disconnect not observed"
+        );
+        // Drive desktop maintenance without attempting to register or approve.
+        assert!(
+            matches!(other.command(&Command::McpServers {})?, Reply::McpServers { servers } if servers.is_empty())
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    drop(audit);
     assert!(other.command(&pending).is_err());
     let interrupted = approve(propose_sse(&mut other, &url, false)?);
     server.shutdown()?;
@@ -708,7 +733,12 @@ fn stdio_reviews_pin_discovery_calls_blobs_and_cancel_the_tree() -> Test {
     let Reply::McpServerHealth { health } = client.command(&inspect)? else {
         panic!("expected stdio health")
     };
-    assert_eq!(health.status, McpServerStatus::Online);
+    assert_eq!(
+        health.status,
+        McpServerStatus::Online,
+        "stdio probe failed: {:?}",
+        health.last_error
+    );
     assert_eq!(health.tools[0].name, "echo");
     assert!(!bin.join("calls").exists());
     fs::OpenOptions::new()

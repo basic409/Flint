@@ -6,13 +6,7 @@ use std::time::Instant;
 pub(super) fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
     fs::create_dir(bin)?;
     let file = bin.join(format!("local{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        std::process::Command::new("rustc")
-            .args(["--edition=2024", "tests/fixtures/engines.rs", "-o"])
-            .arg(&file)
-            .status()?
-            .success()
-    );
+    ENGINE_FIXTURE.install(&file)?;
     for name in [
         "planner", "worker", "wait", "broken", "memo", "plain", "command",
     ] {

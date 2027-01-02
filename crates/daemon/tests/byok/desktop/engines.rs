@@ -74,13 +74,7 @@ fn subscription_engines() -> Test {
         let bin = tmp.path().join("bin");
         fs::create_dir(&bin)?;
         let file = |name: &str| bin.join(format!("{name}{}", env::consts::EXE_SUFFIX));
-        assert!(
-            Process::new("rustc")
-                .args(["--edition=2024", "tests/fixtures/engines.rs", "-o"])
-                .arg(file("codex"))
-                .status()?
-                .success()
-        );
+        ENGINE_FIXTURE.install(&file("codex"))?;
         for stem in ["claude", "gemini", "plain"] {
             fs::copy(file("codex"), file(stem))?;
         }
