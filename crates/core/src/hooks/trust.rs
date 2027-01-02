@@ -9,7 +9,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-const CONFIG_LIMIT: u64 = 64 * 1024;
+pub(crate) const CONFIG_LIMIT: u64 = 64 * 1024;
 const FILE_LIMIT: u64 = 4 * 1024 * 1024;
 
 #[derive(Default)]
@@ -24,7 +24,7 @@ pub(super) struct Config {
     digest: [u8; 32],
 }
 
-pub(super) fn local_path(path: &Path) -> io::Result<()> {
+pub(crate) fn local_path(path: &Path) -> io::Result<()> {
     if !path.is_absolute() || path.components().any(|p| p == Component::ParentDir) {
         return Err(invalid());
     }
@@ -37,7 +37,7 @@ pub(super) fn local_path(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
+pub(crate) fn overlaps(a: &Path, b: &Path) -> bool {
     if a.starts_with(b) || b.starts_with(a) {
         return true;
     }
@@ -51,7 +51,7 @@ pub(super) fn overlaps(a: &Path, b: &Path) -> bool {
     same_file::is_same_file(short, prefix).unwrap_or(true)
 }
 
-fn open(path: &Path) -> io::Result<(Vec<File>, File)> {
+pub(crate) fn open(path: &Path) -> io::Result<(Vec<File>, File)> {
     let locks = lock_parent(path)?;
     #[cfg(unix)]
     let file = {
@@ -74,20 +74,23 @@ fn open(path: &Path) -> io::Result<(Vec<File>, File)> {
     Ok((locks, file))
 }
 
-impl Config {
-    fn read(path: &Path) -> io::Result<Vec<u8>> {
-        let (_locks, file) = open(path)?;
-        let mut bytes = Vec::new();
-        file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > CONFIG_LIMIT {
-            return Err(invalid());
-        }
-        Ok(bytes)
+pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
+    let (_locks, file) = open(path)?;
+    let mut bytes = Vec::new();
+    file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > CONFIG_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds 64 KiB",
+        ));
     }
+    Ok(bytes)
+}
 
+impl Config {
     pub fn load(dir: &Path, expected: Option<&str>) -> io::Result<(Self, Value)> {
         let path = dir.join("hooks.json");
-        let bytes = Self::read(&path)?;
+        let bytes = read(&path)?;
         let digest = blake3::hash(&bytes);
         if expected.is_some_and(|hash| digest.to_hex().as_str() != hash) {
             return Err(invalid());
@@ -103,7 +106,7 @@ impl Config {
     }
 
     pub fn recheck(&self) -> io::Result<()> {
-        if blake3::hash(&Self::read(&self.path)?).as_bytes() != &self.digest {
+        if blake3::hash(&read(&self.path)?).as_bytes() != &self.digest {
             return Err(invalid());
         }
         Ok(())

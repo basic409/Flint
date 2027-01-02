@@ -9,6 +9,7 @@ pub mod memory;
 mod native_tools;
 mod path_guard;
 mod permission;
+pub mod plugins;
 mod price_book;
 mod provider;
 pub mod retry;

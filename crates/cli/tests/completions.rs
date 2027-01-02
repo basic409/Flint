@@ -64,6 +64,12 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
         }
         for fragment in [
             "list show export --archived --before",
+            "list preflight prune",
+            "worktrees list",
+            "worktrees preflight",
+            "worktrees prune",
+            "--workspace --apply --json",
+            "memory list",
             "branches remotes summary switch commit merge discard push",
             "list register remove",
             "set reset",
@@ -196,6 +202,12 @@ check() {
     [[ "${(j: :)results}" == "$expected" ]] || exit 1
 }
 check '--strict' doctor --json
+check 'list preflight prune' worktrees
+check '--workspace --json' worktrees list
+check '--json' worktrees preflight 1:chat-2:t
+check '--apply --json' worktrees prune --workspace 3
+check 'list' memory
+check '--workspace' memory list --json
 check '--json' sessions show chat-1
 check 'md txt markdown json' sessions export chat-1 --format
 check '--detach --text' send chat-1 --cli
@@ -220,6 +232,12 @@ function check
     return 0
 end
 check 'flint doctor --json --' --strict --json
+check 'flint worktrees pr' preflight list
+check 'flint worktrees list --' --workspace --apply
+check 'flint worktrees preflight 1:chat-2:t --' --json --workspace
+check 'flint worktrees prune --json --' --apply --json
+check 'flint memory ' list prune
+check 'flint memory list --' --workspace --apply
 check 'flint sessions show chat-1 --' --json --limit
 check 'flint sessions export chat-1 --format m' md txt
 check 'flint send chat-1 --cli --' --text --planner
@@ -246,6 +264,12 @@ check() {
     [[ "${COMPREPLY[*]}" == "$expected" ]] || exit 1
 }
 check 'list show export --archived --before' sessions ''
+check 'list preflight prune' worktrees ''
+check '--workspace --json' worktrees list ''
+check '--json' worktrees preflight 1:chat-2:t ''
+check '--workspace --json' worktrees prune --apply ''
+check 'list' memory ''
+check '--json' memory list --workspace 1 ''
 check '--json --strict' doctor ''
 check '--strict' doctor --json ''
 check '--json' doctor --strict ''
@@ -281,6 +305,11 @@ $ErrorActionPreference = 'Stop'
 . ([ScriptBlock]::Create([Console]::In.ReadToEnd()))
 foreach ($sample in @(
     @('flint sessions list --w', '--workspace'),
+    @('flint worktrees pr', 'preflight prune'),
+    @('flint worktrees prune --workspace 1 --', '--apply --json'),
+    @('flint worktrees list --j', '--json'),
+    @('flint worktrees preflight 1:chat-2:t --j', '--json'),
+    @('flint memory list --json --', '--workspace'),
     @('flint doctor --js', '--json'),
     @('flint doctor --json --', '--strict'),
     @('flint doctor --strict --', '--json'),

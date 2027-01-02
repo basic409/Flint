@@ -3,11 +3,15 @@ use super::{
     matcher::Matcher,
     trust::{Config, Trust, local_path, overlaps},
 };
-use crate::lock_directories;
+use crate::{
+    lock_directories,
+    plugins::{hook_root, identifier},
+};
 use serde_json::Value;
 use std::{
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -21,14 +25,23 @@ pub(super) struct Handler {
     pub args: Vec<String>,
     pub timeout: Duration,
     pub local: Option<Config>,
-    pub plugin: Option<(PathBuf, PathBuf)>,
+    pub plugin: Option<Arc<PluginHook>>,
 }
 
-fn identifier(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+pub(super) struct PluginHook {
+    pub root: PathBuf,
+    pub data: PathBuf,
+    store: PathBuf,
+    key: String,
+}
+
+impl PluginHook {
+    pub fn recheck(&self, workspace: &Path) -> io::Result<()> {
+        if hook_root(&self.store, workspace, &self.key)?.as_ref() != Some(&self.root) {
+            return Err(invalid());
+        }
+        Ok(())
+    }
 }
 
 fn same_path(path: &str, root: &Path) -> bool {
@@ -58,6 +71,7 @@ impl Hooks {
     }
 
     fn load(store: &Path, workspace: &Path) -> io::Result<Self> {
+        local_path(store)?;
         let _store_guard = lock_directories(store)?;
         let store = fs::canonicalize(store)?;
         // Resolve host aliases (such as macOS /var) only at the workspace
@@ -112,20 +126,29 @@ impl Hooks {
         let (dir, plugin) = if key == ".flint/hooks.json" {
             (dir, None)
         } else {
-            let name = key
-                .strip_prefix(".flint/plugins/")
-                .and_then(|s| s.strip_suffix("/hooks.json"))
-                .filter(|s| identifier(s))
-                .ok_or_else(invalid)?;
-            let root = dir.join("plugins").join(name);
+            let Some(root) = hook_root(store, &self.root, key)? else {
+                return Ok(());
+            };
+            let name = root.file_name().ok_or_else(invalid)?;
             let mut id = blake3::Hasher::new();
             id.update(self.root.as_os_str().as_encoded_bytes());
             id.update(&[0]);
-            id.update(name.as_bytes());
+            // Preserve existing workspace data directories. Global bundles
+            // have a distinct namespace, even when the directory name matches.
+            if key.starts_with("plugins/") {
+                id.update(b"global\0");
+            }
+            id.update(name.as_encoded_bytes());
             let data = store
                 .join("hook-data")
                 .join(id.finalize().to_hex().as_str());
-            (root.clone(), Some((root, data)))
+            let plugin = PluginHook {
+                root: root.clone(),
+                data,
+                store: store.to_owned(),
+                key: key.to_owned(),
+            };
+            (root, Some(Arc::new(plugin)))
         };
         let (local, source) = Config::load(&dir, Some(hash))?;
         self.append(&source, Some(local), plugin)
@@ -135,7 +158,7 @@ impl Hooks {
         &mut self,
         source: &Value,
         local: Option<Config>,
-        plugin: Option<(PathBuf, PathBuf)>,
+        plugin: Option<Arc<PluginHook>>,
     ) -> io::Result<()> {
         let events = source
             .get("hooks")
@@ -196,7 +219,7 @@ impl Handler {
         group: &Value,
         item: &Value,
         local: Option<Config>,
-        plugin: Option<(PathBuf, PathBuf)>,
+        plugin: Option<Arc<PluginHook>>,
     ) -> io::Result<Self> {
         if item["type"] != "command" {
             return Err(invalid());
@@ -231,9 +254,19 @@ impl Handler {
         if timeout.is_zero() || timeout > Duration::from_secs(120) {
             return Err(invalid());
         }
+        let name = if let Some(plugin) = &plugin {
+            let dir = plugin
+                .root
+                .file_name()
+                .and_then(|n| n.to_str())
+                .ok_or_else(invalid)?;
+            format!("{dir}:{name}")
+        } else {
+            name.to_owned()
+        };
         Ok(Self {
             kind,
-            name: name.to_owned(),
+            name,
             matcher,
             program,
             args,

@@ -4,7 +4,7 @@ mod config;
 mod matcher;
 mod process;
 mod reply;
-mod trust;
+pub(crate) mod trust;
 
 use crate::ModelCall;
 use serde_json::{Value, json};

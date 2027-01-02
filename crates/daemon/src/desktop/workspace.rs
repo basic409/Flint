@@ -97,12 +97,50 @@ pub(super) fn root(db: &History, id: u32) -> Result<PathBuf> {
     Ok(root)
 }
 
+impl ExecutionWorker {
+    /// Inspect the selected project, or only global plugins when no project is open.
+    pub fn plugin_inventory(
+        &self,
+        project: Option<&Path>,
+    ) -> crate::Result<flint_core::plugins::Inventory> {
+        Ok(flint_core::plugins::inventory(&self.store, project)?)
+    }
+
+    /// Save a private choice for this directory ID. None restores the bundle default.
+    pub fn set_plugin_enabled(&self, dir_name: &str, enabled: Option<bool>) -> crate::Result<()> {
+        Ok(flint_core::plugins::set_enabled(
+            &self.store,
+            dir_name,
+            enabled,
+        )?)
+    }
+}
+
 pub(super) fn rules(owner: &ExecutionWorker, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
     let Some(workspace_id) = owner.history.chat_workspace(id).map_err(unavailable)? else {
         return Ok(Vec::new());
     };
     let root = root(&owner.history, workspace_id)?;
-    load_rules(&root, &owner.store, id)
+    let mut rules = load_rules(&root, &owner.store, id)?;
+    rules.extend(plugin_context(&owner.history, &root, &owner.store));
+    Ok(rules)
+}
+
+fn plugin_context(db: &History, root: &Path, store: &Path) -> Vec<flint_core::PrefixEntry> {
+    let Ok(mut entries) = flint_core::plugins::instructions(store, root) else {
+        eprintln!("Flint plugins: rejected bundle directory or private preferences");
+        return Vec::new();
+    };
+    if !entries.is_empty() {
+        // Drop whole documents if the outbound filter cannot verify them.
+        let Ok(keys) = super::mcp::keys(db) else {
+            return Vec::new();
+        };
+        entries.retain(|entry| {
+            std::str::from_utf8(&entry.content).is_ok_and(|text| super::redact(text, &keys) == text)
+        });
+    }
+    entries
 }
 
 fn load_rules(root: &Path, store: &Path, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
@@ -153,6 +191,56 @@ fn load_rules(root: &Path, store: &Path, id: u32) -> Result<Vec<flint_core::Pref
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn worker_lists_and_resets_plugin_overrides() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("repo");
+        let dir = root.join(".flint/plugins/style");
+        fs::create_dir_all(&dir)?;
+        fs::write(dir.join("plugin.json"), r#"{"disabled":true}"#)?;
+        crate::run_headless(&base.join("store"), |worker| {
+            assert!(worker.plugin_inventory(None)?.plugins.is_empty());
+            assert!(!worker.plugin_inventory(Some(&root))?.plugins[0].enabled);
+            worker.set_plugin_enabled("style", Some(true))?;
+            assert!(worker.plugin_inventory(Some(&root))?.plugins[0].enabled);
+            worker.set_plugin_enabled("style", None)?;
+            assert!(!worker.plugin_inventory(Some(&root))?.plugins[0].enabled);
+            assert!(worker.set_plugin_enabled("../style", Some(true)).is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn plugin_context_is_filtered_and_tracks_private_switches() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let root = base.join("repo");
+        let store = base.join("store");
+        let db = History::open(&store)?;
+        let plugin = root.join(".flint/plugins/style");
+        fs::create_dir_all(plugin.join("skills/format"))?;
+        fs::create_dir_all(plugin.join("rules"))?;
+        fs::write(plugin.join("plugin.json"), "{}")?;
+        fs::write(plugin.join("skills/format/SKILL.md"), "Indent with spaces")?;
+        fs::write(plugin.join("rules/style.md"), "Use UTF-8")?;
+        fs::write(plugin.join("rules/omit.md"), concat!("api_", "key"))?;
+        // Without the desktop schema the outbound filter cannot check keys.
+        assert!(plugin_context(&db, &root, &store).is_empty());
+        db.init_desktop()?;
+        let entries = plugin_context(&db, &root, &store);
+        assert_eq!(
+            entries.iter().map(|e| e.key.as_str()).collect::<Vec<_>>(),
+            [
+                "plugins/style/rules/style.md",
+                "plugins/style/skills/format/SKILL.md"
+            ]
+        );
+        flint_core::plugins::set_enabled(&store, "style", false)?;
+        assert!(plugin_context(&db, &root, &store).is_empty());
+        Ok(())
+    }
     #[test]
     fn optional_layers_are_independent_ordered_and_guarded() -> std::io::Result<()> {
         let temp = tempfile::tempdir()?;
