@@ -47,7 +47,9 @@ flint usage --days 7 --json
 | `flint add-workspace <ABS_PATH>` | Register a local project directory (absolute path required) |
 | `flint remove-workspace <WORKSPACE_ID> --confirm` | Unbind a workspace (preserves source files on disk) |
 | `flint sessions [--archived] [--before N]` | List active or archived sessions with pagination |
-| `flint sessions list [--workspace ID] [--limit N] [--archived] [--json]` | List the 20 most recently updated active sessions by default. Use `--archived` for archived sessions only. JSON includes the total after filtering, before the limit. |
+| `flint sessions list [--tag TAG] [--workspace ID] [--limit N] [--archived] [--json]` | List the 20 most recently updated active sessions and their tags by default. JSON includes `sessions[].tags` and the filtered `total` before the limit. |
+| `flint sessions search QUERY [--tag TAG] [--workspace ID\|PATH] [--archived] [--limit N] [--json]` | Search titles and messages with FTS5. Each row shows the session ID, workspace ID, UTC update time, tags, title and matching excerpt. |
+| `flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]` | Read or edit the tags of an active or archived session by full ID. Use `--clear` alone to remove all tags. |
 | `flint sessions show ID [--json]` | Show the most recent 20 turns and changed files. An exact ID wins. A prefix must be unique across active and archived sessions. Ambiguous prefixes list candidate IDs on stderr and return 2. |
 | `flint new [WORKSPACE_ID]` | Create a session (omit workspace for a chat-only session) |
 | `flint rename <SESSION> <TITLE>` | Rename a session |
@@ -58,7 +60,30 @@ flint usage --days 7 --json
 | `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | Export a redacted transcript in chronological order. By default, the CLI writes Markdown to standard output and omits tool summaries and recorded thinking. |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted transcript after the task finishes (default format is Markdown) |
 
-`sessions list` and `sessions show` require a matching daemon. The daemon masks titles, turn text and changed paths that contain configured keys. If it cannot check those keys, it hides these fields. The CLI also masks recognizable credentials and private paths. Check the output before sharing it.
+Use a matching local daemon for session commands. The daemon checks titles, messages, changed paths and tags for configured keys. If it cannot verify the keys, it hides affected fields in list and detail views. The CLI masks recognizable credentials and private paths and removes highlighting controls from search excerpts. Review the output before sharing.
+
+#### Search and tag sessions
+
+```sh
+flint sessions tag chat-1 --add release "needs review" --remove draft
+flint sessions list --tag release --json
+flint sessions search "build failure" --workspace . --tag release --limit 5
+flint sessions search "构建失败" --archived --json
+flint sessions tag chat-1 --json
+flint sessions tag chat-1 --clear
+```
+
+Both `list` and `search` default to active sessions. Use `--archived` for archived sessions only. Both accept a numeric workspace ID. Search also accepts a relative or absolute path to a registered root. A subdirectory must itself be a registered root. Omitting `--workspace` searches across workspaces. A missing session, workspace or path returns 4.
+
+Quote multiword queries in your shell. FTS5 searches a literal phrase with a prefix match on its last term. Quotes and operators in the input cannot change the search syntax. Include a letter or digit and use at most 256 UTF-8 bytes. The search limit is 1–100 hits (default 20). A title and multiple turns can match in one session.
+
+The table shortens long excerpts around the first match. Use `--json` for more context. Both formats remove highlighting controls and collapse whitespace in excerpts. The character offset refers to the original title or message.
+
+With `--json`, search returns `ok`, `results` and `truncated`. Each result has `session_id`, `workspace_id` (nullable), `title`, `tags`, `snippet`, `turn_no` (0 for a title), `match_offset` (characters), `updated_at_ms` (latest event in Unix milliseconds, or null), `pinned` and `archived`. No matches return an empty array and exit code 0. The daemon returns up to 100 hits across both archive states. The CLI filters by state before applying the limit. If the window fills or the limit omits hits, `truncated` is true. Narrow the query, workspace or tag to see more relevant hits.
+
+Without edit flags, `tag` displays the current tags. Repeat `--add` or `--remove`, or give either flag several values. Tags ignore case and collapse whitespace. Keep up to 8 distinct tags of at most 24 characters each. Empty, sensitive or invisible values, conflicting edits and invalid queries return 2.
+
+Adding an existing tag or removing an absent one succeeds with exit code 0. If nothing changed, the CLI skips the write and reports this in text mode. An explicit `--clear` also removes hidden tags. The CLI writes the full replacement in one request, so avoid simultaneous edits to the same session. Tag JSON contains `ok`, `session_id` and the resulting `tags` array.
 
 Both export commands require a running local daemon and an idle session. Neither contacts a model provider. The daemon checks the text against configured keys. The CLI masks fields containing recognized credentials or private paths. Review the text before sharing, especially if you include tool summaries or recorded thinking.
 

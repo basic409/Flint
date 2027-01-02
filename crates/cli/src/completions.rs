@@ -25,9 +25,23 @@ const RULES: &[(&str, usize, &str)] = &[
     ("plugins reset", 3, "--workspace --json"),
     ("plugins init", 3, "--scope --workspace --force"),
     ("plugins init --scope", 4, "workspace global"),
-    ("sessions", 1, "list show export --archived --before"),
+    (
+        "sessions",
+        1,
+        "list search tag show export --archived --before",
+    ),
     ("sessions --archived", 2, "--before"),
-    ("sessions list", 2, "--workspace --limit --archived --json"),
+    (
+        "sessions list",
+        2,
+        "--tag --workspace --limit --archived --json",
+    ),
+    (
+        "sessions search",
+        3,
+        "--tag --workspace --archived --limit --json",
+    ),
+    ("sessions tag", 3, "--add --remove --clear --json"),
     ("sessions show", 3, "--json"),
     (
         "sessions export",
@@ -125,7 +139,8 @@ fi"#,
 const BASH: &str = r#"_flint() {
     local n=$((COMP_CWORD - 1)) cur="${COMP_WORDS[COMP_CWORD]}"
     local first="${COMP_WORDS[1]-}" second="${COMP_WORDS[2]-}"
-    local prev="${COMP_WORDS[COMP_CWORD-1]}" used=" ${COMP_WORDS[*]:0:COMP_CWORD} "
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local -a prior=("${COMP_WORDS[@]:0:COMP_CWORD}")
     if (( n >= 6 )) && [[ $first == mcp && ${COMP_WORDS[COMP_CWORD-2]} == --arg ]]; then
         prev=
     fi
@@ -140,7 +155,8 @@ const ZSH: &str = r#"#compdef flint
 _flint() {
     emulate -L zsh
     local n=$((CURRENT - 2)) first="${words[2]-}" second="${words[3]-}"
-    local prev="${words[CURRENT-1]}" used=" ${(j: :)words[1,CURRENT-1]} "
+    local prev="${words[CURRENT-1]}"
+    local -a prior=("${(@)words[1,CURRENT-1]}")
     if (( n >= 6 )) && [[ $first == mcp && $words[CURRENT-2] == --arg ]]; then
         prev=
     fi
@@ -152,10 +168,18 @@ _flint() {
         _files
         return
     fi
+    if [[ $prev == --workspace && $first == sessions && $second == search ]]; then
+        _files -/
+        return
+    fi
 "#;
 
-const SHARED: &str = r#"    local key="$first" word
+const SHARED: &str = r#"    local key="$first" word used=" "
     local -a choices
+    # A quoted query or tag may contain flag names.
+    for word in "${prior[@]}"; do
+        [[ $word == --* && $word != *' '* ]] && used+="$word "
+    done
     if (( n == 0 )); then
         key=root
     elif (( n >= 2 )); then
@@ -167,7 +191,7 @@ const SHARED: &str = r#"    local key="$first" word
     fi
     case "$prev" in
         --mode|--format|--scope) key="$key $prev" ;;
-        --message|--arg|--days|--before|--after|--limit|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
+        --message|--arg|--days|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
     esac
     if [[ $key == 'git commit' && $used == *' --message '* ]] ||
        [[ $key == 'git discard' && $used == *' --confirm '* ]]; then
@@ -177,8 +201,10 @@ const SHARED: &str = r#"    local key="$first" word
 @rules@
     esac
     for word in "${choices[@]}"; do
-        [[ $word == --* && $word != --arg && $used == *" $word "* ]] && continue
+        [[ $word == --* && $word != --arg && $word != --add && $word != --remove && $used == *" $word "* ]] && continue
         case "$word" in
+            --add|--remove) [[ $used == *' --clear '* ]] && continue ;;
+            --clear) [[ $used == *' --add '* || $used == *' --remove '* ]] && continue ;;
             --cli) [[ $used == *' --planner '* || $used == *' --mode '* || $used == *' --full-auto '* ]] && continue ;;
             --planner) [[ $used == *' --cli '* ]] && continue ;;
             --mode|--full-auto) [[ $used == *' --cli '* || $used == *' --mode '* || $used == *' --full-auto '* ]] && continue ;;
@@ -214,7 +240,12 @@ const FISH: &str = r#"function __flint_candidates
         switch "$prev"
             case --mode --format --scope
                 set key "$key $words[-1]"
-            case --message --arg --days --before --after --limit --workspace --output --approve --deny --allow-once --follow
+            case --workspace
+                if test "$key" = 'sessions search'
+                    __fish_complete_directories (commandline -ct)
+                end
+                return
+            case --message --arg --days --before --after --limit --tag --add --remove --output --approve --deny --allow-once --follow
                 return
         end
     end
@@ -228,10 +259,15 @@ const FISH: &str = r#"function __flint_candidates
 @rules@
     end
     for word in $choices
-        if string match -q -- '--*' $word; and test "$word" != --arg; and contains -- $word $words
+        if string match -q -- '--*' $word; and not contains -- $word --arg --add --remove; and contains -- $word $words
             continue
         end
         switch $word
+            case --add --remove
+                contains -- --clear $words; and continue
+            case --clear
+                contains -- --add $words; and continue
+                contains -- --remove $words; and continue
             case --cli
                 contains -- --planner $words; and continue
                 contains -- --mode $words; and continue
@@ -271,7 +307,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
             return
         }
         if ($prev -in '--mode','--format','--scope') { $key += ' ' + $prev }
-        elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
+        elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
     }
     if (($key -eq 'git commit' -and $words -contains '--message') -or
         ($key -eq 'git discard' -and $words -contains '--confirm')) { $key += ' reviewed' }
@@ -280,7 +316,9 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
 @rules@
     }
     foreach ($word in $choices) {
-        if ($word -like '--*' -and $word -ne '--arg' -and $words -contains $word) { continue }
+        if ($word -like '--*' -and $word -notin '--arg','--add','--remove' -and $words -contains $word) { continue }
+        if ($word -in '--add','--remove' -and $words -contains '--clear') { continue }
+        if ($word -eq '--clear' -and ($words -contains '--add' -or $words -contains '--remove')) { continue }
         if ($word -eq '--cli' -and $words -contains '--planner') { continue }
         if ($word -in '--planner','--mode','--full-auto' -and $words -contains '--cli') { continue }
         if ($word -in '--cli','--mode','--full-auto' -and

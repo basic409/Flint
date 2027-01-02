@@ -223,10 +223,30 @@ pub(super) fn redact_export(value: &mut Value) {
 pub(super) fn field(text: String) -> String {
     let mut value = Value::String(text);
     redact_export(&mut value);
-    value
-        .as_str()
-        .unwrap_or_default()
-        .replace(['\n', '\t'], " ")
+    let text = value.as_str().unwrap_or_default();
+    // The session index also checks labels with mixed separators removed.
+    // Check the cleaned copy so highlight and terminal controls cannot split them.
+    let compact = text
+        .replace(|c: char| c.is_whitespace() || matches!(c, '-' | '_'), "")
+        .to_ascii_lowercase();
+    if sensitive_lower(&compact)
+        || [
+            concat!("api", "token"),
+            concat!("access", "key"),
+            concat!("access", "token"),
+            concat!("refresh", "token"),
+            concat!("private", "key"),
+            concat!("bear", "er"),
+            "密钥",
+            "密码",
+            "令牌",
+        ]
+        .iter()
+        .any(|label| compact.contains(label))
+    {
+        return REDACTED.into();
+    }
+    text.replace(['\n', '\t'], " ")
 }
 
 pub(super) fn clip(text: &str, width: usize) -> String {

@@ -73,7 +73,7 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
             assert!(vocabulary.contains(flag), "{shell} lacks {flag}");
         }
         for fragment in [
-            "list show export --archived --before",
+            "list search tag show export --archived --before",
             "list preflight prune",
             "worktrees list",
             "worktrees preflight",
@@ -93,6 +93,10 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
             "set reset",
             "--workspace --read-only --arg --approve --deny",
             "sessions list",
+            "sessions search",
+            "sessions tag",
+            "--tag --workspace --archived --limit --json",
+            "--add --remove --clear --json",
             "sessions show",
             "sessions export --format",
             "--workspace --limit --archived --json",
@@ -231,6 +235,12 @@ check '--workspace --json' plugins list
 check '--json' plugins disable sample --workspace .
 check '--scope --workspace --force' plugins init sample
 check 'workspace global' plugins init sample --scope
+check '--tag --workspace --limit --archived' sessions list --json
+check '--workspace --archived --limit --json' sessions search query --tag sprint
+check '--tag --workspace --archived --limit --json' sessions search 'use --tag here'
+check '--add --remove --json' sessions tag chat-1 --add 'use --clear here'
+check '--add --remove --json' sessions tag chat-1 --remove old
+check '--json' sessions tag chat-1 --clear
 check '--json' sessions show chat-1
 check 'md txt markdown json' sessions export chat-1 --format
 check '--detach --text' send chat-1 --cli
@@ -266,6 +276,12 @@ check 'flint plugins list --' --json --force
 check 'flint plugins enable sample --json --' --workspace --json
 check 'flint plugins init sample --scope g' global workspace
 check 'flint plugins init sample --' --force --json
+check 'flint sessions list --' --tag --add
+check 'flint sessions search query --' --tag --text
+check 'flint sessions search "use --tag here" --' --tag --text
+check 'flint sessions tag chat-1 --add "use --clear here" --' --remove --clear
+check 'flint sessions tag chat-1 --add sprint --' --add --clear
+check 'flint sessions tag chat-1 --clear --' --json --remove
 check 'flint sessions show chat-1 --' --json --limit
 check 'flint sessions export chat-1 --format m' md txt
 check 'flint send chat-1 --cli --' --text --planner
@@ -291,7 +307,7 @@ check() {
     _flint
     [[ "${COMPREPLY[*]}" == "$expected" ]] || exit 1
 }
-check 'list show export --archived --before' sessions ''
+check 'list search tag show export --archived --before' sessions ''
 check 'list preflight prune' worktrees ''
 check '--workspace --json' worktrees list ''
 check '--json' worktrees preflight 1:chat-2:t ''
@@ -323,7 +339,15 @@ check '--limit' sessions list --l
 check '--json' sessions show chat-1 --j
 check 'md markdown' sessions export chat-1 --format m
 check 'markdown' export chat-1 --format m
-check '--workspace --limit --archived' sessions list --json ''
+check '--tag --workspace --limit --archived' sessions list --json ''
+check '' sessions search ''
+check '--tag --workspace --archived --limit --json' sessions search query ''
+check '--tag --workspace --archived --limit --json' sessions search 'use --tag here' ''
+check '--add --remove --json' sessions tag chat-1 --add 'use --clear here' ''
+check '' sessions search query --tag ''
+check '--add --remove --json' sessions tag chat-1 --add one two ''
+check '--json' sessions tag chat-1 --clear ''
+check '' sessions tag chat-1 --remove ''
 check '--detach --text' send chat-1 --cli ''
 check 'ask plan sandbox-auto full-auto' send chat-1 --mode ''
 check '--approve --deny' git discard chat-1 t --confirm ''
@@ -349,6 +373,12 @@ if (!$paths.Count -or ($paths | Where-Object { $_.ResultType -ne 'ProviderContai
 }
 foreach ($sample in @(
     @('flint sessions list --w', '--workspace'),
+    @('flint sessions list --t', '--tag'),
+    @('flint sessions search query --tag sprint --', '--workspace --archived --limit --json'),
+    @('flint sessions search "use --tag here" --', '--tag --workspace --archived --limit --json'),
+    @('flint sessions tag chat-1 --add "use --clear here" --', '--add --remove --json'),
+    @('flint sessions tag chat-1 --remove sprint --', '--add --remove --json'),
+    @('flint sessions tag chat-1 --clear --', '--json'),
     @('flint worktrees pr', 'preflight prune'),
     @('flint worktrees prune --workspace 1 --', '--apply --json'),
     @('flint worktrees list --j', '--json'),
