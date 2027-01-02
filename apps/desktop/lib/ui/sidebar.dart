@@ -184,6 +184,17 @@ class FlintSidebarState extends State<FlintSidebar>
   int _pillFlight = 0;
   bool _hasPill = false;
   bool _pendingFollow = false;
+  bool _compact = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final compact = FlintDisplay.compactOf(context);
+    if (_compact != compact) {
+      _compact = compact;
+      _scheduleMeasure(animate: false);
+    }
+  }
 
   @override
   void initState() {
@@ -703,7 +714,7 @@ class FlintSidebarState extends State<FlintSidebar>
             left: 0,
             right: 0,
             top: 0,
-            height: 38,
+            height: FlintDisplay.sessionHeight(context),
             child: IgnorePointer(
               child: AnimatedBuilder(
                 animation: _pillY,
@@ -1450,13 +1461,14 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final compact = FlintDisplay.compactOf(context);
     final canCreate = widget.workspace != null && widget.onNewSession != null;
     final hasMenu =
         widget.workspace != null &&
         (widget.onRenameWorkspace != null ||
             widget.onRequestRemoveWorkspace != null);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 12),
+      padding: EdgeInsets.only(bottom: compact ? 6 : 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1469,7 +1481,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
               onTap: widget.onToggle,
               onMenu: hasMenu || canCreate ? _openWorkspaceMenu : null,
               child: Container(
-                height: 32,
+                height: compact ? 28 : 32,
                 clipBehavior: Clip.antiAlias,
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
@@ -1554,7 +1566,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                             child: ColoredBox(
                               color: p.hover,
                               child: Padding(
-                                padding: const EdgeInsets.only(right: 4),
+                                padding: const EdgeInsets.only(
+                                  left: 4,
+                                  right: 4,
+                                ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.center,
@@ -1592,10 +1607,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
             expanded: widget.expanded,
             onTick: widget.onAccordionTick,
             child: Padding(
-              padding: const EdgeInsets.only(top: 5),
+              padding: EdgeInsets.only(top: compact ? 2 : 5),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 3,
+                spacing: compact ? 1 : 3,
                 children: [
                   if (widget.sessions.isEmpty)
                     Padding(
@@ -1683,6 +1698,7 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final compact = FlintDisplay.compactOf(context);
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 6),
       child: Column(
@@ -1696,7 +1712,7 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
               expanded: widget.expanded,
               onTap: widget.onToggle,
               child: Container(
-                height: 32,
+                height: compact ? 28 : 32,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
@@ -1744,10 +1760,10 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
             expanded: widget.expanded,
             onTick: widget.onAccordionTick,
             child: Padding(
-              padding: const EdgeInsets.only(top: 5),
+              padding: EdgeInsets.only(top: compact ? 2 : 5),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: 3,
+                spacing: compact ? 1 : 3,
                 children: [
                   if (widget.loading)
                     Padding(
@@ -1859,12 +1875,13 @@ class _SessionTileState extends State<_SessionTile> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final compact = FlintDisplay.compactOf(context);
     if (widget.editing &&
         widget.renameController != null &&
         widget.renameFocus != null) {
       return Container(
-        height: 38,
-        padding: const EdgeInsets.only(left: 14, right: 8),
+        height: FlintDisplay.sessionHeight(context),
+        padding: EdgeInsets.only(left: compact ? 10 : 14, right: 8),
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: p.elevated,
@@ -1888,10 +1905,10 @@ class _SessionTileState extends State<_SessionTile> {
               color: p.fg,
             ),
             cursorColor: p.accent,
-            decoration: const InputDecoration(
+            decoration: InputDecoration(
               isDense: true,
               border: InputBorder.none,
-              contentPadding: EdgeInsets.symmetric(vertical: 6),
+              contentPadding: EdgeInsets.symmetric(vertical: compact ? 3 : 6),
             ),
             onSubmitted: (_) => widget.onCommitRename?.call(),
             onTapOutside: (_) => widget.onCommitRename?.call(),
@@ -1911,7 +1928,7 @@ class _SessionTileState extends State<_SessionTile> {
         onTap: widget.onTap,
         onMenu: hasActions ? _openMenu : null,
         child: Container(
-          height: 38,
+          height: FlintDisplay.sessionHeight(context),
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
             color: !widget.selected && _hovered ? p.hover : null,
@@ -1922,7 +1939,7 @@ class _SessionTileState extends State<_SessionTile> {
             children: [
               Padding(
                 padding: EdgeInsets.only(
-                  left: 16,
+                  left: compact ? 12 : 16,
                   right: _hovered && hasActions
                       ? (widget.onQuickArchiveOrRestore == null ? 36 : 64)
                       : 8,
@@ -2003,7 +2020,7 @@ class _SessionTileState extends State<_SessionTile> {
                     child: ColoredBox(
                       color: overlayBg,
                       child: Padding(
-                        padding: const EdgeInsets.only(right: 6),
+                        padding: const EdgeInsets.only(left: 4, right: 6),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.center,

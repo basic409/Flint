@@ -2,6 +2,27 @@ import 'dart:io' show Platform;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'display_prefs.dart';
+
+/// Scope reading metrics to the conversation and session list. Window chrome,
+/// inspector controls and settings retain their regular typography.
+class FlintDisplay extends InheritedNotifier<DisplayPrefs> {
+  const FlintDisplay({
+    super.key,
+    required super.notifier,
+    required super.child,
+  });
+
+  static DisplayPrefs? _of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<FlintDisplay>()?.notifier;
+
+  static double scaleOf(BuildContext context) => _of(context)?.size.scale ?? 1;
+  static bool compactOf(BuildContext context) =>
+      _of(context)?.density == DisplayDensity.compact;
+  static double sessionHeight(BuildContext context) =>
+      compactOf(context) ? 31 : 38;
+}
+
 /// Platform-aware typography with balanced Regular (w400) weight across
 /// Windows, macOS, and Linux.
 abstract final class FlintText {
@@ -60,6 +81,19 @@ abstract final class FlintText {
     height: 1.55,
     fontFeatures: const [FontFeature.tabularFigures()],
   );
+
+  // Use the active monospace font and system text scale, including fallback
+  // fonts whose tabular digits are wider than Cascadia Mono.
+  static double lineNumberWidth(BuildContext context, int digits, double size) {
+    return TextPainter.computeWidth(
+      text: TextSpan(
+        text: '0' * digits.clamp(2, 20),
+        style: code.copyWith(fontSize: size),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    ).ceilToDouble();
+  }
 
   static TextStyle style({
     double size = 14,

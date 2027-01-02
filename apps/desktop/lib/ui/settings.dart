@@ -10,6 +10,7 @@ import '../ipc/remote_profiles.dart';
 import '../session_controller.dart' show CompressionLabel;
 import 'config_template.dart';
 import 'desktop_shortcuts.dart';
+import 'display_prefs.dart';
 import 'markdown.dart';
 import 'mcp_templates.dart';
 import 'primitives.dart';
@@ -30,6 +31,7 @@ class FlintSettings extends StatefulWidget {
     this.budgetSummary,
     required this.dark,
     required this.onToggleTheme,
+    this.displayPrefs,
     this.hideToTray = true,
     this.onToggleHideToTray,
     this.workspaces = const [],
@@ -55,6 +57,7 @@ class FlintSettings extends StatefulWidget {
   final bool showRouting;
   final bool dark;
   final VoidCallback onToggleTheme;
+  final DisplayPrefs? displayPrefs;
   final bool hideToTray;
   final VoidCallback? onToggleHideToTray;
   final List<Workspace> workspaces;
@@ -98,7 +101,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     (
       label: '常规与快捷键',
       icon: FlintGlyph.settings,
-      keywords: 'general theme shortcut tray 常规 主题 快捷键 托盘 后台 关闭 退出',
+      keywords: 'general theme shortcut tray density font 常规 外观 主题 快捷键 托盘 后台 关闭 退出 界面密度 舒适 紧凑 正文 代码 字体 字号 缩放',
     ),
     (
       label: '预算与上下文',
@@ -912,7 +915,9 @@ class _FlintSettingsState extends State<FlintSettings> {
       );
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => LayoutBuilder(builder: _buildSettings);
+
+  Widget _buildSettings(BuildContext context, BoxConstraints bounds) {
     final p = FlintPalette.of(context);
     return FocusScope(
       node: _scope,
@@ -922,7 +927,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         child: Row(
           children: [
             SizedBox(
-              width: 268,
+              width: bounds.maxWidth < 680 ? 184 : 268,
               child: ColoredBox(
                 color: p.sidebar,
                 child: Column(
@@ -1104,7 +1109,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               _connectionsSection => RemoteDaemonPanel(
                                 store: _profiles,
                               ),
-                              _ => _buildGeneralSection(p),
+                              _ => _buildGeneralSection(p, bounds.maxWidth),
                             },
                           ),
                         ),
@@ -3129,7 +3134,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
-  Widget _buildGeneralSection(FlintPalette p) {
+  Widget _buildGeneralSection(FlintPalette p, double width) {
     const fixedShortcuts = [
       ('快速切换会话', 'Ctrl + 1 .. 9'),
       ('发送消息 / 换行', 'Enter / Shift + Enter'),
@@ -3156,10 +3161,66 @@ class _FlintSettingsState extends State<FlintSettings> {
       ),
     );
 
+    final inset = width < 450 ? 12.0 : 28.0;
+    final labels = [
+      for (final size in ReadingSize.values) '${size.label} (${size.percent}%)',
+    ];
+    final labelWidth = TextPainter.computeWidth(
+      text: TextSpan(
+        text: labels[ReadingSize.standard.index],
+        style: FlintText.style(size: 13, weight: FontWeight.w600),
+      ),
+      textDirection: Directionality.of(context),
+      textScaler: MediaQuery.textScalerOf(context),
+    );
+
     return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      padding: EdgeInsets.fromLTRB(inset, 24, inset, 36),
       children: [
         const _SectionHeader(title: '常规与快捷键', subtitle: '调整外观、窗口行为和快捷键。'),
+        if (widget.displayPrefs case final prefs?)
+          _SettingsCard(
+            child: ListenableBuilder(
+              listenable: prefs,
+              builder: (context, _) => Column(
+                spacing: 12,
+                children: [
+                  shortcutRow(
+                    '界面密度',
+                    SizedBox(
+                      width: 212,
+                      child: FlintPillTabs(
+                        labels: [
+                          for (final d in DisplayDensity.values) d.label,
+                        ],
+                        index: prefs.density.index,
+                        onChanged: (i) =>
+                            prefs.update(density: DisplayDensity.values[i]),
+                      ),
+                    ),
+                  ),
+                  shortcutRow(
+                    '正文与代码字号',
+                    SizedBox(
+                      width: 318,
+                      child: LayoutBuilder(
+                        builder: (context, bounds) => FlintPillTabs(
+                          vertical:
+                              bounds.maxWidth < 280 ||
+                              bounds.maxWidth <
+                                  (labelWidth + 6) * labels.length,
+                          labels: labels,
+                          index: prefs.size.index,
+                          onChanged: (i) =>
+                              prefs.update(size: ReadingSize.values[i]),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         _SettingsCard(
           child: _ToggleRow(
             title: '暗色外观',

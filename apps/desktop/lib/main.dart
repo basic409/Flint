@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'ipc/remote_profiles.dart';
 import 'session_controller.dart';
+import 'ui/display_prefs.dart';
 import 'ui/primitives.dart';
 import 'ui/shell.dart';
 import 'ui/tokens.dart';
@@ -148,6 +149,7 @@ class _FlintState extends State<Flint> {
               dark: dark,
               onToggleTheme: _toggleTheme,
               profiles: _profiles,
+              displayFile: DisplayPrefs.localFile,
             )
           : _HistoryTraceShell(
               sessions: widget.sessions,

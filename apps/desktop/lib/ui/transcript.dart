@@ -388,6 +388,7 @@ class _FlintTranscriptState extends State<FlintTranscript> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final compact = FlintDisplay.compactOf(context);
     return ListenableBuilder(
       listenable: Listenable.merge([
         widget.session,
@@ -575,7 +576,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                 child: KeyedSubtree(
                                   key: turnKey,
                                   child: Padding(
-                                    padding: const EdgeInsets.only(bottom: 24),
+                                    padding: EdgeInsets.only(
+                                      bottom: compact ? 14 : 24,
+                                    ),
                                     child: _TurnSection(
                                       key: ValueKey(
                                         '${turn.number}:${turn.turnId ?? ''}',
@@ -1020,7 +1023,7 @@ class _TurnSection extends StatelessWidget {
     final live = session.activity(turn);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 14,
+      spacing: FlintDisplay.compactOf(context) ? 8 : 14,
       children: [
         if (turn.userText.isNotEmpty) _UserBubble(text: turn.userText),
         if (live != null)
@@ -1088,7 +1091,10 @@ class _UserBubbleState extends State<_UserBubble> {
     final collapsible = _isLong;
     final text = Text(
       collapsible && !_expanded ? _preview : widget.text,
-      style: FlintText.body.copyWith(color: p.fg),
+      style: FlintText.body.apply(
+        color: p.fg,
+        fontSizeFactor: FlintDisplay.scaleOf(context),
+      ),
     );
     return MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
@@ -1107,10 +1113,12 @@ class _UserBubbleState extends State<_UserBubble> {
                   borderRadius: BorderRadius.circular(18),
                 ),
                 child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 11,
-                  ),
+                  padding: FlintDisplay.compactOf(context)
+                      ? const EdgeInsets.symmetric(horizontal: 12, vertical: 7)
+                      : const EdgeInsets.symmetric(
+                          horizontal: 16,
+                          vertical: 11,
+                        ),
                   child: !collapsible
                       ? text
                       : Column(
@@ -2225,7 +2233,7 @@ final class WorkspaceCommandOutput {
     if (code == null) return null;
     final body = text
         .substring(match.end)
-        .replaceAll('\r\n', '\n')
+        .replaceAll('\n', '\n')
         .replaceAll('[redacted sensitive output]', '〔已隐藏敏感内容〕')
         .replaceAll('[truncated]', '〔输出已截断〕');
     return WorkspaceCommandOutput._(code, match[2]!, body);
@@ -3153,7 +3161,7 @@ class _ExternalArtifactBody extends StatelessWidget {
   }
 }
 
-final _numberedCodeLine = RegExp(r'^\s*(\d+):\s?(.*)$');
+final _numberedCodeLine = RegExp(r'^\s*(\d{1,10}):\s?(.*)$');
 
 /// Renders syntax-highlighted code with a crisp non-wrapping two-column line
 /// gutter whenever lines carry `N: code` prefixes (e.g. `read_lines`), plus
@@ -3167,6 +3175,8 @@ Widget buildFlintCodeBody({
   final p = FlintPalette.of(context);
   final dark = Theme.of(context).brightness == Brightness.dark;
   final lang = inferLanguageFromPath(languageHint);
+  final scale = FlintDisplay.scaleOf(context);
+  fontSize *= scale;
   if (text.isEmpty) {
     return Text(
       '（无输出）',
@@ -3203,7 +3213,8 @@ Widget buildFlintCodeBody({
     }
   }
   final maxDigits = nums.fold<int>(2, (m, n) => n.length > m ? n.length : m);
-  final gutterWidth = maxDigits * 7.5 + 18.0;
+  final gutterWidth =
+      FlintText.lineNumberWidth(context, maxDigits, fontSize) + 18;
   final codeJoined = codes.join('\n');
   return Row(
     crossAxisAlignment: CrossAxisAlignment.start,
@@ -3217,6 +3228,7 @@ Widget buildFlintCodeBody({
           ),
           child: Text(
             nums.join('\n'),
+            softWrap: false,
             textAlign: TextAlign.right,
             style: FlintText.code.copyWith(
               fontSize: fontSize,
@@ -3275,7 +3287,7 @@ class _PatchDiagnostic extends StatelessWidget {
   );
   static final _values = RegExp(
     r'\b(expected first line|expected here|expected|actual|got|(?<!not )found)\b"?'
-    r'\s*[:=]?\s*("(?:[^"\\]|\\.)*"|[^,;\r\n}]+?(?=[,;\r\n}]|$| +(?:actual|got|found)\b))',
+    r'\s*[:=]?\s*("(?:[^"\\]|\\.)*"|[^,;\n}]+?(?=[,;\n}]|$| +(?:actual|got|found)\b))',
     caseSensitive: false,
   );
   static final _counts = RegExp(
@@ -5303,7 +5315,7 @@ String _pathLabel(String raw) =>
         .replaceAll(r'\', '/')
         .replaceFirst(RegExp(r'^(?:\./)+'), '');
 
-final _diffHeader = RegExp(r'^(?:\+\+\+ b/|--- a/)([^\r\n]+)', multiLine: true);
+final _diffHeader = RegExp(r'^(?:\+\+\+ b/|--- a/)([^\n]+)', multiLine: true);
 final _editResult = RegExp(r'^(?:Wrote \d+ bytes to |Deleted )(.+)$');
 final _replacementResult = RegExp(
   r'^Replaced \d+ occurrence\(s\) in (.+) \(\+(\d+) -(\d+)\)$',

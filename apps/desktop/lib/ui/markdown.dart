@@ -75,7 +75,9 @@ class FlintMarkdown extends StatelessWidget {
     if (blocks.isEmpty) {
       return Text(
         text,
-        style: compact ? FlintText.body.copyWith(fontSize: 13) : FlintText.body,
+        style: FlintText.body.copyWith(
+          fontSize: (compact ? 13 : 15) * FlintDisplay.scaleOf(context),
+        ),
       );
     }
     return Column(
@@ -116,9 +118,15 @@ class _CodeBlock extends StatelessWidget {
         : code;
     final lines = cleanCode.isEmpty ? const [''] : cleanCode.split('\n');
     final lineCount = lines.length;
-    final fontSize = compact ? 12.0 : 12.5;
-    final gutterDigits = lineCount.toString().length.clamp(2, 5);
-    final gutterWidth = gutterDigits * 8.0 + 18.0;
+    final scale = FlintDisplay.scaleOf(context);
+    final fontSize = (compact ? 12.0 : 12.5) * scale;
+    final gutterWidth =
+        FlintText.lineNumberWidth(
+          context,
+          lineCount.toString().length,
+          fontSize,
+        ) +
+        18;
     final label = language.trim().isEmpty ? 'code' : language.trim();
 
     return ClipRRect(
@@ -142,13 +150,17 @@ class _CodeBlock extends StatelessWidget {
                 child: Row(
                   spacing: 8,
                   children: [
-                    Text(
-                      label,
-                      style: FlintText.style(
-                        size: 11.5,
-                        weight: FontWeight.w500,
-                        color: p.fg,
-                        monospace: true,
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 11.5,
+                          weight: FontWeight.w500,
+                          color: p.fg,
+                          monospace: true,
+                        ),
                       ),
                     ),
                     Text(
@@ -159,7 +171,6 @@ class _CodeBlock extends StatelessWidget {
                         monospace: true,
                       ),
                     ),
-                    const Spacer(),
                     _CopyChip(text: cleanCode),
                   ],
                 ),
@@ -179,6 +190,7 @@ class _CodeBlock extends StatelessWidget {
                       ),
                       child: Text(
                         [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
+                        softWrap: false,
                         textAlign: TextAlign.right,
                         style: FlintText.code.copyWith(
                           fontSize: fontSize,
@@ -293,9 +305,12 @@ class _RichParagraphs extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final base = compact
-        ? FlintText.body.copyWith(fontSize: 13, height: 1.5, color: p.fg)
-        : FlintText.body.copyWith(color: p.fg);
+    final scale = FlintDisplay.scaleOf(context);
+    final base =
+        (compact
+                ? FlintText.body.copyWith(fontSize: 13, height: 1.5)
+                : FlintText.body)
+            .apply(color: p.fg, fontSizeFactor: scale);
     final lines = text.split('\n');
     final widgets = <Widget>[];
     var i = 0;
@@ -345,7 +360,7 @@ class _RichParagraphs extends StatelessWidget {
               context,
               title,
               base.copyWith(
-                fontSize: size,
+                fontSize: size * scale,
                 fontWeight: FontWeight.w600,
                 height: 1.35,
               ),
@@ -408,9 +423,16 @@ class _RichParagraphs extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SizedBox(
-                  width: marker == '•' ? 16 : 22,
-                  child: Text(marker, style: base.copyWith(color: p.muted)),
+                Container(
+                  constraints: BoxConstraints(
+                    minWidth: marker == '•' ? 16 : 22,
+                  ),
+                  padding: const EdgeInsets.only(right: 4),
+                  child: Text(
+                    marker,
+                    softWrap: false,
+                    style: base.copyWith(color: p.muted),
+                  ),
                 ),
                 Expanded(child: _inlineText(context, content, base, p)),
               ],
@@ -470,7 +492,8 @@ class _MarkdownTable extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return ClipRRect(
+    final cell = base.copyWith(fontSize: 13 * FlintDisplay.scaleOf(context));
+    final table = ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: Table(
         defaultVerticalAlignment: TableCellVerticalAlignment.middle,
@@ -488,7 +511,7 @@ class _MarkdownTable extends StatelessWidget {
                   child: _inlineText(
                     context,
                     h,
-                    base.copyWith(fontSize: 13, fontWeight: FontWeight.w500),
+                    cell.copyWith(fontWeight: FontWeight.w500),
                     p,
                   ),
                 ),
@@ -506,7 +529,7 @@ class _MarkdownTable extends StatelessWidget {
                     child: _inlineText(
                       context,
                       c < row.length ? row[c] : '',
-                      base.copyWith(fontSize: 13),
+                      cell,
                       p,
                     ),
                   ),
@@ -514,6 +537,17 @@ class _MarkdownTable extends StatelessWidget {
             ),
         ],
       ),
+    );
+    // Keep room for at least three glyphs plus the cell's horizontal padding.
+    final glyph = MediaQuery.textScalerOf(context).scale(cell.fontSize!);
+    final minWidth = header.length * (20 + 3 * glyph);
+    return LayoutBuilder(
+      builder: (context, bounds) => bounds.maxWidth >= minWidth
+          ? table
+          : SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: SizedBox(width: minWidth, child: table),
+            ),
     );
   }
 }
@@ -560,7 +594,7 @@ List<InlineSpan> _parseInline(
             style: base.copyWith(
               fontFamily: FlintText.mono,
               fontFamilyFallback: FlintText.monoFallback,
-              fontSize: (base.fontSize ?? 14) - 1,
+              fontSize: (base.fontSize ?? 14) - FlintDisplay.scaleOf(context),
               fontWeight: FontWeight.w500,
               backgroundColor: p.fg.withValues(alpha: dark ? 0.075 : 0.04),
             ),
@@ -783,8 +817,9 @@ class FlintDiffView extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
+    final scale = FlintDisplay.scaleOf(context);
     final base = FlintText.code.copyWith(
-      fontSize: 12,
+      fontSize: 12 * scale,
       height: 1.5,
       color: p.fg,
     );
@@ -794,9 +829,15 @@ class FlintDiffView extends StatelessWidget {
       if (row.oldLine != null && row.oldLine! > maxNum) maxNum = row.oldLine!;
       if (row.newLine != null && row.newLine! > maxNum) maxNum = row.newLine!;
     }
-    final colWidth = maxNum.toString().length * 7.5 + 10.0;
+    final colWidth =
+        FlintText.lineNumberWidth(
+          context,
+          maxNum.toString().length,
+          11 * scale,
+        ) +
+        10;
     final gutterStyle = FlintText.code.copyWith(
-      fontSize: 11,
+      fontSize: 11 * scale,
       height: 1.5,
       color: p.muted.withValues(alpha: 0.7),
     );
