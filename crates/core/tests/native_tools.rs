@@ -630,6 +630,81 @@ fn outline_has_exact_symbols_and_levels_on_utf8_crlf_and_lf() -> TestResult {
             "# 标题 #\n## 二\n~~~md\n# hidden\n~~~\n### 三\n#### 四\n##### hidden",
             "1\theading\t标题\t0\n2\theading\t二\t1\n6\theading\t三\t2\n7\theading\t四\t3\n",
         ),
+        (
+            "go",
+            "package server\ntype Box[T any] struct {\n  Name string\n}\ntype Sender interface {\n  Send()\n}\nconst (\n  Ready = iota\n  Done\n)\nvar (\n  active = true\n)\nconst Port = 80\nvar host string\nfunc (b *Box[T]) Send() {\n  var local string\n}\nfunc main() {}",
+            "1\tpackage\tserver\t0\n2\tstruct\tBox\t0\n5\tinterface\tSender\t0\n9\tconst\tReady\t0\n10\tconst\tDone\t0\n13\tvar\tactive\t0\n15\tconst\tPort\t0\n16\tvar\thost\t0\n17\tfunc\tSend\t0\n20\tfunc\tmain\t0\n",
+        ),
+        (
+            "go",
+            "var (\n  client = newClient(\n    config,\n  )\n  ready = true\n)\nfunc start() {}",
+            "2\tvar\tclient\t0\n5\tvar\tready\t0\n7\tfunc\tstart\t0\n",
+        ),
+        (
+            "java",
+            "public final class Box<T>\n{\n  Box(T value) {\n    this.set(value);\n    if (ready()) run();\n  }\n  @Override public String toString() { return \"}\"; }\n  private <R> List<R> map(\n      R item) { return List.of(item); }\n  public interface View {\n    void show();\n  }\n  enum Mode { A, B }\n  public record Row(int id) {}\n}",
+            "1\tclass\tBox\t0\n3\tconstructor\tBox\t1\n7\tmethod\ttoString\t1\n8\tmethod\tmap\t1\n10\tinterface\tView\t1\n11\tmethod\tshow\t2\n13\tenum\tMode\t1\n14\trecord\tRow\t1\n",
+        ),
+        (
+            "kt kts",
+            "sealed class Result {\n  data class Row(val id: Int) : Result()\n  object Empty : Result()\n}\nenum class Mode { A }\n@JvmInline value class Id(val n: Int)\ninterface View {\n  fun show()\n}\nclass Client {\n  companion object Factory {\n    @JvmStatic fun build() = Client()\n  }\n}\ninternal suspend fun <T> List<T>.send() {}",
+            "1\tclass\tResult\t0\n2\tclass\tRow\t1\n3\tobject\tEmpty\t1\n5\tclass\tMode\t0\n6\tclass\tId\t0\n7\tinterface\tView\t0\n8\tfun\tshow\t1\n10\tclass\tClient\t0\n11\tobject\tFactory\t1\n12\tfun\tbuild\t2\n15\tfun\tsend\t0\n",
+        ),
+        (
+            "cs",
+            "namespace App.Core {\npublic partial class Box\n{\n  [Required] public string Name { get; init; }\n  public int Count\n  {\n    get { return 1; }\n  }\n  public int Size => Count;\n  public async Task<T> Load<T>() {\n    return await Read<T>();\n  }\n}\ninternal readonly struct Point {}\npublic record struct Pair(int X, int Y);\ninterface IView {\n  void Show();\n}\nenum Mode { A }\n}",
+            "1\tnamespace\tApp.Core\t0\n2\tclass\tBox\t1\n4\tproperty\tName\t2\n5\tproperty\tCount\t2\n9\tproperty\tSize\t2\n10\tmethod\tLoad\t2\n14\tstruct\tPoint\t1\n15\trecord\tPair\t1\n16\tinterface\tIView\t1\n17\tmethod\tShow\t2\n19\tenum\tMode\t1\n",
+        ),
+        (
+            "swift",
+            "@MainActor public final class Screen {\n  class func render() {}\n}\nstruct Point {}\nindirect enum Tree {}\nprotocol View {\n  func draw()\n}\nactor Store {}\npublic extension App.Screen {\n  static func build() -> Screen { Screen() }\n}",
+            "1\tclass\tScreen\t0\n2\tfunc\trender\t1\n4\tstruct\tPoint\t0\n5\tenum\tTree\t0\n6\tprotocol\tView\t0\n7\tfunc\tdraw\t1\n9\tactor\tStore\t0\n10\textension\tApp.Screen\t0\n11\tfunc\tbuild\t1\n",
+        ),
+        (
+            "sh bash zsh",
+            "#!/bin/sh\nbuild() {\n  echo \"}\" # }\n  function log-item { echo ok; }\n}\nfunction deploy\n{\n  echo done\n}\nclean () { :; }",
+            "2\tfunction\tbuild\t0\n4\tfunction\tlog-item\t1\n6\tfunction\tdeploy\t0\n10\tfunction\tclean\t0\n",
+        ),
+        (
+            "sh bash zsh",
+            "outer()\n{\ncat <<EOF\nfake() {\nEOF\ninner() { :; }\n}\nfunction finish() { :; }",
+            "1\tfunction\touter\t0\n6\tfunction\tinner\t1\n8\tfunction\tfinish\t0\n",
+        ),
+        (
+            "go",
+            "type Srv struct {}\nfunc (s *Srv) Handle(w Writer) {\n  data := `}\nfunc Hidden() {\n`\n}\nfunc Ready() bool { return true }",
+            "1\tstruct\tSrv\t0\n2\tfunc\tHandle\t0\n7\tfunc\tReady\t0\n",
+        ),
+        (
+            "java",
+            "public final class Repo<T> {\n  public static @SuppressWarnings(\"unchecked\") <U extends Comparable<U>> List<U> sort(List<U> xs) {\n    return xs;\n  }\n  protected synchronized T load() { return null; }\n}",
+            "1\tclass\tRepo\t0\n2\tmethod\tsort\t1\n5\tmethod\tload\t1\n",
+        ),
+        (
+            "cs",
+            "public partial class Repo<T> {\n  public new virtual Task<List<T>> Fetch<U>()\n    where U : class, new()\n  {\n    return default;\n  }\n  public readonly ref struct Cursor {}\n  public (int Count, T Value) Read() => default;\n}",
+            "1\tclass\tRepo\t0\n2\tmethod\tFetch\t1\n7\tstruct\tCursor\t1\n8\tmethod\tRead\t1\n",
+        ),
+        (
+            "cs",
+            "class Repo {\n  static readonly Repo Default =\n    new Repo();\n  private Repo() {}\n  public Task<(int Count, string Value)> LoadAsync() => default;\n}",
+            "1\tclass\tRepo\t0\n4\tconstructor\tRepo\t1\n5\tmethod\tLoadAsync\t1\n",
+        ),
+        (
+            "kt",
+            "data class Item(val id: Int)\nclass Repo {\n  private suspend fun <T> List<T>.fetch(): String = \"\"\"\n    fun hidden() {\n  \"\"\"\n  suspend fun load() {}\n}",
+            "1\tclass\tItem\t0\n2\tclass\tRepo\t0\n3\tfun\tfetch\t1\n6\tfun\tload\t1\n",
+        ),
+        (
+            "swift",
+            "public actor Store {\n  let raw = \"\"\"\n  extension Fake {\n  \"\"\"\n}\nextension Store {\n  nonisolated func read() {}\n}",
+            "1\tactor\tStore\t0\n6\textension\tStore\t0\n7\tfunc\tread\t1\n",
+        ),
+        (
+            "bash",
+            "outer() {\n  bits=$((\n    1 << 4\n  ))\n  cat <<-EOF <<'END'\n\tfake() {\n\tEOF\nfunction hidden {\nEND\n  inner() { :; }\n}\nafter() { :; }",
+            "1\tfunction\touter\t0\n10\tfunction\tinner\t1\n12\tfunction\tafter\t0\n",
+        ),
     ] {
         let count = rows.lines().count();
         let expected = format!(
@@ -674,10 +749,46 @@ fn outline_masks_multiline_literals_comments_and_sensitive_titles() -> TestResul
             "text.md",
             "\u{60}\u{60}\u{60}\n# fake\n\u{60}\u{60}\u{60}\n# real",
         ),
+        (
+            "text.go",
+            "// func fake() {\n/*\ntype Fake struct {}\n*/\nvar real = `raw\nfunc fake() { }\n}\\`",
+        ),
+        (
+            "text.java",
+            "// interface Fake {\n/* class Fake { */\nString block = \"\"\"\npublic void fake() { }\n}\n\"\"\";\nclass real {}",
+        ),
+        (
+            "text.kt",
+            "/* nested /* } */\nobject Fake {}\n*/\nval text = \"\"\"\nfun fake() { }\n}\n\"\"\"\nfun real() {}",
+        ),
+        (
+            "text.cs",
+            "// class Fake {\n/*\nvoid Fake() {}\n*/\nvar s = @\"a \"\"quote\"\"\npublic int Fake { get; }\n}\";\nvar raw = \"\"\"\"\n\"\"\"\nrecord Fake();\n\"\"\"\";\nclass real {}",
+        ),
+        (
+            "text.swift",
+            "/* nested /* { */\nclass Fake {}\n*/\nlet raw = #\"\"\"\n\"\"\"\nactor Fake { }\n}\n\"\"\"#\nfunc real() {}",
+        ),
+        (
+            "text.sh",
+            "# fake() {\necho 'quoted\nfunction fake {\n}'\necho \"a <<EOF\nfake() {\"\ncat <<'FIRST' <<-\"NEXT\"\nfake() {\nFIRST\n\tfunction fake { }\n\tNEXT\ncat <<\\END\nfake() { :; }\nEND\ncat <<< 'not heredoc'\nreal() { :; }",
+        ),
+        (
+            "quotes.bash",
+            "printf $'can\\'t'\ncat <<\"E\\OF\"\nfake() {\nE\\OF\nreal() { :; }",
+        ),
+        (
+            "quotes.cs",
+            "var a = @$\"a \"\"quoted\"\" line\nclass Fake {\n\";\nvar b = $$\"\"\"\npublic void Fake() {\n\"\"\";\nclass real {}",
+        ),
+        (
+            "quotes.java",
+            "String s = \"\"\"\n\\\"\"\"\nclass Fake {\n\"\"\";\n/*\ninterface Hidden {\n*/\nclass real {}",
+        ),
     ] {
         fs::write(root.join(name), text)?;
         let output = read_only(tools.symbol_outline(&ctx, Path::new(name), 10)?)?;
-        assert!(output.contains("\treal\t0\n"));
+        assert!(output.contains("\treal\t0\n"), "{name}");
         assert!(
             output.ends_with("[symbol_outline symbols=1 truncated=false]"),
             "{name}"
@@ -690,6 +801,35 @@ fn outline_masks_multiline_literals_comments_and_sensitive_titles() -> TestResul
     let output = read_only(tools.symbol_outline(&ctx, Path::new("heading.md"), 10)?)?;
     assert!(output.contains("\t[redacted sensitive output]\t0\n"));
     assert!(!output.contains("handling"));
+    Ok(())
+}
+
+#[test]
+fn outline_redacts_full_identifiers_before_clipping_in_all_six_languages() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root)?;
+    let mut tools = tools(&root, &temp.path().join("history"))?;
+    let ctx = context(AgentMode::SandboxAuto, false, None, 100);
+    let name = format!("{}{}", "名".repeat(60), concat!("pass", "word"));
+    for (file, text) in [
+        ("names.go", format!("func {name}() {{}}")),
+        ("names.java", format!("class {name} {{}}")),
+        ("names.kt", format!("suspend fun {name}() {{}}")),
+        ("names.cs", format!("public class {name} {{}}")),
+        ("names.swift", format!("actor {name} {{}}")),
+        ("names.sh", format!("{name}() {{ :; }}")),
+    ] {
+        fs::write(root.join(file), text)?;
+        let output = read_only(tools.symbol_outline(&ctx, Path::new(file), 1)?)?;
+        assert!(
+            output.ends_with(
+                "\t[redacted sensitive output]\t0\n[symbol_outline symbols=1 truncated=false]"
+            ),
+            "{file}"
+        );
+        assert!(!output.contains('名'));
+    }
     Ok(())
 }
 
