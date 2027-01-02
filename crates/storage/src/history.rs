@@ -5,6 +5,7 @@ mod desktop;
 mod git;
 mod images;
 mod mcp;
+mod memory;
 pub use mcp::mcp_binding;
 mod search;
 mod sessions;

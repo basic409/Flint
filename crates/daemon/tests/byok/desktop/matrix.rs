@@ -196,12 +196,11 @@ fn matrix_without_workspace_accepts_only_the_pending_local_approval() -> Test {
 fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("project");
-    fs::create_dir(&root)?;
     let store = tmp.path().join("store");
     let server = LocalHistoryServer::desktop(&store)?;
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let session = workspace(&mut client, &root, &listener)?;
+    let session = memory::setup_with_note(&mut client, &root, &listener, "matrix-note")?;
     register(&mut client, &tmp.path().join("bin"))?;
     let budget = BudgetConfig {
         session_budget_usd_micros: Some(100),
@@ -235,10 +234,11 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
             &listener,
             &calls(&[(
                 "delegate_task",
-                json!({"description":"read task","paths":[],"read_only":true}),
+                json!({"description":"read task with memory","paths":[],"read_only":true}),
             )]),
         );
         assert!(has_tool(&parent, "delegate_task"));
+        assert_eq!(parent.to_string().matches("matrix-note").count(), 1);
         let review = respond(&listener, &priced_answer());
         assert!(review["messages"].to_string().contains("read only report"));
         let child = respond(
@@ -247,6 +247,7 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
         );
         assert!(has_tool(&child, "create_file"));
         assert!(child["messages"].to_string().contains("Review result"));
+        assert_eq!(child.to_string().matches("matrix-note").count(), 1);
         respond(&listener, &priced_answer());
     });
     client.command(&matrix("api", "api"))?;
@@ -261,7 +262,7 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     let read_cost = session_spend(&mut client, &session)?;
     assert_eq!(read_cost, 150);
     client.command(&matrix("planner", "api"))?;
-    client.command(&orchestrate(&session, "write", "write"))?;
+    client.command(&orchestrate(&session, "write", "write with memory"))?;
     for _ in 0..3 {
         approve(&mut client, &mut cursor, "write", "planner")?;
     }

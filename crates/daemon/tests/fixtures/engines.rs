@@ -41,6 +41,9 @@ fn main() -> io::Result<()> {
         print!("plain answer");
         return Ok(());
     }
+    if input.contains("with memory") {
+        assert_eq!(input.matches("matrix-note").count(), 1);
+    }
     if args == ["planner"] {
         assert!(input.contains("delegate_task") && !input.contains("create_file"));
         let action = if input.contains("workspace_verified") {

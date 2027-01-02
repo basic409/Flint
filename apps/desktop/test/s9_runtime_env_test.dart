@@ -184,7 +184,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('工作区运行环境'));
+      await tester.tap(find.text('工作区设置'));
       await tester.pumpAndSettle();
       expect(
         (commands.single as DesktopCommandGetWorkspaceRuntimeEnv).workspaceId,
