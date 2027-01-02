@@ -644,3 +644,396 @@ fn matrix_local_summary_requires_approval_and_returns_only_the_memo() -> Test {
     server.shutdown()?;
     Ok(())
 }
+
+// The fixture uses the real pinned Codex profile, stdin and JSONL pipes. The
+// test controls the next reply at the one-shot approval boundary. A gate lets
+// us prove publication before exit without relying on a race against sleep.
+fn register_codex(client: &mut LocalHistoryClient, bin: &Path) -> Test {
+    static CODEX: std::sync::OnceLock<Fixture> = std::sync::OnceLock::new();
+    fs::create_dir(bin)?;
+    let source = bin.join("mock.rs");
+    fs::write(
+        &source,
+        r#"
+use std::{fs, io::{self, Read, Write}, path::Path, process::Command, thread, time::Duration};
+fn main() -> io::Result<()> {
+    let mut request = String::new();
+    io::stdin().read_to_string(&mut request)?;
+    fs::write("request", request)?;
+    for line in fs::read_to_string("response")?.split_inclusive('\n') {
+        // The test must see the progress before we even write the answer.
+        if line.contains("agent_message") {
+            while Path::new("hold").exists() {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        for part in line.as_bytes().chunks(17) {
+            io::stdout().write_all(part)?;
+        }
+        io::stdout().flush()?;
+    }
+    if Path::new("stall").exists() {
+        Command::new(std::env::current_exe()?.with_file_name("descendant.exe"))
+            .arg("child").status()?;
+    }
+    Ok(())
+}
+"#,
+    )?;
+    let file = bin.join(format!("codex{}", std::env::consts::EXE_SUFFIX));
+    CODEX
+        .get_or_init(|| Fixture::compile(&source.to_string_lossy()))
+        .install(&file)?;
+    client.command(&Command::SaveCliEngineProfile {
+        profile: CliEngineProfile {
+            id: "codex".into(),
+            name: "Mock Codex".into(),
+            kind: CliEngineKind::Codex,
+            program: file.to_string_lossy().into_owned(),
+            args: vec![],
+            detected_version: None,
+            verified_digest_short: None,
+            enabled: true,
+        },
+    })?;
+    Ok(())
+}
+
+fn authorize(
+    client: &mut LocalHistoryClient,
+    cursor: &mut SessionCursor,
+    turn: &str,
+    operation: &str,
+    response: Option<(&Path, &str)>,
+) -> Test {
+    let mut pending = None;
+    workflow(client, cursor, |event| {
+        assert!(!serde_json::to_string(&event).is_ok_and(|s| s.contains("private-marker")));
+        match event {
+            Payload::ApprovalRequested {
+                request_id,
+                operation: op,
+                arguments,
+                ..
+            } => {
+                assert_eq!(op, operation);
+                if response.is_some() {
+                    assert!(arguments.iter().any(|arg| arg == "--json"));
+                    assert!(arguments.iter().any(|arg| arg == "read-only"));
+                }
+                pending = Some(request_id);
+                true
+            }
+            Payload::TextDelta { .. } => panic!("draft leaked before review"),
+            Payload::Error { code, .. } => panic!("unexpected error {code}"),
+            _ => false,
+        }
+    })?;
+    if let Some((bin, answer)) = response {
+        let rows = [
+            json!({"type":"item.completed","item":{"type":"reasoning","summary":[{"text":"检查目标文件"}],"text":"private-marker"}}),
+            json!({"type":"item.completed","item":{"type":"reasoning","text":"token=private-marker"}}),
+            json!({"type":"item.started","item":{"type":"command_execution","id":"private-marker","command":"private-marker"}}),
+            json!({"type":"item.completed","item":{"type":"command_execution","id":"private-marker","aggregated_output":"private-marker","exit_code":0}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","text":"private-marker"}}),
+            json!({"type":"item.completed","item":{"type":"agent_message","text":answer}}),
+            json!({"type":"turn.completed"}),
+        ];
+        let count = if bin.join("stall").exists() {
+            3
+        } else {
+            rows.len()
+        };
+        let data = rows[..count]
+            .iter()
+            .map(Value::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(bin.join("response"), format!("{data}\n"))?;
+    }
+    client.command(&decision(cursor, turn, &pending.ok_or("approval")?, true))?;
+    Ok(())
+}
+
+fn codex_request(bin: &Path) -> Result<Value, Box<dyn std::error::Error>> {
+    let input = fs::read_to_string(bin.join("request"))?;
+    let (_, json) = input.split_once('\n').ok_or("missing CLI context")?;
+    Ok(serde_json::from_str(json)?)
+}
+
+fn last_message(request: &Value) -> Result<Value, Box<dyn std::error::Error>> {
+    let content = request["messages"]
+        .as_array()
+        .and_then(|m| m.last())
+        .and_then(|m| m["content"].as_str())
+        .ok_or("missing handoff")?;
+    Ok(serde_json::from_str(content)?)
+}
+
+#[cfg(windows)]
+#[test]
+fn matrix_codex_plans_live_deepseek_repairs_and_codex_reviews_diff() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("工作区");
+    let store = tmp.path().join("store");
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    register_codex(&mut client, &bin)?;
+    client.command(&model("p", "deepseek-chat", true))?;
+    client.command(&Command::SetRouting {
+        routing: RoleRouting {
+            planner_cli: Some("codex".into()),
+            executor: Some(reference("p", "deepseek-chat")),
+            ..Default::default()
+        },
+    })?;
+    drop(client);
+    server.shutdown()?;
+    verification::install(&store, &root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let peer = thread::spawn(move || {
+        let first = respond(
+            &listener,
+            &calls(&[(
+                "create_file",
+                json!({"path":"src.rs","text":"pub const VALUE: u8 = 1;"}),
+            )]),
+        );
+        respond(&listener, &full_body());
+        let retry = respond(
+            &listener,
+            &calls(&[(
+                "replace_in_file",
+                json!({"path":"src.rs","old_text":"= 1;","new_text":"= 2;"}),
+            )]),
+        );
+        respond(&listener, &full_body());
+        (first, retry)
+    });
+    let task = "repair";
+    client.command(&orchestrate(&session, task, "supply value"))?;
+    fs::write(bin.join("hold"), [])?;
+    let outline = format!("~~~ JSON\r\n{}\r\n~~~", two_steps());
+    authorize(
+        &mut client,
+        &mut cursor,
+        task,
+        "cli_engine",
+        Some((&bin, &outline)),
+    )?;
+    let mut planning = false;
+    let mut thinking = false;
+    let mut activity = None;
+    workflow(&mut client, &mut cursor, |event| {
+        assert!(!serde_json::to_string(&event).is_ok_and(|s| s.contains("private-marker")));
+        match event {
+            Payload::TaskStateChanged {
+                state: TaskState::Planning,
+            } => planning = true,
+            Payload::ThinkingDelta { text } => thinking |= text.contains("检查目标文件"),
+            Payload::ToolStarted { call_id, tool, .. } if tool == "cli_command" => {
+                activity = Some(call_id)
+            }
+            Payload::ToolCompleted {
+                call_id, success, ..
+            } if activity.as_ref() == Some(&call_id) => return success,
+            Payload::TextDelta { .. }
+            | Payload::PlanUpdated { .. }
+            | Payload::ApprovalRequested { .. } => panic!("published before process exit"),
+            _ => {}
+        }
+        false
+    })?;
+    assert!(planning && thinking);
+    fs::remove_file(bin.join("hold"))?;
+    let assignment = json!({"name":"delegate_task","args":{
+        "description":"Supply value","paths":["src.rs"],"outline_step_id":"read",
+        "acceptance_criteria":["VALUE equals 2"],"constraints":["Keep the u8 type"],
+        "findings":"The suite reads src.rs"
+    }});
+    authorize(
+        &mut client,
+        &mut cursor,
+        task,
+        "cli_engine",
+        Some((&bin, &assignment.to_string())),
+    )?;
+    for check in ["build", "test", "build", "test"] {
+        authorize(&mut client, &mut cursor, task, check, None)?;
+    }
+    authorize(
+        &mut client,
+        &mut cursor,
+        task,
+        "cli_engine",
+        Some((&bin, "reviewed diff")),
+    )?;
+    answer(&mut client, &mut cursor, "reviewed diff")?;
+    let (first, retry) = peer.join().map_err(|_| "mock API failed")?;
+    assert_eq!(first["model"], "deepseek-chat");
+    let brief = last_message(&first)?;
+    assert_eq!(brief["paths"], json!(["src.rs"]));
+    assert_eq!(
+        brief["acceptance_criteria"],
+        assignment["args"]["acceptance_criteria"]
+    );
+    assert_eq!(brief["constraints"], assignment["args"]["constraints"]);
+    assert_eq!(brief["findings"], json!(["The suite reads src.rs"]));
+    let repair = retry["messages"].to_string();
+    assert!(repair.contains("FailedCheck") && repair.contains("expected_value failed"));
+    assert!(!repair.contains("hidden-diagnostic"));
+    let review = last_message(&codex_request(&bin)?)?;
+    assert_eq!(review["changed_files"], json!(["src.rs"]));
+    assert_eq!(review["turn_diff_stat"]["added"], 1);
+    assert_eq!(review["turn_diff_stat"]["removed"], 0);
+    assert_eq!(review["checks"], json!({"build":"passed","test":"passed"}));
+    assert_eq!(review["verification_repairs"], json!(["test"]));
+    assert_eq!(review["workspace_verified"], true);
+    assert!(!review.to_string().contains("expected_value"));
+    assert_eq!(
+        fs::read_to_string(root.join("src.rs"))?,
+        "pub const VALUE: u8 = 2;"
+    );
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn matrix_api_fenced_plan_codex_edits_api_reviews_and_cancel_reaps_tree() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&root)?;
+    fs::write(root.join("result.txt"), "first\ndraft\nlast\n")?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    register_codex(&mut client, &bin)?;
+    client.command(&matrix("api", "codex"))?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let peer = thread::spawn(move || {
+        respond(
+            &listener,
+            &calls(&[(
+                "delegate_task",
+                json!({"description":"Inspect the file","paths":[],"read_only":true}),
+            )]),
+        );
+        let plan = json!({"tool":"delegate_task","arguments":{
+            "description":"Replace draft","paths":["result.txt"],
+            "constraints":"Preserve surrounding lines","acceptance_criteria":["Middle line is final"]
+        }});
+        let mut body = String::new();
+        for part in ["`", &format!("``JsOn\n{plan}\n```")] {
+            let chunk = json!({"choices":[{"delta":{"content":part}}]});
+            body.push_str(&format!("data: {chunk}\n\n"));
+        }
+        body.push_str("data: [DONE]\n\n");
+        respond(&listener, body.as_bytes());
+        let review = respond(&listener, &full_body());
+        respond(
+            &listener,
+            &calls(&[(
+                "delegate_task",
+                json!({"description":"inspect","paths":[],"read_only":true}),
+            )]),
+        );
+        review
+    });
+    client.command(&orchestrate(&session, "edit", "edit one line"))?;
+    authorize(
+        &mut client,
+        &mut cursor,
+        "edit",
+        "cli_engine",
+        Some((&bin, "draft is on line two")),
+    )?;
+    let edit = json!({"tool":"replace_in_file","arguments":{"path":"result.txt","old_text":"draft","new_text":"final"}});
+    authorize(
+        &mut client,
+        &mut cursor,
+        "edit",
+        "cli_engine",
+        Some((&bin, &edit.to_string())),
+    )?;
+    authorize(
+        &mut client,
+        &mut cursor,
+        "edit",
+        "cli_engine",
+        Some((&bin, "changed the middle line")),
+    )?;
+    answer(&mut client, &mut cursor, "你好")?;
+    let request = codex_request(&bin)?;
+    let brief: Value =
+        serde_json::from_str(request["messages"][0]["content"].as_str().ok_or("brief")?)?;
+    assert_eq!(brief["paths"], json!(["result.txt"]));
+    assert_eq!(
+        brief["prior_inspection"],
+        json!({"step_id":"step-1","summary":"draft is on line two"})
+    );
+    assert_eq!(brief["constraints"], json!(["Preserve surrounding lines"]));
+    assert_eq!(
+        brief["acceptance_criteria"],
+        json!(["Middle line is final"])
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("result.txt"))?,
+        "first\nfinal\nlast\n"
+    );
+
+    ENGINE_FIXTURE.install(&bin.join("descendant.exe"))?;
+    fs::write(bin.join("stall"), [])?;
+    client.command(&orchestrate(&session, "cancel", "inspect only"))?;
+    authorize(
+        &mut client,
+        &mut cursor,
+        "cancel",
+        "cli_engine",
+        Some((&bin, "")),
+    )?;
+    workflow(&mut client, &mut cursor, |event| {
+        assert!(!matches!(
+            event,
+            Payload::TextDelta { .. } | Payload::ApprovalRequested { .. }
+        ));
+        matches!(event,Payload::ToolStarted {tool,..} if tool=="cli_command")
+    })?;
+    cancel_running_child(&mut client, &mut cursor, &bin, "cancel")?;
+    assert!(
+        !codex_request(&bin)?["tools"]
+            .to_string()
+            .contains("create_file")
+    );
+    let review = last_message(&peer.join().map_err(|_| "mock API failed")?)?;
+    assert_eq!(review["summary"], "changed the middle line");
+    assert_eq!(review["changed_files"], json!(["result.txt"]));
+    assert_eq!(
+        review["turn_diff_stat"]["step_ranges"],
+        json!([{
+            "path":"result.txt","old_start":2,"new_start":2,"added":1,"removed":1
+        }])
+    );
+    assert_eq!(
+        review["checks"],
+        json!({"build":"not_configured","test":"not_configured"})
+    );
+    assert_eq!(review["workspace_verified"], true);
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}

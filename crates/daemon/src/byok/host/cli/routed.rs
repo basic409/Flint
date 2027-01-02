@@ -82,6 +82,18 @@ impl Step<'_> {
         input: &str,
         call: String,
     ) -> Result<String> {
+        self.run_in_phase(channel, audit, usage, input, call, TaskState::Running)
+    }
+
+    pub fn run_in_phase(
+        &self,
+        channel: &mut harness::Approval<'_, '_>,
+        audit: &mut History,
+        usage: Usage,
+        input: &str,
+        call: String,
+        phase: TaskState,
+    ) -> Result<String> {
         let Profile { profile, digest } = self.driver;
         let deadline = self.deadline.min(Instant::now() + Duration::from_secs(180));
         let program = PinnedCli::pin_profile(
@@ -97,6 +109,7 @@ impl Step<'_> {
             stream.routed = Some(engines::Routed {
                 call,
                 planner: self.planner,
+                phase,
                 keys: self.keys.to_vec(),
             });
             invoke(
@@ -139,8 +152,100 @@ impl Step<'_> {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Call {
+    #[serde(alias = "name")]
     tool: String,
+    #[serde(alias = "args")]
     arguments: Value,
+}
+
+fn frame(answer: &str) -> Option<&str> {
+    let text = answer.trim().trim_start_matches('\u{feff}').trim_start();
+    for fence in ["```", "~~~"] {
+        if let Some(body) = text.strip_prefix(fence) {
+            let body = body.strip_suffix(fence)?.trim();
+            if body.starts_with('{') {
+                return Some(body);
+            }
+            return body
+                .get(..4)?
+                .eq_ignore_ascii_case("json")
+                .then(|| body[4..].trim())
+                .filter(|json| json.starts_with('{'));
+        }
+    }
+    Some(text)
+}
+
+fn plan_tool(name: &str) -> bool {
+    matches!(name, "set_plan_outline" | "delegate_task" | "propose_plan")
+}
+
+fn looks_like_proposal(text: &str) -> bool {
+    text.contains("\"tool\"")
+        || text.contains("\"steps\"")
+        || (text.contains("\"name\"")
+            && (text.contains("\"arguments\"") || text.contains("\"args\"")))
+}
+
+// A single full message may contain a fenced plan. Never mine prose for a
+// command or interpret an example alongside other text as an authorization.
+fn proposal(answer: &str, plan_only: bool) -> Result<Option<Call>> {
+    let invalid = || failure("cli_invalid_reply");
+    let Some(text) = frame(answer) else {
+        if looks_like_proposal(answer) {
+            return Err(invalid());
+        }
+        return Ok(None);
+    };
+    if !text.starts_with('{') {
+        return Ok(None);
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return if looks_like_proposal(text) {
+            Err(invalid())
+        } else {
+            Ok(None)
+        };
+    };
+    if value.as_object().is_some_and(|o| o.len() == 1) && value["steps"][0].is_object() {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Plan {
+            steps: Vec<Value>,
+        }
+        let plan: Plan = serde_json::from_str(text).map_err(|_| invalid())?;
+        let first = plan.steps.first().ok_or_else(invalid)?;
+        let tool = if first.get("paths").is_some() {
+            "propose_plan"
+        } else if first.get("title").is_some() {
+            "set_plan_outline"
+        } else {
+            return Ok(None);
+        };
+        return Ok(Some(Call {
+            tool: tool.into(),
+            arguments: value,
+        }));
+    }
+    let name = value
+        .get("tool")
+        .or_else(|| value.get("name"))
+        .and_then(Value::as_str);
+    let plan = name.is_some_and(plan_tool);
+    if !plan && (plan_only || value.get("tool").is_none()) {
+        return Ok(None);
+    }
+    if !plan && value.get("arguments").is_none() {
+        return Err(invalid());
+    }
+    // Re-decode the original frame. Serde rejects duplicate fields (including
+    // aliases), extra authority fields and caller-supplied IDs.
+    let mut call: Call = serde_json::from_str(text).map_err(|_| invalid())?;
+    if plan && let Some(args) = call.arguments.as_str() {
+        call.arguments =
+            serde_json::from_str(frame(args).ok_or_else(invalid)?).map_err(|_| invalid())?;
+    }
+    Ok(Some(call))
 }
 
 pub(in crate::byok::host) fn reply(
@@ -148,25 +253,18 @@ pub(in crate::byok::host) fn reply(
     step: u32,
     answer: &str,
 ) -> Result<Option<ToolRound>> {
-    let text = answer.trim();
-    let text = text
-        .strip_prefix("```json")
-        .or_else(|| text.strip_prefix("```"))
-        .and_then(|s| s.strip_suffix("```"))
-        .unwrap_or(text)
-        .trim();
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        if text.starts_with('{') && text.contains("\"tool\"") {
-            return Err(failure("cli_invalid_reply"));
-        }
+    decode_reply(tools, step, answer, false)
+}
+
+pub(in crate::byok::host) fn decode_reply(
+    tools: &ToolConversation,
+    step: u32,
+    answer: &str,
+    plan_only: bool,
+) -> Result<Option<ToolRound>> {
+    let Some(call) = proposal(answer, plan_only)? else {
         return Ok(None);
     };
-    if value.get("tool").is_none() {
-        return Ok(None);
-    }
-    // Decode from the original frame so duplicate tool or arguments fields
-    // are rejected rather than silently taking the last value.
-    let call: Call = serde_json::from_str(text).map_err(|_| failure("cli_invalid_reply"))?;
     tools
         .local_call(&format!("local-{step}"), &call.tool, call.arguments)
         .map(Some)
@@ -176,6 +274,40 @@ pub(in crate::byok::host) fn reply(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fenced_plans_are_single_frames_and_only_use_offered_planning_tools() -> Result<()> {
+        let mut tools = ToolConversation::new(ProviderFormat::OpenAiCompatible);
+        tools.define("set_plan_outline", "outline", json!({}));
+        tools.define("read_file", "read", json!({}));
+        let outline = json!({"steps":[{"id":"one","title":"inspect"},{"id":"two","title":"test"}]});
+        let call = json!({"name":"set_plan_outline","arguments":outline.to_string()});
+        for answer in [
+            format!("\u{feff}``` JSON\r\n{call}\r\n```"),
+            format!("~~~json\n{outline}\n~~~"),
+            format!("```{outline}```"),
+        ] {
+            let round = decode_reply(&tools, 3, &answer, true)?.ok_or(ExecutionError::State)?;
+            assert_eq!(round.calls.len(), 1);
+            assert_eq!(round.calls[0].arguments, outline);
+            assert_eq!(round.calls[0].id, "local-3");
+        }
+        for invalid in [
+            format!("```json\n{call}"),
+            format!("{call}\n{call}"),
+            r#"{"name":"set_plan_outline","tool":"set_plan_outline","arguments":{}}"#.into(),
+            r#"{"steps":[],"steps":[{"id":"one","title":"x"}]}"#.into(),
+            r#"{"tool":"delegate_task","arguments":{}}"#.into(),
+        ] {
+            assert!(
+                decode_reply(&tools, 3, &invalid, true).is_err(),
+                "{invalid}"
+            );
+        }
+        assert!(decode_reply(&tools, 3, &format!("Example\n{call}"), true)?.is_none());
+        assert!(decode_reply(&tools, 3, r#"{"tool":"read_file","arguments":{}}"#, true)?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn local_calls_require_complete_frames_and_an_offered_tool() {

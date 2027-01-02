@@ -765,9 +765,14 @@ impl Turn<'_> {
                 || verification.configured()
                 || edited
                 || !failed_operations.is_empty();
+            let detect_plan = executor.is_some()
+                && !delegated
+                && matches!(prepared, Prepared::Api(_))
+                && chat.format == flint_core::ProviderFormat::OpenAiCompatible;
             let stream::Completion {
                 text: mut step_text,
-                round,
+                mut round,
+                held,
                 usage: last_usage,
                 finish_reason,
             } = match prepared {
@@ -790,12 +795,19 @@ impl Turn<'_> {
                             output: self.output,
                         },
                     }
-                    .run(
+                    .run_in_phase(
                         &mut channel,
                         &mut audit,
                         initial,
                         &input,
                         format!("cli-role-{step}"),
+                        if delegated || executor.is_none() {
+                            TaskState::Running
+                        } else if review.is_some() {
+                            TaskState::Verifying
+                        } else {
+                            TaskState::Planning
+                        },
                     )?;
                     bytes = bytes.saturating_add(text.len());
                     if bytes > super::super::MAX_OUTPUT_BYTES {
@@ -823,9 +835,15 @@ impl Turn<'_> {
                         first: step == 0,
                         staged: delegated || staged,
                     }
-                    .run(&runtime, prepared, &mut bytes)?
+                    .run_with_plan_detection(
+                        &runtime,
+                        prepared,
+                        &mut bytes,
+                        detect_plan,
+                    )?
                 }
             };
+            let staged = staged || held;
             match (&mut chat.system, system_bytes) {
                 (Some(text), Some(len)) => text.truncate(len),
                 _ => chat.system = None,
@@ -867,6 +885,12 @@ impl Turn<'_> {
                 )
             {
                 return Err(ByokError::Incomplete.into());
+            }
+            if held && round.is_none() {
+                // Only after a complete, successful response. This path is
+                // limited to the coordinator's offered planning tools.
+                round = routed::decode_reply(transcript, step, &step_text, true)
+                    .map_err(|_| ByokError::Incomplete)?;
             }
             let usage = last_usage.as_deref();
             if allow_write {
@@ -960,6 +984,7 @@ impl Turn<'_> {
                                 Outcome::NeedsRepair(correction)
                             }
                             Ok(Some(correction)) => {
+                                child.step.repairs.push(correction.check_id);
                                 child
                                     .step
                                     .transcript
@@ -980,11 +1005,6 @@ impl Turn<'_> {
                             }
                         }
                     };
-                    let stats = orchestration::diff_stat(
-                        &audit,
-                        &self.task.session_id,
-                        self.writer.number(),
-                    )?;
                     let child = work.take().ok_or(ExecutionError::State)?;
                     hooks.report(self, matches!(outcome, Outcome::Verified), &mut step_text);
                     *review = Some(child.report(
@@ -992,7 +1012,7 @@ impl Turn<'_> {
                         &mut conversation,
                         outcome,
                         &step_text,
-                        stats,
+                        &audit,
                         verification.configured(),
                     )?);
                     self.loop_guard = Default::default();
@@ -1102,6 +1122,7 @@ impl Turn<'_> {
                     review.as_ref(),
                     (self.task.mode == AgentMode::Plan).then_some(scope.as_slice()),
                     &delegations,
+                    &self.mcp.keys,
                 );
                 self.publish(Payload::ToolStarted {
                     call_id: id.clone(),
@@ -1265,7 +1286,7 @@ impl Turn<'_> {
                         failed_operations.remove(&operation);
                         edited |= edit;
                         if edit && let Some(child) = work {
-                            child.step.changed.insert(operation.1);
+                            child.step.changed.insert(PathBuf::from(operation.1));
                         }
                     } else {
                         failed_operations.insert(operation);

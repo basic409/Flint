@@ -448,16 +448,19 @@ struct Invocation<'a, 'b, 'w> {
 impl flint_core::CliObserver for Invocation<'_, '_, '_> {
     fn consumed(&mut self) -> std::result::Result<(), StopHookError> {
         self.consumed = true;
+        let state = self
+            .stream
+            .as_mut()
+            .and_then(|stream| stream.routed.as_mut())
+            .map_or(TaskState::Running, |route| {
+                std::mem::replace(&mut route.phase, TaskState::Running)
+            });
         self.channel
             .publish(Payload::ApprovalResolved {
                 request_id: self.request.request_id.clone(),
                 approved: true,
             })
-            .and_then(|()| {
-                self.channel.publish(Payload::TaskStateChanged {
-                    state: TaskState::Running,
-                })
-            })
+            .and_then(|()| self.channel.publish(Payload::TaskStateChanged { state }))
             .map_err(|_| StopHookError::Runner("CLI authorization publication failed".into()))?;
         self.output
             .line(&format!("── {} ──", self.call))

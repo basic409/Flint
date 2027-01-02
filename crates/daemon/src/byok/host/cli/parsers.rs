@@ -345,6 +345,11 @@ fn content(value: &Value) -> Option<&str> {
 }
 
 fn thinking(value: &Value, events: &mut Vec<CliStreamEvent>) {
+    // Prefer the provider's display summary over the underlying reasoning.
+    if let Some(summary) = content(&value["summary"]).filter(|text| !text.trim().is_empty()) {
+        events.push(ThinkingDelta(summary.to_owned()));
+        return;
+    }
     if let Some(text) = field(
         value,
         &[
