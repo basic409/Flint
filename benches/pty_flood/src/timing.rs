@@ -10,7 +10,7 @@ use std::{
 pub const ROWS_HEADER: &str = "pid,emit_start_us,half_us,emit_end_us";
 pub const CONPTY_HEADER: &str = "pid,child_pid,vt_bytes,eof_us,marker_us";
 // ConPTY may add control sequences and CRs. Count only the UTF-8 row and LF.
-const MIN_BYTES: u64 = (LINES * ("row-000000".len() + BODY.len() + 1)) as u64;
+pub const MIN_BYTES: u64 = (LINES * ("row-000000".len() + BODY.len() + 1)) as u64;
 
 #[derive(Debug)]
 pub struct Timing {

@@ -1,4 +1,250 @@
 use super::*;
+use flint_protocol::{CompactionState, CompressionConfig};
+
+fn await_compaction(
+    client: &mut LocalHistoryClient,
+    session: &str,
+) -> Result<CompactionState, Box<dyn std::error::Error>> {
+    for _ in 0..300 {
+        let Reply::ContextCompaction { state } = client.command(&Command::CompactionStatus {
+            session_id: session.into(),
+        })?
+        else {
+            return Err("missing status".into());
+        };
+        if state != CompactionState::Running {
+            return Ok(state);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    Err("summary did not finish".into())
+}
+
+#[test]
+fn manual_compaction_is_tool_free_metered_and_keeps_the_original_turn() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    let store = tmp.path().join("private");
+    fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    configure_summary(&mut client)?;
+    client.command(&Command::SetCompression {
+        compression: CompressionConfig {
+            auto_enabled: false,
+            threshold_tokens: Some(1),
+            threshold_percent: None,
+        },
+    })?;
+    let compact = || Command::CompactContext {
+        session_id: session.clone(),
+    };
+    assert!(matches!(
+        client.command(&compact())?,
+        Reply::ContextCompaction {
+            state: CompactionState::Empty
+        }
+    ));
+    let mut db = flint_storage::History::open(&store)?;
+    let usage = serde_json::from_value(json!({
+        "request_id":"seed","provider":"p","model":"local","role":"Executor","confidence":"Unknown"
+    }))?;
+    let original = concat!("只改 src/main.rs\n", "密", "码", "字段需要隐藏");
+    db.start_streamed_ask(&session, "seed", "seed", original, &usage, 1)?
+        .finish(flint_storage::AskOutcome::Answered("完成检查"), 2)?;
+    let before = db.event_head(&session)?;
+    assert!(db.automatic_summary_batch(&session, 4096, 4096)?.is_none());
+    assert!(matches!(
+        client.command(&compact())?,
+        Reply::ContextCompaction {
+            state: CompactionState::Running
+        }
+    ));
+    let (mut socket, _) = listener.accept()?;
+    let body: Value = serde_json::from_slice(&read_request(&mut socket))?;
+    assert_eq!(body["model"], "summary");
+    assert!(body["tools"].is_null());
+    let messages = body["messages"].to_string();
+    assert!(messages.contains("工程交接单") && messages.contains("只改 src/main.rs"));
+    assert!(!messages.contains("字段需要隐藏"));
+    assert!(matches!(
+        client.command(&compact())?,
+        Reply::ContextCompaction {
+            state: CompactionState::Running
+        }
+    ));
+    assert!(client.command(&send(&session, "busy", "wait")).is_err());
+    for command in [
+        Command::SelectModel {
+            session_id: session.clone(),
+            model: Some(reference("p", "local")),
+        },
+        Command::SelectPlanner {
+            session_id: session.clone(),
+            enabled: false,
+        },
+        Command::SelectCli {
+            session_id: session.clone(),
+        },
+        Command::DeleteSession {
+            session_id: session.clone(),
+        },
+    ] {
+        assert!(matches!(
+            client.command(&command),
+            Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+                if reason.contains("正在压缩")
+        ));
+    }
+    assert!(matches!(
+        client.command(&Command::Shutdown { force: false })?,
+        Reply::ShutdownBusy { active_tasks: 1 }
+    ));
+    let answer = String::from_utf8(full_body())?
+        .replace("你好", concat!("交接摘要\\n", "密", "码", "字段不应回放"));
+    reply_sse(&mut socket, answer.as_bytes());
+    assert_eq!(
+        await_compaction(&mut client, &session)?,
+        CompactionState::Completed
+    );
+    let context = db.chat_context(&session)?;
+    assert_eq!(context.len(), 1);
+    assert!(context[0].0.contains("through #1"));
+    assert!(context[0].1.contains("交接摘要") && !context[0].1.contains("字段不应回放"));
+    assert_eq!(db.last_turn(&session)?, 1);
+    assert_eq!(db.event_head(&session)?, before);
+    assert_eq!(db.next_export_turn(&session, 0, 1)?.user_text, original);
+    let ledger = db.usage_page(flint_storage::UsageScope::Session(&session), None, 10)?;
+    assert_eq!(ledger.len(), 2);
+    assert_eq!(ledger[0].usage.role, ModelRole::Summarizer);
+    assert_eq!(ledger[0].usage.input_tokens, Some(12));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn configured_waterlines_use_reported_tokens_and_ignore_disabled_or_invalid_settings() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    let store = tmp.path().join("private");
+    fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    configure_summary(&mut client)?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let worker = thread::spawn(move || {
+        let reply = String::from_utf8(full_body())
+            .expect("fixture")
+            .replace("12,", "6140,");
+        let first = respond(&listener, reply.as_bytes());
+        let second = respond(&listener, &full_body());
+        let third = respond(&listener, &full_body());
+        [first, second, third]
+    });
+    client.command(&send(&session, "initial", "任务"))?;
+    workflow(&mut client, &mut cursor, completed)?;
+    let db = flint_storage::History::open(&store)?;
+    let set = |auto_enabled, threshold_tokens, threshold_percent| Command::SetCompression {
+        compression: CompressionConfig {
+            auto_enabled,
+            threshold_tokens,
+            threshold_percent,
+        },
+    };
+    for invalid in [
+        set(true, Some(0), None),
+        set(true, None, Some(101)),
+        set(true, Some(1), Some(1)),
+    ] {
+        assert!(client.command(&invalid).is_err());
+    }
+    for (command, expected) in [
+        (set(false, Some(1), None), false),
+        (set(true, Some(100_000), None), false),
+        (set(true, Some(6145), None), false),
+        (set(true, Some(6144), None), true),
+        (set(true, None, Some(76)), false),
+        (set(true, None, Some(75)), true),
+    ] {
+        client.command(&command)?;
+        assert_eq!(
+            db.automatic_summary_batch(&session, 4096, 4096)?.is_some(),
+            expected
+        );
+    }
+    client.command(&send(&session, "after", "继续"))?;
+    workflow(&mut client, &mut cursor, completed)?;
+    let [first, summary, primary] = worker.join().expect("provider");
+    assert_eq!(first["model"], "local");
+    assert_eq!(summary["model"], "summary");
+    assert!(primary["messages"].to_string().contains("through #1"));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn tool_replay_respects_custom_waterline_and_off_switch() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    fs::create_dir(&root)?;
+    fs::write(
+        root.join("notes.txt"),
+        format!("{}sentinel", "x".repeat(15_000)),
+    )?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("private"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let worker = thread::spawn(move || {
+        let mut replays = Vec::new();
+        for _ in 0..3 {
+            let read = |size| calls(&[("read_file", json!({"path":"notes.txt","max_bytes":size}))]);
+            respond(&listener, &read(20_000));
+            let first = respond(&listener, &read(10));
+            let replay = respond(&listener, &full_body());
+            replays.push((
+                first["messages"].to_string().contains("sentinel"),
+                replay["messages"].to_string().contains("sentinel"),
+            ));
+        }
+        replays
+    });
+    for (turn, auto_enabled, threshold) in [
+        ("off", false, 1),
+        ("high", true, 100_000),
+        ("low", true, 100),
+    ] {
+        client.command(&Command::SetCompression {
+            compression: CompressionConfig {
+                auto_enabled,
+                threshold_tokens: Some(threshold),
+                threshold_percent: None,
+            },
+        })?;
+        client.command(&send(&session, turn, "检查"))?;
+        workflow(&mut client, &mut cursor, completed)?;
+    }
+    assert_eq!(
+        worker.join().expect("tool replay"),
+        [(true, true), (true, true), (true, false)]
+    );
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
 
 fn long_model(id: &str) -> Command {
     let mut command = model("p", id, true);

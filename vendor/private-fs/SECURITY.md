@@ -4,7 +4,7 @@
 Linux, macOS, Windows, FreeBSD 15.1+, and NetBSD 11.0+ filesystems that truthfully
 report metadata, enforce native access controls, and honor creation-time mode
 or security-descriptor requests. It rejects hostile namespace state rather than
-repairing it implicitly. Root/administrator bypass, the kernel, storage firmware,
+repairing it implicitly. Bypass by root or other elevated accounts, the kernel, storage firmware,
 process compromise, privileged access-control bypass, and actors sharing the
 effective UID or Windows TokenUser are outside the isolation boundary. This is access control, not encryption.
 Do not give an untrusted same-principal actor write access to a private tree.
@@ -17,7 +17,7 @@ Do not give an untrusted same-principal actor write access to a private tree.
   mode may be normalized through the newly held descriptor.
 - Unix ownership is the effective UID. Windows ownership is the process TokenUser,
   with a protected DACL containing exactly one noninheritable full-access user ACE.
-  No extra SYSTEM or administrator grant is inserted.
+  No extra grant is added for SYSTEM or elevated accounts.
 - Relative paths reject roots, prefixes, traversal, interior dots, NULs, and colons
   (including Windows alternate streams). Unix also rejects backslashes. Native
   names are passed without lossy Unicode conversion; filesystem encoding rules

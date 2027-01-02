@@ -1,0 +1,79 @@
+# Releasing Flint
+
+**English** &nbsp;|&nbsp; [简体中文](zh-CN/RELEASING.md)
+
+## Rehearse a release
+
+Run the [Release workflow](../.github/workflows/release.yml) manually with a version
+such as `1.2.3` or `1.2.3-rc.1`. Use SemVer without the leading `v`, up to 64
+characters. The major, minor and patch numbers must each fit in an unsigned
+64-bit integer for the desktop updater. A manual run builds and verifies the
+packages and saves the Actions artifacts. Only a tag push such as `v1.2.3` can
+publish a GitHub Release. A tag such as `v1.2.3-rc.1` produces a prerelease.
+
+Windows, Linux and macOS build independently after the version check. Publishing
+requires all three builds and the manifest checks to pass. Only the publish job
+has write access to repository contents.
+
+## Check the assets
+
+Replace `<version>` with the version without `v`. Filenames are case-sensitive.
+
+| Release file | Contents |
+| --- | --- |
+| `Flint-v<version>-windows-x64-setup.exe` | Per-user NSIS installer for Winget |
+| `Flint-v<version>-windows-x64.zip` | Portable desktop, daemon and CLI for Scoop |
+| `Flint-v<version>-linux-x86_64-cli.tar.gz` | Linux daemon, CLI, installer script and docs |
+| `Flint-v<version>-macos-arm64-cli.tar.gz` | Apple silicon daemon, CLI, installer script and docs |
+| `Flint-v<version>-manifests.zip` | Winget YAML, Scoop JSON and Homebrew formula |
+| `SHA256SUMS.txt` | SHA256 for each of the five files above |
+
+Homebrew uses the CLI archive for each OS. Without a Linux desktop build,
+the workflow checks the Debian and AppDir layouts with `--dry-run`. If a Linux
+desktop bundle is present, the packages go into a separate `linux-desktop-review`
+artifact. The release excludes Linux desktop packages and macOS DMGs.
+
+For a rehearsal, unpack `release-windows-x64`, `release-linux-x86_64`,
+`release-macos-arm64` and `release-manifests` into separate directories. Copy the
+five files in the table and the unified `SHA256SUMS.txt` from `release-manifests`
+into a clean directory. Run one of these commands there and check that all five
+filenames match the table and pass verification.
+
+```bash
+sha256sum -c SHA256SUMS.txt      # Linux
+shasum -a 256 -c SHA256SUMS.txt  # macOS
+```
+
+If a file is missing or a checksum differs, check the version and rerun the
+affected build before publishing.
+
+## Render and verify manifests locally
+
+Use Python 3.10 or later with PyYAML or Ruby available for YAML parsing.
+The last command requires Ruby.
+Run these commands from the repository root with the checked files in `dist/`.
+
+```bash
+python -m unittest packaging/test_packaging.py -v
+python packaging/render-manifests.py --dry-run
+python packaging/render-manifests.py --version 1.2.3-rc.1 \
+  --checksums-file dist/SHA256SUMS.txt --output-dir dist/manifests --verify-output
+ruby -c dist/manifests/homebrew/flint.rb
+```
+
+The `--dry-run` option checks the manifests without writing files. For the example above, use the combined checksums
+for `1.2.3-rc.1`. Each line contains 64 hexadecimal digits, two spaces and a
+top-level filename. The renderer also accepts the binary marker (a space and
+`*`) and an optional `./` prefix. It reads the digests from the list, so verify
+the downloads first.
+
+The renderer checks syntax, versions, download URLs, hashes and unresolved
+placeholders. With `--verify-output`, it rejects extra files in the three
+manifest subdirectories and reads back each generated file. The workflow also
+runs Ruby's syntax checker. The Winget file contains three YAML documents for
+review. Split them into separate files before submitting to Winget. The workflow
+does not publish to package registries.
+
+`--checksums` remains an alias for `--checksums-file`. To override an entry,
+supply its independently verified digest with `--windows-installer-sha256`,
+`--windows-zip-sha256`, `--linux-cli-sha256` or `--macos-cli-sha256`.

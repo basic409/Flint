@@ -798,6 +798,256 @@ void main() {
     },
   );
 
+  testWidgets(
+    'empty live reply yields immediately to thinking and visible text',
+    (tester) async {
+      final session = await _pumpWorkflow(tester, [], running: true);
+      expect(find.text('正在思考…'), findsOneWidget);
+      expect(find.byType(FlintSpinner), findsOneWidget);
+      session.accept(_evt('s-1', 2, const PayloadTextDelta(text: ' ')));
+      await tester.pump();
+      expect(find.text('正在思考…'), findsOneWidget);
+      session.accept(_evt('s-1', 3, const PayloadThinkingDelta(text: '分析需求')));
+      await tester.pump();
+      expect(find.text('正在思考…'), findsOneWidget);
+      expect(find.textContaining('1 次思考'), findsOneWidget);
+      session.accept(_evt('s-1', 4, const PayloadTextDelta(text: '收到')));
+      await tester.pump();
+      expect(find.text('正在思考…'), findsNothing);
+      expect(find.byType(FlintMarkdown), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'streaming snapshot waits without task IDs, ends on plain text or error',
+    (tester) async {
+      final session = _makeController();
+      addTearDown(session.dispose);
+      session.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              artifacts: [],
+              number: 1,
+              userText: '问题',
+              assistantText: '',
+              askState: AskState.streaming,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(body: FlintTranscript(session: session)),
+        ),
+      );
+      expect(find.text('正在思考…'), findsOneWidget);
+      session.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              artifacts: [],
+              number: 1,
+              userText: '问题',
+              assistantText: '回复',
+              askState: AskState.answered,
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('正在思考…'), findsNothing);
+      expect(find.byType(FlintMarkdown), findsOneWidget);
+      session.synchronize(
+        const HistoryPage(
+          sessionId: 's-1',
+          turns: [
+            HistoryTurn(
+              artifacts: [],
+              number: 2,
+              userText: '追问',
+              assistantText: '',
+              askState: AskState.streaming,
+              taskId: 'task-1',
+              turnId: 'turn-1',
+            ),
+          ],
+        ),
+      );
+      await tester.pump();
+      expect(find.text('正在思考…'), findsOneWidget);
+      session.accept(
+        _evt(
+          's-1',
+          1,
+          const PayloadError(code: 'failed', message: '请求失败', retryable: true),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('正在思考…'), findsNothing);
+      expect(find.text('请求失败'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'orchestration follows the active role until the first response',
+    (tester) async {
+      final session = await _pumpWorkflow(tester, [], running: true);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: Scaffold(
+            body: FlintTranscript(session: session, orchestrating: true),
+          ),
+        ),
+      );
+      for (final (role, label) in [
+        (ModelRole.planner, '主力规划正在思考…'),
+        (ModelRole.executor, '执行模型正在处理…'),
+      ]) {
+        session.accept(
+          _evt(
+            's-1',
+            role.index + 2,
+            PayloadUsageUpdated(
+              usage: Usage(
+                requestId: role.name,
+                provider: 'provider',
+                model: 'model',
+                role: role,
+                confidence: Confidence.unknown,
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        expect(find.text(label), findsOneWidget);
+        expect(find.byType(FlintSpinner), findsOneWidget);
+      }
+      session.accept(_evt('s-1', 6, const PayloadTextDelta(text: '完成')));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintSpinner), findsNothing);
+      expect(find.byType(FlintMarkdown), findsOneWidget);
+    },
+  );
+
+  testWidgets('workflow hands the waiting indicator to the next actor', (
+    tester,
+  ) async {
+    PayloadUsageUpdated reserve(ModelRole role) => PayloadUsageUpdated(
+      usage: Usage(
+        requestId: role.name,
+        provider: 'provider',
+        model: role.name,
+        role: role,
+        confidence: Confidence.unknown,
+      ),
+    );
+    final session = await _pumpWorkflow(tester, [
+      reserve(ModelRole.planner),
+      const PayloadThinkingDelta(text: '拟定方案'),
+    ], running: true);
+    expect(find.text('正在思考…'), findsOneWidget);
+    session.accept(_evt('s-1', 4, reserve(ModelRole.executor)));
+    await tester.pump();
+    expect(find.text('正在思考…'), findsNothing);
+    expect(find.textContaining('执行模型正在处理…'), findsOneWidget);
+    session.accept(_evt('s-1', 5, const PayloadTextDelta(text: '开始执行')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('执行模型正在处理…'), findsNothing);
+  });
+
+  testWidgets('a pending approval or error stops the active thinking stage', (
+    tester,
+  ) async {
+    final session = await _pumpWorkflow(tester, [
+      const PayloadThinkingDelta(text: '分析需求'),
+    ], running: true);
+    final thinking = find.text('正在思考…');
+    expect(thinking, findsOneWidget);
+    session.accept(
+      _evt(
+        's-1',
+        3,
+        const PayloadApprovalRequested(
+          requestId: 'approval',
+          callId: 'call',
+          operation: 'read_file',
+          target: 'sample.txt',
+          arguments: [],
+          impact: '读取文件',
+          risk: '只读',
+        ),
+      ),
+    );
+    await tester.pump();
+    expect(thinking, findsNothing);
+    session.accept(
+      _evt(
+        's-1',
+        4,
+        const PayloadTaskStateChanged(state: TaskState.awaitingApproval),
+      ),
+    );
+    session.accept(
+      _evt(
+        's-1',
+        5,
+        const PayloadApprovalResolved(requestId: 'approval', approved: true),
+      ),
+    );
+    await tester.pump();
+    expect(thinking, findsNothing);
+    session.accept(
+      _evt('s-1', 6, const PayloadTaskStateChanged(state: TaskState.running)),
+    );
+    await tester.pump();
+    expect(thinking, findsOneWidget);
+    session.accept(
+      _evt(
+        's-1',
+        7,
+        const PayloadError(code: 'failed', message: '请求失败', retryable: true),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(thinking, findsNothing);
+    expect(find.text('请求失败'), findsOneWidget);
+  });
+
+  testWidgets('automatic summary events update only the running turn', (
+    tester,
+  ) async {
+    final session = await _pumpWorkflow(tester, [], running: true);
+    const start = PayloadToolStarted(
+      callId: 'context-summary',
+      tool: 'summarize_context',
+    );
+    session.accept(_evt('s-1', 2, start));
+    await tester.pump();
+    expect(find.text('正在压缩上下文…'), findsOneWidget);
+    expect(find.text('正在思考…'), findsNothing);
+    session.accept(
+      _evt(
+        's-1',
+        3,
+        const PayloadToolCompleted(callId: 'context-summary', success: true),
+      ),
+    );
+    await tester.pump();
+    expect(find.text('已压缩上下文，保留历史原文'), findsOneWidget);
+    session.accept(
+      _evt('s-1', 4, const PayloadTaskStateChanged(state: TaskState.completed)),
+    );
+    session.dismissCompaction();
+    session.accept(_evt('s-1', 5, start));
+    await tester.pumpAndSettle();
+    expect(session.compactionFeedback.value, isNull);
+  });
+
   testWidgets('Workflow keeps the streaming thought collapsible at the end', (
     tester,
   ) async {
@@ -1245,6 +1495,251 @@ void main() {
     });
   });
 
+  testWidgets('费用接近上限时确认再发送，取消保留草稿，未知费用直接发送', (tester) async {
+    final sends = <DesktopCommandSend>[];
+    var known = true;
+    await _pumpShell(tester, (cmd) async {
+      if (cmd is DesktopCommandSessions) return _cliSessions();
+      if (cmd is DesktopCommandReadUsageTotals) {
+        final charges = UsageAmounts(
+          unknownRequests: WireU64(known ? '0' : '1'),
+          subtotals: [
+            if (known)
+              UsageAmount(
+                currency: 'USD',
+                confidence: Confidence.reported,
+                requestCount: WireU64('1'),
+                amount: '8.5',
+              ),
+          ],
+        );
+        return DesktopReplyUsageTotals(
+          sessionId: cmd.sessionId,
+          totals: SessionUsageTotals(
+            requestCount: WireU64('1'),
+            original: charges,
+            display: charges,
+          ),
+        );
+      }
+      if (cmd is DesktopCommandSend) sends.add(cmd);
+      return const DesktopReplyAccepted();
+    });
+    await tester.tap(find.text('普通问答'));
+    await tester.pumpAndSettle();
+    final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+    final session = composer.session!;
+    session.synchronize(const HistoryPage(sessionId: 'b', turns: []));
+    session.setCaughtUp(true);
+    session.setCostLimit(10);
+    await tester.pumpAndSettle();
+    final field = find.descendant(
+      of: find.byType(FlintComposer),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(field, '检查费用');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('继续发送'), findsOneWidget);
+    expect(sends, isEmpty);
+    await tester.tap(find.text('取消'));
+    await tester.pumpAndSettle();
+    expect(sends, isEmpty);
+    expect(composer.controller.text, '检查费用');
+    final send = find.byKey(const ValueKey('composer-send'));
+    await tester.tap(send);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('继续发送'));
+    await tester.pumpAndSettle();
+    expect(sends.single.prompt, '检查费用');
+    expect(sends.single.sessionId, 'b');
+    known = false;
+    session.setCaughtUp(false);
+    session.setCaughtUp(true);
+    await tester.pumpAndSettle();
+    await tester.enterText(field, '继续');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('继续发送'), findsNothing);
+    expect(sends.map((s) => s.prompt), ['检查费用', '继续']);
+  });
+
+  testWidgets(
+    'model menu exits orchestration even for the same executor and restores both routes',
+    (tester) async {
+      final settings = _sampleSettings();
+      var model = settings.routing.executor!;
+      var planner = false;
+      final commands = <DesktopCommand>[];
+      Future<DesktopReply> command(DesktopCommand cmd) async {
+        commands.add(cmd);
+        switch (cmd) {
+          case DesktopCommandSessions():
+            return DesktopReplySessions(
+              settings: settings,
+              sessions: [
+                ChatSession(
+                  sessionId: 'first',
+                  label: '切换模式',
+                  after: WireU64('0'),
+                  model: model,
+                  planner: planner ? true : null,
+                ),
+                ChatSession(
+                  sessionId: 'second',
+                  label: '其他会话',
+                  after: WireU64('0'),
+                ),
+              ],
+            );
+          case DesktopCommandSelectModel():
+            model = cmd.model!;
+          case DesktopCommandSelectPlanner():
+            planner = cmd.enabled;
+          default:
+            break;
+        }
+        return const DesktopReplyAccepted();
+      }
+
+      final menu = find.byKey(const ValueKey('composer-model'));
+      FlintComposer composer() => tester.widget(find.byType(FlintComposer));
+      FlintUsageButton usage() => tester.widget(find.byType(FlintUsageButton));
+      Future<void> tap(Finder target) async {
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> choose(String label) async {
+        await tap(menu);
+        expect(find.text('双模型编排'), findsOneWidget);
+        expect(find.text('单独模型'), findsOneWidget);
+        expect(
+          tester.widget<FlintPopoverMenu>(menu).index,
+          composer().orchestrating ? 0 : greaterThan(0),
+        );
+        await tap(find.text(label));
+      }
+
+      Future<void> send(ModelRole role) async {
+        await tester.enterText(find.byType(TextField).last, '检查模型');
+        await tester.pump();
+        await tap(find.byKey(const ValueKey('composer-send')));
+        expect(commands.whereType<DesktopCommandSend>().last.role, role);
+      }
+
+      await _pumpShell(tester, command);
+      await choose('双模型编排');
+      expect(composer().orchestrating, isTrue);
+      await choose('DeepSeek · DeepSeek V4');
+      expect(composer().orchestrating, isFalse);
+      expect(commands.whereType<DesktopCommandSelectModel>(), isEmpty);
+      await tap(find.text('切换模式'));
+      await choose('双模型编排');
+      expect(planner, isTrue);
+      expect(usage().role, ModelRole.planner);
+      expect(usage().secondaryModel?.modelId, model.modelId);
+      await tap(find.text('中'));
+      await tap(find.text('高'));
+      expect(model.reasoningEffort, ReasoningEffort.high);
+      expect(planner, isTrue);
+      await send(ModelRole.planner);
+      await tap(menu);
+      expect(find.text('GPT-5.4 Architect → DeepSeek V4'), findsOneWidget);
+      await tap(find.text('DeepSeek · DeepSeek V4'));
+      expect(planner, isFalse);
+      expect(usage().role, ModelRole.executor);
+      expect(usage().configuredLimit, 1000000);
+      expect(usage().secondaryModel, isNull);
+      expect(find.text('高'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('orchestrator-executor-badge')),
+        findsNothing,
+      );
+      await send(ModelRole.executor);
+      await choose('双模型编排');
+      await choose('OpenAI · GPT-5.4 Architect');
+      expect(planner, isFalse);
+      expect(model.providerId, 'oa');
+      expect(usage().configuredLimit, 400000);
+      await tap(find.text('其他会话'));
+      await tap(find.text('切换模式'));
+      expect(composer().orchestrating, isFalse);
+      expect(composer().selectedModel?.providerId, 'oa');
+      await tester.pumpWidget(const SizedBox.shrink());
+      await _pumpShell(tester, command);
+      await tap(find.text('切换模式'));
+      expect(composer().orchestrating, isFalse);
+      expect(usage().model?.modelId, 'gpt-5.4');
+      await send(ModelRole.executor);
+      await choose('双模型编排');
+      expect(planner, isTrue);
+      await send(ModelRole.planner);
+    },
+  );
+
+  testWidgets(
+    'late catalog cannot restore the old planner or executor after selection',
+    (tester) async {
+      final stale = Completer<DesktopReply>();
+      final settings = _sampleSettings();
+      final catalog = DesktopReplySessions(
+        settings: settings,
+        sessions: [
+          ChatSession(
+            sessionId: 'a',
+            label: '规划中',
+            after: WireU64('0'),
+            model: settings.routing.executor,
+            planner: true,
+          ),
+          ChatSession(sessionId: 'b', label: '普通会话', after: WireU64('0')),
+        ],
+      );
+      var reads = 0;
+      await _pumpShell(tester, (cmd) async {
+        if (cmd is DesktopCommandSessions) {
+          if (++reads == 2) return stale.future;
+          return catalog;
+        }
+        return const DesktopReplyAccepted();
+      });
+      await tester.tap(find.text('规划中'));
+      await tester.pumpAndSettle();
+      final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+      sidebar.onPinSession!(sidebar.sessions.first, true);
+      await tester.pump();
+      expect(reads, 2);
+      await tester.tap(find.byKey(const ValueKey('composer-model')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('OpenAI · GPT-5.4 Architect'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('普通会话'));
+      await tester.pumpAndSettle();
+      stale.complete(catalog);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('规划中'));
+      await tester.pumpAndSettle();
+      final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      expect(composer.orchestrating, isFalse);
+      expect(composer.selectedModel?.providerId, 'oa');
+    },
+  );
+
+  testWidgets('未配置编排时从模型菜单直接打开路由设置', (tester) async {
+    await _pumpShell(
+      tester,
+      (cmd) async => cmd is DesktopCommandSessions
+          ? _cliSessions()
+          : const DesktopReplyAccepted(),
+    );
+    await tester.tap(find.byKey(const ValueKey('composer-model')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('双模型编排'));
+    await tester.pumpAndSettle();
+    expect(find.text('上下文压缩'), findsOneWidget);
+  });
+
   testWidgets(
     'planner survives creation, restart, effort, refresh and resync',
     (tester) async {
@@ -1562,6 +2057,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('准备工作树 · 第一步'), findsNWidgets(2));
+      expect(find.text('正在思考…'), findsNothing);
       expect(find.text('base'), findsNWidgets(2));
       await tester.tap(find.text('仅允许一次').first);
       await tester.pumpAndSettle();
@@ -2277,6 +2773,9 @@ void main() {
             direct: true,
           ),
           DesktopCommandChanges() => const DesktopReplyChanges(files: []),
+          DesktopCommandCompactContext() => const DesktopReplyContextCompaction(
+            state: CompactionState.empty,
+          ),
           _ => const DesktopReplyAccepted(),
         };
       }
@@ -2312,6 +2811,26 @@ void main() {
       await tester.tap(find.text('重构工作台'));
       await tester.pumpAndSettle();
 
+      // Empty sessions need a transcript surface for command results too.
+      await tester.enterText(find.byType(TextField).last, '/compact');
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(
+        commands.whereType<DesktopCommandCompactContext>().single.sessionId,
+        's-main',
+      );
+      expect(
+        find.descendant(
+          of: find.byType(FlintTranscript),
+          matching: find.text('当前暂无需要压缩的已完成对话'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byTooltip('关闭压缩提示'));
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintTranscript), findsNothing);
+
       // Verify the Send button is pinned to the right edge of the composer card.
       final composerBox = tester.getRect(
         find.byKey(const ValueKey('composer-card')),
@@ -2326,8 +2845,8 @@ void main() {
       // Standalone Orchestrator entry in model menu toggles orchestration and sends with ModelRole.planner.
       await tester.tap(find.text('DeepSeek V4'));
       await tester.pumpAndSettle();
-      expect(find.text('编排 · GPT-5.4 Architect'), findsOneWidget);
-      await tester.tap(find.text('编排 · GPT-5.4 Architect'));
+      expect(find.text('双模型编排'), findsOneWidget);
+      await tester.tap(find.text('双模型编排'));
       await tester.pumpAndSettle();
 
       await tester.enterText(find.byType(TextField).last, '执行架构检查');
@@ -3509,9 +4028,9 @@ void main() {
       expect(find.byKey(const ValueKey('search-palette-input')), findsNothing);
       expect(find.text('自主执行'), findsOneWidget);
 
-      // 2. Standalone image button is removed; Ctrl+V paste attaches PNG and
+      // 2. The picker and clipboard share attachments. Ctrl+V attaches PNG and
       //    sending verifies UploadImage + SendWithImages.
-      expect(find.byKey(const ValueKey('composer-add-image')), findsNothing);
+      expect(find.byKey(const ValueKey('composer-add-image')), findsOneWidget);
       final input = find.byType(TextField).last;
       expect(tester.widget<TextField>(input).maxLines, 8);
       await tester.tap(input);
