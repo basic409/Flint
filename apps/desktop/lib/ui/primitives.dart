@@ -1535,6 +1535,7 @@ class FlintPillTabs extends StatefulWidget {
     required this.index,
     required this.onChanged,
     this.vertical = false,
+    this.outlined = false,
     this.icons,
     this.groupTitles = const {},
     this.itemHeight = 32,
@@ -1545,6 +1546,7 @@ class FlintPillTabs extends StatefulWidget {
   final int index;
   final ValueChanged<int> onChanged;
   final bool vertical;
+  final bool outlined;
   final List<FlintGlyph>? icons;
   final Map<int, String> groupTitles;
   final double itemHeight;
@@ -1559,6 +1561,8 @@ class _FlintPillTabsState extends State<FlintPillTabs>
   static const _headingHeight = 30.0;
   static const _verticalGap = 4.0;
   static const _horizontalGap = FlintButtonSize.toolbarGap;
+  double get _itemRadius =>
+      widget.vertical ? 9 : (widget.outlined ? 7 : FlintButtonSize.radius);
 
   late final AnimationController _pos = AnimationController.unbounded(
     vsync: this,
@@ -1614,13 +1618,16 @@ class _FlintPillTabsState extends State<FlintPillTabs>
         (widget.vertical && count > 1 ? (count - 1) * _verticalGap : 0) +
         6 +
         (widget.vertical ? widget.groupTitles.length * _headingHeight : 0);
+    // The outline uses one pixel of the existing three-pixel inset.
+    final outerRadius = widget.outlined ? 10.0 : FlintButtonSize.radius + 3;
 
     return Container(
       height: totalHeight,
-      padding: const EdgeInsets.all(3),
+      padding: EdgeInsets.all(widget.outlined ? 2 : 3),
       decoration: BoxDecoration(
         color: widget.vertical ? null : p.surface,
-        borderRadius: BorderRadius.circular(FlintButtonSize.radius + 3),
+        border: widget.outlined ? p.hairline : null,
+        borderRadius: BorderRadius.circular(outerRadius),
       ),
       child: LayoutBuilder(
         builder: (context, bounds) {
@@ -1656,9 +1663,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           color: p.accentSurface,
-                          borderRadius: BorderRadius.circular(
-                            widget.vertical ? 9 : FlintButtonSize.radius,
-                          ),
+                          borderRadius: BorderRadius.circular(_itemRadius),
                         ),
                         child: widget.vertical
                             ? Align(
@@ -1776,9 +1781,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
           }),
           shape: WidgetStatePropertyAll(
             RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(
-                widget.vertical ? 9 : FlintButtonSize.radius,
-              ),
+              borderRadius: BorderRadius.circular(_itemRadius),
             ),
           ),
           side: const WidgetStatePropertyAll(BorderSide.none),
