@@ -31,8 +31,8 @@ Local baseline on 2026-09-30, release builds, 30 samples, median per operation:
 | Existing-handle harden   |          0.733 us |              0.728 us |       105.3 us |
 
 These short baselines are diagnostic, not regression thresholds. WSL fixtures use
-a private `TMPDIR` under `/home/oriel` on ext4 (default `/tmp` is tmpfs); Windows
-uses native TEMP. Set `TMPDIR` to a trusted native disk directory when measuring
+a private `TMPDIR` under the home directory on ext4 (the default uses tmpfs).
+Windows uses native TEMP. Set `TMPDIR` to a trusted native disk directory when measuring
 durability. `strace` confirmed default child operations issue `openat2`, while
 forced-walk operations issue only `openat`. Load, caching, and virtualization
 affect results; no security checks were removed for these measurements.
@@ -42,12 +42,12 @@ but were not measured locally because no native macOS runtime is available.
 ## Capability overhaul measurements, 2026-10-14
 
 The new cases enumerate 102 entries, remove an existing nested file, and read
-64 KiB in 1 KiB chunks. Streaming cases include acquisition and explicit
+65,536 bytes in 1 KiB chunks. Streaming cases include acquisition and explicit
 verification before and after the complete read under both policies.
 
 Short release-build measurements used `--sample-count 20 --min-time 0.01
---max-time 0.1`. Fixtures use Windows TEMP, WSL ext4 under `/home/oriel`,
-FreeBSD ZFS under `/root`, and NetBSD FFS under `/root`. BSD guests run through
+--max-time 0.1`. Fixtures use Windows TEMP, WSL ext4 under the home directory,
+FreeBSD ZFS and NetBSD FFS under the root account's home directory. BSD guests run through
 QEMU/KVM on WSL. The final FreeBSD image is backed by WSL ext4; the NetBSD image
 is backed by host tmpfs. Their timings include virtualization and are not a platform
 ranking. The existing-handle checks and namespace operations retain normal

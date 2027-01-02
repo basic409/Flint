@@ -1,7 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
-import 'package:flutter/foundation.dart' show ValueListenable;
+import 'package:flutter/foundation.dart' show ValueListenable, setEquals;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -29,6 +29,8 @@ class FlintSidebar extends StatefulWidget {
     required this.selectedSessionId,
     required this.pendingSessionIds,
     this.runningSessionIds = const {},
+    this.processingSessionIds = const {},
+    this.runningWorkspaceIds = const {},
     required this.searchController,
     required this.searchFocus,
     required this.hasMoreSessions,
@@ -66,6 +68,8 @@ class FlintSidebar extends StatefulWidget {
   final String? selectedSessionId;
   final Set<String> pendingSessionIds;
   final Set<String> runningSessionIds;
+  final Set<String> processingSessionIds;
+  final Set<int> runningWorkspaceIds;
   final TextEditingController searchController;
   final FocusNode searchFocus;
   final bool hasMoreSessions;
@@ -106,15 +110,26 @@ class FlintSidebarState extends State<FlintSidebar>
   final Map<String, GlobalKey> _tileKeys = {};
 
   String? _renamingId;
+  // The context menu lives in the root overlay, outside sidebar rebuilds.
+  final _actionRevision = ValueNotifier(0);
+
+  String? _sessionReason(String id, String action) {
+    if (!mounted) return '会话已关闭';
+    if (widget.runningSessionIds.contains(id)) return runningHint(action);
+    if (widget.pendingSessionIds.contains(id)) return '请先处理待审批的请求，再$action';
+    if (widget.processingSessionIds.contains(id)) return '会话正在处理中，完成后可$action';
+    return null;
+  }
 
   Future<void> _confirmDeleteSession(ChatSession target) async {
+    if (_sessionReason(target.sessionId, '删除会话') != null) return;
     final ok = await showFlintConfirmDialog(
       context: context,
       title: '删除对话「${target.label}」？',
       message: '将永久删除此对话记录及关联快照，磁盘上的项目源码不会被修改或删除。',
       confirmLabel: '确认删除',
     );
-    if (ok && mounted) {
+    if (ok && mounted && _sessionReason(target.sessionId, '删除会话') == null) {
       widget.onRequestDeleteSession?.call(target);
     }
   }
@@ -126,7 +141,9 @@ class FlintSidebarState extends State<FlintSidebar>
       message: '仅从 Flint 侧边栏移除工作区与会话关联，磁盘上的项目目录和源码不会被删除。',
       confirmLabel: '确认解绑',
     );
-    if (ok && mounted) {
+    if (ok &&
+        mounted &&
+        !widget.runningWorkspaceIds.contains(target.workspaceId)) {
       widget.onRequestRemoveWorkspace?.call(target);
     }
   }
@@ -205,6 +222,17 @@ class FlintSidebarState extends State<FlintSidebar>
   @override
   void didUpdateWidget(FlintSidebar oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!setEquals(oldWidget.runningSessionIds, widget.runningSessionIds) ||
+        !setEquals(oldWidget.pendingSessionIds, widget.pendingSessionIds) ||
+        !setEquals(oldWidget.runningWorkspaceIds, widget.runningWorkspaceIds) ||
+        !setEquals(
+          oldWidget.processingSessionIds,
+          widget.processingSessionIds,
+        )) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _actionRevision.value++;
+      });
+    }
     if (oldWidget.searchController != widget.searchController) {
       oldWidget.searchController.removeListener(_onSearchChanged);
       widget.searchController.addListener(_onSearchChanged);
@@ -230,6 +258,7 @@ class FlintSidebarState extends State<FlintSidebar>
   void dispose() {
     widget.searchController.removeListener(_onSearchChanged);
     _renameCtrl.dispose();
+    _actionRevision.dispose();
     _renameFocus.dispose();
     _pillY.dispose();
     _pillAlpha.dispose();
@@ -485,10 +514,15 @@ class FlintSidebarState extends State<FlintSidebar>
       );
     }
     if (widget.onExportSession != null) {
+      final exportAvailability = (
+        changes: _actionRevision,
+        reason: () => _sessionReason(s.sessionId, '导出会话'),
+      );
       items.add(
         _ActionItem(
           label: '导出 Markdown',
           icon: FlintGlyph.download,
+          availability: exportAvailability,
           onTap: () => widget.onExportSession!(s, ExportFormat.markdown),
         ),
       );
@@ -496,6 +530,7 @@ class FlintSidebarState extends State<FlintSidebar>
         _ActionItem(
           label: '导出 JSON',
           icon: FlintGlyph.copy,
+          availability: exportAvailability,
           onTap: () => widget.onExportSession!(s, ExportFormat.json),
         ),
       );
@@ -506,6 +541,10 @@ class FlintSidebarState extends State<FlintSidebar>
           label: '删除会话',
           icon: FlintGlyph.trash,
           danger: true,
+          availability: (
+            changes: _actionRevision,
+            reason: () => _sessionReason(s.sessionId, '删除会话'),
+          ),
           onTap: () => unawaited(_confirmDeleteSession(s)),
         ),
       );
@@ -739,6 +778,13 @@ class FlintSidebarState extends State<FlintSidebar>
                       widget.onRequestRemoveWorkspace == null
                       ? null
                       : (ws) => unawaited(_confirmRemoveWorkspace(ws)),
+                  removeAvailability: (
+                    changes: _actionRevision,
+                    reason: () =>
+                        mounted && widget.runningWorkspaceIds.contains(wsId)
+                        ? '此工作区有任务正在执行，停止或等待任务完成后可解绑'
+                        : null,
+                  ),
                   sessions: groups[wsId]!,
                   selectedSessionId: widget.selectedSessionId,
                   pillMoving: _pillMoving,
@@ -889,18 +935,22 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
   }
 }
 
+typedef _ActionAvailability = ({Listenable changes, String? Function() reason});
+
 final class _ActionItem {
   const _ActionItem({
     required this.label,
     required this.icon,
     required this.onTap,
     this.danger = false,
+    this.availability,
   });
 
   final String label;
   final FlintGlyph icon;
   final VoidCallback onTap;
   final bool danger;
+  final _ActionAvailability? availability;
 }
 
 /// Anchored, borderless, zero-shadow action popover matching `FlintPopoverMenu`.
@@ -1076,6 +1126,28 @@ class _ActionMenuRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final availability = item.availability;
+    if (availability == null) return _enabled(context);
+    return ListenableBuilder(
+      listenable: availability.changes,
+      builder: (context, _) {
+        final reason = availability.reason();
+        if (reason == null) return _enabled(context);
+        return FlintButton(
+          label: item.label,
+          icon: item.icon,
+          iconSize: 14,
+          fontSize: 13,
+          alignment: Alignment.centerLeft,
+          showLockBadge: true,
+          disabledTooltip: reason,
+          onPressed: null,
+        );
+      },
+    );
+  }
+
+  Widget _enabled(BuildContext context) {
     final p = FlintPalette.of(context);
     final fg = item.danger ? p.dangerFg : p.fg;
     return SizedBox(
@@ -1201,6 +1273,7 @@ class _WorkspaceGroup extends StatefulWidget {
     required this.onRenameWorkspace,
     required this.onClearAlias,
     required this.onRequestRemoveWorkspace,
+    required this.removeAvailability,
     required this.sessions,
     required this.selectedSessionId,
     required this.pillMoving,
@@ -1226,6 +1299,7 @@ class _WorkspaceGroup extends StatefulWidget {
   final ValueChanged<Workspace>? onRenameWorkspace;
   final ValueChanged<Workspace>? onClearAlias;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
+  final _ActionAvailability removeAvailability;
   final List<ChatSession> sessions;
   final String? selectedSessionId;
   final ValueListenable<bool> pillMoving;
@@ -1271,6 +1345,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
         if (onRemove != null)
           _ActionItem(
             label: '解绑工作区',
+            availability: widget.removeAvailability,
             icon: FlintGlyph.trash,
             onTap: () => onRemove(ws),
           ),
@@ -1313,7 +1388,14 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                   fit: StackFit.expand,
                   children: [
                     Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      padding: EdgeInsets.only(
+                        left: 6,
+                        right: _hovered
+                            ? 6 +
+                                  (canCreate ? 28.0 : 0.0) +
+                                  (hasMenu ? 28.0 : 0.0)
+                            : 6,
+                      ),
                       child: Row(
                         spacing: 6,
                         children: [
@@ -1763,7 +1845,12 @@ class _SessionTileState extends State<_SessionTile> {
               fit: StackFit.expand,
               children: [
                 Padding(
-                  padding: EdgeInsets.only(left: compact ? 12 : 16, right: 8),
+                  padding: EdgeInsets.only(
+                    left: compact ? 12 : 16,
+                    right: _hovered && hasActions
+                        ? (widget.onQuickArchiveOrRestore == null ? 36 : 64)
+                        : 8,
+                  ),
                   child: Row(
                     children: [
                       if (widget.session.pinned == true)

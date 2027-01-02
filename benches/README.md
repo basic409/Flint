@@ -2,6 +2,8 @@
 
 Isolated synthetic workloads for verifying storage query latency, external blob paging, and bounded PTY streaming.
 
+See the [performance gate](perf-gate.md) to run both checks with the workflow thresholds and interpret the results.
+
 ## HeavyDB-v1 (seed_heavy_db)
 
 Generate and verify an isolated 2,000-turn SQLite WAL + BLAKE3 blob fixture in a temporary directory:

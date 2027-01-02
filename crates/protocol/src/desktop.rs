@@ -99,9 +99,114 @@ impl McpServer {
     }
 }
 
+/// With neither threshold specified, retain the original automatic waterline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompressionConfig {
+    pub auto_enabled: bool,
+    pub threshold_tokens: Option<u32>,
+    pub threshold_percent: Option<u8>,
+}
+
+impl Default for CompressionConfig {
+    fn default() -> Self {
+        Self {
+            auto_enabled: true,
+            threshold_tokens: None,
+            threshold_percent: None,
+        }
+    }
+}
+
+impl CompressionConfig {
+    /// An explicit threshold uses the reported model window where available.
+    pub fn threshold(self, window: usize) -> Option<usize> {
+        self.threshold_tokens
+            .map(|tokens| tokens as usize)
+            .or_else(|| {
+                self.threshold_percent
+                    .map(|percent| (window as u64 * u64::from(percent)).div_ceil(100) as usize)
+            })
+    }
+
+    pub fn is_valid(self) -> bool {
+        matches!(
+            (self.threshold_tokens, self.threshold_percent),
+            (None, None | Some(1..=100)) | (Some(1..), None)
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CompactionState {
+    Running,
+    Completed,
+    Partial,
+    Empty,
+    Failed,
+}
+
+/// Keep native limits convenient for Rust callers and preserve all digits on the wire.
+mod optional_micros {
+    use crate::WireU64;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(amount: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        amount.map(WireU64).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        Ok(Option::<WireU64>::deserialize(d)?.map(|amount| amount.0))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    pub context_warn_percent: u8,
+    #[serde(with = "optional_micros")]
+    pub session_budget_usd_micros: Option<u64>,
+    #[serde(with = "optional_micros")]
+    pub daily_budget_usd_micros: Option<u64>,
+    pub confirm_before_over_budget: bool,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            context_warn_percent: 80,
+            session_budget_usd_micros: None,
+            daily_budget_usd_micros: None,
+            confirm_before_over_budget: true,
+        }
+    }
+}
+
+impl BudgetConfig {
+    pub fn is_valid(self) -> bool {
+        (1..=100).contains(&self.context_warn_percent)
+            && self.session_budget_usd_micros != Some(0)
+            && self.daily_budget_usd_micros != Some(0)
+    }
+}
+
+/// Known USD subtotals. A partial scope must never appear fully priced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetSummary {
+    pub session_usd_micros: WireU64,
+    pub daily_usd_micros: WireU64,
+    pub session_has_unknown_cost: bool,
+    pub daily_has_unknown_cost: bool,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DesktopSettings {
+    #[serde(default)]
+    pub budget: BudgetConfig,
+    #[serde(default)]
+    pub compression: CompressionConfig,
     pub shortcuts: Option<Vec<ShortcutBinding>>,
     pub providers: Vec<ProviderConfig>,
     pub models: Vec<ModelConfig>,
@@ -113,6 +218,8 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            budget: BudgetConfig::default(),
+            compression: CompressionConfig::default(),
             shortcuts: None,
             providers: Vec::new(),
             models: Vec::new(),
@@ -287,6 +394,17 @@ pub enum DesktopCommand {
     SetRouting {
         routing: RoleRouting,
     },
+    SetCompression {
+        compression: CompressionConfig,
+    },
+    SetBudgetConfig {
+        budget: BudgetConfig,
+    },
+    /// Omitting the session queries today's ledger alone (UTC).
+    GetBudgetSummary {
+        #[serde(default)]
+        session_id: Option<String>,
+    },
     SelectModel {
         session_id: String,
         model: Option<ModelRef>,
@@ -348,6 +466,12 @@ pub enum DesktopCommand {
     Redo {
         session_id: String,
         turn_id: String,
+    },
+    CompactContext {
+        session_id: String,
+    },
+    CompactionStatus {
+        session_id: String,
     },
     TrimTools {
         session_id: String,
@@ -651,6 +775,10 @@ pub enum DesktopReply {
         session_id: String,
         totals: Box<SessionUsageTotals>,
     },
+    BudgetSummary {
+        session_id: Option<String>,
+        summary: BudgetSummary,
+    },
     Changes {
         files: Vec<FileChange>,
         next_before: Option<u32>,
@@ -662,6 +790,9 @@ pub enum DesktopReply {
         number: u32,
         worktree: TurnWorktree,
         files: Vec<WorktreeFileCheck>,
+    },
+    ContextCompaction {
+        state: CompactionState,
     },
     Trimmed {
         count: u32,
