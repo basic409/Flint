@@ -480,7 +480,7 @@ void main() {
         expect(dotOpacity(), isNot(opacity));
         await tester.tap(jump);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 60));
+        await tester.pump(FlintMotion.normal ~/ 3);
         expect(position.pixels, greaterThan(200));
         expect(position.extentAfter, greaterThan(0));
         controller.accept(_evt('s-1', 2, PayloadTextDelta(text: '输出\n' * 24)));
@@ -499,7 +499,7 @@ void main() {
         await advance();
         await tester.tap(jump);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(FlintMotion.normal ~/ 3);
         final hold = await tester.startGesture(
           tester.getCenter(find.byType(ListView).first),
         );
@@ -512,7 +512,7 @@ void main() {
         await advance();
         await tester.tap(jump);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(FlintMotion.normal ~/ 3);
         await tester.drag(find.byType(ListView).first, const Offset(0, 180));
         await advance();
         expect(position.extentAfter, greaterThan(120));
