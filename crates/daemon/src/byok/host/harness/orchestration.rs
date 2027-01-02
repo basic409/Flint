@@ -67,7 +67,7 @@ fn valid_label(text: &str, limit: usize) -> bool {
 }
 
 impl Outline {
-    fn parse(arguments: &Value) -> Option<Self> {
+    fn parse(arguments: &Value, keys: &[flint_core::ApiKey]) -> Option<Self> {
         let mut outline = decode::<Self>(arguments)?;
         if !(2..=8).contains(&outline.steps.len()) {
             return None;
@@ -76,12 +76,13 @@ impl Outline {
         for step in &mut outline.steps {
             if !valid_label(&step.id, 80)
                 || step.id.trim() != step.id
+                || crate::desktop::redact(&step.id, keys) != step.id
                 || !ids.insert(&step.id)
                 || !valid_label(&step.title, 80)
             {
                 return None;
             }
-            step.title = flint_core::redact_line(step.title.trim());
+            step.title = crate::desktop::redact(step.title.trim(), keys);
         }
         Some(outline)
     }
@@ -107,7 +108,7 @@ impl Delegations {
                 "Set the outline once before delegating any tasks.".into(),
             ));
         }
-        let Some(outline) = Outline::parse(arguments) else {
+        let Some(outline) = Outline::parse(arguments, &turn.mcp.keys) else {
             return Ok((false, "Provide 2 to 8 steps with unique IDs and nonempty single-line titles (up to 80 characters each).".into()));
         };
         for step in &outline.steps {
@@ -515,7 +516,7 @@ impl Work {
             turn.writer.number(),
             &self.step.changed,
         )?;
-        let summary = brief(&crate::desktop::redact(text, &turn.mcp.keys));
+        let summary = report_summary(text, &turn.mcp.keys);
         let passed = matches!(outcome, Outcome::Verified);
         let status = match (configured, passed) {
             (false, _) => "not_configured",
@@ -532,11 +533,17 @@ impl Work {
             "summary": summary,
         });
         if let Outcome::NeedsRepair(correction) = &outcome {
+            let status = if correction.timed_out {
+                "timeout"
+            } else {
+                "failed"
+            };
             report["checks"] = match correction.check_id.as_str() {
-                "build" => json!({"build":"failed","test":"not_run"}),
-                "test" => json!({"build":"passed","test":"failed"}),
+                "build" => json!({"build":status,"test":"not_run"}),
+                "test" => json!({"build":"passed","test":status}),
                 _ => return Err(ExecutionError::State),
             };
+            report["failed_check"] = json!({"check":correction.check_id, "exit_code":correction.exit_code, "timed_out":correction.timed_out});
             report["repair"] = json!(correction.message);
         }
         let report = report.to_string();
@@ -552,6 +559,11 @@ impl Work {
     }
 }
 
+// Keep the closing checks and caveats even when a child returns a long log.
+pub(super) fn report_summary(text: &str, keys: &[flint_core::ApiKey]) -> String {
+    output::excerpt(&crate::desktop::redact(text, keys), 1536)
+}
+
 /// Counts are for Flint's own single-hunk diffs against the turn's first
 /// snapshot, not tool call totals or unrelated edits in the working directory.
 fn diff_stat(
@@ -565,6 +577,7 @@ fn diff_stat(
     let mut changed = Vec::new();
     let mut ranges = Vec::new();
     let (mut added, mut removed, mut unknown) = (0, 0, 0);
+    let mut count = 0;
     let mut remaining = 1024;
     for (path, body) in &files {
         let (header, complete) = match body {
@@ -573,11 +586,17 @@ fn diff_stat(
         };
         let hunk = parse_hunk(header, complete);
         if let Some(hunk) = &hunk {
+            // The journal also retains snapshots after a repair has restored
+            // the original bytes. Empty-file creates/deletes still count.
+            if hunk.unchanged {
+                continue;
+            }
             added += hunk.added;
             removed += hunk.removed;
         } else {
             unknown += 1;
         }
+        count += 1;
         // Attribute only this assignment's snapshot-backed edits. Hunk
         // coordinates and counts still refer to the turn's first image.
         let path = path.replace('\\', "/");
@@ -597,13 +616,14 @@ fn diff_stat(
     }
     Ok((
         changed,
-        json!({"files":files.len(),"paths":paths,"omitted":files.len()-paths.len(),
+        json!({"files":count,"paths":paths,"omitted":count-paths.len(),
         "added":added,"removed":removed,"uncounted_files":unknown,"step_ranges":ranges}),
     ))
 }
 
 #[derive(Default)]
 struct Hunk {
+    unchanged: bool,
     old_start: usize,
     removed: usize,
     new_start: usize,
@@ -612,10 +632,14 @@ struct Hunk {
 
 fn parse_hunk(header: &str, complete: bool) -> Option<Hunk> {
     let mut lines = header.lines();
-    lines.next()?.strip_prefix("--- ")?;
-    lines.next()?.strip_prefix("+++ ")?;
+    let old = lines.next()?.strip_prefix("--- ")?;
+    let new = lines.next()?.strip_prefix("+++ ")?;
     let Some(hunk) = lines.next() else {
-        return complete.then(Hunk::default);
+        return complete.then(|| Hunk {
+            unchanged: old.strip_prefix("a/").unwrap_or(old)
+                == new.strip_prefix("b/").unwrap_or(new),
+            ..Hunk::default()
+        });
     };
     let (left, right) = hunk
         .strip_prefix("@@ -")?
@@ -624,9 +648,39 @@ fn parse_hunk(header: &str, complete: bool) -> Option<Hunk> {
     let (old, removed) = left.split_once(',')?;
     let (new, added) = right.split_once(',')?;
     Some(Hunk {
+        unchanged: false,
         old_start: old.parse().ok()?,
         removed: removed.parse().ok()?,
         new_start: new.parse().ok()?,
         added: added.parse().ok()?,
     })
+}
+
+#[test]
+fn review_distinguishes_reverts_empty_file_creation_and_partial_previews() {
+    let restored = "--- a/file\n+++ b/file\n";
+    assert!(parse_hunk(restored, true).is_some_and(|h| h.unchanged));
+    assert!(parse_hunk(restored, false).is_none());
+    assert!(parse_hunk("--- /dev/null\n+++ b/file\n", true).is_some_and(|h| !h.unchanged));
+    assert!(parse_hunk("--- a/file\n+++ /dev/null\n", true).is_some_and(|h| !h.unchanged));
+    assert!(parse_hunk(&format!("{restored}Binary files differ\n"), true).is_none());
+    let large = format!("{restored}@@ -9,2 +9,3000 @@\n-preview");
+    assert!(parse_hunk(&large, false).is_some_and(|h| h.added == 3000 && h.removed == 2));
+}
+
+#[test]
+fn outline_and_review_redact_before_display_or_truncation() {
+    let keys = [flint_core::ApiKey::new("private-marker")];
+    let mut plan = json!({"steps":[{"id":"a","title":"private-marker"},{"id":"b","title":"test"}]});
+    let outline = Outline::parse(&plan, &keys).expect("valid outline");
+    assert!(!outline.steps[0].title.contains("private-marker"));
+    plan["steps"][0]["id"] = json!("private-marker");
+    assert!(Outline::parse(&plan, &keys).is_none());
+    let long = format!(
+        "Changed file\n{}\nprivate-marker\nTests passed",
+        "日志\n".repeat(3000)
+    );
+    let summary = report_summary(&long, &keys);
+    assert!(summary.len() <= 1536 && summary.starts_with("Changed file"));
+    assert!(summary.ends_with("Tests passed") && !summary.contains("private-marker"));
 }

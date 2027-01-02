@@ -475,6 +475,11 @@ fn definitions(route: &Route, mode: AgentMode, read_only: bool) -> ToolConversat
     tools
 }
 
+struct Answer {
+    text: String,
+    published: usize,
+}
+
 pub(super) fn run(
     mut turn: Turn<'_>,
     mut tools: NativeTools,
@@ -489,7 +494,23 @@ pub(super) fn run(
         Ok(_) | Err(ExecutionError::Byok(_)) if turn.cancellation.is_cancelled() => {
             AskOutcome::Cancelled
         }
-        Ok(answer) => AskOutcome::Answered(answer),
+        Ok(answer) => {
+            // After seal() a late Cancel cannot interrupt publication halfway
+            // through a verified answer. Live API text has already been sent.
+            let mut remaining = &answer.text[answer.published..];
+            if !remaining.is_empty() && Instant::now() >= turn.allowance.deadline {
+                AskOutcome::TimedOut
+            } else {
+                while !remaining.is_empty() {
+                    let (text, next) = remaining.split_at(remaining.floor_char_boundary(16 * 1024));
+                    turn.publish(Payload::TextDelta {
+                        text: text.to_owned(),
+                    })?;
+                    remaining = next;
+                }
+                AskOutcome::Answered(&answer.text)
+            }
+        }
         Err(ExecutionError::Byok(ByokError::BudgetExceeded)) if turn.loop_guard.blocked => {
             AskOutcome::FailedWith {
                 code: "ask_failed",
@@ -578,7 +599,7 @@ impl Turn<'_> {
         Ok(())
     }
 
-    fn drive(&mut self, native: &mut NativeTools, peers: &mut mcp::Catalog) -> Result<String> {
+    fn drive(&mut self, native: &mut NativeTools, peers: &mut mcp::Catalog) -> Result<Answer> {
         let mut work = None;
         let mut review = None;
         let result = self.drive_loop(native, peers, &mut work, &mut review);
@@ -600,7 +621,7 @@ impl Turn<'_> {
         peers: &mut mcp::Catalog,
         work: &mut Option<orchestration::Work>,
         review: &mut Option<orchestration::Review>,
-    ) -> Result<String> {
+    ) -> Result<Answer> {
         let mut audit = History::open(self.store)?;
         if audit.pending_checkout(&self.task.session_id)?.is_some() {
             self.bind_workspace(&audit, native)?;
@@ -783,6 +804,13 @@ impl Turn<'_> {
                         writer: &mut self.writer,
                         notify: self.notify,
                     };
+                    let phase = if delegated || executor.is_none() {
+                        TaskState::Running
+                    } else if review.is_some() {
+                        TaskState::Verifying
+                    } else {
+                        TaskState::Planning
+                    };
                     let text = routed::Step {
                         driver,
                         planner: *self.config.role() == ModelRole::Planner,
@@ -800,19 +828,9 @@ impl Turn<'_> {
                         &mut audit,
                         initial,
                         &input,
-                        format!("cli-role-{step}"),
-                        if delegated || executor.is_none() {
-                            TaskState::Running
-                        } else if review.is_some() {
-                            TaskState::Verifying
-                        } else {
-                            TaskState::Planning
-                        },
+                        (format!("cli-role-{step}"), phase),
+                        &mut bytes,
                     )?;
-                    bytes = bytes.saturating_add(text.len());
-                    if bytes > super::super::MAX_OUTPUT_BYTES {
-                        return Err(ByokError::EventBurst.into());
-                    }
                     stream::Completion {
                         round: routed::reply(transcript, step, &text)?,
                         text,
@@ -985,10 +1003,10 @@ impl Turn<'_> {
                             }
                             Ok(Some(correction)) => {
                                 child.step.repairs.push(correction.check_id);
-                                child
-                                    .step
-                                    .transcript
-                                    .append_revision(brief(&step_text), correction.message)?;
+                                child.step.transcript.append_revision(
+                                    orchestration::report_summary(&step_text, &self.mcp.keys),
+                                    correction.message,
+                                )?;
                                 continue;
                             }
                             Ok(None) => {
@@ -1079,22 +1097,14 @@ impl Turn<'_> {
                     continue;
                 }
                 self.publish_worktree()?;
+                let published = answer.len();
                 if staged {
                     answer.push_str(&step_text);
-                    let mut remaining = step_text.as_str();
-                    while !remaining.is_empty() {
-                        if self.cancellation.is_cancelled() {
-                            return Err(ByokError::Cancelled.into());
-                        }
-                        let (text, next) =
-                            remaining.split_at(remaining.floor_char_boundary(16 * 1024));
-                        self.publish(Payload::TextDelta {
-                            text: text.to_owned(),
-                        })?;
-                        remaining = next;
-                    }
                 }
-                return Ok(answer);
+                return Ok(Answer {
+                    text: answer,
+                    published,
+                });
             };
             // A child still needs its completion request and a parent review.
             let required_steps = if work.is_some() { 2 } else { 1 };

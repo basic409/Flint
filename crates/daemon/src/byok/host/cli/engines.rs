@@ -5,7 +5,7 @@ use super::{
     parsers::{CliStreamDialect as Dialect, CliStreamEvent as Event, CliStreamParser},
 };
 use flint_protocol::{CliEngineKind, ModelRole, Payload, TaskState, Usage};
-use std::{collections::VecDeque, io};
+use std::{collections::VecDeque, io, time::Instant};
 
 const MAX_TEXT: usize = flint_cli_host::ask::MAX_ANSWER;
 
@@ -16,7 +16,7 @@ pub(super) struct Routed {
     pub keys: Vec<flint_core::ApiKey>,
 }
 
-pub(super) struct Stream {
+pub(super) struct Stream<'a> {
     parser: CliStreamParser,
     kind: CliEngineKind,
     pub(super) usage: Usage,
@@ -29,7 +29,7 @@ pub(super) struct Stream {
     thinking_hidden: bool,
     calls: VecDeque<(Option<String>, String)>,
     count: usize,
-    bytes: usize,
+    bytes: &'a mut usize,
     complete: bool,
     // Routed answers stay private until validated. Only sanitized summaries
     // and host-labelled activity may be published during the invocation.
@@ -58,20 +58,33 @@ fn clean_chunk(text: &str, keys: &[flint_core::ApiKey], hidden: &mut bool) -> St
     clean
 }
 
-// Select only a short display line, after redacting the entire record.
+// Even a provider's "summary" can be a raw environment dump or part of a
+// credential split across records. Classify redacted text locally and publish
+// only host-owned descriptions, never substrings from the process.
 fn progress_summary(text: &str, remaining: usize) -> Option<String> {
     let line = text.lines().map(str::trim).find(|s| !s.is_empty())?;
-    if remaining < 8
-        || line.contains(['{', '}'])
-        || line.starts_with(['[', ']', '"'])
+    if line.contains(['{', '}', '[', ']', '"', '=', '$', '%'])
         || line.contains("```")
         || line.contains("~~~")
     {
         return None;
     }
-    let end = line.floor_char_boundary(512.min(remaining - "…\n".len()));
-    let suffix = if end < line.len() { "…\n" } else { "\n" };
-    Some(format!("{}{suffix}", &line[..end]))
+    let lower = line.to_ascii_lowercase();
+    let mentions = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    let label = if mentions(&["测试", "验证", "test", "verif"]) {
+        "CLI 正在分析验证结果\n"
+    } else if mentions(&["差异", "变更", "diff", "review"]) {
+        "CLI 正在复核变更\n"
+    } else if mentions(&["搜索", "查找", "search", "locat"]) {
+        "CLI 正在搜索项目\n"
+    } else if mentions(&["检查", "文件", "inspect", "file", "read"]) {
+        "CLI 正在检查目标文件\n"
+    } else if mentions(&["计划", "规划", "plan"]) {
+        "CLI 正在整理计划\n"
+    } else {
+        "CLI 正在分析\n"
+    };
+    (label.len() <= remaining).then(|| label.to_owned())
 }
 
 #[test]
@@ -80,12 +93,20 @@ fn progress_is_bounded_and_redacted_before_truncation() {
     let hidden = clean(&format!("{long} token=private-marker"));
     assert!(progress_summary(&hidden, 8192).is_none());
     assert!(progress_summary(r#"{"tool":"read_file","arguments":"#, 8192).is_none());
-    assert!(progress_summary(&long, 33).is_some_and(|s| s.len() <= 33 && s.ends_with("…\n")));
+    assert!(progress_summary(&long, 33).is_some_and(|s| s.len() <= 33 && s.ends_with('\n')));
     assert!(progress_summary(&long, 1).is_none());
     assert_eq!(
         progress_summary("检查 `src.rs`\nextra", 512).as_deref(),
-        Some("检查 `src.rs`\n")
+        Some("CLI 正在检查目标文件\n")
     );
+    for text in [
+        "HOME=private-marker",
+        "private-marker",
+        "检查 private-marker",
+        "private-marker\",",
+    ] {
+        assert!(!progress_summary(&clean(text), 512).is_some_and(|s| s.contains("private-marker")));
+    }
 }
 
 // Never echo native tool identifiers, commands, paths, arguments or results.
@@ -102,8 +123,30 @@ fn activity(name: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-impl Stream {
-    pub(super) fn new(kind: CliEngineKind, usage: Usage, digest: [u8; 32]) -> Self {
+fn charge(bytes: &mut usize, len: usize) -> io::Result<()> {
+    *bytes = bytes.saturating_add(len);
+    if *bytes > crate::byok::MAX_OUTPUT_BYTES {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+#[test]
+fn output_limit_includes_earlier_steps_and_diagnostics() {
+    let mut bytes = crate::byok::MAX_OUTPUT_BYTES - 5;
+    assert!(charge(&mut bytes, 3).is_ok());
+    assert!(charge(&mut bytes, 2).is_ok());
+    assert!(charge(&mut bytes, 1).is_err());
+    assert!(charge(&mut bytes, usize::MAX).is_err());
+}
+
+impl<'a> Stream<'a> {
+    pub(super) fn new(
+        kind: CliEngineKind,
+        usage: Usage,
+        digest: [u8; 32],
+        bytes: &'a mut usize,
+    ) -> Self {
         let parser = CliStreamParser::new(match kind {
             CliEngineKind::Codex => Dialect::CodexJsonl,
             CliEngineKind::ClaudeCode => Dialect::ClaudeCodeStreamJson,
@@ -123,7 +166,7 @@ impl Stream {
             thinking_hidden: false,
             calls: VecDeque::new(),
             count: 0,
-            bytes: 0,
+            bytes,
             complete: false,
             routed: None,
         }
@@ -165,18 +208,29 @@ impl Stream {
             }))
     }
 
-    pub(super) fn push(&mut self, channel: &mut Approval<'_, '_>, bytes: &[u8]) -> io::Result<()> {
-        self.bytes += bytes.len();
-        if self.bytes > 8 * 1024 * 1024 {
-            return Err(invalid());
-        }
-        let events = self.parser.push_chunk(bytes);
-        self.publish(channel, events)
+    pub(super) fn display_stderr(&mut self, len: usize) -> io::Result<bool> {
+        charge(self.bytes, len)?;
+        Ok(self.routed.is_none())
     }
 
-    pub(super) fn finish(&mut self, channel: &mut Approval<'_, '_>) -> io::Result<String> {
+    pub(super) fn push(
+        &mut self,
+        channel: &mut Approval<'_, '_>,
+        bytes: &[u8],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        charge(self.bytes, bytes.len())?;
+        let events = self.parser.push_chunk(bytes);
+        self.publish(channel, events, deadline)
+    }
+
+    pub(super) fn finish(
+        &mut self,
+        channel: &mut Approval<'_, '_>,
+        deadline: Instant,
+    ) -> io::Result<String> {
         let events = self.parser.finish();
-        self.publish(channel, events)?;
+        self.publish(channel, events, deadline)?;
         if self.kind != CliEngineKind::Custom && !self.complete {
             return Err(invalid());
         }
@@ -291,13 +345,22 @@ impl Stream {
         Ok(Some(id))
     }
 
-    fn publish(&mut self, channel: &mut Approval<'_, '_>, events: Vec<Event>) -> io::Result<()> {
+    fn publish(
+        &mut self,
+        channel: &mut Approval<'_, '_>,
+        events: Vec<Event>,
+        deadline: Instant,
+    ) -> io::Result<()> {
         if self.routed.is_some() && self.parser.malformed {
             return Err(invalid());
         }
         for event in events {
             self.count += 1;
-            if self.count > 4096 || channel.cancellation.is_cancelled() || self.complete {
+            if self.count > 4096
+                || channel.cancellation.is_cancelled()
+                || Instant::now() >= deadline
+                || self.complete
+            {
                 return Err(invalid());
             }
             match event {

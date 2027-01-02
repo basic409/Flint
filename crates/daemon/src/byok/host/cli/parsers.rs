@@ -2,6 +2,9 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+mod record;
+pub(super) use record::Record;
+
 const MAX_LINE_BYTES: usize = 512 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +152,7 @@ impl CliStreamParser {
             let text = String::from_utf8_lossy(&self.line);
             self.malformed |= matches!(text, std::borrow::Cow::Owned(_));
             self.text_delta(text.into_owned(), events);
-        } else if let Ok(value) = serde_json::from_slice::<Value>(&self.line)
+        } else if let Ok(Record(value)) = serde_json::from_slice(&self.line)
             && let Some(kind) = value["type"].as_str()
         {
             match self.dialect {
@@ -191,8 +194,11 @@ impl CliStreamParser {
                     // Text items are snapshots. Only publish their final contents.
                     Some("reasoning") if completed => thinking(item, events),
                     Some("agent_message") if completed => {
-                        if let Some(text) = item["text"].as_str() {
+                        if let Some(text) = item["text"].as_str().filter(|s| !s.trim().is_empty()) {
                             self.text_delta(text.to_owned(), events);
+                        } else {
+                            // Never promote earlier commentary to a final role answer.
+                            self.malformed = true;
                         }
                     }
                     Some(tool @ ("command_execution" | "file_change" | "mcp_tool_call")) => {
@@ -484,6 +490,23 @@ mod tests {
             name: name.into(),
             summary: detail.into(),
             success,
+        }
+    }
+
+    #[test]
+    fn ambiguous_or_empty_final_message_cannot_promote_earlier_commentary() {
+        for item in [
+            r#"{"type":"agent_message","text":""}"#,
+            r#"{"type":"agent_message"}"#,
+            r#"{"type":"agent_message","text":"one","te\u0078t":"two"}"#,
+        ] {
+            let mut parser = CliStreamParser::new(CodexJsonl);
+            parser.push_chunk(b"{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"draft\"}}\n");
+            parser.push_chunk(
+                format!("{{\"type\":\"item.completed\",\"item\":{item}}}\n").as_bytes(),
+            );
+            parser.push_chunk(b"{\"type\":\"turn.completed\"}\n");
+            assert!(parser.malformed);
         }
     }
 

@@ -539,6 +539,13 @@ fn read_only_check_failure_returns_to_planner_for_a_new_approved_repair() -> Tes
                 .expect("report JSON");
         assert_eq!(report["workspace_verified"], false);
         assert_eq!(report["checks"], json!({"build":"passed","test":"failed"}));
+        assert_eq!(report["failed_check"]["check"], "test");
+        assert_eq!(report["failed_check"]["timed_out"], false);
+        assert!(
+            report["failed_check"]["exit_code"]
+                .as_i64()
+                .is_some_and(|n| n != 0)
+        );
         assert!(
             error.contains("FailedCheck")
                 && !error.contains("expected_value")

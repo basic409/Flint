@@ -660,6 +660,9 @@ fn main() -> io::Result<()> {
     let mut request = String::new();
     io::stdin().read_to_string(&mut request)?;
     fs::write("request", request)?;
+    if Path::new("diagnostics").exists() {
+        io::stderr().write_all(&vec![b'x'; 4 * 1024 * 1024])?;
+    }
     for line in fs::read_to_string("response")?.split_inclusive('\n') {
         // The test must see the progress before we even write the answer.
         if line.contains("agent_message") {
@@ -733,14 +736,22 @@ fn authorize(
         let rows = [
             json!({"type":"item.completed","item":{"type":"reasoning","summary":[{"text":"检查目标文件"}],"text":"private-marker"}}),
             json!({"type":"item.completed","item":{"type":"reasoning","text":"token=private-marker"}}),
+            json!({"type":"item.completed","item":{"type":"reasoning","summary":"检查 private-marker"}}),
+            json!({"type":"item.completed","item":{"type":"reasoning","summary":"HOME=private-marker"}}),
+            json!({"type":"item.completed","item":{"type":"reasoning","summary":"private-marker\","}}),
             json!({"type":"item.started","item":{"type":"command_execution","id":"private-marker","command":"private-marker"}}),
             json!({"type":"item.completed","item":{"type":"command_execution","id":"private-marker","aggregated_output":"private-marker","exit_code":0}}),
             json!({"type":"item.completed","item":{"type":"agent_message","text":"private-marker"}}),
             json!({"type":"item.completed","item":{"type":"agent_message","text":answer}}),
             json!({"type":"turn.completed"}),
         ];
-        let count = if bin.join("stall").exists() {
-            3
+        let count = if bin.join("stall").exists() && answer.is_empty() {
+            // Leave a tool open when cancelling the executor. The planner
+            // cancellation case instead emits turn.completed before stalling.
+            rows.iter()
+                .position(|r| r["type"] == "item.started")
+                .ok_or("missing tool start")?
+                + 1
         } else {
             rows.len()
         };
@@ -768,6 +779,68 @@ fn last_message(request: &Value) -> Result<Value, Box<dyn std::error::Error>> {
         .and_then(|m| m["content"].as_str())
         .ok_or("missing handoff")?;
     Ok(serde_json::from_str(content)?)
+}
+
+#[test]
+fn matrix_planner_shares_output_budget_and_waits_for_process_exit() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    fs::create_dir(&root)?;
+    let bin = tmp.path().join("bin");
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let session = workspace(&mut client, &root, &TcpListener::bind(("127.0.0.1", 0))?)?;
+    register_codex(&mut client, &bin)?;
+    client.command(&matrix("codex", "api"))?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+
+    // Each approved call fits individually. Together their diagnostic bytes
+    // and JSONL exceed the turn budget even though both answers are tiny.
+    fs::write(bin.join("diagnostics"), [])?;
+    client.command(&orchestrate(&session, "burst", "work"))?;
+    for response in [two_steps().to_string(), "must not publish".into()] {
+        authorize(
+            &mut client,
+            &mut cursor,
+            "burst",
+            "cli_engine",
+            Some((&bin, &response)),
+        )?;
+    }
+    let mut limited = false;
+    workflow(&mut client, &mut cursor, |event| {
+        match event {
+            Payload::Error { message, .. } => limited |= message.contains("超出处理上限"),
+            Payload::TextDelta { .. } | Payload::ApprovalRequested { .. } => {
+                panic!("accepted over-budget reply")
+            }
+            Payload::TaskStateChanged {
+                state: TaskState::Failed,
+            } => return true,
+            _ => {}
+        }
+        false
+    })?;
+    assert!(limited);
+    fs::remove_file(bin.join("diagnostics"))?;
+
+    ENGINE_FIXTURE.install(&bin.join("descendant.exe"))?;
+    fs::write(bin.join("stall"), [])?;
+    client.command(&orchestrate(&session, "cancel-plan", "work"))?;
+    authorize(
+        &mut client,
+        &mut cursor,
+        "cancel-plan",
+        "cli_engine",
+        Some((&bin, "must not publish")),
+    )?;
+    cancel_running_child(&mut client, &mut cursor, &bin, "cancel-plan")?;
+    drop(client);
+    server.shutdown()?;
+    Ok(())
 }
 
 #[cfg(windows)]

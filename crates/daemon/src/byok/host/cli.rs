@@ -186,10 +186,14 @@ pub(super) fn run(
             }),
         }
     };
+    let mut bytes = 0;
     let stream = match driver {
-        Driver::Profile { profile, digest } => {
-            Some(engines::Stream::new(profile.kind, usage.clone(), *digest))
-        }
+        Driver::Profile { profile, digest } => Some(engines::Stream::new(
+            profile.kind,
+            usage.clone(),
+            *digest,
+            &mut bytes,
+        )),
         Driver::Registered(_) => None,
     };
     let result = match launch {
@@ -278,7 +282,7 @@ fn invoke(
     channel: &mut harness::Approval<'_, '_>,
     audit: &mut History,
     task: &StartTask,
-    (launch, stream): (Launch, Option<engines::Stream>),
+    (launch, stream): (Launch, Option<engines::Stream<'_>>),
     output: &Arc<flint_cli_host::Capture>,
     deadline: Instant,
     store: &Path,
@@ -411,8 +415,9 @@ fn invoke(
             },
             _,
         ) => Completion::TimedOut,
-        (HookOutcome::Passed { .. }, Some(answer)) => Completion::Answer(answer),
         _ if Instant::now() >= expires => Completion::TimedOut,
+        _ if stop.is_cancelled() => Completion::Failed,
+        (HookOutcome::Passed { .. }, Some(answer)) => Completion::Answer(answer),
         _ if !approved => Completion::Denied,
         _ => Completion::Failed,
     };
@@ -431,7 +436,7 @@ fn invoke(
 }
 
 struct Invocation<'a, 'b, 'w> {
-    stream: Option<engines::Stream>,
+    stream: Option<engines::Stream<'a>>,
     program: Option<PinnedCli>,
     review: Option<review::Review>,
     task: &'a StartTask,
@@ -470,13 +475,19 @@ impl flint_core::CliObserver for Invocation<'_, '_, '_> {
         self.stream
             .as_mut()
             .ok_or(std::io::ErrorKind::InvalidInput)?
-            .push(self.channel, bytes)
+            .push(self.channel, bytes, self.deadline)
+    }
+    fn display_stderr(&mut self, len: usize) -> std::io::Result<bool> {
+        self.stream
+            .as_mut()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .display_stderr(len)
     }
     fn finish(&mut self) -> std::io::Result<String> {
         self.stream
             .as_mut()
             .ok_or(std::io::ErrorKind::InvalidInput)?
-            .finish(self.channel)
+            .finish(self.channel, self.deadline)
     }
 }
 
