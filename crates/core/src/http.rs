@@ -609,17 +609,15 @@ impl ByokClient {
         };
         if !response.status().is_success() {
             let status = response.status().as_u16();
-            if matches!(status, 429 | 503) {
+            let retryable = retry::transient_status(status);
+            if retryable {
                 *retry_after = response
                     .headers()
                     .get(RETRY_AFTER)
                     .and_then(|value| value.to_str().ok())
                     .and_then(|value| retry::retry_after(value, SystemTime::now()));
             }
-            return Err(ByokError::HttpStatus {
-                status,
-                retryable: retry::transient_status(status),
-            });
+            return Err(ByokError::HttpStatus { status, retryable });
         }
         let stream = response.bytes_stream();
         Ok(ByokEventStream {
@@ -1098,7 +1096,7 @@ mod tests {
         for status in 100..=599 {
             assert_eq!(
                 retry::transient_status(status),
-                [408, 429, 500, 502, 503, 504].contains(&status)
+                [408, 429, 500, 502, 503, 504, 529].contains(&status)
             );
         }
     }

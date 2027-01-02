@@ -59,7 +59,7 @@ pub enum ByokError {
     Transport,
     #[error("provider request timed out")]
     TimedOut,
-    #[error("provider returned HTTP status {status}")]
+    #[error("HTTP {status}，{}", crate::retry::status_diagnostic(*.status))]
     HttpStatus { status: u16, retryable: bool },
     #[error("provider returned error {code}")]
     ProviderError { code: String, retryable: bool },
@@ -257,10 +257,16 @@ impl ByokSseDecoder {
             return self.terminal_events();
         }
         if frame.data.trim().is_empty() {
+            // At EOF even a truncated field name can dispatch an empty
+            // frame. Keep the replay barrier after framing drains its buffer.
+            self.output_started = true;
             return Ok(Vec::new());
         }
-        let value: Value = serde_json::from_str(&frame.data)
-            .map_err(|error| ByokError::Json(error.to_string()))?;
+        let value: Value = serde_json::from_str(&frame.data).map_err(|error| {
+            // A truncated JSON value at EOF may already contain output.
+            self.output_started = true;
+            ByokError::Json(error.to_string())
+        })?;
         if HEALTH.get().is_some() {
             self.health
                 .observe(self.format, &self.metadata.model, &value);
@@ -277,16 +283,9 @@ impl ByokSseDecoder {
         // long before a public event exists. Only a standalone error or a
         // heartbeat can still precede a safe replay.
         if !self.output_started {
-            let error_only = matches!(decoded.as_deref(), Ok([ProviderEvent::Error { .. }]))
-                && value["usage"].is_null()
-                && value["delta"].is_null()
-                && value["choices"].as_array().is_none_or(Vec::is_empty)
-                && value["response"]["usage"].is_null()
-                && value["response"]["output"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty);
+            let error = matches!(decoded.as_deref(), Ok([ProviderEvent::Error { .. }]));
             let heartbeat = self.format == ProviderFormat::Anthropic && value["type"] == "ping";
-            self.output_started = !error_only && !heartbeat;
+            self.output_started = !(error || heartbeat) || has_output_fields(&value);
         }
         decoded
     }
@@ -473,21 +472,47 @@ fn optional_u32(value: &Value, key: &str) -> Result<Option<u32>, ByokError> {
         .map_err(|_| ByokError::InvalidField(key.into()))
 }
 
+// An error or ping mixed with a delta, a tool fragment or usage is not
+// safe to replay, even when the protocol decoder prioritizes the error.
+fn has_output_fields(value: &Value) -> bool {
+    [
+        "usage",
+        "delta",
+        "item",
+        "arguments",
+        "content_block",
+        "tool_calls",
+    ]
+    .iter()
+    .any(|key| !value[key].is_null())
+        || !value["message"]["usage"].is_null()
+        || !value["response"]["usage"].is_null()
+        || [&value["choices"], &value["response"]["output"]]
+            .iter()
+            .any(|field| !field.is_null() && !field.as_array().is_some_and(Vec::is_empty))
+}
+
 fn provider_error(value: &Value) -> Option<ProviderEvent> {
     let error = value.get("error")?;
-    let code = error_code(error).unwrap_or("provider_error").to_owned();
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("provider returned an error")
-        .to_owned();
-    let retryable = error
-        .get("retryable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // Gateways can echo private headers in either the message or the code.
+    let raw = error_code(error).unwrap_or_default();
+    let status = crate::retry::provider_status(raw);
+    let (code, message) = match status {
+        Some(status) => (raw, crate::retry::status_diagnostic(status)),
+        None => match raw {
+            "context_length_exceeded" => (raw, "请求超出上下文窗口，请缩短输入。"),
+            "insufficient_quota" => (raw, "账户额度不足，请检查余额和配额。"),
+            "invalid_request_error" | "not_found_error" => {
+                (raw, "模型请求失败，请检查模型和请求参数。")
+            }
+            _ => ("provider_error", "模型服务返回错误，请检查模型和协议配置。"),
+        },
+    };
+    let retryable =
+        status.is_some_and(crate::retry::transient_status) && error["retryable"] == true;
     Some(ProviderEvent::Error {
-        code,
-        message,
+        code: code.into(),
+        message: message.into(),
         retryable,
     })
 }

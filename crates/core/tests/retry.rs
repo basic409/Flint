@@ -3,7 +3,7 @@ use std::time::{Duration, UNIX_EPOCH};
 
 #[test]
 fn only_transient_failures_can_replay() {
-    for status in [408, 429, 500, 502, 503, 504] {
+    for status in [408, 429, 500, 502, 503, 504, 529] {
         assert!(retry::transient(&ByokError::HttpStatus {
             status,
             retryable: false
@@ -115,7 +115,10 @@ fn retry_after_parses_utc_dates_and_clips_before_duration_arithmetic() {
         ("0", 0),
         (" \t003 ", 3),
         ("86400", 10),
+        ("Wed, 31 Dec 1969 23:59:59 GMT", 0),
+        ("Thu, 01 Jan 1970 00:00:00 GMT", 0),
         ("Thu, 31 Dec 2099 00:00:00 GMT", 10),
+        ("Fri, 31 Dec 9999 23:59:59 GMT", 10),
     ] {
         assert_eq!(
             retry::retry_after(value, now),
@@ -136,6 +139,10 @@ fn retry_after_parses_utc_dates_and_clips_before_duration_arithmetic() {
         "5s",
         "三",
         "Sun, 06 Nov 1994 08:49:37 UTC",
+        "Sun,\t06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:37\r\nGMT",
+        "Sat, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:60 GMT",
         "Sun, 06 Nov 1994 24:00:00 GMT",
         "Wed, 29 Feb 2023 00:00:00 GMT",
         "Sun, 00 Jan 0000 00:00:00 GMT",

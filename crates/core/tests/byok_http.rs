@@ -3,6 +3,8 @@ use flint_core::{
     ProviderEvent, ProviderFormat,
 };
 use flint_protocol::ModelRole;
+#[path = "byok_http/resilience.rs"]
+mod resilience;
 #[path = "byok_http/structured.rs"]
 mod structured;
 use std::{
@@ -12,6 +14,9 @@ use std::{
     thread::{self, JoinHandle},
     time::Duration,
 };
+
+// Health broadcasts are process-wide and carry no request identifier.
+static HEALTH_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 macro_rules! sample {
     () => {
@@ -110,17 +115,20 @@ fn read_request(reader: &mut BufReader<TcpStream>) -> String {
         }
     }
     let header_text = String::from_utf8(headers).expect("request headers are UTF-8");
-    let content_length = header_text
+    let mut body = vec![0; content_length(&header_text)];
+    reader.read_exact(&mut body).expect("read request body");
+    header_text + std::str::from_utf8(&body).expect("UTF-8 request")
+}
+
+fn content_length(header_text: &str) -> usize {
+    header_text
         .lines()
         .find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("content-length")
                 .then(|| value.trim().parse::<usize>().expect("valid content length"))
         })
-        .unwrap_or(0);
-    let mut body = vec![0; content_length];
-    reader.read_exact(&mut body).expect("read request body");
-    header_text + std::str::from_utf8(&body).expect("UTF-8 request")
+        .unwrap_or(0)
 }
 
 fn split_chunks(body: &[u8], cuts: &[usize]) -> Vec<Vec<u8>> {
@@ -197,7 +205,17 @@ async fn http_stream_decodes_fragmented_openai_and_anthropic_events()
 async fn http_statuses_keep_their_retry_classification() -> Result<(), Box<dyn std::error::Error>> {
     let client = ByokClient::new()?;
     let credential = test_credential();
-    for (status, retryable) in [(429, true), (500, true), (400, false)] {
+    for (status, retryable, diagnostic) in [
+        (429, true, "速率限制"),
+        (500, true, "稍后重试"),
+        (502, true, "网关"),
+        (504, true, "网关"),
+        (503, true, "过载"),
+        (529, true, "过载"),
+        (401, false, "鉴权"),
+        (403, false, "权限"),
+        (400, false, "请求配置"),
+    ] {
         let (endpoint, headers_receiver, server) = start_server(status, Vec::new(), false);
         let result = client
             .open_stream(
@@ -217,6 +235,9 @@ async fn http_statuses_keep_their_retry_classification() -> Result<(), Box<dyn s
             } if *actual == status && *actual_retryable == retryable
         ));
         assert!(!format!("{error:?}").contains(&credential));
+        let message = error.to_string();
+        assert!(message.contains(&format!("HTTP {status}")) && message.contains(diagnostic));
+        assert!(!message.contains(&credential));
         let _headers = headers_receiver.recv_timeout(Duration::from_secs(2))?;
         assert!(server.join().is_ok());
     }
