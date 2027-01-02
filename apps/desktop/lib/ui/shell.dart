@@ -2248,6 +2248,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                               ? _toggleHideToTray
                               : null,
                           workspaces: _workspaces,
+                          activeWorkspaceId: _activeWorkspace?.workspaceId,
                           reviewCommand: _exec,
                           openPipe: _openPipe,
                           onCommand: _exec,

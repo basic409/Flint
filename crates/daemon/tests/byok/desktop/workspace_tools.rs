@@ -1,6 +1,6 @@
 use super::*;
 
-fn reply(
+pub(super) fn reply(
     client: &mut LocalHistoryClient,
     session: &str,
     task: &str,
