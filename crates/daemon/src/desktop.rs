@@ -30,6 +30,7 @@ pub(crate) fn redact_git_subject(text: &str) -> String {
 }
 mod images;
 mod mcp;
+pub(crate) mod memory;
 mod preferences;
 mod presets;
 mod snapshots;
@@ -1138,6 +1139,12 @@ impl Desktop {
         if !matches!(
             command,
             DesktopCommand::ServerInfo {}
+                | DesktopCommand::ListWorkspaceWorktrees { .. }
+                | DesktopCommand::PreflightMergeWorktree { .. }
+                | DesktopCommand::PruneStaleWorktrees {
+                    dry_run: None | Some(true),
+                    ..
+                }
                 | DesktopCommand::ReadUsageTotals { .. }
                 | DesktopCommand::ExportSession { .. }
                 | DesktopCommand::ContinueExport { .. }
@@ -1571,6 +1578,10 @@ impl Desktop {
                 })
             }
             DesktopCommand::GitSwitchBranch { .. }
+            | DesktopCommand::PruneStaleWorktrees {
+                dry_run: Some(false),
+                ..
+            }
             | DesktopCommand::WorktreeCommit { .. }
             | DesktopCommand::WorktreeMerge { .. }
             | DesktopCommand::WorktreeDiscard { .. }
@@ -1597,12 +1608,45 @@ impl Desktop {
                 crate::worktree::summary(&tree, session_id, turn_id)
                     .map_err(|_| rejected("工作树摘要不可用，请检查身份、基准与变更规模"))
             }
+            DesktopCommand::ListWorkspaceWorktrees {
+                workspace_id,
+                after,
+            } => self.list_worktrees(workspace_id, after, &cancelled),
+            DesktopCommand::PreflightMergeWorktree {
+                workspace_id,
+                session_id,
+                turn_id,
+                target_branch,
+            } => self.preflight_worktree(
+                workspace_id,
+                session_id,
+                turn_id,
+                target_branch,
+                &cancelled,
+            ),
+            DesktopCommand::PruneStaleWorktrees {
+                workspace_id,
+                branch,
+                after,
+                ..
+            } => self.prune_preview(workspace_id, branch, after, &cancelled),
             DesktopCommand::WorkspaceStatus { workspace_id } => {
                 let root = workspace::root(db, workspace_id)?;
                 Ok(DesktopReply::WorkspaceStatus {
                     branch: crate::worktree::current_branch(&root),
                     direct: crate::worktree::git_marker(&root).ok().map(|git| !git),
                 })
+            }
+            DesktopCommand::ListWorkspaceMemories { workspace_id } => {
+                memory::list(db, workspace_id)
+            }
+            DesktopCommand::UpsertWorkspaceMemory {
+                workspace_id,
+                id,
+                memory,
+            } => memory::save(db, workspace_id, id, memory),
+            DesktopCommand::DeleteWorkspaceMemory { workspace_id, id } => {
+                memory::delete(db, workspace_id, id)
             }
             DesktopCommand::GetWorkspaceRuntimeEnv { workspace_id } => {
                 workspace::root(db, workspace_id)?;

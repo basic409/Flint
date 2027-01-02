@@ -612,6 +612,27 @@ impl Turn<'_> {
                 state: TaskState::Planning,
             })?;
         }
+        // Freeze one reference outside the compactable transcript. Only the
+        // fixed notice enters the system prefix. Cost reservation covers both.
+        let capacity = executor
+            .as_ref()
+            .map_or(self.config.input_capacity(), |(route, _)| {
+                self.config.input_capacity().min(route.input_capacity())
+            });
+        let memory = if self.config.role == ModelRole::Summarizer {
+            String::new()
+        } else {
+            crate::desktop::memory::reference(
+                &audit,
+                &self.task.session_id,
+                &self.chat,
+                capacity,
+                std::iter::once(&self.config.api_key)
+                    .chain(executor.iter().map(|(route, _)| &route.api_key))
+                    .chain(&self.mcp.keys),
+            )?
+        };
+        flint_core::memory::attach(&mut self.chat, &memory, capacity);
         for step in 0..step_limit {
             if self.cancellation.is_cancelled() {
                 return Err(ByokError::Cancelled.into());
@@ -975,7 +996,7 @@ impl Turn<'_> {
                 };
                 *work = Some(orchestration::Work::start(
                     self,
-                    route,
+                    (route, &memory),
                     round,
                     id,
                     review.take(),

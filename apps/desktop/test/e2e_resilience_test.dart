@@ -18,6 +18,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 const _worker = ModelRef(providerId: 'local', modelId: 'worker');
 const _planner = ModelRef(providerId: 'local', modelId: 'plan');
 const _configured = DesktopSettings(
@@ -264,15 +266,8 @@ void _checkTree(WidgetTester tester) {
     };
     expect(shadows, anyOf(isNull, isEmpty), reason: box.toStringShort());
   }
-  const cursors = [
-    MouseCursor.defer,
-    SystemMouseCursors.basic,
-    SystemMouseCursors.click,
-    SystemMouseCursors.text,
-    SystemMouseCursors.resizeColumn,
-  ];
   for (final region in regions) {
-    expect(region.cursor, isIn(cursors));
+    expect(region.cursor, isDesktopCursor);
   }
   for (final button in widgets.whereType<ButtonStyleButton>()) {
     final states = button.enabled ? <WidgetState>{} : {WidgetState.disabled};

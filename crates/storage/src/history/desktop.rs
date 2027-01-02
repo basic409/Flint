@@ -150,6 +150,9 @@ impl History {
                 seq INTEGER PRIMARY KEY, request_id TEXT NOT NULL UNIQUE
                   REFERENCES permission_requests(request_id) ON DELETE CASCADE,
                 before_head TEXT NOT NULL, after_head TEXT, finished_at_ms INTEGER) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_retained_worktrees (
+                branch TEXT PRIMARY KEY, repository TEXT NOT NULL, checkout TEXT NOT NULL UNIQUE,
+                base_commit TEXT NOT NULL, head TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_mcp (
                 id TEXT PRIMARY KEY, workspace_id INTEGER REFERENCES desktop_workspaces(id) ON DELETE CASCADE,
                 data TEXT NOT NULL, digest BLOB NOT NULL CHECK(length(digest)=32),
@@ -207,6 +210,7 @@ impl History {
         super::sessions::migrate(&tx)?;
         super::search::migrate(&tx)?;
         super::images::migrate(&tx)?;
+        super::memory::migrate(&tx)?;
         tx.commit()?;
         self.collect_session_blobs()?;
         Ok(())

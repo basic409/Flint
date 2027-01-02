@@ -13,9 +13,11 @@ These steps use the [Windows x64 app](../README.md#quick-start). Chinese labels 
 3. Try “Which files implement search? Explain the call path without changing files.” A prompt communicates intent. Use the [permission controls](#session-permissions) to enforce limits. For chat without project access, choose **仅对话（无工作区）** in a new session.
 4. Use the session menu to rename, pin or archive. Restore a session from the archive list. To unbind a workspace, finish its tasks and choose **解绑工作区**. The folder stays on disk. Deleting session history is a separate, permanent action.
 
+Open **设置 → 工作区设置 → 项目记忆** in a project session. Check the workspace name, select **添加记忆**, enter a title and text, then choose **保存记忆**. Enabled notes may be sent to the model as reference material. Keep sensitive information out. Pinning gives a note priority when context is limited. To keep a note locally without sending it, edit it, turn off **启用** and save. Unbinding the workspace deletes its notes.
+
 ## Workspace runtime
 
-Open a session in the project, then **设置 → 工作区运行环境**. Check the workspace name before selecting **本机环境** (default), **WSL2 发行版** or **Docker 容器**. Choose **保存运行环境**. Flint saves the selection for this workspace only. **Tools and verification still run on the host.** Saving does not start a distribution, pull an image or isolate a command.
+Open a session in the project, then **设置 → 工作区设置 → 运行环境**. Check the workspace name before selecting **本机环境** (default), **WSL2 发行版** or **Docker 容器**. Choose **保存运行环境**. Flint saves the selection for this workspace only. **Tools and verification still run on the host.** Saving does not start a distribution, pull an image or isolate a command.
 
 - For WSL2, use a Windows workspace on a drive with a letter and enter the distribution name, such as `Ubuntu-24.04`. UNC paths and names containing spaces are rejected.
 - For Docker, enter an image reference such as `ubuntu:24.04`. The network and read-only options describe the container configuration. The planned workspace mount remains writable. If saving fails, check for commas or quotes in the path and for a `docker.sock` entry at the workspace root. Use a separate project folder away from the control socket.

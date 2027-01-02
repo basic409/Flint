@@ -334,7 +334,7 @@ impl Review {
 impl Work {
     pub fn start(
         turn: &mut Turn<'_>,
-        route: &AskConfig,
+        (route, memory): (&AskConfig, &str),
         parent: ToolRound,
         call_id: String,
         previous: Option<Review>,
@@ -395,6 +395,8 @@ impl Work {
                 MessageRole::User,
                 json!({"assignment":assignment.description,"paths":paths}).to_string(),
             )];
+            // Revisions reuse this chat and only append the correction.
+            flint_core::memory::attach(&mut chat, memory, route.input_capacity());
             let child_mode = if turn.task.mode == AgentMode::FullAuto {
                 AgentMode::FullAuto
             } else {

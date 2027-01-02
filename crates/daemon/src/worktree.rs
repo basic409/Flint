@@ -1,5 +1,6 @@
 //! Trusted, local Git worktree provisioning. No client-supplied Git arguments.
 pub(crate) mod catalog;
+mod preview;
 use crate::{ExecutionError, ExecutionWorker, Result, now_ms};
 pub(crate) use catalog::{branches, remotes, summary};
 use flint_core::{
@@ -8,6 +9,7 @@ use flint_core::{
 };
 use flint_protocol::{AgentMode, StartTask};
 use flint_storage::{History, WorktreeRecord};
+pub(crate) use preview::Forecast;
 use std::{
     fs,
     io::{self, Read},
@@ -67,20 +69,22 @@ impl Worktree {
         base: &str,
         stop: &NativeToolCancellationToken,
     ) -> Result<Self> {
+        Self::inspect_head(repository, root, branch, Some(base), stop)
+    }
+
+    fn inspect_head(
+        repository: &Path,
+        root: &Path,
+        branch: &str,
+        expected_head: Option<&str>,
+        stop: &NativeToolCancellationToken,
+    ) -> Result<Self> {
         let repository = fs::canonicalize(repository)?;
         let root = fs::canonicalize(root)?;
         if overlaps(&root, &repository) {
             return Err(ExecutionError::Workspace);
         }
-        let marker = root.join(".git");
-        let admin = git_path(&marker, "gitdir: ")?;
-        if admin.parent() != Some(repository.join(".git/worktrees").as_path())
-            || git_path(&admin.join("gitdir"), "")? != marker
-        {
-            // A copied .git file also resolves the original branch and HEAD.
-            // Require Git's registration to point back to this exact checkout.
-            return Err(ExecutionError::Workspace);
-        }
+        let admin = registered_admin(&repository, &root, branch)?;
         check_config(&repository, stop)?;
         let identity = git(
             &root,
@@ -101,10 +105,13 @@ impl Worktree {
                 lines.next().ok_or(ExecutionError::Workspace)?,
             )?)
         };
-        if next_path()? != repository.join(".git")
-            || next_path()? != root
-            || next_path()? != admin
-            || lines.next() != Some(base)
+        if next_path()? != repository.join(".git") || next_path()? != root || next_path()? != admin
+        {
+            return Err(ExecutionError::Workspace);
+        }
+        let base = lines.next().ok_or(ExecutionError::Workspace)?;
+        if !catalog::valid_hash(base)
+            || expected_head.is_some_and(|expected| expected != base)
             || lines.next().is_some()
             || git(&root, &["symbolic-ref", "HEAD"], stop)? != format!("refs/heads/{branch}")
         {
@@ -272,37 +279,96 @@ impl Worktree {
         stop: &NativeToolCancellationToken,
     ) -> Result<Self> {
         let tip = History::read_only(store)?.reviewed_git_head(session, turn)?;
-        let name = desktop_name(store, session, turn);
-        let root = desktop_pool(store).join(format!("flint-{name}"));
-        if Path::new(&record.repository) != repository
-            || Path::new(&record.checkout) != root
-            || record.branch != format!("flint/{name}")
-            || fs::canonicalize(&root)? != root
-        {
-            return Err(ExecutionError::Workspace);
-        }
+        verify_binding(repository, store, session, turn, record)?;
+        Self::inspect_record(
+            repository,
+            store,
+            record,
+            Some(tip.as_deref().unwrap_or(&record.base_commit)),
+            stop,
+        )
+    }
+
+    /// The cockpit may observe an externally advanced branch, but such a
+    /// tip never authorizes writes. Removal requires the journal or retained
+    /// registration and a fresh check of its recorded tip.
+    pub(crate) fn inspect_record(
+        repository: &Path,
+        store: &Path,
+        record: &WorktreeRecord,
+        expected: Option<&str>,
+        stop: &NativeToolCancellationToken,
+    ) -> Result<Self> {
+        verify_registration(repository, store, record)?;
+        let root = PathBuf::from(&record.checkout);
         let _private = private_fs::PrivateDir::open(dunce::simplified(&desktop_pool(store)))
             .map_err(|_| ExecutionError::Workspace)?;
-        let mut tree = Self::inspect(
-            repository,
-            &root,
-            &record.branch,
-            tip.as_deref().unwrap_or(&record.base_commit),
-            stop,
-        )?;
-        if tip.is_some() {
-            tree.base.clone_from(&record.base_commit);
-            tree.reviewed = tip;
+        if fs::canonicalize(&root)? != root || fs::canonicalize(repository)? != repository {
+            return Err(ExecutionError::Workspace);
+        }
+        let _checkout = flint_core::GitRootIdentity::checkout(&root)?.lock()?;
+        let mut tree = Self::inspect_head(repository, &root, &record.branch, expected, stop)?;
+        if expected.is_some() && tree.base != record.base_commit {
+            tree.reviewed = Some(std::mem::replace(
+                &mut tree.base,
+                record.base_commit.clone(),
+            ));
         }
         Ok(tree)
     }
+}
+
+pub(crate) fn task_branch(branch: &str) -> bool {
+    branch.strip_prefix("flint/task-").is_some_and(|id| {
+        id.len() == 24
+            && id
+                .bytes()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+    })
+}
+
+pub(crate) fn verify_registration(
+    repository: &Path,
+    store: &Path,
+    record: &WorktreeRecord,
+) -> Result<()> {
+    let name = record
+        .branch
+        .strip_prefix("flint/")
+        .ok_or(ExecutionError::Workspace)?;
+    let root = desktop_pool(store).join(format!("flint-{name}"));
+    if !task_branch(&record.branch)
+        || Path::new(&record.repository) != repository
+        || Path::new(&record.checkout) != root
+        || !catalog::valid_hash(&record.base_commit)
+    {
+        return Err(ExecutionError::Workspace);
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_binding(
+    repository: &Path,
+    store: &Path,
+    session: &str,
+    turn: &str,
+    record: &WorktreeRecord,
+) -> Result<()> {
+    if Path::new(&record.repository) != repository
+        || Path::new(&record.checkout) != desktop_checkout(store, session, turn)
+        || record.branch != format!("flint/{}", desktop_name(store, session, turn))
+        || !catalog::valid_hash(&record.base_commit)
+    {
+        return Err(ExecutionError::Workspace);
+    }
+    Ok(())
 }
 
 pub(crate) fn desktop_checkout(store: &Path, session: &str, turn: &str) -> PathBuf {
     desktop_pool(store).join(format!("flint-{}", desktop_name(store, session, turn)))
 }
 
-fn desktop_pool(store: &Path) -> PathBuf {
+pub(crate) fn desktop_pool(store: &Path) -> PathBuf {
     store.with_file_name("FlintWorktrees")
 }
 
@@ -406,23 +472,63 @@ fn check_config(repository: &Path, stop: &NativeToolCancellationToken) -> Result
         ],
         stop,
     )?;
-    if config.split('\0').any(|key| {
-        matches!(
-            key.split('.').next(),
-            Some("filter" | "include" | "includeif")
-        ) || matches!(
-            key,
-            "extensions.worktreeconfig" | "core.worktree" | "core.sparsecheckout"
-        )
-    }) {
+    if config.split('\0').any(unsafe_checkout_key) {
         return Err(ExecutionError::Workspace);
     }
     Ok(())
 }
 
+fn unsafe_checkout_key(key: &str) -> bool {
+    matches!(
+        key.split('.').next(),
+        Some("filter" | "include" | "includeif")
+    ) || matches!(
+        key,
+        "extensions.worktreeconfig" | "core.worktree" | "core.sparsecheckout"
+    )
+}
+
+fn registered_admin(repository: &Path, root: &Path, branch: &str) -> Result<PathBuf> {
+    use ExecutionError::Workspace;
+    let marker = root.join(".git");
+    let common = repository.join(".git");
+    let registrations = common.join("worktrees");
+    let link = git_path(&marker, "gitdir: ")?;
+    if link.parent() != Some(dunce::simplified(&registrations)) {
+        return Err(Workspace);
+    }
+    let admin = registrations.join(link.file_name().ok_or(Workspace)?);
+    let _guard = flint_core::lock_directories(&admin)?;
+    // Check both directions before launching Git. A copied marker can
+    // otherwise borrow a different checkout's branch and object database.
+    if git_path(&admin.join("gitdir"), "")? != dunce::simplified(&marker)
+        || git_path(&admin.join("commondir"), "")? != dunce::simplified(&common)
+    {
+        return Err(Workspace);
+    }
+    let head = admin.join("HEAD");
+    if !fs::symlink_metadata(&head)?.is_file() || fs::canonicalize(&head)? != head {
+        return Err(Workspace);
+    }
+    // Check the immediate ref here and the recursively resolved ref via
+    // symbolic-ref. Neither HEAD nor the task branch may alias another ref.
+    let mut value = String::new();
+    fs::File::open(&head)?
+        .take(4097)
+        .read_to_string(&mut value)?;
+    if value.len() > 4096
+        || value.trim_end_matches(['\r', '\n']) != format!("ref: refs/heads/{branch}")
+    {
+        return Err(Workspace);
+    }
+    Ok(admin)
+}
+
 fn git_path(file: &Path, prefix: &str) -> Result<PathBuf> {
+    use ExecutionError::Workspace;
+    use std::path::Component;
     if !fs::symlink_metadata(file)?.is_file() || fs::canonicalize(file)? != file {
-        return Err(ExecutionError::Workspace);
+        return Err(Workspace);
     }
     let mut value = String::new();
     fs::File::open(file)?
@@ -431,12 +537,31 @@ fn git_path(file: &Path, prefix: &str) -> Result<PathBuf> {
     let raw = value
         .strip_prefix(prefix)
         .filter(|_| value.len() <= 65536)
-        .ok_or(ExecutionError::Workspace)?;
-    Ok(fs::canonicalize(
-        file.parent()
-            .ok_or(ExecutionError::Workspace)?
-            .join(raw.trim_end_matches(['\r', '\n'])),
-    )?)
+        .ok_or(Workspace)?
+        .trim_end_matches(['\r', '\n']);
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(Workspace);
+    }
+    // Compare the stored path before resolving any untrusted destination.
+    // Relative links may ascend first (not through an intervening junction).
+    let path = dunce::simplified(Path::new(raw));
+    if path.is_absolute() {
+        return Ok(path.to_owned());
+    }
+    let mut dest = dunce::simplified(file.parent().ok_or(Workspace)?).to_owned();
+    let mut descended = false;
+    for part in path.components() {
+        match part {
+            Component::ParentDir if !descended && dest.pop() => {}
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                descended = true;
+                dest.push(name);
+            }
+            _ => return Err(Workspace),
+        }
+    }
+    Ok(dest)
 }
 
 impl ExecutionWorker {
@@ -640,6 +765,31 @@ pub(crate) fn git_process(
     cancelled: &dyn Fn() -> bool,
     publish_objects: Option<&Path>,
 ) -> Result<String> {
+    let (status, output) = git_output(
+        root,
+        args,
+        timeout,
+        cancelled,
+        publish_objects.map(GitObjects::Publish),
+    )?;
+    if status != 0 {
+        return Err(ExecutionError::Workspace);
+    }
+    Ok(output)
+}
+
+enum GitObjects<'a> {
+    Publish(&'a Path),
+    Preview { scratch: &'a Path, common: &'a Path },
+}
+
+fn git_output(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    objects: Option<GitObjects<'_>>,
+) -> Result<(i32, String)> {
     let mut command = Command::new("git");
     // Inherited Git directives can redirect the repository, index, config,
     // child executable or trace output away from our audited roots.
@@ -674,7 +824,6 @@ pub(crate) fn git_process(
             "-c",
             "submodule.recurse=false",
         ])
-        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -687,7 +836,25 @@ pub(crate) fn git_process(
         )
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "");
-    if let Some(objects) = publish_objects {
+    if let Some(GitObjects::Preview { scratch, common }) = objects {
+        command
+            .args(["-c", "core.splitIndex=false", "-c", "core.ignoreStat=false"])
+            .env("GIT_DIR", dunce::simplified(scratch))
+            .env("GIT_COMMON_DIR", dunce::simplified(common))
+            .env("GIT_WORK_TREE", dunce::simplified(root))
+            .env("GIT_ATTR_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_INDEX_FILE", dunce::simplified(&scratch.join("index")))
+            .env(
+                "GIT_OBJECT_DIRECTORY",
+                dunce::simplified(&scratch.join("objects")),
+            )
+            .env(
+                "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                dunce::simplified(&common.join("objects")),
+            );
+    }
+    if let Some(GitObjects::Publish(objects)) = objects {
         // Only an approved transfer from a fresh, private bare repository.
         // Never allow project config to choose a helper, URL rewrite or upload command.
         command
@@ -702,6 +869,7 @@ pub(crate) fn git_process(
                 "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
             );
     }
+    command.args(args);
     #[cfg(windows)]
     let mut command = {
         use process_wrap::std::{CommandWrap, JobObject, KillOnDrop};
@@ -721,15 +889,24 @@ pub(crate) fn git_process(
     #[cfg(not(windows))]
     let stdout = child.stdout.take();
     let mut pipe = stdout.ok_or(ExecutionError::Worker)?;
+    // Index verification reads one metadata row per tracked file, even
+    // for a one-line change. None of these rows enter a reply.
+    let limit = if args == preview::INDEX {
+        8 * 1024 * 1024
+    } else {
+        65536
+    };
     let output = thread::spawn(move || {
         let mut bytes = Vec::new();
-        pipe.by_ref().take(65537).read_to_end(&mut bytes)?;
+        pipe.by_ref()
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
         io::copy(&mut pipe, &mut io::sink())?;
         Ok::<_, io::Error>(bytes)
     });
-    let success = loop {
+    let code = loop {
         if let Some(status) = child.try_wait()? {
-            break status.success();
+            break status.code();
         }
         if cancelled() || Instant::now() >= deadline {
             #[cfg(windows)]
@@ -737,18 +914,21 @@ pub(crate) fn git_process(
             #[cfg(not(windows))]
             child.kill()?;
             child.wait()?;
-            break false;
+            break None;
         }
         thread::sleep(Duration::from_millis(5));
     };
     let bytes = output.join().map_err(|_| ExecutionError::Worker)??;
-    if !success || bytes.len() > 65536 {
+    if bytes.len() > limit {
         return Err(ExecutionError::Workspace);
     }
-    Ok(String::from_utf8(bytes)
-        .map_err(|_| ExecutionError::Workspace)?
-        .trim_end_matches(['\r', '\n'])
-        .to_owned())
+    Ok((
+        code.ok_or(ExecutionError::Workspace)?,
+        String::from_utf8(bytes)
+            .map_err(|_| ExecutionError::Workspace)?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned(),
+    ))
 }
 
 #[cfg(test)]

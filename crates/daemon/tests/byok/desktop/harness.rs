@@ -21,11 +21,17 @@ mod summary;
 #[path = "compression.rs"]
 mod compression;
 
+#[path = "memory.rs"]
+mod memory;
+
 #[path = "resilience.rs"]
 mod resilience;
 
 #[path = "worktree.rs"]
 mod worktree;
+
+#[path = "worktree_cockpit.rs"]
+mod worktree_cockpit;
 
 #[path = "workspace_tools.rs"]
 mod workspace_tools;
