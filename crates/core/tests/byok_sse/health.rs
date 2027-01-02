@@ -152,9 +152,12 @@ fn four_dialects_preserve_events_and_emit_each_anomaly_once() -> Result<(), Byok
             (json!({"id":swap}), json!("0.4"), 600, json!(null)),
             (json!(""), json!([0.8]), 499, json!(0)),
             (json!("alias"), json!(false), 500, json!(1)),
+            (json!(snapshot), json!(-0.1), 500, json!(1)),
+            (json!(snapshot), json!(1.000002), 500, json!(1)),
+            (json!(snapshot), json!({"value":0.2}), 500, json!(1)),
         ] {
             let (_, signals) = run(Some(High), model, p, output, reasoning)?;
-            assert!(signals.is_empty(), "{format:?}");
+            assert!(signals.is_empty(), "{format:?} {signals:?}");
         }
     }
     Ok(())
@@ -179,6 +182,41 @@ fn only_final_usage_and_the_requested_effort_count() -> Result<(), ByokError> {
 }
 
 #[test]
+fn an_initial_zero_is_not_evidence_for_a_later_output_total() -> Result<(), ByokError> {
+    for (format, body) in [
+        (
+            ProviderFormat::OpenAiCompatible,
+            concat!(
+                "data: {\"choices\":[],\"usage\":{\"completion_tokens\":1,\"completion_tokens_details\":{\"reasoning_tokens\":0}}}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"completion_tokens\":500}}\n\n",
+                "data: [DONE]\n\n",
+            ),
+        ),
+        (
+            ProviderFormat::Anthropic,
+            concat!(
+                "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"output_tokens\":1,\"reasoning_tokens\":0}}}\n\n",
+                "data: {\"type\":\"message_delta\",\"usage\":{\"output_tokens\":500}}\n\n",
+                "data: {\"type\":\"message_stop\"}\n\n",
+            ),
+        ),
+        (
+            ProviderFormat::Gemini,
+            concat!(
+                "data: {\"usageMetadata\":{\"candidatesTokenCount\":1,\"thoughtsTokenCount\":0}}\n\n",
+                "data: {\"candidates\":[{\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"candidatesTokenCount\":500}}\n\n",
+            ),
+        ),
+    ] {
+        let (baseline, _) = decode(format, "model", None, body)?;
+        let (events, signals) = decode(format, "model", Some(High), body)?;
+        assert_eq!(events, baseline);
+        assert!(signals.is_empty(), "{format:?} {signals:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn response_metadata_is_bounded_and_never_scans_output() -> Result<(), ByokError> {
     let format = ProviderFormat::OpenAiCompatible;
     for model in ["unknown-route", "gpt-5\nprivate", &"gpt-5-mini".repeat(30)] {
@@ -191,14 +229,14 @@ fn response_metadata_is_bounded_and_never_scans_output() -> Result<(), ByokError
         assert!(signals.is_empty());
     }
     let response = concat!(
-        "data: {\"type\":\"response.created\",\"response\":{\"model\":\"claude-haiku-4-5\",\"top_p\":1.000002}}\n\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"model\":\"claude-haiku-4-5\",\"top_p\":0.999998}}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{}}\n\n",
     );
     let (_, signals) = decode(ProviderFormat::OpenAiResponses, "gpt-5", None, response)?;
     assert_eq!(
         signals,
         [
-            json!({"signal":"TopPMismatch","observed":1.000002}),
+            json!({"signal":"TopPMismatch","observed":0.999998}),
             json!({"signal":"ModelSubstituted","requested":"gpt-5","returned":"claude-haiku"}),
         ]
     );

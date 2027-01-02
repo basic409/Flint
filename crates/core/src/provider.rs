@@ -164,6 +164,14 @@ impl ByokSseDecoder {
     /// Subscribe before decoding to receive anonymous, process-local diagnostics
     /// for completed streams. Each contains a signal name and only the observed
     /// number or allowlisted model families where applicable.
+    ///
+    /// - `TopPMismatch` compares a reported probability with the reference
+    ///   value of 1 (tolerance 1e-6). Flint leaves sampling to the provider.
+    /// - `ModelSubstituted` compares known families and tiers, ignoring snapshots.
+    /// - `ReasoningCollapsed` requires high or xhigh effort, at least 500 output
+    ///   tokens and an explicit zero in the final reasoning breakdown.
+    ///
+    /// Treat these as hints. Providers can omit metadata or use different defaults.
     /// No history is retained for new subscribers. Slow consumers may lag and
     /// lose signals without delaying SSE delivery or triggering a retry.
     pub fn subscribe_health() -> broadcast::Receiver<(ProviderFormat, Value)> {
@@ -407,7 +415,7 @@ impl ByokSseDecoder {
     }
 
     fn apply_openai_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
-        self.health.usage_extension(usage);
+        self.health.observe_usage(self.format, usage);
         if let Some(input) = optional_u32(usage, "prompt_tokens")? {
             self.usage.input_tokens = Some(input);
         }
@@ -433,7 +441,7 @@ impl ByokSseDecoder {
     }
 
     fn apply_anthropic_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
-        self.health.usage_extension(usage);
+        self.health.observe_usage(self.format, usage);
         if let Some(value) = optional_u32(usage, "input_tokens")? {
             self.usage.uncached_tokens = Some(value);
         }

@@ -111,6 +111,73 @@ fn sse(data: &[Value]) -> String {
 }
 
 #[tokio::test]
+async fn http_health_uses_the_requested_effort_in_all_four_formats() -> Test {
+    use ReasoningEffort::{High, Low, Off, XHigh};
+
+    let client = ByokClient::new()?;
+    let mut health = ByokSseDecoder::subscribe_health();
+    for format in FORMATS {
+        let response = match format {
+            ProviderFormat::OpenAiCompatible => {
+                sse(&[json!({"choices":[],"usage":{
+                    "completion_tokens":500,"completion_tokens_details":{"reasoning_tokens":0}
+                }})])
+                    + "data: [DONE]\n\n"
+            }
+            ProviderFormat::OpenAiResponses => sse(&[json!({
+                "type":"response.completed","response":{"usage":{
+                    "output_tokens":500,"output_tokens_details":{"reasoning_tokens":0}
+                }}
+            })]),
+            ProviderFormat::Anthropic => sse(&[
+                json!({"type":"message_delta","usage":{"output_tokens":500,"reasoning_tokens":0}}),
+                json!({"type":"message_stop"}),
+            ]),
+            ProviderFormat::Gemini => sse(&[json!({
+                "candidates":[{"finishReason":"STOP"}],
+                "usageMetadata":{"candidatesTokenCount":500,"thoughtsTokenCount":0}
+            })]),
+        };
+        for effort in [Low, High, Off, XHigh] {
+            let (base, wire, server) = start_server(200, vec![response.as_bytes().to_vec()], false);
+            let mut chat = request(chat_endpoint(format, &base)?, format);
+            chat.max_tokens = 16384;
+            chat.reasoning_effort = Some(effort);
+            let mut stream = client.open_stream(chat, CancellationToken::new()).await?;
+            let Some(ProviderEvent::Usage(usage)) = stream.next_event().await? else {
+                panic!("missing usage");
+            };
+            assert_eq!(usage.output_tokens, Some(500));
+            // Anthropic's extension is diagnostic only.
+            assert_eq!(
+                usage.reasoning_tokens,
+                (format != ProviderFormat::Anthropic).then_some(0)
+            );
+            assert!(matches!(
+                stream.next_event().await?,
+                Some(ProviderEvent::Finished { .. })
+            ));
+            assert!(stream.next_event().await?.is_none());
+
+            let captured = wire.recv_timeout(Duration::from_secs(2))?;
+            server.join().expect("provider");
+            assert!(captured.starts_with("POST "));
+            let body = captured.split_once("\r\n\r\n").expect("request").1;
+            assert!(!body.contains("\"top_p\"") && !body.contains("\"topP\""));
+            if matches!(effort, High | XHigh) {
+                assert_eq!(
+                    health.try_recv(),
+                    Ok((format, json!({"signal":"ReasoningCollapsed"}))),
+                    "{format:?} {effort:?}"
+                );
+            }
+            assert!(health.is_empty(), "{format:?} {effort:?}");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn structured_streams_replay_signed_tools_and_meter_once_across_two_http_steps() -> Test {
     let client = ByokClient::new()?;
     for format in [ProviderFormat::Gemini, ProviderFormat::OpenAiResponses] {

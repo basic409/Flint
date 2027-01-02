@@ -9,7 +9,7 @@ pub(super) struct PassiveHealthObserver {
     high_effort: bool,
     top_p: Option<f64>,
     substitution: Option<(Family, Family)>,
-    extra_reasoning: Option<u32>,
+    reported_zero: bool,
 }
 
 enum HealthSignal {
@@ -63,9 +63,10 @@ impl PassiveHealthObserver {
     }
 
     fn metadata(&mut self, requested: &str, model: Option<&str>, top_p: Option<f64>) {
-        // Compare endpoints directly so decimal 0.999999 is inclusive.
+        // Ignore invalid probabilities. Compare directly so 0.999999 is
+        // inside the tolerance even after conversion to floating point.
         if self.top_p.is_none() {
-            self.top_p = top_p.filter(|p| !(1.0 - 1e-6..=1.0 + 1e-6).contains(p));
+            self.top_p = top_p.filter(|p| (0.0..1.0 - 1e-6).contains(p));
         }
         if self.substitution.is_none()
             && let Some(returned) = model
@@ -77,24 +78,41 @@ impl PassiveHealthObserver {
         }
     }
 
-    /// Some gateways expose an explicit breakdown even for Anthropic.
-    /// Read extensions only on actual usage frames and keep them out of billing.
-    pub(super) fn usage_extension(&mut self, usage: &Value) {
-        if self.high_effort
-            && let Some(count) = usage
+    /// Billing carries known counts across partial updates. A new output
+    /// total without a breakdown must not inherit an earlier diagnostic zero.
+    pub(super) fn observe_usage(&mut self, format: ProviderFormat, usage: &Value) {
+        if !self.high_effort || super::HEALTH.get().is_none() {
+            return;
+        }
+        // Some gateways supply this breakdown even for Anthropic. Keep
+        // nonstandard fields local to diagnostics.
+        let breakdown = || {
+            usage["output_tokens_details"]
                 .get("reasoning_tokens")
-                .or_else(|| usage.get("output_tokens_details")?.get("reasoning_tokens"))
-        {
-            self.extra_reasoning = count.as_u64().and_then(|n| n.try_into().ok());
+                .or_else(|| usage.get("reasoning_tokens"))
+        };
+        let (output, count) = match format {
+            ProviderFormat::OpenAiCompatible => (
+                "completion_tokens",
+                usage["completion_tokens_details"]
+                    .get("reasoning_tokens")
+                    .or_else(breakdown),
+            ),
+            ProviderFormat::Gemini => ("candidatesTokenCount", usage.get("thoughtsTokenCount")),
+            ProviderFormat::OpenAiResponses | ProviderFormat::Anthropic => {
+                ("output_tokens", breakdown())
+            }
+        };
+        if !usage[output].is_null() || count.is_some() {
+            self.reported_zero = count.and_then(Value::as_u64) == Some(0);
         }
     }
 
     // Only evaluate the final cumulative usage. An early zero can be revised
     // and an absent reasoning breakdown is never evidence of zero.
     pub(super) fn diagnostics(&self, usage: &UsageState) -> impl Iterator<Item = Value> {
-        let collapsed = self.high_effort
-            && matches!(usage.output_tokens, Some(500..))
-            && usage.reasoning_tokens.or(self.extra_reasoning) == Some(0);
+        let collapsed =
+            self.high_effort && matches!(usage.output_tokens, Some(500..)) && self.reported_zero;
         [
             self.top_p
                 .map(|observed| HealthSignal::TopPMismatch { observed }),
