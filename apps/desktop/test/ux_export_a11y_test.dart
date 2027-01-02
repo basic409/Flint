@@ -54,11 +54,13 @@ DesktopReplyExported _page({
   String? answer,
   String question = '如何开始？',
   String title = '计划 👩‍💻',
+  Map<String, Object?>? goal,
 }) => DesktopReplyExported(
   through: 1,
   content: jsonEncode({
     'session_id': 'sample',
     'title': title,
+    'goal': ?goal,
     'usage': {'debug': '隐藏元数据'},
     'turns': [
       {
@@ -139,20 +141,194 @@ void _checkControls(WidgetTester tester) {
   }
 }
 
-Finder _ring(Color color) => find.byWidgetPredicate(
-  (w) =>
-      w is DecoratedBox &&
-      w.position == DecorationPosition.foreground &&
-      w.decoration is BoxDecoration &&
-      (w.decoration as BoxDecoration).border == Border.all(color: color),
-);
-
 Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyEvent(key);
   await tester.pumpAndSettle();
 }
 
 void main() {
+  const checklist = [
+    {'text': '离线验证', 'done': true},
+    {'text': '核对变更', 'done': false},
+  ];
+  const goal = {
+    'objective': '交付工作台',
+    'status': 'active',
+    'criteria': checklist,
+  };
+
+  test('仅有目标的会话也可导出，两种格式均按开关保存且不生成虚构轮次', () async {
+    final directory = await Directory('build').createTemp('export-goal-');
+    addTearDown(() => directory.delete(recursive: true));
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => DesktopReplyExported(
+        through: 0,
+        content: jsonEncode({
+          'session_id': 'sample',
+          'title': '草稿',
+          'goal': {...goal, 'status': 'completed'},
+          'turns': [],
+        }),
+      ),
+    );
+    expect(exporter.hasGoal, isTrue);
+    for (final format in SessionExportFormat.values) {
+      final md = format == SessionExportFormat.markdown;
+      for (final include in [true, false]) {
+        final body = exporter.format(format: format, includeGoal: include);
+        final name = await exporter.save(
+          directory,
+          format: format,
+          includeGoal: include,
+        );
+        expect(
+          await File.fromUri(directory.uri.resolve(name)).readAsString(),
+          body,
+        );
+        if (!include) {
+          expect(body, md ? '# 草稿\n' : '草稿\n');
+          continue;
+        }
+        expect(body, contains(md ? '## 会话目标' : '\n会话目标'));
+        expect(body, contains('目标（已完成）：交付工作台'));
+        expect(body, contains('验收进度：1 / 2'));
+        expect(body, endsWith('- [x] 离线验证\n- [ ] 核对变更\n'));
+        expect(body, isNot(contains('第 1 轮')));
+      }
+    }
+  });
+
+  test('目标和清单只作单行文本，伪造的轮次、勾选项、围栏和链接不会改写导出结构', () async {
+    final exporter = await SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => _page(
+        goal: {
+          ...goal,
+          'objective':
+              '交付\r\n## 第 9 轮\u2028- [x] 伪造\u202e\u0000\u061c'
+              '\n</details><img>![图](file) ``` [链接](url) &lt;tag&gt;',
+          'criteria': [
+            {'text': '检查\u2029助手：\n- [ ] 伪造\n~~~\u2067', 'done': false},
+            {
+              'text': '记录 /home/sample/hidden PayloadError [redacted sensitive output]',
+              'done': true,
+            },
+          ],
+        },
+        answer: '真实答复',
+      ),
+    );
+    for (final format in SessionExportFormat.values) {
+      final text = exporter.format(format: format);
+      final lines = const LineSplitter().convert(text);
+      expect(lines.where((l) => l.startsWith('- [')), hasLength(2));
+      expect(lines.where((l) => l.endsWith('轮')), hasLength(1));
+      expect(lines.where((l) => l.startsWith('目标（')), hasLength(1));
+      expect(text, endsWith('真实答复\n'));
+      expect(text, contains('（已隐藏路径）'));
+      expect(text, contains('（敏感内容已隐藏）'));
+      expect(
+        text,
+        isNot(
+          contains(
+            RegExp(
+              r'PayloadError|hidden|[\u0000\u061c\u2028\u2029\u202e\u2067]',
+            ),
+          ),
+        ),
+      );
+      if (format == SessionExportFormat.markdown) {
+        expect(text, isNot(contains(RegExp(r'<|!\[|\]\(|```|~~~|&lt;'))));
+      }
+      expect(
+        exporter.format(format: format, includeGoal: false),
+        isNot(contains('伪造')),
+      );
+    }
+  });
+
+  test('无清单目标不显示虚假进度，损坏的勾选值不会被当成已完成', () async {
+    Future<SessionExporter> load(List<Object?> items) => SessionExporter.load(
+      sessionId: 'sample',
+      command: (_) async => _page(goal: {...goal, 'criteria': items}),
+    );
+    final body = (await load([])).format();
+    expect(body, contains('交付工作台'));
+    expect(body, isNot(contains('验收进度')));
+    await expectLater(
+      load([
+        {'text': '检查', 'done': 'false'},
+      ]),
+      throwsFormatException,
+    );
+  });
+
+  testWidgets('目标开关默认开启，窄窗键盘切换与宽窗预览、剪贴板同步', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 540));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(
+      _host(_dialog(command: (_) async => _page(goal: goal)), Brightness.light),
+    );
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    String preview() => tester
+        .widget<Text>(find.byKey(const ValueKey('session-export-preview')))
+        .data!;
+    final option = find.text('包含会话目标与验收进度');
+    expect(option, findsOneWidget);
+    expect(
+      tester.widget<FlintSwitch>(find.byType(FlintSwitch).first).value,
+      isTrue,
+    );
+    expect(preview(), contains('## 会话目标'));
+    expect(preview(), contains('- [x] 离线验证\n- [ ] 核对变更'));
+    _checkControls(tester);
+    final focused = find.descendant(
+      of: find.byType(FlintSwitch).first,
+      matching: keyboardHighlight(FlintPalette.light.bg),
+    );
+    // A scrollable dialog can have an extra tab stop for the viewport.
+    for (var i = 0; i < 5 && focused.evaluate().isEmpty; i++) {
+      await _key(tester, LogicalKeyboardKey.tab);
+    }
+    expect(focused, findsOneWidget);
+    await _key(tester, LogicalKeyboardKey.space);
+    expect(preview(), isNot(contains('验收进度')));
+    await tester.binding.setSurfaceSize(const Size(1280, 820));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('纯文本'));
+    await tester.pumpAndSettle();
+    for (final include in [false, true]) {
+      if (include) {
+        await tester.tap(option);
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.text('复制到剪贴板'));
+      await tester.pumpAndSettle();
+      expect(copied, preview());
+      expect(copied!.contains('交付工作台'), include);
+      expect(copied!.contains('验收进度：1 / 2'), include);
+      expect(copied!, isNot(contains('##')));
+      expect(
+        find.text('内容预览 · 共 ${preview().characters.length} 个字符'),
+        findsOneWidget,
+      );
+    }
+    expect(tester.takeException(), isNull);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+
   test('两种格式和所有摘要组合只使用公开内容，保留代码缩进', () async {
     final session = _session()
       ..synchronize(HistoryPage(sessionId: 'sample', turns: [_turn(1)]));
@@ -263,7 +439,7 @@ void main() {
         question: 'SessionFeed SessionCursor HistoryPipe HistoryBodyInline BackendErrorRejected\u202e',
         answer:
             '使用 `__init__`\n```py\n$code\n'
-            '  print("/home/user/data")\n  print(\'PayloadError\')\n'
+            '  print("/home/sample/data")\n  print(\'PayloadError\')\n'
             r'''  print('D:\project files\local.txt')'''
             '\n  print("error_code=unavailable")\n```',
       ),
@@ -617,8 +793,8 @@ void main() {
     await tester.pumpWidget(_host(_dialog(), Brightness.light));
     await tester.tap(find.text('打开'), kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
-    final ring = _ring(FlintPalette.light.fg);
-    final inverse = _ring(FlintPalette.light.bg);
+    final ring = keyboardHighlight(FlintPalette.light.fg);
+    final inverse = keyboardHighlight(FlintPalette.light.bg);
     expect(ring, findsNothing);
     await _key(tester, LogicalKeyboardKey.tab);
     expect(
@@ -684,7 +860,7 @@ void main() {
     );
     await tester.pumpWidget(host('更新前'));
     await _key(tester, LogicalKeyboardKey.tab);
-    final ring = _ring(FlintPalette.light.fg);
+    final ring = keyboardHighlight(FlintPalette.light.fg);
     expect(ring, findsOneWidget);
     await tester.pumpWidget(host('更新后'));
     await tester.pumpAndSettle();
@@ -807,7 +983,7 @@ void main() {
         ),
       );
       _checkControls(tester);
-      final ring = _ring(p.fg);
+      final ring = keyboardHighlight(p.fg);
       expect(ring, findsNothing);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
@@ -885,7 +1061,7 @@ void main() {
       await tester.pumpAndSettle();
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.ancestor(of: find.text('自由对话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('自由对话'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowLeft);
@@ -893,12 +1069,12 @@ void main() {
       await _key(tester, LogicalKeyboardKey.arrowRight);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.ancestor(of: find.text('会话 1'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 1'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(
-        find.ancestor(of: find.text('会话 2'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 2'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.enter);
@@ -909,13 +1085,13 @@ void main() {
       expect(find.text('导出会话'), findsOneWidget);
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(
-        find.ancestor(of: find.text('导出会话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('导出会话'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.escape);
       expect(find.text('导出会话'), findsNothing);
       expect(
-        find.ancestor(of: find.text('会话 2'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 2'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.contextMenu);
@@ -924,11 +1100,11 @@ void main() {
       expect(exported, sessions.last);
       await tester.tap(find.text('会话 1'), kind: PointerDeviceKind.mouse);
       await tester.pumpAndSettle();
-      expect(_ring(p.fg), findsNothing);
+      expect(keyboardHighlight(p.fg), findsNothing);
       expect(selected, sessions.first);
       await _key(tester, LogicalKeyboardKey.contextMenu);
       expect(
-        find.ancestor(of: find.text('置顶会话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('置顶会话'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowDown);

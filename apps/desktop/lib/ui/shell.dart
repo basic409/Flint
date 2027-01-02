@@ -20,11 +20,13 @@ import 'choice_prompt.dart';
 import 'composer.dart';
 import 'desktop_shortcuts.dart';
 import 'display_prefs.dart';
+import 'goal_card.dart';
 import 'inspector.dart';
 import 'primitives.dart';
 import 'prompt_snippets.dart';
 import 'search_palette.dart';
 import 'session_export.dart';
+import 'session_tags.dart';
 import 'settings.dart';
 import 'shortcuts_overlay.dart';
 import 'sidebar.dart';
@@ -66,6 +68,14 @@ class FlintShell extends StatefulWidget {
   @override
   State<FlintShell> createState() => _FlintShellState();
 }
+
+typedef _TurnSelection = ({
+  bool cli,
+  String? engineId,
+  bool planner,
+  ModelRef? model,
+  AgentMode? mode,
+});
 
 class _FlintShellState extends State<FlintShell> {
   late DaemonProfileStore _profiles;
@@ -258,9 +268,10 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   int _activeFileIndex = 0;
   String? _focusChangePath;
   bool _showSettings = false;
-  bool _showUpdates = false;
-  bool _showConnections = false;
-  bool _showRouting = false;
+  SettingsPage _settingsPage = SettingsPage.providers;
+  bool _goalEditing = false;
+  final _goalFocus = FocusNode();
+  final _failedGoalDrafts = <String, SessionGoal>{};
   int _shortcutRequest = 0;
   late final _updates = FlintUpdates(
     (command) => _local
@@ -309,6 +320,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   bool _archivedExpanded = false;
   bool _loadingArchived = false;
   bool _loadingMoreArchived = false;
+  int _tagRevision = 0;
+  List<String> _sessionTags = const [];
+  String? _selectedSessionTag;
 
   bool _renamingTopTitle = false;
   String? _notice;
@@ -381,6 +395,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   final _renamingWorkspaces = <int>{};
   List<PromptTemplate> _promptTemplates = const [];
   int? _promptTemplatesWsId;
+  int _templateRequest = 0;
   bool _promptTemplatesLoaded = false;
   final Map<String, SessionController> _controllers = {};
   final _budgets = <String, FlintSessionBudget>{};
@@ -494,7 +509,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     super.initState();
     _hideToTray = widget.hideToTray;
     if (widget.showConnections) {
-      _showConnections = _showSettings = true;
+      _settingsPage = SettingsPage.connections;
+      _showSettings = true;
       _settingsAnim.value = 1;
     }
     _watchUtcDay();
@@ -556,6 +572,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     _activeSession.dispose();
     _composerHeight.dispose();
     _composerFocus.dispose();
+    _goalFocus.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
     _topTitleCtrl.dispose();
@@ -715,6 +732,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     if (_draftWorkspace case final ws?) {
       unawaited(_refreshBranch(ws.workspaceId));
     }
+    unawaited(_loadSessionTags());
     unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
     if (_local) _updates.check();
   }
@@ -818,12 +836,15 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 
   Future<void> _refreshPromptTemplates(int? workspaceId) async {
     if (_promptTemplatesLoaded && _promptTemplatesWsId == workspaceId) return;
+    final request = ++_templateRequest;
     _promptTemplatesWsId = workspaceId;
+    _promptTemplates = const [];
+    _promptTemplatesLoaded = false;
     try {
       final reply = await _exec(
         DesktopCommandPromptTemplates(workspaceId: workspaceId),
       );
-      if (!mounted || _promptTemplatesWsId != workspaceId) return;
+      if (!mounted || request != _templateRequest) return;
       if (reply is DesktopReplyPromptTemplates) {
         setState(() {
           _promptTemplates = reply.templates;
@@ -939,9 +960,32 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   void _setRightOpen(bool open, {int? tab}) {
     setState(() {
       _rightOpen = open;
+      if (!open || (tab != null && tab != 0)) _goalEditing = false;
       if (tab != null) _inspectorTab = tab;
     });
     _springDrawer(_rightDrawer, open);
+  }
+
+  void _onSlash(SlashCommand command) {
+    switch (command) {
+      case SlashCommand.goal:
+        _goalEditing = true;
+        _setRightOpen(true, tab: 0);
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _goalEditing) _goalFocus.requestFocus();
+        });
+      case SlashCommand.newChat:
+        _newSession();
+      case SlashCommand.mode:
+        _openSettings(page: SettingsPage.routing);
+      case SlashCommand.model:
+        _openSettings();
+      case SlashCommand.diff:
+        _focusChangePath = null;
+        _setRightOpen(true, tab: 1);
+      case SlashCommand.skills:
+        _openSettings(page: SettingsPage.skills);
+    }
   }
 
   Future<void> _showShortcuts() async {
@@ -956,14 +1000,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   }
 
   void _openSettings({
-    bool updates = false,
-    bool routing = false,
+    SettingsPage page = SettingsPage.providers,
     bool shortcuts = false,
   }) {
     if (_showSettings) return;
-    _showUpdates = updates;
-    _showConnections = false;
-    _showRouting = routing;
+    _settingsPage = page;
     _shortcutRequest = shortcuts ? 1 : 0;
     setState(() => _showSettings = true);
     if (MediaQuery.disableAnimationsOf(context)) {
@@ -996,6 +1037,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     final id = session?.sessionId;
     final old = _selectedSessionId;
     if (old != id) {
+      _goalEditing = false;
       _renamingTopTitle = false;
       _openedFiles.clear();
       _activeFileIndex = 0;
@@ -1204,6 +1246,62 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> _loadSessionTags() async {
+    final revision = ++_tagRevision;
+    try {
+      final reply = await _exec(const DesktopCommandListSessionTags());
+      if (!mounted ||
+          revision != _tagRevision ||
+          reply is! DesktopReplySessionTags) {
+        return;
+      }
+      setState(() {
+        _sessionTags = reply.tags;
+        _selectedSessionTag = matchingSessionTag(
+          _sessionTags,
+          _selectedSessionTag,
+        );
+      });
+    } on Object {
+      // Keep the sidebar usable with a daemon from before the tag API.
+    }
+  }
+
+  Future<void> _editSessionTags(ChatSession session) async {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    final tags = await showDialog<List<String>>(
+      context: context,
+      barrierColor: Colors.black.withValues(alpha: dark ? 0.52 : 0.26),
+      animationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : const AnimationStyle(
+              duration: FlintMotion.overlayOpen,
+              reverseDuration: FlintMotion.overlayClose,
+              curve: FlintMotion.easeOut,
+            ),
+      builder: (_) => FlintSessionTagsDialog(initial: session.tags ?? const []),
+    );
+    if (!mounted || tags == null) return;
+    try {
+      final reply = await _exec(
+        DesktopCommandSetSessionTags(sessionId: session.sessionId, tags: tags),
+      );
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      await _loadSessionTags();
+      _showNotice('已更新会话标签');
+    } on BackendErrorRejected catch (error) {
+      if (mounted) setState(() => _sendError = error.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '更新标签失败，请检查本地服务连接');
+    }
+  }
+
+  void _selectSessionTag(String? tag) {
+    if (_selectedSessionTag == tag) return;
+    setState(() => _selectedSessionTag = tag);
+  }
+
   Future<void> _archiveSession(ChatSession s, bool archived) async {
     try {
       await _exec(
@@ -1253,6 +1351,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       _drafts.remove(target.sessionId);
       _draftImages.remove(target.sessionId);
       _draftQuotes.remove(target.sessionId);
+      _failedGoalDrafts.remove(target.sessionId);
       _budgets.remove(target.sessionId);
       _selectionErrors.remove(target.sessionId);
       _plannerSessions.remove(target.sessionId);
@@ -1261,6 +1360,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         setState(() => _showSession(null));
       }
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      await _loadSessionTags();
       _usageChanged();
       _showNotice('已删除会话「${target.label}」');
     } on BackendErrorRejected catch (e) {
@@ -1370,6 +1470,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           if (_selectedSessionId == null) _chooseWorkspace(ws);
         });
         unawaited(_refreshBranch(ws.workspaceId));
+        if (_selectedSessionId == null) {
+          unawaited(_refreshPromptTemplates(ws.workspaceId));
+        }
       }
     } on BackendErrorRejected catch (e) {
       if (mounted) setState(() => _sendError = e.reason);
@@ -1382,6 +1485,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     if (_draftWorkspace?.workspaceId != ws?.workspaceId) {
       if (_draftEngineId == null) _draftCli = false;
       _draftApprovalMode = AgentMode.sandboxAuto;
+      _draftQuotes[null]?.removeWhere((q) => q.isFile);
     }
     _draftWorkspace = ws;
   }
@@ -1659,6 +1763,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     mode: mode,
     pinned: current.pinned,
     archived: current.archived,
+    tags: current.tags,
   );
 
   void _updateSelection(
@@ -1705,6 +1810,107 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     );
   }
 
+  // Freeze the displayed route and approval policy before any async work.
+  _TurnSelection get _turnSelection {
+    final cli = _activeCli;
+    final planner = !cli && _orchestrating;
+    return (
+      cli: cli,
+      engineId: _activeEngineId,
+      planner: planner,
+      model: cli || (planner && _settings.routing.executorCli != null)
+          ? null
+          : _activeModel,
+      mode: !cli && _activeWorkspace != null ? _currentApprovalMode : null,
+    );
+  }
+
+  Future<void> _saveDraftGoal(SessionGoal goal) async {
+    if (_selectedSessionId != null || _sendingHere || _updates.applying) {
+      throw StateError('会话已变化');
+    }
+    setState(() => _sending.add(null));
+    try {
+      await _createDraft(_turnSelection, goal: goal);
+    } finally {
+      if (mounted) setState(() => _sending.remove(null));
+    }
+  }
+
+  Future<String?> _createDraft(
+    _TurnSelection selection, {
+    SessionGoal? goal,
+  }) async {
+    final (:cli, :engineId, :planner, :model, :mode) = selection;
+    final workspace = _draftWorkspace?.workspaceId;
+    final created = await _exec(DesktopCommandCreate(workspaceId: workspace));
+    if (!mounted) return null;
+    if (created is! DesktopReplyCreated ||
+        created.session.workspaceId != workspace) {
+      throw const FormatException('Unexpected create reply');
+    }
+    final meta = created.session;
+    final id = meta.sessionId;
+    bool saveFailed = false;
+    if (goal != null) {
+      try {
+        final saved = await _exec(
+          DesktopCommandSetSessionGoal(chatId: id, goal: goal),
+        );
+        if (saved is! DesktopReplySessionGoal ||
+            saved.chatId != id ||
+            saved.goal == null) {
+          throw const FormatException();
+        }
+      } on Object {
+        saveFailed = true;
+      }
+      if (!mounted) return null;
+    }
+    setState(() {
+      _sessions = [meta, ..._sessions];
+      _sending.remove(null);
+      if (goal == null) {
+        _sending.add(id);
+      } else if (saveFailed) {
+        _failedGoalDrafts[id] = goal;
+      }
+      _draftCli = false;
+      _draftEngineId = null;
+      _draftApprovalMode = AgentMode.sandboxAuto;
+      _plannerSessions.remove(null);
+      if (_selectedSessionId == null) {
+        _activeSession.value = meta;
+        _resetBudget();
+        _goalEditing = saveFailed;
+      } else if (_drafts.remove(null) case final draft?) {
+        _drafts[id] = draft;
+      }
+      if (_draftImages.remove(null) case final imgs?) {
+        _draftImages[id] = imgs;
+      }
+      if (_draftQuotes.remove(null) case final qs?) {
+        _draftQuotes[id] = qs;
+      }
+    });
+    _ensureController(meta);
+    if (cli || model != null || planner || mode != null) {
+      final confirmed = await _confirmSelection(
+        meta,
+        cli: cli,
+        engineId: engineId,
+        model: model,
+        planner: planner ? true : null,
+        mode: mode,
+      );
+      if (!mounted || !confirmed) {
+        if (mounted) setState(() => _sending.remove(id));
+        return null;
+      }
+    }
+    return id;
+  }
+
   Future<void> _send() async {
     if (_updates.applying) return;
     final text = _composerCtrl.text;
@@ -1714,8 +1920,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         isComposingText(_composerCtrl.value)) {
       return;
     }
-    final cli = _activeCli;
-    final engineId = _activeEngineId;
+    final selection = _turnSelection;
+    final (:cli, :engineId, :planner, model: _, mode: sendMode) = selection;
     if (cli && (engineId == null ? !_canUseCli : !_hasEngine(engineId))) {
       setState(
         () => _sendError = engineId == null
@@ -1724,20 +1930,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       );
       return;
     }
-    final planner = !cli && _orchestrating;
-    final model = planner && _settings.routing.executorCli != null
-        ? null
-        : _activeModel;
     if (_localInput &&
         (_draftImages[_selectedSessionId]?.isNotEmpty ?? false)) {
       setState(() => _sendError = '本地 CLI 暂不支持图片，请移除图片或选择 API 模型');
       return;
     }
-    // Capture the displayed policy before creating a chat or uploading images.
-    // A conflicting saved policy must be rejected, even after switching tabs.
-    final sendMode = !cli && _activeWorkspace != null
-        ? _currentApprovalMode
-        : null;
     var id = _selectedSessionId;
     setState(() {
       _sending.add(id);
@@ -1777,50 +1974,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         }
       }
       if (id == null) {
-        final workspace = _draftWorkspace?.workspaceId;
-        final created = await _exec(
-          DesktopCommandCreate(workspaceId: workspace),
-        );
-        if (!mounted) return;
-        if (created is! DesktopReplyCreated ||
-            created.session.workspaceId != workspace) {
-          throw const FormatException('Unexpected create reply');
-        }
-        final meta = created.session;
-        id = meta.sessionId;
-        setState(() {
-          _sessions = [meta, ..._sessions];
-          _sending.remove(null);
-          _sending.add(id);
-          _draftCli = false;
-          _draftEngineId = null;
-          _draftApprovalMode = AgentMode.sandboxAuto;
-          _plannerSessions.remove(null);
-          if (_selectedSessionId == null) {
-            _activeSession.value = meta;
-            _resetBudget();
-          } else if (_drafts.remove(null) case final draft?) {
-            _drafts[id] = draft;
-          }
-          if (_draftImages.remove(null) case final imgs?) {
-            _draftImages[id] = imgs;
-          }
-          if (_draftQuotes.remove(null) case final qs?) {
-            _draftQuotes[id] = qs;
-          }
-        });
-        _ensureController(meta);
-        if (cli || model != null || planner || sendMode != null) {
-          final confirmed = await _confirmSelection(
-            meta,
-            cli: cli,
-            engineId: engineId,
-            model: cli ? null : model,
-            planner: planner ? true : null,
-            mode: sendMode,
-          );
-          if (!mounted || !confirmed) return;
-        }
+        id = await _createDraft(selection);
+        if (!mounted || id == null) return;
       } else if (cli && _inheritedCli != null) {
         final confirmed = await _confirmSelection(
           _activeMeta!,
@@ -1835,9 +1990,19 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           ? List<PendingImage>.of(_draftImages[id] ?? const [])
           : const <PendingImage>[];
       final quotes = List<PendingQuote>.of(_draftQuotes[id] ?? const []);
+      final references = [
+        for (final q in quotes)
+          q.isFile
+              ? q.text.endsWith('/')
+                    ? '[针对目录 ${q.text}]'
+                    : '[针对文件 ${q.text}]'
+              : '[引用]\n${q.text}',
+      ].join('\n\n');
       final effectivePrompt = quotes.isEmpty
           ? prompt
-          : '${[for (final q in quotes) q.isFile ? '[针对文件 ${q.text}]' : '[引用]\n${q.text}'].join('\n\n')}\n\n$prompt';
+          : prompt.startsWith('/skill:')
+          ? '$prompt\n\n$references'
+          : '$references\n\n$prompt';
       final uploadedIds = <String>[];
       final DesktopReply reply;
       if (cli) {
@@ -2183,6 +2348,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                             unawaited(_pinSession(s, pinned)),
                         onArchiveSession: (s, archived) =>
                             unawaited(_archiveSession(s, archived)),
+                        onEditSessionTags: (s) =>
+                            unawaited(_editSessionTags(s)),
+                        availableTags: _sessionTags,
+                        selectedTag: _selectedSessionTag,
+                        onTagSelected: _selectSessionTag,
                         onExportSession: _exportSession,
                         onRequestDeleteSession: (s) =>
                             unawaited(_deleteSessionNow(s)),
@@ -2190,7 +2360,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                             unawaited(_removeWorkspaceNow(w)),
                         onOpenSettings: _openSettings,
                         updates: _updates,
-                        onOpenUpdates: () => _openSettings(updates: true),
+                        onOpenUpdates: () =>
+                            _openSettings(page: SettingsPage.updates),
                         onToggleTheme: shell.onToggleTheme,
                       ),
                     ),
@@ -2326,6 +2497,21 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                     child: RepaintBoundary(
                       child: FlintInspector(
                         session: activeCtrl,
+                        goalCard: GoalCard(
+                          key: ValueKey(_selectedSessionId),
+                          chatId: _selectedSessionId,
+                          command: _exec,
+                          editing: _goalEditing,
+                          failedDraft: _failedGoalDrafts[_selectedSessionId],
+                          onEditingChanged: (editing) => setState(() {
+                            _goalEditing = editing;
+                            if (!editing) {
+                              _failedGoalDrafts.remove(_selectedSessionId);
+                            }
+                          }),
+                          onSaveDraft: _saveDraftGoal,
+                          titleFocus: _goalFocus,
+                        ),
                         workspaceRunning: runningWorkspaces.contains(
                           activeWs?.workspaceId,
                         ),
@@ -2362,6 +2548,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                         visible: _rightOpen && !_showSettings,
                         onTabChanged: (t) => setState(() {
                           if (t != 1) _focusChangePath = null;
+                          if (t != 0) _goalEditing = false;
                           _inspectorTab = t;
                         }),
                         onClose: () => _setRightOpen(false),
@@ -2391,19 +2578,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                       opacity: _settingsOpacity,
                       child: RepaintBoundary(
                         child: FlintSettings(
-                          key: ValueKey((
-                            _showUpdates,
-                            _showConnections,
-                            _showRouting,
-                          )),
+                          key: ValueKey(_settingsPage),
                           profiles: _profiles,
                           transport: _transport,
-                          showConnections: _showConnections,
-                          showRouting: _showRouting,
                           shortcutRequest: _shortcutRequest,
                           snippetStore: shell.snippetStore,
                           updates: _updates,
-                          showUpdates: _showUpdates,
+                          initialPage: _settingsPage,
+                          workspaceId: activeWs?.workspaceId,
                           settings: _settings,
                           budgetSummary: _budgetSummary,
                           dark: shell.dark,
@@ -2453,7 +2635,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   child: FlintSearchPalette(
                     activeWorkspace: activeWs,
                     commands: _quickPaletteCommands(),
-                    onSearch: _searchHistory,
+                    tags: _sessionTags,
+                    onSearch: _searchSessions,
                     onSelectHit: _openSearchHit,
                     onClose: _closeSearchPalette,
                   ),
@@ -3088,7 +3271,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
               cliEngineId: _activeEngineId,
               onSelectEngine: (id) => unawaited(_select(null, engineId: id)),
               onToggleOrchestration: _togglePlanner,
-              onOpenRouting: () => _openSettings(routing: true),
+              onOpenRouting: () => _openSettings(page: SettingsPage.routing),
               onOpenSettings: _openSettings,
               onSelectWorkspace: _activeMeta == null
                   ? (ws) {
@@ -3110,7 +3293,12 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
               onRemoveQuote: _removeQuote,
               approvalMode: _currentApprovalMode,
               onSelectApprovalMode: _selectApprovalMode,
-              promptTemplates: _promptTemplates,
+              command: _exec,
+              onMention: _attachFileQuote,
+              onSlash: _onSlash,
+              promptTemplates: _promptTemplatesWsId == activeWs?.workspaceId
+                  ? _promptTemplates
+                  : const [],
             ),
           ],
         ),
@@ -3140,7 +3328,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     final clean = path.trim();
     if (clean.isEmpty) return;
     final parts = clean.split(RegExp(r'[/\\]'));
-    final label = parts.last.isNotEmpty ? parts.last : clean;
+    final label = parts.last.isNotEmpty
+        ? parts.last
+        : parts.length > 1
+        ? '${parts[parts.length - 2]}/'
+        : clean;
     final key = _selectedSessionId;
     final current = List<PendingQuote>.of(_draftQuotes[key] ?? const []);
     setState(() {
@@ -3233,21 +3425,29 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     ),
   ];
 
-  Future<List<SearchHit>> _searchHistory(String query, int? workspaceId) async {
+  Future<List<SessionSearchHit>?> _searchSessions(
+    String query,
+    int? workspaceId,
+    String? tag,
+    bool pinnedOnly,
+  ) async {
     final reply = await _exec(
-      DesktopCommandSearchHistory(
+      DesktopCommandSearchSessions(
         query: query,
         workspaceId: workspaceId,
+        tag: tag,
+        pinnedOnly: pinnedOnly,
         limit: 25,
       ),
     );
-    if (reply is DesktopReplySearchResults) {
-      return reply.results;
+    if (reply is DesktopReplySearchIndexing) return null;
+    if (reply is! DesktopReplySessionSearchResults) {
+      throw const FormatException();
     }
-    return const [];
+    return reply.results;
   }
 
-  void _openSearchHit(SearchHit hit) {
+  void _openSearchHit(SessionSearchHit hit) {
     final existing = _metaFor(hit.sessionId);
     if (existing != null) {
       _selectSession(existing);
@@ -3257,8 +3457,18 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       sessionId: hit.sessionId,
       label: hit.title,
       after: WireU64('0'),
+      workspaceId: hit.workspaceId,
+      tags: hit.tags,
+      pinned: hit.pinned,
+      archived: hit.archived,
     );
-    setState(() => _sessions = [fallback, ..._sessions]);
+    setState(() {
+      if (hit.archived) {
+        _archivedSessions = [fallback, ..._archivedSessions];
+      } else {
+        _sessions = [fallback, ..._sessions];
+      }
+    });
     _selectSession(fallback);
     unawaited(_reconnect(hit.sessionId));
   }

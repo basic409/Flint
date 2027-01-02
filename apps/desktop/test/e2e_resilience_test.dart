@@ -111,6 +111,8 @@ class _Desktop {
           downloaded: 0,
           total: 0,
         );
+      case DesktopCommandListSessionTags():
+        return const DesktopReplySessionTags(tags: []);
       case DesktopCommandSessions():
         return DesktopReplySessions(
           settings: settings,
@@ -126,6 +128,8 @@ class _Desktop {
         );
       case DesktopCommandPromptTemplates():
         return const DesktopReplyPromptTemplates(templates: []);
+      case DesktopCommandListSkills():
+        return const DesktopReplySkills(skills: []);
       case DesktopCommandReadUsage():
         return DesktopReplyUsagePage(
           sessionId: cmd.sessionId,
@@ -440,6 +444,14 @@ void main() {
       final slash = entry == '/compact';
       await tester.enterText(_field, slash ? entry : '甲的草稿');
       await tester.pumpAndSettle();
+      // Opening slash completion consults the user catalog once. This chat
+      // has no workspace and the banner action needs no catalog lookup.
+      expect(
+        desktop.commands.whereType<DesktopCommandListSkills>().map(
+          (command) => command.workspaceId,
+        ),
+        slash ? [null] : isEmpty,
+      );
       if (slash) {
         expect(_key('slash-compact'), findsOneWidget);
         await tester.sendKeyEvent(LogicalKeyboardKey.enter);

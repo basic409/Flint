@@ -74,6 +74,7 @@ fn workspace(row: &rusqlite::Row<'_>) -> rusqlite::Result<Workspace> {
 
 impl History {
     pub fn init_desktop(&self) -> Result<()> {
+        self.stop_search_check();
         let tx = self.db.unchecked_transaction()?;
         tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS desktop_workspaces (
@@ -217,6 +218,7 @@ impl History {
         super::images::migrate(&tx)?;
         super::memory::migrate(&tx)?;
         tx.commit()?;
+        self.search_index.replace(super::search::Index::Unchecked);
         self.collect_session_blobs()?;
         Ok(())
     }
@@ -1002,6 +1004,7 @@ impl History {
             label: "新对话".into(),
             after: WireU64(0),
             model: None,
+            tags: None,
         })
     }
 
@@ -1062,6 +1065,7 @@ impl History {
                 workspace_id: row.get(6)?,
                 session_id: format!("chat-{id}"),
                 label: row.get(1)?,
+                tags: Some(super::search::decode_tags(&row.get::<_, String>(12)?)),
                 model: match row.get(3)? {
                     Some(provider_id) => Some(ModelRef {
                         provider_id,
@@ -1169,14 +1173,19 @@ mod tests {
         db.save_cli_engine(&profile, [2; 32])?;
         assert!(db.desktop_settings()?.cli_engines == std::slice::from_ref(&profile));
         db.select_chat_cli_engine(2, Some("reader"))?;
+        let tags = ["review".to_owned()];
+        db.set_session_tags("chat-2", &tags)?;
         let (sessions, _) = db.chat_sessions(None)?;
         assert_eq!(sessions.len(), 2);
         for session in sessions {
             assert_eq!(session.cli, Some(true));
+            let is_reader = session.session_id == "chat-2";
             assert_eq!(
                 session.cli_engine_id.as_deref(),
-                (session.session_id == "chat-2").then_some("reader")
+                is_reader.then_some("reader")
             );
+            let expected = if is_reader { tags.as_slice() } else { &[] };
+            assert_eq!(session.tags.as_deref(), Some(expected));
         }
         db.select_chat_cli_engine(2, None)?;
         assert!(!db.chat_uses_cli(2)?);
