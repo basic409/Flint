@@ -25,6 +25,78 @@ pub(super) fn set_goal(client: &mut LocalHistoryClient, session: &str) -> Test {
 }
 
 #[test]
+fn s38_empty_session_export_masks_goal_fields_without_changing_the_editor() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    fs::create_dir(&root)?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let export = Command::ExportSession {
+        session_id: session.clone(),
+        format: flint_protocol::ExportFormat::Json,
+    };
+    let Reply::Exported { content, .. } = client.command(&export)? else {
+        panic!("empty session")
+    };
+    assert!(
+        serde_json::from_str::<Value>(&content)?
+            .get("goal")
+            .is_none()
+    );
+    let goal = SessionGoal {
+        objective: format!("检查\n{}", credential()),
+        status: GoalStatus::Completed,
+        criteria: vec![
+            GoalCriterion {
+                id: "internal-a".into(),
+                text: "保留顺序".into(),
+                done: true,
+            },
+            GoalCriterion {
+                id: "internal-b".into(),
+                text: credential(),
+                done: false,
+            },
+        ],
+    };
+    client.command(&Command::SetSessionGoal {
+        chat_id: session.clone(),
+        goal: Some(goal),
+    })?;
+    let Reply::Exported {
+        content,
+        through: 0,
+        next_after: None,
+    } = client.command(&export)?
+    else {
+        panic!("goal only")
+    };
+    assert!(!content.contains(&credential()));
+    let page: Value = serde_json::from_str(&content)?;
+    assert_eq!(
+        page["goal"],
+        json!({
+            "objective":"[redacted sensitive output]",
+            "status":"completed",
+            "criteria":[
+                {"text":"保留顺序","done":true},
+                {"text":"[redacted sensitive output]","done":false}
+            ]
+        })
+    );
+    assert!(matches!(
+        client.command(&Command::GetSessionGoal {chat_id: session})?,
+        Reply::SessionGoal { goal: Some(saved), .. }
+            if saved.criteria[1].id == "internal-b" && saved.criteria[1].text == credential()
+    ));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn s38_workspace_lookup_explicit_skill_and_goal_recovery() -> Test {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");

@@ -38,7 +38,8 @@ typedef _Suggestion = ({
 });
 
 class _ComposerMenuState extends State<_ComposerMenu> {
-  static const _height = 34.0;
+  static const _gap = 4.0;
+  static final _height = FlintButtonSize.compact.height + _gap;
   final _scroll = ScrollController();
   FlintComposer get composer => widget.composer;
   Timer? _delay;
@@ -378,7 +379,7 @@ class _ComposerMenuState extends State<_ComposerMenu> {
       expanded: items.isNotEmpty || _notice != null,
       child: TextFieldTapRegion(
         child: Container(
-          padding: const EdgeInsets.all(5),
+          padding: const EdgeInsets.all(4),
           decoration: BoxDecoration(
             color: p.popover,
             border: Border.all(color: p.divider),
@@ -395,7 +396,10 @@ class _ComposerMenuState extends State<_ComposerMenu> {
               : SizedBox(
                   height: math.min(
                     items.length * _height,
-                    math.min(204, MediaQuery.sizeOf(context).height * .28),
+                    math.min(
+                      6 * _height,
+                      MediaQuery.sizeOf(context).height * .28,
+                    ),
                   ),
                   child: ListView.builder(
                     controller: _scroll,
@@ -404,18 +408,35 @@ class _ComposerMenuState extends State<_ComposerMenu> {
                     itemBuilder: (context, index) {
                       final item = items[index];
                       final reason = _disabledReason(item.id);
-                      return FlintButton(
+                      final selected = index == _selected % items.length;
+                      final button = FlintButton(
                         key: ValueKey(item.id),
                         label: item.label,
                         icon: item.icon,
                         expand: true,
-                        selected: index == _selected % items.length,
+                        selected: selected,
                         alignment: Alignment.centerLeft,
                         fontSize: 13,
-                        height: _height,
+                        size: FlintButtonSize.compact,
                         disabledTooltip: reason,
                         showLockBadge: reason != null,
                         onPressed: reason == null ? item.apply : null,
+                      );
+                      // Arrow keys move the active option while the editor
+                      // keeps the caret, IME and sole keyboard tab stop.
+                      return Padding(
+                        padding: const EdgeInsets.symmetric(vertical: _gap / 2),
+                        child: ExcludeFocus(
+                          child: Semantics(
+                            selected: selected,
+                            child: selected
+                                ? FlintFocusRing(
+                                    focusNode: composer.focusNode,
+                                    child: button,
+                                  )
+                                : button,
+                          ),
+                        ),
                       );
                     },
                   ),

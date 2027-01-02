@@ -369,7 +369,10 @@ void main() {
         find.byWidgetPredicate((w) => w is FlintButton && w.label == label);
     await _checkLock(tester, mouse, row('删除会话'), '删除会话');
     _flat(tester, find.byType(FlintSidebar));
-    await _checkLock(tester, mouse, row('导出 Markdown'), '导出会话');
+    await _checkLock(tester, mouse, row('导出会话'), '导出会话');
+    await tester.tap(find.text('导出会话'));
+    await _frame(tester);
+    expect(commands.whereType<DesktopCommandExportSession>(), isEmpty);
     await tester.tap(find.text('删除会话'));
     await _frame(tester);
     expect(find.text('确认删除'), findsNothing);

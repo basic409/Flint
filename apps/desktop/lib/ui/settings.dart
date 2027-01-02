@@ -3303,6 +3303,7 @@ class _SkillsSectionState extends State<_SkillsSection> {
               '在消息开头输入 /skill:技能名 即可使用。技能正文只作为本轮任务约束发送给模型，不会自动放行命令或扩大文件访问范围。',
           trailing: FlintButton(
             key: const ValueKey('skills-refresh'),
+            size: FlintButtonSize.toolbar,
             icon: FlintGlyph.refresh,
             label: _loading ? '读取中…' : '刷新',
             onPressed: _loading
@@ -3332,19 +3333,19 @@ class _SkillsSectionState extends State<_SkillsSection> {
             _SettingsCard(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
-                spacing: 7,
+                spacing: 8,
                 children: [
-                  Row(
+                  Wrap(
                     spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Flexible(
-                        child: Text(
-                          skill.name,
-                          style: FlintText.style(
-                            size: 15,
-                            weight: FontWeight.w600,
-                            color: p.fg,
-                          ),
+                      Text(
+                        skill.name,
+                        style: FlintText.style(
+                          size: 15,
+                          weight: FontWeight.w600,
+                          color: p.fg,
                         ),
                       ),
                       Container(

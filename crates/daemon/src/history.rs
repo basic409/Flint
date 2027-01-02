@@ -1,6 +1,7 @@
 //! Scoped history or the dedicated desktop store. One bounded worker owns
 //! SQLite and serialization outside the IPC runtime.
 use crate::desktop::{Desktop, chat_number};
+use crate::reports::ReportQuery;
 use crate::{ExecutionError, Result};
 use flint_protocol::{
     ArtifactKind, BackendError, BlobRef, EventPage, EventQuery, HistoryArtifact, HistoryBody,
@@ -52,6 +53,7 @@ enum Query {
 
 enum Read {
     Page(Query, Reply),
+    Report(ReportQuery, oneshot::Sender<Response>),
     Command(
         flint_protocol::DesktopCommand,
         std::sync::Weak<()>,
@@ -70,7 +72,7 @@ enum Read {
 impl Read {
     fn closed(&self) -> bool {
         match self {
-            Self::Page(_, Reply::Async(reply)) => reply.is_closed(),
+            Self::Page(_, Reply::Async(reply)) | Self::Report(_, reply) => reply.is_closed(),
             Self::Probe(_, reply) => reply.is_closed(),
             Self::Command(_, _, reply) => reply.is_closed(),
             Self::Head(_, reply) => reply.is_closed(),
@@ -193,6 +195,28 @@ impl SessionHistory {
                             });
                             drop(reply.send(head));
                         }
+                        Read::Report(query, reply) => {
+                            // A diagnostic ping never runs desktop command maintenance
+                            // (which may expire persisted Git or MCP approvals).
+                            let result = desktop.as_ref().ok_or_else(rejected).and_then(
+                                |desktop| match query {
+                                    ReportQuery::Doctor {} => {
+                                        crate::ipc::encode_page(&env!("CARGO_PKG_VERSION"))
+                                    }
+                                    ReportQuery::ExportWithThinking { session_id, cursor } => {
+                                        let page = desktop.export_session(
+                                            session_id,
+                                            flint_protocol::ExportFormat::Json,
+                                            cursor,
+                                            true,
+                                            || reply.is_closed(),
+                                        )?;
+                                        crate::ipc::encode_page(&page)
+                                    }
+                                },
+                            );
+                            drop(reply.send(result));
+                        }
                         Read::Page(query, reply) => reply.send(db.and_then(|db| match query {
                             Query::Turns(query) => encode(&page(db, query)?),
                             Query::Events(query) => {
@@ -289,6 +313,17 @@ impl SessionHistory {
             })
         } else if let Ok(query) = self.parse_query(json) {
             query
+        } else if self.is_desktop()
+            && self.replay
+            && json.len() <= 1024
+            && let Ok(report) = serde_json::from_slice::<ReportQuery>(json)
+        {
+            let (reply, response) = oneshot::channel();
+            self.input
+                .send(Read::Report(report, reply))
+                .await
+                .map_err(|_| unavailable())?;
+            return response.await.map_err(|_| unavailable())?;
         } else if self.is_desktop() {
             let command = serde_json::from_slice(json).map_err(|_| rejected())?;
             if let flint_protocol::DesktopCommand::TestProvider { provider_id } = command {

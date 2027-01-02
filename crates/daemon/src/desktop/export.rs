@@ -65,14 +65,21 @@ fn block(content: &mut String, text: &str) {
 }
 
 impl Desktop {
-    pub(super) fn export_session(
-        &mut self,
+    pub(crate) fn export_session(
+        &self,
         session: String,
         format: ExportFormat,
         cursor: Option<(u32, u32)>,
+        include_thinking: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<DesktopReply> {
-        let id = self.idle_chat(&session)?;
+        // Check the selected task without reaping unrelated workers.
+        let id = self.chat_id(&session)?;
+        if let Some(backend) = self.active.get(&session)
+            && backend.busy().map_err(unavailable)?
+        {
+            return Err(rejected("请先结束此会话的当前任务或审批"));
+        }
         let db = &self.owner.history;
         let through = db.last_turn(&session).map_err(unavailable)?;
         let after = match cursor {
@@ -86,7 +93,23 @@ impl Desktop {
             .iter()
             .map(|p| key_for(db, p))
             .collect::<Result<Vec<_>>>()?;
-        let clean = |text: &str| redact(text, &keys);
+        let clean = |text: &str| {
+            // Formatting characters removed by the CLI must not reconstruct
+            // a configured value that was split across lines or deltas.
+            let control = |c: char| {
+                c.is_control()
+                    || matches!(c,
+                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+            };
+            if !keys.is_empty() && text.contains(control) {
+                let stripped = text.replace(control, "");
+                if keys.iter().any(|key| key.occurs_in(&stripped)) {
+                    return "[redacted sensitive output]".to_owned();
+                }
+            }
+            redact(text, &keys)
+        };
         let mut content = String::new();
         if after == 0 {
             let title = clean(&db.chat_title(id).map_err(unavailable)?);
@@ -98,11 +121,28 @@ impl Desktop {
             match format {
                 ExportFormat::Json => {
                     content = format!(
-                        r#"{{"session_id":{},"title":{},"usage":{},"turns":["#,
+                        r#"{{"session_id":{},"title":{},"usage":{}"#,
                         json!(session),
                         json!(title),
                         json!(totals)
                     );
+                    // Capture the saved goal once, alongside the title. Never
+                    // export internal criterion IDs or unredacted editor data.
+                    if let Some(goal) = db.session_goal(id).map_err(super::workbench::goal_error)? {
+                        let criteria: Vec<_> = goal
+                            .criteria
+                            .iter()
+                            .map(|item| json!({"text": clean(&item.text), "done": item.done}))
+                            .collect();
+                        let public = json!({
+                            "objective": clean(&goal.objective),
+                            "status": serde_json::Value::from(&goal.status),
+                            "criteria": criteria,
+                        });
+                        content.push_str(r#","goal":"#);
+                        content.push_str(&public.to_string());
+                    }
+                    content.push_str(r#","turns":["#);
                 }
                 ExportFormat::Markdown => {
                     content.push_str("# Flint\n\n");
@@ -143,10 +183,18 @@ impl Desktop {
                 tools.push(json!({"kind":artifact.kind,"summary":summary}));
             }
             match format {
-                ExportFormat::Json => content.push_str(
-                    &json!({"turn_no":turn.number,"user":user,"assistant":assistant,"tools":tools})
-                        .to_string(),
-                ),
+                ExportFormat::Json => {
+                    let mut item = json!({"turn_no":turn.number,"user":user,"assistant":assistant,"tools":tools});
+                    if include_thinking {
+                        let text = db
+                            .turn_thinking(&session, turn.number)
+                            .map_err(unavailable)?;
+                        if !text.is_empty() {
+                            item["thinking"] = json!(clean(&text));
+                        }
+                    }
+                    content.push_str(&item.to_string());
+                }
                 ExportFormat::Markdown => {
                     content.push_str(&format!("## 第 {} 轮\n\n### 用户\n\n", turn.number));
                     block(&mut content, &user);

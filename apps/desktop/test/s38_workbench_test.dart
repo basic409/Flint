@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/session_feed.dart';
@@ -7,6 +8,7 @@ import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -53,6 +55,29 @@ class _Workbench {
         );
       case DesktopCommandCreate():
         return DesktopReplyCreated(session: chat('c'));
+      case DesktopCommandCompactContext():
+        return const DesktopReplyContextCompaction(
+          state: CompactionState.completed,
+        );
+      case DesktopCommandExportSession(:final sessionId):
+        final goal = goals[sessionId];
+        return DesktopReplyExported(
+          through: 0,
+          content: jsonEncode({
+            'session_id': sessionId,
+            'title': chat(sessionId).label,
+            if (goal != null)
+              'goal': {
+                'objective': goal.objective,
+                'status': goal.status.toJson(),
+                'criteria': [
+                  for (final item in goal.criteria)
+                    {'text': item.text, 'done': item.done},
+                ],
+              },
+            'turns': [],
+          }),
+        );
       case DesktopCommandListWorkspaceFiles(:final query):
         if (query == 'old') return delayed.future;
         return const DesktopReplyWorkspaceFiles(
@@ -170,6 +195,208 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
+  final ring = find.byWidgetPredicate(
+    (w) =>
+        w is DecoratedBox &&
+        w.position == DecorationPosition.foreground &&
+        w.decoration is BoxDecoration &&
+        (w.decoration as BoxDecoration).border ==
+            Border.all(color: FlintPalette.light.fg),
+  );
+  for (final size in [const Size(960, 640), const Size(1440, 900)]) {
+    testWidgets('工作台 $size 实测按钮尺寸、键盘焦点与无溢出', (tester) async {
+      final app = _Workbench();
+      await app.mount(tester);
+      await tester.binding.setSurfaceSize(size);
+      await tester.pumpAndSettle();
+      void height(String key, double expected) {
+        expect(tester.getSize(_key(key)).height, expected, reason: key);
+      }
+
+      void flat() {
+        for (final box in tester.widgetList<DecoratedBox>(
+          find.byType(DecoratedBox),
+        )) {
+          if (box.decoration case final BoxDecoration decoration) {
+            expect(decoration.boxShadow, isNull);
+            expect(decoration.gradient, isNull);
+          }
+        }
+        for (final region in tester.widgetList<MouseRegion>(
+          find.byType(MouseRegion),
+        )) {
+          expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+        }
+        expect(tester.takeException(), isNull);
+      }
+
+      await _type(tester, '@src');
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      height('mention-src/app.dart', 28);
+      expect(
+        find.ancestor(of: _key('mention-src/app.dart'), matching: ring),
+        findsOneWidget,
+      );
+      expect(tester.widget<TextField>(_field).focusNode!.hasFocus, isTrue);
+      flat();
+      await _press(tester, LogicalKeyboardKey.escape);
+      await _type(tester, '/');
+      await _press(tester, LogicalKeyboardKey.arrowDown);
+      height('slash-goal', 28);
+      expect(
+        find.ancestor(of: _key('slash-goal'), matching: ring),
+        findsOneWidget,
+      );
+      await _press(tester, LogicalKeyboardKey.tab);
+      expect(
+        find.ancestor(of: _key('goal-title'), matching: ring),
+        findsOneWidget,
+      );
+      height('goal-save', 36);
+      await tester.enterText(_key('goal-title'), '发布工作台');
+      await _tap(tester, find.text('添加验收项'));
+      expect(tester.getSize(find.byTooltip('移除验收项')).height, 28);
+      await tester.enterText(_key('goal-item-0'), '离线检查');
+      await _tap(tester, _key('goal-save'));
+      height('goal-edit', 32);
+      height('goal-clear', 32);
+      final id = app.goals['c']!.criteria.single.id;
+      height('goal-check-$id', 28);
+      await _tap(tester, _key('goal-check-$id'));
+      expect(
+        find.ancestor(of: _key('goal-check-$id'), matching: ring),
+        findsNothing,
+      );
+      flat();
+      await _type(tester, '/skills');
+      await _press(tester, LogicalKeyboardKey.enter);
+      height('skills-refresh', 32);
+      flat();
+    }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+  }
+
+  testWidgets('手动压缩、自动摘要和超长工具结果到达后仍可勾选原会话目标', (tester) async {
+    final app = _Workbench();
+    app.goals['a'] = const SessionGoal(
+      objective: '保留会话锚点',
+      criteria: [GoalCriterion(id: 'review', text: '确认结果')],
+    );
+    await app.mount(tester);
+    await _tap(tester, find.text('会话a').first);
+    await _tap(tester, _key('inspector-toggle'));
+    final session = tester
+        .widget<FlintComposer>(find.byType(FlintComposer))
+        .session!;
+    void snapshot(int n, AskState state) => session.synchronize(
+      HistoryPage(
+        sessionId: 'a',
+        turns: [
+          HistoryTurn(
+            number: n,
+            userText: '读取文件',
+            assistantText: '',
+            askState: state,
+            taskId: 't$n',
+            turnId: 'u$n',
+            artifacts: const [],
+          ),
+        ],
+      ),
+    );
+    snapshot(1, AskState.answered);
+    await _type(tester, '/compact');
+    await _press(tester, LogicalKeyboardKey.enter);
+    expect(
+      app.commands.whereType<DesktopCommandCompactContext>().single.sessionId,
+      'a',
+    );
+    expect(session.compactionFeedback.value?.state, CompactionState.completed);
+    expect(find.text('保留会话锚点'), findsOneWidget);
+    final check = _key('goal-check-review');
+    await _tap(tester, check);
+    snapshot(2, AskState.streaming);
+    var sequence = 0;
+    void emit(Payload payload) {
+      sequence++;
+      session.accept(
+        EventDelta(
+          sessionId: 'a',
+          taskId: 't2',
+          turnId: 'u2',
+          eventId: 'e$sequence',
+          sequence: WireU64('$sequence'),
+          timestamp: WireU64('$sequence'),
+          payload: payload,
+        ),
+      );
+    }
+
+    emit(
+      const PayloadToolStarted(
+        callId: 'context-summary',
+        tool: 'summarize_context',
+      ),
+    );
+    await tester.pump();
+    expect(session.compactionFeedback.value?.automatic, isTrue);
+    expect(session.compacting, isTrue);
+    expect(tester.widget<Checkbox>(check).value, isTrue);
+    emit(const PayloadToolCompleted(callId: 'context-summary', success: true));
+    emit(const PayloadToolStarted(callId: 'read', tool: 'read_file'));
+    emit(const PayloadToolCompleted(callId: 'read', success: true));
+    emit(
+      PayloadBlobRef(
+        callId: 'read',
+        blob: BlobRef(
+          hash: 'a' * 64,
+          bytes: WireU64('112010'),
+          mediaType: 'text/plain',
+          preview: InlineText('首行…截断…末行'),
+        ),
+      ),
+    );
+    emit(const PayloadTaskStateChanged(state: TaskState.completed));
+    await tester.pumpAndSettle();
+    expect(session.compactionFeedback.value?.state, CompactionState.completed);
+    expect(session.head!.toolBlob('read')!.bytes.value, '112010');
+    expect(find.text('保留会话锚点'), findsOneWidget);
+    expect(tester.widget<Checkbox>(check).value, isTrue);
+    await _tap(tester, check);
+    expect(app.goals['a']!.criteria.single.done, isFalse);
+    expect(app.commands.whereType<DesktopCommandSetSessionGoal>(), isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('侧栏导出未选中的会话只使用该会话的目标快照', (tester) async {
+    final app = _Workbench();
+    app.goals['a'] = const SessionGoal(objective: '当前目标');
+    app.goals['b'] = const SessionGoal(
+      objective: '导出目标',
+      criteria: [GoalCriterion(id: 'internal-id', text: '验收通过', done: true)],
+    );
+    await app.mount(tester);
+    await _tap(tester, find.text('会话a').first);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(tester.getCenter(find.text('会话b')));
+    await tester.pumpAndSettle();
+    await _tap(tester, _key('session-menu-b'));
+    await _tap(tester, find.text('导出会话'));
+    final preview = tester.widget<Text>(_key('session-export-preview')).data!;
+    expect(preview, contains('导出目标'));
+    expect(preview, contains('- [x] 验收通过'));
+    expect(preview, isNot(contains('当前目标')));
+    expect(
+      app.commands.whereType<DesktopCommandExportSession>().single.sessionId,
+      'b',
+    );
+    await _tap(tester, find.text('包含会话目标与验收进度'));
+    expect(tester.widget<Text>(_key('session-export-preview')).data, '# 会话b\n');
+    await _tap(tester, find.byTooltip('关闭导出窗口'));
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('删除查询后迟到的结果不得重新打开菜单或插入引用', (tester) async {
     final app = _Workbench();
     await app.mount(tester);

@@ -146,6 +146,7 @@ class _GoalCardState extends State<GoalCard> {
           if (!_loaded && !(_damaged && widget.editing)) ...[
             FlintButton(
               label: _busy ? '正在读取目标…' : '重新读取目标',
+              size: FlintButtonSize.regular,
               icon: FlintGlyph.refresh,
               onPressed: _busy
                   ? null
@@ -155,6 +156,7 @@ class _GoalCardState extends State<GoalCard> {
               FlintButton(
                 key: const ValueKey('goal-repair'),
                 label: '重新设置目标',
+                size: FlintButtonSize.regular,
                 onPressed: _busy ? null : () => edit(true),
               ),
           ] else if (widget.editing)
@@ -173,7 +175,7 @@ class _GoalCardState extends State<GoalCard> {
               icon: FlintGlyph.plus,
               alignment: Alignment.centerLeft,
               expand: true,
-              height: 28,
+              size: FlintButtonSize.regular,
               fontSize: 13,
               onPressed: () => edit(true),
             )
@@ -191,14 +193,14 @@ class _GoalCardState extends State<GoalCard> {
                   key: const ValueKey('goal-edit'),
                   tooltip: '编辑目标',
                   icon: FlintGlyph.edit,
-                  height: 26,
+                  size: FlintButtonSize.toolbar,
                   onPressed: _busy ? null : () => edit(true),
                 ),
                 FlintButton(
                   key: const ValueKey('goal-clear'),
                   tooltip: '清空目标',
                   icon: FlintGlyph.trash,
-                  height: 26,
+                  size: FlintButtonSize.toolbar,
                   onPressed: _busy
                       ? null
                       : () => _run(DesktopCommandSetSessionGoal(chatId: id)),
@@ -220,35 +222,53 @@ class _GoalCardState extends State<GoalCard> {
                 style: FlintText.style(size: 12, color: p.muted),
               ),
             for (final item in goal.criteria)
-              Row(
-                children: [
-                  Checkbox(
-                    key: ValueKey('goal-check-${item.id}'),
-                    activeColor: p.fg,
-                    checkColor: p.bg,
-                    side: BorderSide(color: p.muted),
-                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    value: item.done,
-                    onChanged: _busy ? null : (_) => toggle(item),
-                  ),
-                  Expanded(
-                    child: MouseRegion(
-                      cursor: SystemMouseCursors.click,
-                      child: GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: _busy ? null : () => toggle(item),
-                        child: Text(
-                          item.text,
-                          style: FlintText.style(
-                            size: 13,
-                            height: 1.4,
-                            color: item.done ? p.muted : p.fg,
+              MergeSemantics(
+                child: Row(
+                  spacing: 4,
+                  children: [
+                    SizedBox.square(
+                      dimension: FlintButtonSize.compact.height,
+                      child: FlintFocusRing(
+                        child: Checkbox(
+                          key: ValueKey('goal-check-${item.id}'),
+                          mouseCursor: _busy
+                              ? SystemMouseCursors.basic
+                              : SystemMouseCursors.click,
+                          overlayColor: const WidgetStatePropertyAll(
+                            Colors.transparent,
+                          ),
+                          activeColor: p.fg,
+                          checkColor: p.bg,
+                          side: BorderSide(color: p.muted),
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          value: item.done,
+                          onChanged: _busy ? null : (_) => toggle(item),
+                        ),
+                      ),
+                    ),
+                    Expanded(
+                      child: MouseRegion(
+                        cursor: _busy
+                            ? SystemMouseCursors.basic
+                            : SystemMouseCursors.click,
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          excludeFromSemantics: true,
+                          onTap: _busy ? null : () => toggle(item),
+                          child: Text(
+                            item.text,
+                            style: FlintText.style(
+                              size: 13,
+                              height: 1.4,
+                              color: item.done ? p.muted : p.fg,
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
           ],
         ],
@@ -317,37 +337,43 @@ class _GoalEditorState extends State<_GoalEditor> {
       ValueChanged<String> changed, {
       bool title = false,
     }) {
-      return TextFormField(
-        key: ValueKey(key),
-        initialValue: initial,
-        enabled: !widget.busy,
-        focusNode: title ? widget.titleFocus : null,
-        autofocus: title,
-        minLines: 1,
-        maxLines: 4,
-        cursorColor: p.fg,
-        style: FlintText.style(size: 13, color: p.fg),
-        decoration: InputDecoration(
-          hintText: hint,
-          filled: true,
-          fillColor: p.surface,
-          isDense: true,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(8),
-            borderSide: BorderSide.none,
+      final border = OutlineInputBorder(
+        borderRadius: BorderRadius.circular(8),
+        borderSide: BorderSide.none,
+      );
+      return FlintFocusRing(
+        child: TextFormField(
+          key: ValueKey(key),
+          initialValue: initial,
+          enabled: !widget.busy,
+          focusNode: title ? widget.titleFocus : null,
+          autofocus: title,
+          minLines: 1,
+          maxLines: 4,
+          cursorColor: p.fg,
+          style: FlintText.style(size: 13, color: p.fg),
+          decoration: InputDecoration(
+            hintText: hint,
+            filled: true,
+            fillColor: p.surface,
+            isDense: true,
+            border: border,
+            focusedBorder: border,
+            focusedErrorBorder: border,
+            errorStyle: FlintText.style(size: 12, color: p.muted),
           ),
-          errorStyle: FlintText.style(size: 12, color: p.muted),
+          onChanged: changed,
+          validator: (value) {
+            final text = value?.trim() ?? '';
+            if (text.isEmpty) return '请输入$hint';
+            if (text.runes.length > limit) return '请控制在 $limit 个字以内';
+            if (RegExp(r'[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f]')
+                .hasMatch(text)) {
+              return '请移除特殊控制字符';
+            }
+            return null;
+          },
         ),
-        onChanged: changed,
-        validator: (value) {
-          final text = value?.trim() ?? '';
-          if (text.isEmpty) return '请输入$hint';
-          if (text.runes.length > limit) return '请控制在 $limit 个字以内';
-          if (RegExp(r'[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f]').hasMatch(text)) {
-            return '请移除特殊控制字符';
-          }
-          return null;
-        },
       );
     }
 
@@ -376,6 +402,7 @@ class _GoalEditorState extends State<_GoalEditor> {
           for (var i = 0; i < _items.length; i++)
             Row(
               key: ValueKey(_items[i].id),
+              spacing: 4,
               children: [
                 Expanded(
                   child: field('goal-item-$i', _items[i].text, '验收项', 256, (
@@ -391,7 +418,7 @@ class _GoalEditorState extends State<_GoalEditor> {
                 ),
                 FlintButton(
                   icon: FlintGlyph.close,
-                  height: 26,
+                  size: FlintButtonSize.compact,
                   tooltip: '移除验收项',
                   onPressed: widget.busy
                       ? null
@@ -402,6 +429,7 @@ class _GoalEditorState extends State<_GoalEditor> {
           if (_items.length < 20)
             FlintButton(
               label: '添加验收项',
+              size: FlintButtonSize.toolbar,
               icon: FlintGlyph.plus,
               fontSize: 13,
               onPressed: widget.busy ? null : _add,
@@ -422,18 +450,21 @@ class _GoalEditorState extends State<_GoalEditor> {
               ),
             ],
           ),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
-            spacing: 6,
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 8,
+            runSpacing: 8,
             children: [
               FlintButton(
                 label: '取消',
+                size: FlintButtonSize.regular,
                 fontSize: 13,
                 onPressed: widget.busy ? null : widget.onCancel,
               ),
               FlintButton(
                 key: const ValueKey('goal-save'),
                 label: '保存目标',
+                size: FlintButtonSize.regular,
                 primary: true,
                 fontSize: 13,
                 onPressed: widget.busy ? null : _save,
