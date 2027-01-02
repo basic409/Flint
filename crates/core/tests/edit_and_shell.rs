@@ -224,6 +224,110 @@ fn edit_and_shell_replacement_diagnostics_are_exact_and_private() -> Test {
 }
 
 #[test]
+fn replacement_hints_locate_trimmed_blocks_and_changed_anchors_without_writing() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("source.txt");
+    let ctx = context(AgentMode::FullAuto);
+    for (original, old, expected, preview) in [
+        (
+            "header\r\n  call()\r\n  call()\r\n\tcall() \r\n  done()\r\nfooter",
+            "call()\ncall()\ndone()",
+            "indentation/whitespace starting at line 3",
+            "\n2:   call()\n3:   call()\n4: \tcall() ",
+        ),
+        (
+            "skip\nother()\n  process_items(batch)\nend()\nbegin()\n  process_items(batch)\n  changed()\nfooter",
+            "begin()\nprocess_items(batch)\nold()",
+            "anchor suggests a match starting at line 5",
+            "\n5: begin()\n6:   process_items(batch)\n7:   changed()",
+        ),
+        (
+            "header\nfirst\nsecond\nthird\n    fourth\nfifth\nfooter",
+            "first\nsecond\nthird\n\tfourth\nfifth",
+            "indentation/whitespace starting at line 2",
+            "\n4: third\n5:     fourth\n6: fifth",
+        ),
+        (
+            "top\n    let total = count + 2;\nbottom\nfooter",
+            "let total = count + 1;",
+            "anchor suggests a match starting at line 2",
+            "\n1: top\n2:     let total = count + 2;\n3: bottom",
+        ),
+    ] {
+        fs::write(f.work.join(path), original)?;
+        let Err(NativeToolError::PatchMismatch(message)) =
+            f.tools
+                .replace_in_file(&ctx, path, old, "never written", None)
+        else {
+            return Err("expected exact-match failure".into());
+        };
+        assert!(message.contains(expected), "{message}");
+        assert!(message.ends_with(preview), "{message}");
+        assert_eq!(message.lines().count(), 4);
+        assert_eq!(fs::read_to_string(f.work.join(path))?, original);
+    }
+    Ok(())
+}
+
+#[test]
+fn replacement_hints_handle_dense_overlapping_blocks_and_oversized_neighbors() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("dense.txt");
+    let ctx = context(AgentMode::FullAuto);
+    let original = format!(
+        "{}  final()\n{}",
+        "  repeat()\n".repeat(12000),
+        "x".repeat(64 * 1024)
+    );
+    fs::write(f.work.join(path), &original)?;
+    let old = format!("{}final()", "  repeat()\n".repeat(4000));
+    let Err(NativeToolError::PatchMismatch(message)) =
+        f.tools
+            .replace_in_file(&ctx, path, &old, "never written", None)
+    else {
+        return Err("expected exact-match failure".into());
+    };
+    assert!(message.contains("indentation/whitespace starting at line 8001"));
+    assert!(
+        message.ends_with("\n12000:   repeat()\n12001:   final()\n12002: [oversized line omitted]")
+    );
+    assert!(message.len() <= 360);
+    assert_eq!(fs::read_to_string(f.work.join(path))?, original);
+    Ok(())
+}
+
+#[test]
+fn replacement_preview_redacts_before_utf8_truncation_and_limits_the_whole_message() -> Test {
+    let mut f = fixture()?;
+    let path = Path::new("sample");
+    let ctx = context(AgentMode::FullAuto);
+    let original = format!(
+        "unrelated\nprivate-value {}{}=fixture\n  print({})\n{}=fixture\nunrelated",
+        " ".repeat(500),
+        concat!("api_", "key"),
+        "文".repeat(1000),
+        concat!("access_", "token"),
+    );
+    fs::write(f.work.join(path), &original)?;
+    let old = format!("\tprint({})", "文".repeat(1000));
+    let Err(NativeToolError::PatchMismatch(message)) =
+        f.tools
+            .replace_in_file(&ctx, path, &old, "never written", None)
+    else {
+        return Err("expected exact-match failure".into());
+    };
+    assert!(message.len() <= 360);
+    assert_eq!(message.lines().count(), 4);
+    assert_eq!(message.matches("[redacted sensitive output]").count(), 2);
+    assert!(message.contains("3:   print(文") && message.contains("文…"));
+    for hidden in ["fixture", "unrelated", "private-value"] {
+        assert!(!message.contains(hidden));
+    }
+    assert_eq!(fs::read_to_string(f.work.join(path))?, original);
+    Ok(())
+}
+
+#[test]
 fn edit_and_shell_nested_create_overwrite_diff_and_undo() -> Test {
     let mut f = fixture()?;
     let ctx = context(AgentMode::SandboxAuto);

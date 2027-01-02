@@ -4,6 +4,7 @@ use super::*;
 use std::fmt::Write as _;
 
 const MAX_REPLACEMENTS: usize = 4096;
+const MAX_HINT_LINE_BYTES: usize = 16 * 1024;
 
 pub(super) struct EditTarget {
     pub(super) path: PathBuf,
@@ -322,6 +323,11 @@ impl NativeTools {
             .map_err(|_| NativeToolError::InvalidInput("replace_in_file target is not UTF-8"))?;
         let count = original.matches(old_text).count();
         context.check_active()?;
+        if count == 0 {
+            return Err(NativeToolError::PatchMismatch(
+                self.missing_text(context, &edit.path, original, old_text, expected)?,
+            ));
+        }
         if count != expected {
             return Err(NativeToolError::PatchMismatch(mismatch(
                 context, original, old_text, expected, count,
@@ -384,6 +390,263 @@ fn hunk_sizes(before: &str, after: &str) -> (usize, usize) {
     (changed(right), changed(left))
 }
 
+impl NativeTools {
+    fn missing_text(
+        &self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        text: &str,
+        old: &str,
+        expected: usize,
+    ) -> Result<String, NativeToolError> {
+        let mut lines = 0_usize;
+        for _ in text.lines() {
+            if lines.is_multiple_of(1024) {
+                context.check_active()?;
+            }
+            lines += 1;
+        }
+        let mut message =
+            format!("old_text not found (0 matches, expected {expected}, file has {lines} lines).");
+        context.check_active()?;
+        if (old.contains("\r\n") || text.contains("\r\n"))
+            && text
+                .replace("\r\n", "\n")
+                .contains(&old.replace("\r\n", "\n"))
+        {
+            context.check_active()?;
+            message.push_str(" Check CRLF/LF line endings. The text matches after normalization.");
+            return Ok(message);
+        }
+        // Matching precedes write authorization. Only preview the guarded
+        // baseline if an independent workspace read needs no approval.
+        let operation = PermissionOperation::new(
+            OperationClass::ReadOnly,
+            vec![path.to_owned()],
+            false,
+            context.bind(NativeToolKind::ReadLines, b"replace_in_file preview"),
+        );
+        if evaluate_permission(&self.permission_context(context), &operation).action
+            != PermissionAction::Allow
+        {
+            return Ok(message);
+        }
+        if let Some(hit) = locate_text(context, text, old)? {
+            let reason = if hit.trimmed {
+                "Matches ignoring indentation/whitespace"
+            } else {
+                "Closest anchor suggests a match"
+            };
+            message.push_str(&format!(" {reason} starting at line {}.", hit.start));
+            append_preview(context, &mut message, text, old, hit)?;
+        }
+        context.check_active()?;
+        Ok(message)
+    }
+}
+
+struct TextHint {
+    start: usize,
+    center: usize,
+    trimmed: bool,
+}
+
+fn locate_text(
+    context: &NativeToolContext<'_>,
+    text: &str,
+    old: &str,
+) -> Result<Option<TextHint>, NativeToolError> {
+    // Bound auxiliary storage even for millions of very short lines. Longer
+    // requests can still yield an anchor, never a partial whitespace match.
+    const MAX_PATTERN_LINES: usize = 4096;
+    let mut pattern = Vec::new();
+    for (index, line) in old.lines().take(MAX_PATTERN_LINES + 1).enumerate() {
+        if index.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        pattern.push(line.trim());
+    }
+    if pattern.iter().all(|line| line.is_empty()) {
+        return Ok(None);
+    }
+    // Prefer long, distinct lines over repeated boilerplate or bare braces.
+    let mut anchors: Vec<usize> = Vec::with_capacity(4);
+    for (i, &line) in pattern.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        if !line.contains(char::is_alphanumeric) || anchors.iter().any(|&j| pattern[j] == line) {
+            continue;
+        }
+        let rank = anchors.partition_point(|&j| pattern[j].len() >= line.len());
+        anchors.insert(rank, i);
+        anchors.truncate(3);
+    }
+
+    // KMP over trimmed lines avoids rescanning overlapping blocks, e.g.
+    // thousands of identical lines followed by one changed line.
+    let mut prefix = vec![0; pattern.len()];
+    let advance = |mut matched: usize, line: &str, prefix: &[usize]| {
+        while matched > 0 && pattern[matched] != line {
+            matched = prefix[matched - 1];
+        }
+        matched + usize::from(pattern[matched] == line)
+    };
+    for i in 1..pattern.len() {
+        if i % 256 == 0 {
+            context.check_active()?;
+        }
+        prefix[i] = advance(prefix[i - 1], pattern[i], &prefix);
+    }
+
+    let mut matched = 0;
+    let mut best = None;
+    let mut previous = None;
+    let mut lines = text.lines().map(str::trim).peekable();
+    let mut number = 0_usize;
+    while let Some(line) = lines.next() {
+        if number.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        number += 1;
+        if pattern.len() <= MAX_PATTERN_LINES {
+            matched = advance(matched, line, &prefix);
+            if matched == pattern.len() {
+                let start = number + 1 - matched;
+                return Ok(Some(TextHint {
+                    start,
+                    center: start,
+                    trimmed: true,
+                }));
+            }
+        }
+        if line.is_empty() {
+            previous = Some(line);
+            continue;
+        }
+        for &i in &anchors {
+            let Some(similarity) = anchor_similarity(pattern[i], line) else {
+                continue;
+            };
+            let before = i > 0 && previous == Some(pattern[i - 1]);
+            let after = lines
+                .peek()
+                .is_some_and(|next| Some(next) == pattern.get(i + 1));
+            let score = (
+                similarity,
+                pattern[i].len(),
+                u8::from(before) + u8::from(after),
+            );
+            if best.as_ref().is_none_or(|(last, _)| score > *last) {
+                best = Some((
+                    score,
+                    TextHint {
+                        start: number.saturating_sub(i).max(1),
+                        center: number,
+                        trimmed: false,
+                    },
+                ));
+            }
+        }
+        previous = Some(line);
+    }
+    Ok(best.map(|(_, hit)| hit))
+}
+
+// Common ends also locate single-line edits without an edit-distance matrix.
+fn anchor_similarity(anchor: &str, line: &str) -> Option<usize> {
+    if anchor == line {
+        return Some(100);
+    }
+    let len = anchor.len().max(line.len());
+    if len > MAX_HINT_LINE_BYTES || anchor.len().min(line.len()) * 2 < len {
+        return None;
+    }
+    let prefix = anchor
+        .bytes()
+        .zip(line.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = anchor
+        .bytes()
+        .rev()
+        .zip(line.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let common = (prefix + suffix).min(anchor.len().min(line.len()));
+    (common >= 4 && common * 2 >= len).then(|| 100 * common / len)
+}
+
+fn append_preview(
+    context: &NativeToolContext<'_>,
+    message: &mut String,
+    text: &str,
+    old: &str,
+    hit: TextHint,
+) -> Result<(), NativeToolError> {
+    const MAX_BYTES: usize = 360;
+    let budget = MAX_BYTES.saturating_sub(message.len()) / 3;
+    let mut expected = old.lines().peekable();
+    let mut lines = text.lines().enumerate();
+    let mut previous = None;
+    while let Some((index, line)) = lines.next() {
+        if index.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        // For a trimmed block, show the first actual whitespace difference,
+        // even if it lies well after the start of the block.
+        if index + 1 < hit.center
+            || (hit.trimmed && expected.next() == Some(line) && expected.peek().is_some())
+        {
+            previous = Some((index, line));
+            continue;
+        }
+        for (i, raw) in [previous, Some((index, line)), lines.next()]
+            .into_iter()
+            .flatten()
+        {
+            context.check_active()?;
+            let label = format!("\n{}: ", i + 1);
+            let limit = budget.saturating_sub(label.len());
+            if limit < '…'.len_utf8() {
+                break;
+            }
+            let mut safe = preview_line(raw);
+            if safe.len() > limit {
+                safe.truncate(safe.floor_char_boundary(limit - '…'.len_utf8()));
+                safe.push('…');
+            }
+            message.push_str(&label);
+            message.push_str(&safe.replace(
+                |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'),
+                " ",
+            ));
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn preview_line(line: &str) -> String {
+    // Redact before clipping so a sensitive marker beyond the cut still
+    // hides the whole line. Never allocate a preview for a huge line.
+    let line = if line.len() > MAX_HINT_LINE_BYTES {
+        "[oversized line omitted]"
+    } else {
+        line
+    };
+    let safe = crate::stop_hook::redact_line(line);
+    let lower = safe.to_ascii_lowercase();
+    if ["token", "passwd", "private key", "api key", "accesskey"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        "[redacted sensitive output]".to_owned()
+    } else {
+        safe
+    }
+}
+
 fn mismatch(
     context: &NativeToolContext<'_>,
     text: &str,
@@ -391,21 +654,6 @@ fn mismatch(
     expected: usize,
     count: usize,
 ) -> Result<String, NativeToolError> {
-    if count == 0 {
-        let lines = text.lines().count();
-        let hint = if (old.contains("\r\n") || text.contains("\r\n"))
-            && text
-                .replace("\r\n", "\n")
-                .contains(&old.replace("\r\n", "\n"))
-        {
-            " Check CRLF/LF line endings. The text matches after normalization."
-        } else {
-            ""
-        };
-        return Ok(format!(
-            "old_text not found (0 matches, expected {expected}, file has {lines} lines).{hint}"
-        ));
-    }
     let mut message = format!("expected {expected} replacements, found {count} matches on lines ");
     let (mut previous, mut line) = (0, 1_usize);
     // Dense inputs can have millions of matches. Keep exact positions with
