@@ -109,6 +109,7 @@ impl Codec {
             "String" => Ok(Self::Primitive("String", "_string")),
             "bool" => Ok(Self::Primitive("bool", "_boolean")),
             "f64" => Ok(Self::Primitive("double", "_double")),
+            "u8" => Ok(Self::Primitive("int", "_u8")),
             "u32" => Ok(Self::Primitive("int", "_u32")),
             "i32" => Ok(Self::Primitive("int", "_i32")),
             _ if name.starts_with(char::is_uppercase) => Ok(Self::Model(name)),
@@ -216,18 +217,38 @@ fn record(
                 .ok_or("expected named field")?
                 .to_string(),
         );
-        let codec = Codec::parse(field.ty)?;
+        let codec = match (name, key) {
+            // #[serde(with = "optional_micros")] uses the canonical string codec.
+            ("BudgetConfig", "session_budget_usd_micros" | "daily_budget_usd_micros") => {
+                Codec::Optional(Box::new(Codec::Model("WireU64".into())))
+            }
+            _ => Codec::parse(field.ty)?,
+        };
         writeln!(out, "final {} {ident};", codec.dart_type())?;
-        if !matches!(codec, Codec::Optional(_)) {
-            params.push_str("required ");
-        }
-        write!(params, "this.{ident},")?;
         write!(keys, "'{key}',")?;
-        write!(
-            decode,
-            "{ident}: {},",
-            codec.decode(&format!("json['{key}']"))
-        )?;
+        let decoded = codec.decode(&format!("json['{key}']"));
+        // Match Rust defaults only for absent keys. Explicit null is invalid.
+        let default = match (name, key) {
+            ("DesktopSettings", "budget") => Some("const BudgetConfig()"),
+            ("BudgetConfig", "context_warn_percent") => Some("80"),
+            ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
+            ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
+            ("CompressionConfig", "auto_enabled") => Some("true"),
+            _ => None,
+        };
+        if let Some(value) = default {
+            write!(params, "this.{ident} = {value},")?;
+            write!(
+                decode,
+                "{ident}: json.containsKey('{key}') ? {decoded} : {value},"
+            )?;
+        } else {
+            if !matches!(codec, Codec::Optional(_)) {
+                params.push_str("required ");
+            }
+            write!(params, "this.{ident},")?;
+            write!(decode, "{ident}: {decoded},")?;
+        }
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
     if fields.is_empty() {
