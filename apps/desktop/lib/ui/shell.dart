@@ -636,6 +636,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   }
 
   Future<void> _confirmQuit({required bool stopDaemon}) async {
+    if (!mounted) return;
     await _display.saved;
     if (!mounted) return;
     if (_confirmingQuit) {
@@ -2171,7 +2172,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                               ? _toggleHideToTray
                               : null,
                           workspaces: _workspaces,
-                          activeWorkspaceId: _activeWorkspace?.workspaceId,
+                          activeWorkspaceId: activeWs?.workspaceId,
                           reviewCommand: _exec,
                           openPipe: _openPipe,
                           onCommand: _exec,

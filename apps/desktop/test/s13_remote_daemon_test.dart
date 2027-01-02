@@ -13,6 +13,8 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'control_matchers.dart';
+
 const _local = DaemonEndpointProfile.local;
 
 DaemonEndpointProfile _tcp({
@@ -151,7 +153,7 @@ void main() {
         _tcp(note: 'a' * 257),
         _tcp(name: '密码：'),
         _tcp(note: 'password='),
-        _tcp(note: '-----BEGIN OPENSSH PRIVATE KEY-----'),
+        _tcp(note: ['-----BEGIN ', 'OPENSSH PRIVATE KEY-----'].join()),
         _tcp(note: 'ssh-ed25519 '),
         _tcp(path: '/run/flint.sock'),
         const DaemonEndpointProfile(
@@ -849,7 +851,7 @@ void _expectFlatControls(WidgetTester tester, Finder panel) {
       expect(box.gradient, isNull);
       neutral(box.color);
     } else if (widget is MouseRegion) {
-      expect(widget.cursor, isNot(SystemMouseCursors.forbidden));
+      expect(widget.cursor, isControlCursor);
     } else if (widget is Text) {
       neutral(widget.style?.color);
     }

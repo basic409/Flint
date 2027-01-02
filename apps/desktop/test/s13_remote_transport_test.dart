@@ -18,6 +18,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'control_matchers.dart';
 import 'loopback_test_server.dart';
 
 const _catalog = DesktopReplySessions(
@@ -426,6 +427,24 @@ void main() {
     expect(commands, everyElement(isA<DesktopCommandSessions>()));
     expect(starts, 1);
     expect(transport.status.reason, isA<DesktopDaemonMissing>());
+  });
+
+  testWidgets('disposal cancels the local startup poll immediately', (
+    tester,
+  ) async {
+    var starts = 0;
+    final transport = DaemonTransport(
+      DaemonEndpointProfile.local,
+      commandOverride: (_) async => throw const DesktopDaemonMissing(),
+      startDaemon: () async => starts++,
+      onChanged: () {},
+    );
+    transport.supervisor.reconnectNow();
+    await tester.pump();
+    expect(starts, 1);
+    transport.dispose();
+    // Leave fake time at zero so the binding detects any outstanding timer.
+    await tester.pump();
   });
 
   testWidgets('permission errors and remote failures never start a daemon', (
@@ -921,7 +940,7 @@ void main() {
             expect(box.gradient, isNull);
             neutral(box.color);
           } else if (widget is MouseRegion) {
-            expect(widget.cursor, isNot(SystemMouseCursors.forbidden));
+            expect(widget.cursor, isControlCursor);
           } else if (widget is Text) {
             neutral(widget.style?.color);
           }

@@ -85,7 +85,7 @@ impl Desktop {
         } else {
             ModelRole::Executor
         };
-        let mut routes = routes(&self.owner, id, role, AgentMode::Ask)?;
+        let mut routes = routes(&self.owner, &self.mcp_permits, id, role, AgentMode::Ask)?;
         if routes.mcp.keys.is_empty() {
             routes.mcp.keys = mcp::keys(db)?;
         }

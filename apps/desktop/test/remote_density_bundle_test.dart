@@ -9,6 +9,7 @@ import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/display_prefs.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/remote_daemon_panel.dart';
+import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/status_strip.dart';
 import 'package:flint/ui/tokens.dart';
@@ -16,6 +17,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'control_matchers.dart';
 import 'loopback_test_server.dart';
 
 const _catalog = DesktopReplySessions(
@@ -150,7 +152,7 @@ void _expectFlat(WidgetTester tester, Finder root) {
     if (widget is Material) {
       expect(widget.elevation, 0);
     } else if (widget is MouseRegion) {
-      expect(widget.cursor, isNot(SystemMouseCursors.forbidden));
+      expect(widget.cursor, isControlCursor);
     } else if (widget is DecoratedBox) {
       final decoration = widget.decoration;
       if (decoration is BoxDecoration) {
@@ -499,7 +501,7 @@ void main() {
     expect(_state(tester).display.density, DisplayDensity.comfortable);
   });
 
-  testWidgets('常规设置与浮层同步使用同一字号和密度', (tester) async {
+  testWidgets('常规设置、浮层和 Ctrl+K 同步使用同一字号和密度', (tester) async {
     await _mount(tester);
     await _tap(tester, _reading);
     await _tap(tester, find.text('110%'));
@@ -517,9 +519,109 @@ void main() {
     );
     await _tap(tester, find.text('小 (92%)'));
     await _tap(tester, find.text('紧凑'));
-    await _tap(tester, find.text('返回应用'));
+    await _ctrlK(tester);
     await tester.pumpAndSettle();
+    expect(find.text('切换到舒适'), findsOneWidget);
+    expect(find.text('当前 92%'), findsOneWidget);
     expect(find.byTooltip('阅读排版 · 紧凑 · 92%'), findsOneWidget);
+    await _tap(tester, find.text('切换界面密度'));
+    await _run(tester, '增大字号');
+    await _tap(tester, find.text('设置'));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('常规与快捷键'));
+    await tester.pumpAndSettle();
+    final densityTabs = find.ancestor(
+      of: find.text('舒适'),
+      matching: find.byType(FlintPillTabs),
+    );
+    expect(
+      tester.widget<FlintPillTabs>(densityTabs).index,
+      DisplayDensity.comfortable.index,
+    );
+    expect(
+      tester.widget<FlintPillTabs>(sizeTabs).index,
+      ReadingSize.standard.index,
+    );
+  });
+
+  testWidgets('远端设置读取当前工作区运行环境，MCP 登记和确认共用独立连接', (tester) async {
+    final catalog = DesktopReplySessions(
+      settings: _catalog.settings,
+      sessions: const [],
+      workspaces: const [
+        Workspace(workspaceId: 7, name: '项目', rootPath: '/project'),
+      ],
+    );
+    final peers = <String, Socket>{};
+    final server = (await tester.runAsync(
+      () => LoopbackTestServer.bind((peer, request) {
+        peers[request['type'] as String] = peer;
+        final reply = switch (DesktopCommand.fromJson(request)) {
+          DesktopCommandSessions() => catalog,
+          DesktopCommandWorkspaceStatus() =>
+            const DesktopReplyWorkspaceStatus(),
+          DesktopCommandPromptTemplates() => _templates,
+          DesktopCommandGetWorkspaceRuntimeEnv(:final workspaceId) =>
+            DesktopReplyWorkspaceRuntimeEnv(
+              workspaceId: workspaceId,
+              env: const WorkspaceRuntimeEnvWsl2(distro: 'Ubuntu'),
+            ),
+          DesktopCommandMcpServers() => const DesktopReplyMcpServers(
+            servers: [],
+          ),
+          DesktopCommandRegisterMcp(:final server) => DesktopReplyMcpApproval(
+            requestId: 'review',
+            server: server,
+            digest: '1234abcd',
+            risk: '本地程序',
+            expiresAtMs: WireU64('9999999999'),
+          ),
+          _ => const DesktopReplyAccepted(),
+        };
+        peer.add(testFrame(reply));
+      }),
+    ))!;
+    addTearDown(server.close);
+    await _mount(tester, command: null, port: server.port);
+    await _until(tester, () => _templatesReceived(tester));
+    await _tap(tester, _pill);
+    await tester.pumpAndSettle();
+    expect(find.text('连接管理'), findsOneWidget);
+    expect(find.text('应用更新'), findsOneWidget);
+    await _tap(tester, find.text('工作区运行环境'));
+    await tester.pumpAndSettle();
+    await _until(tester, () => find.text('Ubuntu').evaluate().isNotEmpty);
+    expect(peers['GetWorkspaceRuntimeEnv'], same(peers['Sessions']));
+    await _tap(tester, find.text('MCP 服务'));
+    await tester.pumpAndSettle();
+    await _until(
+      tester,
+      () => find.text('尚未登记任何 MCP 服务').evaluate().isNotEmpty,
+    );
+    expect(peers['McpServers'], same(peers['Sessions']));
+    await _tap(tester, find.text('添加服务'));
+    await tester.pumpAndSettle();
+    final fields = find.descendant(
+      of: find.byType(FlintSettings),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(fields.at(1), 'docs');
+    await tester.enterText(fields.at(2), '/sample/mcp');
+    await tester.ensureVisible(find.text('发起审批登记'));
+    await _tap(tester, find.text('发起审批登记'));
+    await _until(tester, () => find.text('批准登记').evaluate().isNotEmpty);
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('批准登记'));
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('批准登记').hitTestable());
+    await _until(
+      tester,
+      () => peers.containsKey('ResolveMcp') && server.peers.length == 1,
+    );
+    expect(peers['RegisterMcp'], isNot(same(peers['Sessions'])));
+    expect(peers['ResolveMcp'], same(peers['RegisterMcp']));
+    await tester.pumpWidget(const SizedBox.shrink());
+    await _until(tester, () => server.peers.isEmpty);
   });
 
   testWidgets('Esc 只关闭排版浮层，点击外部按钮能直接执行操作', (tester) async {

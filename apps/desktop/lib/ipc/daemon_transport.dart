@@ -41,6 +41,7 @@ final class DaemonTransport {
   late DesktopReplySessions initialSessions;
   Set<HistoryPipe> _pipes = {};
   HistoryPipe? _control;
+  Completer<void>? _startupWait;
   bool _disposed = false;
 
   // Keep the profile store's Flutter dependency out of the standalone
@@ -132,8 +133,14 @@ final class DaemonTransport {
     await start();
     final clock = Stopwatch()..start();
     while (pipes == _pipes && clock.elapsed < const Duration(seconds: 5)) {
-      await Future<void>.delayed(const Duration(milliseconds: 50));
+      // Disconnect completes the wait and cancels its timeout on profile change.
+      final wait = _startupWait = Completer<void>();
+      await wait.future.timeout(
+        const Duration(milliseconds: 50),
+        onTimeout: () {},
+      );
       if (pipes != _pipes) break;
+      _startupWait = null;
       try {
         return await _send(sessions);
       } on DesktopDaemonMissing {
@@ -182,6 +189,8 @@ final class DaemonTransport {
   void _disconnect() {
     final pipes = _pipes;
     _pipes = {};
+    _startupWait?.complete();
+    _startupWait = null;
     _control = null;
     if (!_disposed) _latencyMs.value = null;
     for (final pipe in pipes) {

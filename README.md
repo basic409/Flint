@@ -1,28 +1,27 @@
 <div align="center">
 
-<img src="apps/desktop/windows/runner/resources/app_icon.svg" alt="Flint" width="88" height="88" />
+<img src="apps/desktop/windows/runner/resources/app_icon.svg" alt="Flint" width="96" height="96" />
 
 # Flint
 
 **An AI coding workbench for desktop and terminal**
 
-**English** · [简体中文](README.zh-CN.md) · [Releases](https://github.com/basic409/Flint/releases) · [MIT](LICENSE)
+**English** &nbsp;|&nbsp; [简体中文](README.zh-CN.md)
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/basic409/Flint?include_prereleases&label=Release&color=18181B&style=flat-square)](https://github.com/basic409/Flint/releases)
+[![Desktop: Windows x64](https://img.shields.io/badge/Desktop-Windows%20x64-18181B.svg?style=flat-square)](#quick-start)
+[![CLI: Win / Linux / macOS](https://img.shields.io/badge/CLI-Win%20%7C%20Linux%20%7C%20macOS-18181B.svg?style=flat-square)](#quick-start)
 
 [Quick start](#quick-start) · [Shortcuts](#shortcuts) · [Documentation](#documentation)
 
 </div>
 
+---
+
 Flint runs a Rust service (`flint-daemon`) under your user account. Start a task in the Flutter desktop app, review its changes in `flint`, or follow it from either client. History stays on this machine. Model requests send relevant context to the provider you configure.
 
 > This guide describes `main`. Check the [unreleased changes](CHANGELOG.md#unreleased) for features that may be missing from your installed version.
-
-## Features
-
-- **One model or two.** Use an executor directly or let a planner split the work, delegate specific files and review the result.
-- **Context and cost.** Inspect usage by role, see reported cache hits and trim large tool results during a turn. Missing rates can leave costs unknown.
-- **Session permissions.** Choose how much to automate for each workspace session. Review individual approval requests, inspect diffs and undo recorded edits by turn. Git edits use separate worktrees. Edits to standalone non-Git folders affect the original files.
-- **Desktop controls.** Customize shortcuts, compose with a Chinese IME and jump between prompts on the transcript ruler. Windows builds with the updater can check the ZIP checksum and install updates in place.
-- **Distribution and testing.** The release workflow builds Windows desktop bundles and Linux/macOS command-line bundles. Separate [performance checks](benches/perf-gate.md) measure history reads and terminal throughput on Windows and Ubuntu.
 
 ## Quick start
 
@@ -90,6 +89,7 @@ Change the first five defaults in **设置 → 常规与快捷键**. Text editin
 | Configure models and check costs | [Protocols](docs/PROTOCOLS.md) | [协议与计量](docs/zh-CN/PROTOCOLS.md) |
 | Review MCP server configuration drafts | [MCP templates](docs/MCP_TEMPLATES.md) | [MCP 配置模板](docs/zh-CN/MCP_TEMPLATES.md) |
 | Understand permissions and data flow | [Security](docs/SECURITY.md) | [安全说明](docs/zh-CN/SECURITY.md) |
+| Review process isolation and Linux sandbox options | [Sandbox](docs/SANDBOX.md) | [沙箱说明](docs/zh-CN/SANDBOX.md) |
 | Trace a request through the code | [Architecture](docs/ARCHITECTURE.md) | [架构说明](docs/zh-CN/ARCHITECTURE.md) |
 | Build the Linux and macOS desktop apps locally | [Cross-platform builds](docs/CROSS_PLATFORM_BUILD.md) | [跨平台构建](docs/zh-CN/CROSS_PLATFORM_BUILD.md) |
 | Verify release packages and manifests | [Releasing](docs/RELEASING.md) | [发版指南](docs/zh-CN/RELEASING.md) |

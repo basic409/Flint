@@ -22,6 +22,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'control_matchers.dart';
+
 final _input = find.byKey(const ValueKey('search-palette-input'));
 final _palette = find.byType(FlintSearchPalette);
 const _workspace = Workspace(workspaceId: 1, name: 'Alpha', rootPath: 'alpha');
@@ -146,14 +148,14 @@ void _expectFlat(WidgetTester tester) {
   )) {
     final d = box.decoration;
     if (d is BoxDecoration) {
-      expect(d.boxShadow ?? const <BoxShadow>[], isEmpty);
+      expect(d.boxShadow, anyOf(isNull, isEmpty));
       expect(d.gradient, isNull);
     }
   }
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isControlCursor);
   }
 }
 
@@ -320,6 +322,33 @@ void main() {
         final restored = DisplayPrefs(file: path);
         expect(restored.size, ReadingSize.standard);
         expect(restored.density, DisplayDensity.comfortable);
+      },
+    );
+
+    test(
+      'disposal drains pending writes without calling the closed window',
+      () async {
+        final prefs = DisplayPrefs(file: file)..toggleDensity();
+        final saving = prefs.saved;
+        prefs.stepSize(1);
+        prefs.dispose();
+        await saving;
+        final restored = DisplayPrefs(file: file);
+        addTearDown(restored.dispose);
+        expect(restored.density, DisplayDensity.compact);
+        expect(restored.size, ReadingSize.large);
+
+        var failures = 0;
+        final blocked = DisplayPrefs(
+          file: File('${file.path}/prefs.json'),
+          onSaveError: () => failures++,
+        )..toggleDensity();
+        final lateToggle = blocked.toggleDensity;
+        blocked.dispose();
+        await blocked.saved;
+        expect(failures, 0);
+        lateToggle();
+        expect(blocked.density, DisplayDensity.compact);
       },
     );
 

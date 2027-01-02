@@ -81,12 +81,27 @@ class DisplayPrefs extends ChangeNotifier {
 
   final File? _file;
   final VoidCallback? onSaveError;
+  bool _disposed = false;
   DisplayDensity _density = DisplayDensity.comfortable;
   ReadingSize _size = ReadingSize.standard;
   DisplayDensity get density => _density;
   ReadingSize get size => _size;
   Future<void> _pending = Future.value();
-  Future<void> get saved => _pending;
+  // A quit request may race with another edit while the first rename awaits I/O.
+  Future<void> get saved async {
+    while (true) {
+      final tail = _pending;
+      await tail;
+      if (identical(tail, _pending)) return;
+    }
+  }
+
+  @override
+  void dispose() {
+    // Finish accepted writes, but detach the UI from any late completion.
+    _disposed = true;
+    super.dispose();
+  }
 
   void toggleDensity() => update(
     density: _density == DisplayDensity.comfortable
@@ -100,6 +115,7 @@ class DisplayPrefs extends ChangeNotifier {
   );
 
   void update({DisplayDensity? density, ReadingSize? size}) {
+    if (_disposed) return;
     if ((density ?? _density) == _density && (size ?? _size) == _size) return;
     _density = density ?? _density;
     _size = size ?? _size;
@@ -114,7 +130,7 @@ class DisplayPrefs extends ChangeNotifier {
         try {
           await _replace(file, json);
         } on FileSystemException {
-          onSaveError?.call();
+          if (!_disposed) onSaveError?.call();
         }
       });
     }
