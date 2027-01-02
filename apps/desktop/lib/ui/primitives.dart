@@ -848,168 +848,33 @@ class FlintButton extends StatefulWidget {
   State<FlintButton> createState() => _FlintButtonState();
 }
 
-class _FlintButtonState extends State<FlintButton>
-    with SingleTickerProviderStateMixin {
+class _FlintButtonState extends State<FlintButton> {
   final _states = WidgetStatesController();
-  late final AnimationController _scale = AnimationController.unbounded(
-    vsync: this,
-    value: 1.0,
-  );
   bool _pressed = false;
   bool _hovered = false;
 
   @override
   void initState() {
     super.initState();
-    _states.addListener(_syncStates);
+    _states.addListener(_onInteraction);
   }
 
-  void _syncStates() {
-    final nextPressed = _states.value.contains(WidgetState.pressed);
-    final nextHovered = _states.value.contains(WidgetState.hovered);
-    if (nextHovered != _hovered && mounted) {
-      setState(() => _hovered = nextHovered);
-    }
-    if (nextPressed == _pressed || !mounted) return;
-    _pressed = nextPressed;
-    final target = nextPressed && widget.onPressed != null ? 0.96 : 1.0;
-    if (MediaQuery.disableAnimationsOf(context)) {
-      _scale.value = 1.0;
-    } else {
-      _scale.animateWith(
-        SpringSimulation(
-          FlintMotion.pressSpring,
-          _scale.value,
-          target,
-          _scale.velocity,
-        ),
-      );
-    }
+  void _onInteraction() {
+    // TextButton also synchronizes its disabled state during build. Only
+    // pointer and keyboard interaction should start a new color transition.
+    final pressed = _states.value.contains(WidgetState.pressed);
+    final hovered = _states.value.contains(WidgetState.hovered);
+    if (pressed == _pressed && hovered == _hovered) return;
+    _pressed = pressed;
+    _hovered = hovered;
+    if (widget.onPressed != null) setState(() {});
   }
 
   @override
   void dispose() {
-    _states.removeListener(_syncStates);
+    _states.removeListener(_onInteraction);
     _states.dispose();
-    _scale.dispose();
     super.dispose();
-  }
-
-  Widget _animatedGlyph(FlintGlyph glyph) {
-    final base = FlintIcon(glyph, size: widget.iconSize);
-    if (widget.onPressed == null || MediaQuery.disableAnimationsOf(context)) {
-      return base;
-    }
-    final active = _hovered;
-    return switch (glyph) {
-      FlintGlyph.refresh => AnimatedRotation(
-        turns: active ? 0.5 : 0.0,
-        duration: const Duration(milliseconds: 280),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.settings => AnimatedRotation(
-        turns: active ? 0.15 : 0.0,
-        duration: const Duration(milliseconds: 220),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.plus || FlintGlyph.close => AnimatedScale(
-        scale: active ? 1.18 : 1.0,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.sun || FlintGlyph.spark || FlintGlyph.bolt => AnimatedSlide(
-        offset: active ? const Offset(0, -0.08) : Offset.zero,
-        duration: const Duration(milliseconds: 180),
-        curve: FlintMotion.easeOut,
-        child: AnimatedScale(
-          scale: active ? 1.18 : 1.0,
-          duration: const Duration(milliseconds: 180),
-          curve: FlintMotion.easeOut,
-          child: base,
-        ),
-      ),
-      FlintGlyph.moon => AnimatedSlide(
-        offset: active ? const Offset(0, -0.10) : Offset.zero,
-        duration: const Duration(milliseconds: 180),
-        curve: FlintMotion.easeOut,
-        child: AnimatedRotation(
-          turns: active ? -0.06 : 0.0,
-          duration: const Duration(milliseconds: 180),
-          curve: FlintMotion.easeOut,
-          child: base,
-        ),
-      ),
-      FlintGlyph.search => AnimatedSlide(
-        offset: active ? const Offset(0.06, -0.06) : Offset.zero,
-        duration: const Duration(milliseconds: 170),
-        curve: FlintMotion.easeOut,
-        child: AnimatedScale(
-          scale: active ? 1.16 : 1.0,
-          duration: const Duration(milliseconds: 170),
-          curve: FlintMotion.easeOut,
-          child: base,
-        ),
-      ),
-      FlintGlyph.arrowUp => AnimatedSlide(
-        offset: active ? const Offset(0, -0.18) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.arrowDown || FlintGlyph.download => AnimatedSlide(
-        offset: active ? const Offset(0, 0.18) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.arrowLeft || FlintGlyph.sidebarLeft => AnimatedSlide(
-        offset: active ? const Offset(-0.16, 0) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.sidebarRight => AnimatedSlide(
-        offset: active ? const Offset(0.16, 0) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.pin || FlintGlyph.edit => AnimatedSlide(
-        offset: active ? const Offset(0.10, -0.10) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.archive => AnimatedSlide(
-        offset: active ? const Offset(0, 0.14) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.trash => AnimatedRotation(
-        turns: active ? -0.06 : 0.0,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      FlintGlyph.folder ||
-      FlintGlyph.copy ||
-      FlintGlyph.diff ||
-      FlintGlyph.plan ||
-      FlintGlyph.terminal ||
-      FlintGlyph.shield ||
-      FlintGlyph.branch ||
-      FlintGlyph.link => AnimatedSlide(
-        offset: active ? const Offset(0, -0.14) : Offset.zero,
-        duration: const Duration(milliseconds: 160),
-        curve: FlintMotion.easeOut,
-        child: base,
-      ),
-      _ => base,
-    };
   }
 
   @override
@@ -1046,7 +911,7 @@ class _FlintButtonState extends State<FlintButton>
       if (widget.selected) return p.accentSurface;
       if (enabled && states.contains(WidgetState.hovered)) return p.hover;
       if (widget.tonal) return p.elevated;
-      return Colors.transparent;
+      return p.hover.withValues(alpha: 0);
     }
 
     Color fg(Set<WidgetState> states) {
@@ -1073,7 +938,10 @@ class _FlintButtonState extends State<FlintButton>
     final child = iconOnly
         ? Semantics(
             label: widget.tooltip,
-            child: _animatedGlyph(locked ? FlintGlyph.lock : widget.icon!),
+            child: FlintIcon(
+              locked ? FlintGlyph.lock : widget.icon!,
+              size: widget.iconSize,
+            ),
           )
         : Row(
             mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
@@ -1082,7 +950,8 @@ class _FlintButtonState extends State<FlintButton>
                 : MainAxisAlignment.center,
             spacing: 6,
             children: [
-              if (widget.icon case final g?) _animatedGlyph(g),
+              if (widget.icon case final g?)
+                FlintIcon(g, size: widget.iconSize),
               if (widget.label case final text?)
                 Flexible(
                   child: Text(
@@ -1104,42 +973,50 @@ class _FlintButtonState extends State<FlintButton>
             ],
           );
 
-    Widget button = TextButton(
-      focusNode: widget.focusNode,
-      statesController: _states,
-      onPressed: widget.onPressed,
-      style: ButtonStyle(
-        alignment: widget.alignment,
-        visualDensity: VisualDensity.standard,
-        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-        minimumSize: WidgetStatePropertyAll(
-          iconOnly
-              ? Size.square(widget.height)
-              : Size(widget._dimensions.minWidth, widget.height),
-        ),
-        maximumSize: iconOnly
-            ? null
-            : WidgetStatePropertyAll(
-                Size.fromWidth(widget._dimensions.maxWidth),
-              ),
-        fixedSize: iconOnly
-            ? WidgetStatePropertyAll(Size.square(widget.height))
-            : null,
-        padding: WidgetStatePropertyAll(pad),
-        shape: WidgetStatePropertyAll(shape),
-        elevation: const WidgetStatePropertyAll(0),
-        shadowColor: const WidgetStatePropertyAll(Colors.transparent),
-        overlayColor: const WidgetStatePropertyAll(Colors.transparent),
-        side: const WidgetStatePropertyAll(BorderSide.none),
-        animationDuration: FlintMotion.instant,
-        backgroundColor: WidgetStateProperty.resolveWith(bg),
-        foregroundColor: WidgetStateProperty.resolveWith(fg),
-        iconColor: WidgetStateProperty.resolveWith(fg),
-        mouseCursor: WidgetStatePropertyAll(
-          enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
-        ),
-      ),
+    // Animate the fill only. Pointer targets and glyphs stay pixel-aligned,
+    // and a fast release interpolates from the current shade.
+    Widget button = TweenAnimationBuilder<Color?>(
+      duration: FlintMotion.resolve(context, FlintMotion.press),
+      curve: Curves.easeOut,
+      tween: ColorTween(end: bg(_states.value)),
       child: child,
+      builder: (context, color, content) => TextButton(
+        focusNode: widget.focusNode,
+        statesController: _states,
+        onPressed: widget.onPressed,
+        style: ButtonStyle(
+          alignment: widget.alignment,
+          visualDensity: VisualDensity.standard,
+          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          minimumSize: WidgetStatePropertyAll(
+            iconOnly
+                ? Size.square(widget.height)
+                : Size(widget._dimensions.minWidth, widget.height),
+          ),
+          maximumSize: iconOnly
+              ? null
+              : WidgetStatePropertyAll(
+                  Size.fromWidth(widget._dimensions.maxWidth),
+                ),
+          fixedSize: iconOnly
+              ? WidgetStatePropertyAll(Size.square(widget.height))
+              : null,
+          padding: WidgetStatePropertyAll(pad),
+          shape: WidgetStatePropertyAll(shape),
+          elevation: const WidgetStatePropertyAll(0),
+          shadowColor: const WidgetStatePropertyAll(Colors.transparent),
+          overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+          side: const WidgetStatePropertyAll(BorderSide.none),
+          animationDuration: FlintMotion.instant,
+          backgroundColor: WidgetStatePropertyAll(color),
+          foregroundColor: WidgetStateProperty.resolveWith(fg),
+          iconColor: WidgetStateProperty.resolveWith(fg),
+          mouseCursor: WidgetStatePropertyAll(
+            enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+          ),
+        ),
+        child: content!,
+      ),
     );
 
     final hint = reason ?? widget.tooltip;
@@ -1165,15 +1042,7 @@ class _FlintButtonState extends State<FlintButton>
         child: button,
       );
     }
-    return AnimatedBuilder(
-      animation: _scale,
-      child: button,
-      builder: (context, child) => Transform.scale(
-        scale: _scale.value,
-        transformHitTests: false,
-        child: child,
-      ),
-    );
+    return button;
   }
 }
 
@@ -1367,6 +1236,52 @@ class ClampedAnimation extends Animation<double>
 
   @override
   double get value => parent.value.clamp(0.0, 1.0);
+}
+
+class FlintPulseDot extends StatefulWidget {
+  const FlintPulseDot({super.key, required this.color});
+  final Color color;
+
+  @override
+  State<FlintPulseDot> createState() => _FlintPulseDotState();
+}
+
+class _FlintPulseDotState extends State<FlintPulseDot>
+    with SingleTickerProviderStateMixin {
+  late final _ctrl = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1100),
+  );
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _ctrl.stop();
+      _ctrl.value = 1;
+    } else if (!_ctrl.isAnimating) {
+      _ctrl.repeat(reverse: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => FadeTransition(
+    opacity: Tween<double>(
+      begin: 0.4,
+      end: 1,
+    ).chain(CurveTween(curve: Curves.easeInOut)).animate(_ctrl),
+    child: Container(
+      width: 7,
+      height: 7,
+      decoration: BoxDecoration(color: widget.color, shape: BoxShape.circle),
+    ),
+  );
 }
 
 /// Crisp monochrome rotating progress spinner for active steps and tasks.
@@ -2090,7 +2005,30 @@ class FlintField extends StatelessWidget {
   }
 }
 
-/// Content-fitted, borderless trigger-anchored popover menu with animated
+/// The composer owns focus after its transient menus close. Standalone
+/// pickers (e.g. in settings) keep normal keyboard traversal on the trigger.
+class FlintMenuFocus extends InheritedWidget {
+  const FlintMenuFocus({super.key, required this.target, required super.child});
+
+  final FocusNode? target;
+
+  static void restore(BuildContext context, FocusNode trigger, bool keyboard) {
+    final scope = context.getInheritedWidgetOfExactType<FlintMenuFocus>();
+    if (scope?.target case final target?) {
+      target.requestFocus();
+    } else if (keyboard) {
+      trigger.requestFocus();
+    } else {
+      trigger.unfocus();
+    }
+  }
+
+  @override
+  bool updateShouldNotify(FlintMenuFocus oldWidget) =>
+      oldWidget.target != target;
+}
+
+/// Content-fitted, trigger-anchored popover menu with animated
 /// stroke-drawing checkmark and zero sticky mouse focus.
 class FlintPopoverMenu extends StatefulWidget {
   const FlintPopoverMenu({
@@ -2203,12 +2141,9 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _open) _menu.requestFocus();
       });
-    } else if (restoreFocus) {
-      _menu.unfocus();
-      _trigger.requestFocus();
     } else {
       _menu.unfocus();
-      _trigger.unfocus();
+      FlintMenuFocus.restore(context, _trigger, restoreFocus);
     }
     final target = show ? 1.0 : 0.0;
     if (MediaQuery.disableAnimationsOf(context)) {
@@ -2261,8 +2196,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
   Widget _popup(BuildContext context, OverlayChildLayoutInfo info) {
     final p = FlintPalette.of(context);
     final size = info.overlaySize;
-    // Lock trigger anchor on open so the button's press-release spring never
-    // shifts the popup mid-flight (prevents end-of-open jitter).
+    // Keep the anchor stable if the trigger label changes during selection.
     final origin = _lockedOrigin ??= MatrixUtils.transformPoint(
       info.childPaintTransform,
       Offset.zero,
@@ -2312,7 +2246,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
         return w;
       }
 
-      var widest = 108.0;
+      var widest = widget.sectionLabels.isEmpty ? 108.0 : 272.0;
       for (final opt in [
         ...widget.options,
         ...widget.sectionLabels.values,
@@ -2370,6 +2304,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         color: p.popover,
+                        border: p.hairline,
                         borderRadius: BorderRadius.circular(
                           FlintButtonSize.radius + _inset,
                         ),
@@ -2715,7 +2650,7 @@ class EffortPicker extends StatelessWidget {
   }
 }
 
-/// Clean, borderless centered desktop confirmation modal (Esc cancels,
+/// Centered desktop confirmation modal (Esc cancels,
 /// pixel-snapped fade/glide with zero fractional scaling jitter).
 Future<bool> showFlintConfirmDialog({
   required BuildContext context,
@@ -2749,7 +2684,7 @@ Future<bool> showFlintConfirmDialog({
           },
           child: Material(
             color: p.popover,
-            borderRadius: BorderRadius.circular(16),
+            shape: p.popoverShape(16),
             clipBehavior: Clip.antiAlias,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 380, minWidth: 320),

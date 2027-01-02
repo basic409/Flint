@@ -4,6 +4,9 @@ use flint_core::{
 };
 use flint_protocol::{Confidence, ModelRole};
 
+#[path = "byok_sse/health.rs"]
+mod health;
+
 fn metadata() -> StreamMetadata {
     StreamMetadata {
         request_id: "req-1".into(),

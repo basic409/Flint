@@ -166,6 +166,9 @@ async fn http_stream_decodes_fragmented_openai_and_anthropic_events()
             events.push(event);
         }
         let headers = headers_receiver.recv_timeout(Duration::from_secs(2))?;
+        let sent: serde_json::Value =
+            serde_json::from_str(headers.split_once("\r\n\r\n").expect("body").1)?;
+        assert!(sent.get("top_p").is_none());
         assert!(
             headers
                 .split_once("\r\n\r\n")

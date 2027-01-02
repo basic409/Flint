@@ -12,8 +12,8 @@ import 'package:flint/ui/transcript.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'desktop_cursors.dart';
 import 's6_cli_engines_test.dart' show engine, pump, settings, tap;
+import 'visual_matchers.dart';
 
 const other = CliEngineProfile(
   id: 'second',
@@ -40,32 +40,42 @@ DesktopSettings catalog(
   );
 }
 
-void expectNeutral(WidgetTester tester, Finder root) {
+void expectPalette(WidgetTester tester, Finder root, {bool highRisk = false}) {
+  final p = FlintPalette.of(tester.element(root));
   Iterable<T> descendants<T extends Widget>() =>
       tester.widgetList<T>(find.descendant(of: root, matching: find.byType(T)));
-  void neutral(Color? color) {
+  void checkColor(Color? color, Color riskColor) {
     if (color == null || color.a == 0) return;
-    expect(color.r, color.g, reason: color.toString());
-    expect(color.g, color.b, reason: color.toString());
+    expect(color, highRisk ? anyOf(isCoolNeutral, riskColor) : isCoolNeutral);
   }
 
   expect(descendants<DecoratedBox>(), isNotEmpty);
+  if (highRisk) {
+    final surface =
+        descendants<DecoratedBox>().first.decoration as BoxDecoration;
+    expect(surface.color, p.dangerBg);
+    expect(surface.border, p.hairline);
+    expect(
+      descendants<FlintIcon>().map((icon) => icon.color),
+      contains(p.dangerFg),
+    );
+  }
   for (final box in descendants<DecoratedBox>()) {
     if (box.decoration case final BoxDecoration decoration) {
       expect(decoration.boxShadow, isNull);
       expect(decoration.gradient, isNull);
-      neutral(decoration.color);
-      expect(decoration.border, isNull);
+      checkColor(decoration.color, p.dangerBg);
+      expect(decoration.border, anyOf(isNull, p.hairline));
     }
   }
   for (final text in descendants<Text>()) {
-    neutral(text.style?.color);
+    checkColor(text.style?.color, p.dangerFg);
   }
   for (final icon in descendants<FlintIcon>()) {
-    neutral(icon.color);
+    checkColor(icon.color, p.dangerFg);
   }
   for (final region in descendants<MouseRegion>()) {
-    expect(region.cursor, isIn(allowedDesktopCursors));
+    expect(region.cursor, isDesktopCursor);
   }
 }
 
@@ -160,7 +170,7 @@ void main() {
   }
 
   for (final brightness in Brightness.values) {
-    testWidgets('本地 CLI 设置和编排路由保持中性灰阶 $brightness', (tester) async {
+    testWidgets('本地 CLI 设置和编排路由沿用冷中性色板 $brightness', (tester) async {
       await tester.binding.setSurfaceSize(const Size(1280, 900));
       addTearDown(() => tester.binding.setSurfaceSize(null));
       await tester.pumpWidget(
@@ -183,10 +193,10 @@ void main() {
       await tester.pumpAndSettle();
       await tap(tester, find.text('本地 CLI 引擎'));
       expect(find.text('我的引擎'), findsOneWidget);
-      expectNeutral(tester, find.byType(FlintSettings));
+      expectPalette(tester, find.byType(FlintSettings));
       await tap(tester, find.text('编排与路由'));
       expect(find.text('规划：Codex → 执行：Claude Code'), findsOneWidget);
-      expectNeutral(tester, find.byType(FlintSettings));
+      expectPalette(tester, find.byType(FlintSettings));
     });
   }
 
@@ -334,13 +344,22 @@ void main() {
     await tap(tester, find.text('One'));
     await tap(tester, find.text('Claude Code'));
     expect(composer().cliEngineId, 'second');
+    await tester.binding.setSurfaceSize(const Size(960, 680));
+    await tester.pumpAndSettle();
+    await tap(tester, find.byKey(const ValueKey('inspector-toggle')));
+    final send = find.byKey(const ValueKey('composer-send'));
+    final usage = find.byTooltip('本轮用量与费用');
+    final sendY = tester.getCenter(send).dy;
     expect(find.text('本地 CLI · 每次审批'), findsOneWidget);
+    expect(tester.getCenter(usage).dy, closeTo(sendY, 0.5));
     await tap(tester, find.text('Claude Code'));
     await tap(tester, find.text('编排 · Codex → One'));
     expect(composer().useCli, isFalse);
     expect(composer().orchestrating, isTrue);
     expect(calls.whereType<DesktopCommandSelectPlanner>().last.enabled, isTrue);
     expect(find.text('→ One'), findsOneWidget);
+    expect(tester.getCenter(send).dy, closeTo(sendY, 0.5));
+    expect(tester.getCenter(usage).dy, closeTo(sendY, 0.5));
   });
 
   testWidgets('无工作区时规划 CLI 可单独问答，切换被拒后仍可重试', (tester) async {
@@ -589,7 +608,7 @@ void main() {
     await pump(tester, FlintTranscript(session: session));
     expect(find.text('启动本地 CLI · 仅此一次'), findsOneWidget);
     expect(find.textContaining('程序可访问本机文件'), findsOneWidget);
-    expectNeutral(tester, find.byType(FlintApprovalCard));
+    expectPalette(tester, find.byType(FlintApprovalCard), highRisk: true);
     await tap(tester, find.text('仅允许一次'));
     expect(session.pendingCount, 0);
     append(const PayloadApprovalResolved(requestId: 'local', approved: true));
@@ -599,7 +618,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('允许运行这条命令吗？'), findsOneWidget);
     expect(find.text('check.py'), findsOneWidget);
-    expectNeutral(tester, find.byType(FlintApprovalCard));
+    expectPalette(tester, find.byType(FlintApprovalCard));
     await session.respond(cli, true);
     expect(session.pendingCount, 1);
     await session.cancel('work');
@@ -673,7 +692,7 @@ void main() {
       expect(find.text('Claude Code'), findsOneWidget);
       expect(find.text('One'), findsOneWidget);
       // The turn-level failure banner is separate from the workflow card.
-      expectNeutral(tester, find.byKey(const ValueKey('wf-group-0')));
+      expectPalette(tester, find.byKey(const ValueKey('wf-group-0')));
     });
   }
 }

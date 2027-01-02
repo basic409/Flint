@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 Widget _host(Brightness brightness, Widget child) => MaterialApp(
   theme: buildFlintTheme(brightness),
   themeAnimationDuration: Duration.zero,
@@ -60,71 +62,190 @@ Future<TestGesture> _hover(WidgetTester tester, Finder label) async {
 }
 
 void main() {
+  test('Desktop motion and critically damped drawer keep their cadence', () {
+    expect(
+      [
+        FlintMotion.press,
+        FlintMotion.fast,
+        FlintMotion.normal,
+        FlintMotion.close,
+        FlintMotion.menuOpen,
+        FlintMotion.overlayOpen,
+      ].map((d) => d.inMilliseconds),
+      [100, 120, 190, 160, 170, 190],
+    );
+    final spring = FlintMotion.drawerSpring;
+    expect(spring.stiffness, 320);
+    expect(
+      spring.damping * spring.damping,
+      closeTo(4 * spring.mass * spring.stiffness, 0.001),
+    );
+  });
+
+  testWidgets('Press eases the fill without shifting the target or label', (
+    tester,
+  ) async {
+    const p = FlintPalette.light;
+    await tester.pumpWidget(
+      _host(
+        Brightness.light,
+        Center(
+          child: FlintButton(primary: true, label: '执行', onPressed: () {}),
+        ),
+      ),
+    );
+    final button = find.byType(TextButton);
+    final label = find.text('执行');
+    final mouse = await _hover(tester, button);
+    final bounds = tester.getRect(button);
+    final textBounds = tester.getRect(label);
+    Color fill() => tester
+        .widget<Material>(
+          find.descendant(of: button, matching: find.byType(Material)),
+        )
+        .color!;
+    expect(fill(), p.accentHover);
+    await mouse.down(bounds.center);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(
+      fill(),
+      Color.lerp(p.accentHover, p.accentPressed, Curves.easeOut.transform(0.5)),
+    );
+    expect(tester.getRect(button), bounds);
+    expect(tester.getRect(label), textBounds);
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fill(), p.accentPressed);
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(fill(), p.accentHover);
+  });
+
   for (final brightness in Brightness.values) {
     final dark = brightness == Brightness.dark;
     final p = dark ? FlintPalette.dark : FlintPalette.light;
     final pill = _fillInside(find.byType(FlintPillTabs), p.accentSurface);
 
-    test('Monochrome controls, selection and derived theme in $brightness', () {
-      final theme = buildFlintTheme(brightness);
-      final scheme = theme.colorScheme;
-      final selection = theme.textSelectionTheme;
-      expect(p.accent, p.fg);
-      expect(p.onAccent, p.bg);
-      expect({p.accent, p.accentHover, p.accentPressed}, hasLength(3));
-      expect({p.hover, p.active, p.pressed, p.accentSurface}, hasLength(4));
-      expect(_contrast(p.muted, p.accentSurface), greaterThanOrEqualTo(4.5));
-      expect(scheme.primaryContainer, p.accentSurface);
-      expect(scheme.onPrimaryContainer, p.fg);
-      expect(selection.cursorColor, p.fg);
-      expect(selection.selectionHandleColor, p.fg);
-      expect(selection.selectionColor, p.accentSurface);
-      for (final color in [
-        p.accent,
-        p.onAccent,
-        p.accentHover,
-        p.accentPressed,
-        p.accentSurface,
+    test('Exact surfaces, foregrounds and review colors in $brightness', () {
+      final colors = [
+        p.bg,
+        p.sidebar,
+        p.surface,
+        p.elevated,
+        p.popover,
         p.fg,
         p.muted,
-        p.divider,
-        p.hover,
-        p.active,
-        p.pressed,
-        p.popover,
-        p.popoverHover,
-        p.popoverActive,
-        scheme.primary,
-        scheme.onPrimary,
-        scheme.primaryContainer,
-        scheme.onPrimaryContainer,
-        scheme.inversePrimary,
-        scheme.surfaceTint,
-        scheme.secondary,
-        scheme.onSecondary,
-        scheme.secondaryContainer,
-        scheme.onSecondaryContainer,
-        scheme.tertiary,
-        scheme.onTertiary,
-        scheme.tertiaryContainer,
-        scheme.onTertiaryContainer,
-        scheme.surface,
-        scheme.surfaceContainer,
-        scheme.onSurface,
-        scheme.onSurfaceVariant,
-        scheme.outline,
-        scheme.outlineVariant,
-        theme.scaffoldBackgroundColor,
-        theme.primaryColor,
-        selection.cursorColor!,
-        selection.selectionColor!,
-        selection.selectionHandleColor!,
-      ]) {
-        expect(color.r, color.g, reason: color.toString());
-        expect(color.g, color.b, reason: color.toString());
-        expect(color.a, 1);
-      }
+        p.diffAddBg,
+        p.diffAddFg,
+        p.diffDelBg,
+        p.diffDelFg,
+        p.dangerBg,
+        p.dangerFg,
+      ];
+      expect(
+        colors.map((c) => c.toARGB32()),
+        dark
+            ? [
+                0xff101012,
+                0xff161618,
+                0xff1c1c1f,
+                0xff242428,
+                0xff1e1e22,
+                0xfff2f2f5,
+                0xff9a9aa3,
+                0xff12281e,
+                0xff6ee7b7,
+                0xff2c161a,
+                0xfffca5a5,
+                0xff2b1519,
+                0xfff87171,
+              ]
+            : [
+                0xffffffff,
+                0xfff7f7f8,
+                0xfff3f3f5,
+                0xffebebef,
+                0xffffffff,
+                0xff141416,
+                0xff63636b,
+                0xffecfdf3,
+                0xff067647,
+                0xfffef3f2,
+                0xffb42318,
+                0xfffef2f2,
+                0xffb42318,
+              ],
+      );
+      expect(p.hairline.top.width, 1);
+      expect(
+        p.hairline.top.color,
+        dark
+            ? const Color.fromRGBO(255, 255, 255, 0.09)
+            : const Color.fromRGBO(0, 0, 0, 0.08),
+      );
     });
+
+    test(
+      'Cool neutral controls, selection and derived theme in $brightness',
+      () {
+        final theme = buildFlintTheme(brightness);
+        final scheme = theme.colorScheme;
+        final selection = theme.textSelectionTheme;
+        expect(scheme.outlineVariant, p.divider);
+        expect(p.accent, p.fg);
+        expect(p.onAccent, p.bg);
+        expect({p.accent, p.accentHover, p.accentPressed}, hasLength(3));
+        expect({p.hover, p.active, p.pressed, p.accentSurface}, hasLength(4));
+        expect(_contrast(p.muted, p.accentSurface), greaterThanOrEqualTo(4.5));
+        expect(scheme.primaryContainer, p.accentSurface);
+        expect(scheme.onPrimaryContainer, p.fg);
+        expect(selection.cursorColor, p.fg);
+        expect(selection.selectionHandleColor, p.fg);
+        expect(selection.selectionColor, p.accentSurface);
+        for (final color in [
+          p.accent,
+          p.onAccent,
+          p.accentHover,
+          p.accentPressed,
+          p.accentSurface,
+          p.fg,
+          p.muted,
+          p.hover,
+          p.active,
+          p.pressed,
+          p.popover,
+          p.popoverHover,
+          p.popoverActive,
+          scheme.primary,
+          scheme.onPrimary,
+          scheme.primaryContainer,
+          scheme.onPrimaryContainer,
+          scheme.inversePrimary,
+          scheme.surfaceTint,
+          scheme.secondary,
+          scheme.onSecondary,
+          scheme.secondaryContainer,
+          scheme.onSecondaryContainer,
+          scheme.tertiary,
+          scheme.onTertiary,
+          scheme.tertiaryContainer,
+          scheme.onTertiaryContainer,
+          scheme.surface,
+          scheme.surfaceContainer,
+          scheme.onSurface,
+          scheme.onSurfaceVariant,
+          scheme.outline,
+          theme.scaffoldBackgroundColor,
+          theme.primaryColor,
+          selection.cursorColor!,
+          selection.selectionColor!,
+          selection.selectionHandleColor!,
+        ]) {
+          expect(color, isCoolNeutral);
+          expect(color.a, 1);
+        }
+      },
+    );
 
     test('Neutral layers and functional contrast in $brightness', () {
       final theme = buildFlintTheme(brightness);
@@ -147,8 +268,7 @@ void main() {
         p.active,
         p.pressed,
       ]) {
-        expect(base.r, base.g);
-        expect(base.g, base.b);
+        expect(base, isCoolNeutral);
         expect(base.a, 1);
         expect(_contrast(p.fg, base), greaterThanOrEqualTo(4.5));
         expect(_contrast(p.muted, base), greaterThanOrEqualTo(4.5));
@@ -167,8 +287,9 @@ void main() {
         expect(_contrast(p.accent, fill), greaterThanOrEqualTo(4.5));
       }
       expect(_contrast(p.hover, p.sidebar), greaterThan(1.1));
-      expect(_contrast(p.hover, p.surface), greaterThan(1.1));
-      expect(_contrast(p.hover, p.accentSurface), greaterThan(1.1));
+      expect(_contrast(p.hover, p.surface), greaterThan(1.07));
+      expect(_contrast(p.accentSurface, p.sidebar), greaterThan(1.18));
+      expect(_contrast(p.hover, p.accentSurface), greaterThan(1.06));
       expect(_contrast(p.popover, p.popoverHover), greaterThan(1.1));
       expect(_contrast(p.popoverHover, p.popoverActive), greaterThan(1.1));
     });
@@ -223,7 +344,7 @@ void main() {
       await mouse.moveTo(tester.getCenter(find.text('暗色外观')));
       await tester.pumpAndSettle();
       expect(_fillBehind(find.text('暗色外观'), p.surface), findsWidgets);
-      expect(_fillBehind(find.text('暗色外观'), p.popover), findsNothing);
+      expect(_fillBehind(find.text('暗色外观'), p.elevated), findsNothing);
       final search = find.byType(TextField).first;
       await mouse.moveTo(tester.getCenter(search));
       await tester.enterText(search, '模型');
@@ -241,7 +362,7 @@ void main() {
       await tester.enterText(search, '常规');
       await tester.pumpAndSettle();
       expect(tester.getRect(pill), tester.getRect(_tabSurface('常规与快捷键')));
-      expect(_fillBehind(find.text('暗色外观'), p.popover), findsNothing);
+      expect(_fillBehind(find.text('暗色外观'), p.elevated), findsNothing);
       await tester.enterText(search, '');
       await tester.pumpAndSettle();
       expect(tester.getRect(pill), tester.getRect(_tabSurface('常规与快捷键')));
@@ -562,15 +683,16 @@ void main() {
         (p.diffDelFg, p.diffDelBg),
         (p.dangerFg, p.dangerBg),
       ]) {
-        for (final color in [ink, fill]) {
-          expect(color.r, color.g);
-          expect(color.g, color.b);
-        }
+        expect(ink, isNot(isCoolNeutral));
+        expect(fill, isNot(isCoolNeutral));
         expect(_contrast(ink, fill), greaterThanOrEqualTo(4.5));
       }
-      expect({p.diffAddFg, p.diffDelFg, p.dangerFg}, hasLength(3));
+      expect(p.diffAddFg.g, greaterThan(p.diffAddFg.r));
+      expect(p.diffDelFg.r, greaterThan(p.diffDelFg.g));
+      expect(p.dangerFg.r, greaterThan(p.dangerFg.g));
       expect({p.diffAddBg, p.diffDelBg, p.dangerBg}, hasLength(3));
-      expect(_contrast(p.diffAddBg, p.diffDelBg), greaterThan(1.1));
+      expect(p.diffAddBg.g, greaterThan(p.diffAddBg.r));
+      expect(p.diffDelBg.r, greaterThan(p.diffDelBg.g));
       expect(p.diffAddFg, isNot(p.accent));
     });
 
@@ -646,16 +768,16 @@ void main() {
         );
         await mouse.moveTo(Offset.zero);
         await tester.pumpAndSettle();
-        expect(_fillBehind(action, p.popover), findsWidgets);
-        expect(_fillInside(card, p.surface), findsWidgets);
+        expect(_fillBehind(action, p.sidebar), findsWidgets);
+        expect(_fillInside(card, p.sidebar), findsWidgets);
         node.requestFocus();
         await tester.pumpAndSettle();
-        expect(_fillInside(card, p.elevated), findsWidgets);
+        expect(_fillInside(card, p.popover), findsWidgets);
         expect(tester.getRect(card), bounds);
         expect(tester.getRect(field), inputBounds);
         node.unfocus();
         await tester.pumpAndSettle();
-        expect(_fillInside(card, p.surface), findsWidgets);
+        expect(_fillInside(card, p.sidebar), findsWidgets);
         await tester.tap(action);
         await tester.pumpAndSettle();
         expect(node.hasFocus, isTrue);

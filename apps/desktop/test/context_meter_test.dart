@@ -595,14 +595,13 @@ void main() {
         final decoration = popup.decoration as BoxDecoration;
         expect(decoration.color, p.popover);
         expect(decoration.boxShadow, isNull);
-        expect(decoration.border, isNull);
-        expect(p.popover, isNot(p.bg));
+        expect(decoration.border, p.hairline);
+        expect(decoration.border!.top.width, 1);
         final ring = find.byKey(const ValueKey('context-ring'));
         final track = find.byKey(const ValueKey('context-track'));
         final fill = find.byKey(const ValueKey('context-progress'));
         final gray = tester.widget<Container>(track).color!;
-        expect(gray.r, gray.g);
-        expect(gray.g, gray.b);
+        expect(gray, Color.lerp(p.active, p.muted, 0.16));
         final surface = p.popover.computeLuminance();
         final contrast = (gray.computeLuminance() - surface).abs();
         expect(contrast, greaterThan(0));
@@ -662,10 +661,14 @@ void main() {
     );
     await tester.tap(find.byTooltip('本轮用量与费用'));
     await tester.pumpAndSettle();
-    for (final (used, color) in [(80, primary), (81, palette.dangerFg)]) {
+    for (final (used, color) in [(80, primary), (81, palette.fg)]) {
       _publish(s, used, _usage('reading', used, limit: 100));
       await tester.pump();
       expect(find.text('$used%'), findsOneWidget);
+      expect(
+        find.textContaining('接近上下文上限'),
+        used > 80 ? findsOneWidget : findsNothing,
+      );
       expect(
         find.byKey(const ValueKey('context-ring')),
         paints

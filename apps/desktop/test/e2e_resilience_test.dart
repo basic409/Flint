@@ -300,8 +300,10 @@ Future<void> _hoverLock(
   expect(button.style!.mouseCursor!.resolve(states), SystemMouseCursors.basic);
   final color = button.style!.foregroundColor!.resolve(states)!;
   expect(color.a, inExclusiveRange(0, 1));
-  expect(color.r, color.g);
-  expect(color.g, color.b);
+  expect(
+    color,
+    FlintPalette.of(tester.element(root)).muted.withValues(alpha: 0.78),
+  );
   final hint = '本轮正在执行，停止或等待本轮完成后可$action';
   final tooltip = tester.widget<Tooltip>(
     find.descendant(of: root, matching: find.byType(Tooltip)),

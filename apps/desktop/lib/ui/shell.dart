@@ -320,6 +320,29 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     unawaited(_bootstrap());
   }
 
+  bool _dialogOpen = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final covered = ModalRoute.isCurrentOf(context) == false;
+    if (_dialogOpen && !covered) _restoreComposer();
+    _dialogOpen = covered;
+  }
+
+  void _restoreComposer() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          _dialogOpen ||
+          _showSettings ||
+          _showSearchPalette ||
+          _renamingTopTitle) {
+        return;
+      }
+      _composerFocus.requestFocus();
+    });
+  }
+
   void _measureComposer() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -804,7 +827,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     } else {
       _settingsAnim.animateTo(
         1.0,
-        duration: const Duration(milliseconds: 190),
+        duration: FlintMotion.overlayOpen,
         curve: FlintMotion.easeOut,
       );
     }
@@ -818,7 +841,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     } else {
       _settingsAnim.animateTo(
         0.0,
-        duration: const Duration(milliseconds: 145),
+        duration: FlintMotion.overlayClose,
         curve: FlintMotion.easeExit,
       );
     }
@@ -840,6 +863,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _composerCtrl.value = _drafts.remove(id) ?? TextEditingValue.empty;
     }
     _activeSession.value = session;
+    _restoreComposer();
     if (old != id) _resetBudget();
     _sendError = _selectionErrors[id];
   }
@@ -861,7 +885,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       }
       unawaited(_refreshPromptTemplates(targetWs.workspaceId));
     }
-    _composerFocus.requestFocus();
   }
 
   void _selectSession(ChatSession s) {
@@ -1797,7 +1820,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       child: Focus(
         canRequestFocus: false,
         onKeyEvent: _handleFixedShortcut,
-        child: child,
+        child: FlintMenuFocus(
+          target: _showSettings || _showSearchPalette ? null : _composerFocus,
+          child: child,
+        ),
       ),
     ),
   );
@@ -2425,7 +2451,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                   size: FlintButtonSize.toolbar,
                   icon: FlintGlyph.shield,
                   label: '${pending > 0 ? pending : _lastPending} 待审批',
-                  danger: true,
+                  tonal: true,
                   onPressed: () => _setRightOpen(true, tab: 2),
                 ),
               ),
@@ -2435,20 +2461,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             mainAxisSize: MainAxisSize.min,
             spacing: FlintButtonSize.toolbarGap,
             children: [
-              FlintButton(
-                key: const ValueKey('top-theme-toggle'),
-                size: FlintButtonSize.toolbar,
-                icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
-                tooltip: widget.dark ? '亮色主题' : '暗色主题',
-                onPressed: widget.onToggleTheme,
-              ),
-              FlintButton(
-                key: const ValueKey('top-settings-toggle'),
-                size: FlintButtonSize.toolbar,
-                icon: FlintGlyph.settings,
-                tooltip: '打开设置 (${_shortcuts[FlintShortcut.openSettings]})',
-                onPressed: _openSettings,
-              ),
+              if (!_leftOpen) ...[
+                FlintButton(
+                  key: const ValueKey('top-theme-toggle'),
+                  size: FlintButtonSize.toolbar,
+                  icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
+                  tooltip: widget.dark ? '亮色主题' : '暗色主题',
+                  onPressed: widget.onToggleTheme,
+                ),
+                FlintButton(
+                  key: const ValueKey('top-settings-toggle'),
+                  size: FlintButtonSize.toolbar,
+                  icon: FlintGlyph.settings,
+                  tooltip: '打开设置 (${_shortcuts[FlintShortcut.openSettings]})',
+                  onPressed: _openSettings,
+                ),
+              ],
               FlintButton(
                 size: FlintButtonSize.toolbar,
                 key: const ValueKey('inspector-toggle'),
@@ -2520,7 +2548,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           constraints: const BoxConstraints(maxWidth: 760),
           child: DecoratedBox(
             decoration: BoxDecoration(
-              color: p.dangerBg,
+              color: p.surface,
               borderRadius: BorderRadius.circular(10),
             ),
             child: Padding(
@@ -2531,7 +2559,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                   Expanded(
                     child: Text(
                       message,
-                      style: FlintText.style(size: 13, color: p.dangerFg),
+                      style: FlintText.style(size: 13, color: p.fg),
                     ),
                   ),
                   FlintButton(
@@ -2561,6 +2589,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           child: DecoratedBox(
             decoration: BoxDecoration(
               color: p.dangerBg,
+              border: p.hairline,
               borderRadius: BorderRadius.circular(10),
             ),
             child: Padding(
@@ -2738,9 +2767,18 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             },
             onQuoteSelection: _attachTextQuote,
             onRetry: (prompt) {
-              _composerCtrl.text = prompt;
-              _composerCtrl.selection = TextSelection.collapsed(
-                offset: prompt.length,
+              if (_activeController != activeCtrl || _selectionBlocked) return;
+              final id = _selectedSessionId;
+              _composerFocus.requestFocus();
+              if (_composerCtrl.text.isNotEmpty ||
+                  (_draftImages[id]?.isNotEmpty ?? false) ||
+                  (_draftQuotes[id]?.isNotEmpty ?? false)) {
+                _showNotice('请先处理输入框中的草稿或附件，再重试。');
+                return;
+              }
+              _composerCtrl.value = TextEditingValue(
+                text: prompt,
+                selection: TextSelection.collapsed(offset: prompt.length),
               );
               unawaited(_send());
             },
@@ -2847,7 +2885,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     return ColoredBox(
       color: p.bg,
       child: Padding(
-        padding: const EdgeInsets.only(top: 22),
+        padding: const EdgeInsets.only(top: 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3333,8 +3371,13 @@ class _ResizeHandleState extends State<_ResizeHandle> {
           child: Center(
             child: AnimatedContainer(
               duration: FlintMotion.resolve(context, FlintMotion.fast),
-              width: active ? 2 : 1,
-              color: active ? p.pressed : p.divider,
+              curve: FlintMotion.easeOut,
+              width: 3,
+              height: active ? 48 : 28,
+              decoration: BoxDecoration(
+                color: active ? p.muted : p.muted.withValues(alpha: 0),
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
           ),
         ),
@@ -3493,7 +3536,7 @@ class _WelcomeCard extends StatelessWidget {
     return TextButton(
       onPressed: onTap,
       style: ButtonStyle(
-        animationDuration: FlintMotion.instant,
+        animationDuration: FlintMotion.resolve(context, FlintMotion.press),
         minimumSize: const WidgetStatePropertyAll(Size.zero),
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         visualDensity: VisualDensity.standard,
@@ -3507,7 +3550,7 @@ class _WelcomeCard extends StatelessWidget {
           if (states.contains(WidgetState.pressed)) return p.active;
           return states.contains(WidgetState.hovered)
               ? p.accentSurface
-              : p.popover;
+              : p.sidebar;
         }),
         side: const WidgetStatePropertyAll(BorderSide.none),
       ),
@@ -3599,6 +3642,7 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
           child: DecoratedBox(
             decoration: BoxDecoration(
               color: p.popover,
+              border: p.hairline,
               borderRadius: BorderRadius.circular(12),
             ),
             child: Column(
@@ -3639,7 +3683,7 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                                   ? FlintGlyph.check
                                   : FlintGlyph.plan,
                               size: 13,
-                              color: hasFailure ? p.dangerFg : p.fg,
+                              color: p.fg,
                             ),
                           Text(
                             '$done/$total',
@@ -3707,7 +3751,7 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                                 StepState.failed => FlintIcon(
                                   FlintGlyph.close,
                                   size: 12,
-                                  color: p.dangerFg,
+                                  color: p.fg,
                                 ),
                                 StepState.pending ||
                                 StepState.skipped => Container(
@@ -3730,9 +3774,9 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                                     weight: step.state == StepState.running
                                         ? FontWeight.w600
                                         : FontWeight.w400,
-                                    color: step.state == StepState.failed
-                                        ? p.dangerFg
-                                        : step.state == StepState.running
+                                    color:
+                                        step.state == StepState.failed ||
+                                            step.state == StepState.running
                                         ? p.fg
                                         : p.muted,
                                     height: 1.35,
