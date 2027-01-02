@@ -64,7 +64,15 @@ void expectNeutral(WidgetTester tester, Finder root) {
     neutral(icon.color);
   }
   for (final region in descendants<MouseRegion>()) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(
+      region.cursor,
+      isIn(const <MouseCursor>[
+        MouseCursor.defer,
+        SystemMouseCursors.basic,
+        SystemMouseCursors.click,
+        SystemMouseCursors.text,
+      ]),
+    );
   }
 }
 
