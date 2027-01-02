@@ -19,9 +19,11 @@ const DEFAULT_SEED: u64 = 42;
 fn main() -> Result<ExitCode> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let report = match args.as_slice() {
-        [cmd, options @ ..] if cmd == "check" => {
-            // One 120 Hz frame, rounded down to whole microseconds.
-            return latency::check(gate::Options::parse(options, "--p99-us", 1_000_000 / 120)?);
+        [cmd, options @ ..] if cmd == "check" || cmd == "--check" => {
+            return latency::check(options, cmd == "--check");
+        }
+        [json, cmd, options @ ..] if json == "--json" && cmd == "--check" => {
+            return latency::check(&[&args[..1], options].concat(), true);
         }
         [cmd, root] if cmd == "generate" => generate(root.as_ref(), DEFAULT_SEED)?,
         [cmd, root, seed] if cmd == "generate" => generate(
@@ -31,7 +33,7 @@ fn main() -> Result<ExitCode> {
         [cmd, root] if cmd == "verify" => verify::check(root.as_ref())?,
         _ => {
             return Err(
-                "usage: seed_heavy_db generate <new-directory> [seed] | verify <directory> | check [--markdown] [--p99-us N]".into(),
+                "usage: seed_heavy_db generate <new-directory> [seed] | verify <directory> | (--check | check) [--markdown | --json] [--p99-us N]".into(),
             );
         }
     };

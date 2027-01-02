@@ -195,6 +195,31 @@ void _flat(WidgetTester tester, Finder root) {
 }
 
 void main() {
+  testWidgets(
+    '/model uses the same planner and executor choices as the toolbar',
+    (tester) async {
+      final commands = <DesktopCommand>[];
+      await _open(tester, commands);
+      final input = _inside(FlintComposer, find.byType(TextField));
+      await tester.enterText(input, '/model');
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pumpAndSettle();
+      expect(_key('model-0'), findsOneWidget);
+      expect(find.text('本地 · 规划模型'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(input).controller!.text, isEmpty);
+      expect(
+        commands.whereType<DesktopCommandSelectModel>().single.model?.modelId,
+        'plan',
+      );
+      expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+    },
+  );
+
   testWidgets('运行时关闭已打开的模型菜单，悬停说明原因，停止后恢复所有入口', (tester) async {
     final commands = <DesktopCommand>[];
     final session = await _open(tester, commands);
@@ -236,6 +261,26 @@ void main() {
     before.onSelectModel(_executor);
     before.onToggleOrchestration(false);
     before.onSelectApprovalMode!(AgentMode.fullAuto);
+    await tester.enterText(
+      _inside(FlintComposer, find.byType(TextField)),
+      '/mode',
+    );
+    await _frame(tester);
+    await _checkLock(tester, mouse, _key('slash-mode'), '切换协作模式');
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await _frame(tester);
+    expect(_key('mode-planner'), findsNothing);
+    expect(before.controller.text, '/mode');
+    await tester.enterText(
+      _inside(FlintComposer, find.byType(TextField)),
+      '/model',
+    );
+    await _frame(tester);
+    await _checkLock(tester, mouse, _key('slash-model'), '切换模型');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await _frame(tester);
+    expect(_key('model-0'), findsNothing);
+    expect(before.controller.text, '/model');
     await tester.enterText(
       _inside(FlintComposer, find.byType(TextField)),
       '/compact',

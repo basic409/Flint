@@ -7,7 +7,7 @@ const RULES: &[(&str, usize, &str)] = &[
     (
         "root",
         0,
-        "status server-info daemon-stop daemon workspaces add-workspace worktrees memory sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
+        "status server-info daemon-stop daemon workspaces add-workspace worktrees memory plugins sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
     ),
     ("daemon", 1, "stop"),
     ("daemon stop", 2, "--force"),
@@ -18,6 +18,13 @@ const RULES: &[(&str, usize, &str)] = &[
     ("worktrees prune", 2, "--workspace --apply --json"),
     ("memory", 1, "list"),
     ("memory list", 2, "--workspace --json"),
+    ("plugins", 1, "list enable disable reset init"),
+    ("plugins list", 2, "--workspace --json"),
+    ("plugins enable", 3, "--workspace --json"),
+    ("plugins disable", 3, "--workspace --json"),
+    ("plugins reset", 3, "--workspace --json"),
+    ("plugins init", 3, "--scope --workspace --force"),
+    ("plugins init --scope", 4, "workspace global"),
     (
         "sessions",
         1,
@@ -138,6 +145,10 @@ const BASH: &str = r#"_flint() {
         prev=
     fi
     COMPREPLY=()
+    if [[ $first == plugins && $prev == --workspace ]]; then
+        compopt +o default -o dirnames 2>/dev/null
+        return 0
+    fi
 "#;
 
 const ZSH: &str = r#"#compdef flint
@@ -148,6 +159,10 @@ _flint() {
     local -a prior=("${(@)words[1,CURRENT-1]}")
     if (( n >= 6 )) && [[ $first == mcp && $words[CURRENT-2] == --arg ]]; then
         prev=
+    fi
+    if [[ $first == plugins && $prev == --workspace ]]; then
+        _files -/
+        return
     fi
     if [[ $prev == --output || $first == add-workspace ]]; then
         _files
@@ -169,13 +184,13 @@ const SHARED: &str = r#"    local key="$first" word used=" "
         key=root
     elif (( n >= 2 )); then
         case "$first" in
-            sessions|git|mcp|shortcuts|daemon|worktrees|memory) key="$first $second" ;;
+            sessions|git|mcp|shortcuts|daemon|worktrees|memory|plugins) key="$first $second" ;;
             usage) [[ $second == --* ]] || return 0 ;;
             completions) return 0 ;;
         esac
     fi
     case "$prev" in
-        --mode|--format) key="$key $prev" ;;
+        --mode|--format|--scope) key="$key $prev" ;;
         --message|--arg|--days|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
     esac
     if [[ $key == 'git commit' && $used == *' --message '* ]] ||
@@ -209,7 +224,7 @@ const FISH: &str = r#"function __flint_candidates
     end
     if test $n -ge 2
         switch $key
-            case sessions git mcp shortcuts daemon worktrees memory
+            case sessions git mcp shortcuts daemon worktrees memory plugins
                 set key "$key $words[2]"
             case usage
                 string match -q -- '--*' $words[2]; or return
@@ -223,7 +238,7 @@ const FISH: &str = r#"function __flint_candidates
             set prev ''
         end
         switch "$prev"
-            case --mode --format
+            case --mode --format --scope
                 set key "$key $words[-1]"
             case --workspace
                 if test "$key" = 'sessions search'
@@ -268,6 +283,7 @@ const FISH: &str = r#"function __flint_candidates
     end
 end
 complete -c flint -f -a '(__flint_candidates)'
+complete -c flint -f -n '__fish_seen_subcommand_from plugins; and string match -q -- --workspace (commandline -opc)[-1]' -a '(__fish_complete_directories)'
 complete -c flint -F -n 'string match -q -- --output (commandline -opc)[-1]; or __fish_seen_subcommand_from add-workspace'
 "#;
 
@@ -280,12 +296,17 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
     $key = 'root'
     if ($n -gt 0) { $key = $words[0] }
     if ($n -ge 2) {
-        if ($key -in 'sessions','git','mcp','shortcuts','daemon','worktrees','memory') { $key += ' ' + $words[1] }
+        if ($key -in 'sessions','git','mcp','shortcuts','daemon','worktrees','memory','plugins') { $key += ' ' + $words[1] }
         elseif ($key -eq 'completions' -or ($key -eq 'usage' -and $words[1] -notlike '--*')) { return }
     }
     if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
         $prev = $words[-1]
-        if ($prev -in '--mode','--format') { $key += ' ' + $prev }
+        if ($words[0] -eq 'plugins' -and $prev -eq '--workspace') {
+            [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) |
+                Where-Object { $_.ResultType -eq 'ProviderContainer' }
+            return
+        }
+        if ($prev -in '--mode','--format','--scope') { $key += ' ' + $prev }
         elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
     }
     if (($key -eq 'git commit' -and $words -contains '--message') -or

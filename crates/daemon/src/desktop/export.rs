@@ -137,11 +137,28 @@ impl Desktop {
             match format {
                 ExportFormat::Json => {
                     content = format!(
-                        r#"{{"session_id":{},"title":{},"usage":{},"turns":["#,
+                        r#"{{"session_id":{},"title":{},"usage":{}"#,
                         json!(session),
                         json!(title),
                         json!(totals)
                     );
+                    // Capture the saved goal once, alongside the title. Never
+                    // export internal criterion IDs or unredacted editor data.
+                    if let Some(goal) = db.session_goal(id).map_err(super::workbench::goal_error)? {
+                        let criteria: Vec<_> = goal
+                            .criteria
+                            .iter()
+                            .map(|item| json!({"text": clean(&item.text), "done": item.done}))
+                            .collect();
+                        let public = json!({
+                            "objective": clean(&goal.objective),
+                            "status": serde_json::Value::from(&goal.status),
+                            "criteria": criteria,
+                        });
+                        content.push_str(r#","goal":"#);
+                        content.push_str(&public.to_string());
+                    }
+                    content.push_str(r#","turns":["#);
                 }
                 ExportFormat::Markdown => {
                     content.push_str("# Flint\n\n");

@@ -21,6 +21,7 @@ mod export;
 use export::Format as ExportFormat;
 use export::Options as ExportOptions;
 mod manage;
+mod plugins;
 mod project;
 mod review;
 mod sessions;
@@ -54,8 +55,8 @@ fn failure(code: u8, message: impl Into<String>) -> Box<dyn std::error::Error> {
     })
 }
 
-const HELP: &str = "\
-flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
+const COMMANDS: &str = "\
+flint · 本地诊断、统计和插件管理，其他操作连接当前用户的 flint-daemon
 
   flint status                              服务连通性、CLI 版本、会话数与工作区数
   flint server-info                         服务端版本、可执行路径与进程号
@@ -123,8 +124,9 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
                                             读取一页事件或持续订阅
   flint send SESSION [--planner|--cli] [--full-auto|--mode MODE] [--detach] [--text]
                                             从标准输入读取问题并发送一次
-  flint cancel SESSION TASK                 请求停止指定任务
+  flint cancel SESSION TASK                 请求停止指定任务";
 
+const NOTES: &str = "\
 SESSION 形如 chat-1。分页用 next_before，事件用已消费的 sequence。
 send 默认用执行模型，--planner 显式编排，--cli 需先在桌面选择只读 CLI。
 MODE 可选 ask、plan、sandbox-auto、full-auto。--full-auto 等同于 --mode full-auto。
@@ -147,6 +149,7 @@ enum Action<'a> {
     Shutdown(bool),
     Workspaces,
     Project(project::Options<'a>),
+    Plugins(plugins::Options<'a>),
     AddWorkspace(&'a str),
     Sessions(Option<u32>, bool),
     List(sessions::Filters<u32>),
@@ -244,6 +247,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["search" | "prompts" | "shortcuts", ..] => return manage::parse(args),
         ["git" | "mcp", ..] => return review::parse(args),
         ["worktrees" | "memory", ..] => return project::parse(args).map(Action::Project),
+        ["plugins", rest @ ..] => return plugins::parse(rest).map(Action::Plugins),
         _ => {}
     }
     if !matches!(
@@ -811,6 +815,7 @@ fn run_with_err(
                 _ => return Err(LocalIpcError::InvalidFrame.into()),
             }
         }
+        Action::Plugins(options) => plugins::run(options, endpoint, out)?,
         Action::Project(options) => {
             let mut client = connect(endpoint)?;
             project::run(|request| client.command(request), options, out, err)?;
@@ -1144,7 +1149,13 @@ fn dispatch(
     execute: impl FnOnce(Action<'_>, &mut dyn Write, &mut dyn Write) -> Result<ExitCode>,
 ) -> ExitCode {
     let local = match args {
-        [] | ["--help" | "-h"] => Some(writeln!(out, "{HELP}")),
+        [] | ["--help" | "-h"] => Some(writeln!(out, "{COMMANDS}\n{}\n\n{NOTES}", plugins::HELP)),
+        ["plugins", "--help" | "-h"]
+        | [
+            "plugins",
+            "list" | "init" | "enable" | "disable" | "reset",
+            "--help" | "-h",
+        ] => Some(writeln!(out, "{}", plugins::HELP)),
         ["--version"] => Some(writeln!(out, "flint {}", env!("CARGO_PKG_VERSION"))),
         ["completions", shell] => completions::generate(shell, out),
         _ => None,
@@ -1178,6 +1189,7 @@ fn dispatch(
         Action::Usage(_)
         | Action::Stats { .. }
         | Action::Doctor { .. }
+        | Action::Plugins(_)
         | Action::Export(_)
         | Action::List(_)
         | Action::SessionSearch(_)

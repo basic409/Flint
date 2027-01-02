@@ -2,7 +2,7 @@
 
 [首页](../../README.zh-CN.md) · [English](../CLI.md) · **简体中文**
 
-[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [工作树与记忆](#工作树与项目记忆) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
+[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [工作树与记忆](#工作树与项目记忆) · [插件](#插件) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
 
 `flint` 连接本地后台服务 `flint-daemon`，与桌面端共享会话、工作区、审批、用量统计和运行中的任务。脚本可用 `--json` 读取诊断结果和用量汇总。
 
@@ -110,6 +110,39 @@ flint sessions tag chat-1 --clear
 
 审批被拒绝或结果未确认时停止整批操作。拒绝返回 1，连接中断返回 3。CLI 向标准错误报告已确认的回收数量，标准输出不写入部分 JSON。此前已完成的清理仍然生效，重试前请重新预览。
 
+### 插件
+
+用 `flint plugins --help` 查看简明帮助。在项目根目录执行下列命令，或用 `--workspace PATH` 指定已有的本地目录。默认使用当前目录。插件命令无需启动后台服务或登记工作区。
+
+```sh
+flint plugins init style
+flint plugins list
+flint plugins list --json
+flint plugins disable style
+flint plugins enable style
+flint plugins reset style
+```
+
+| 命令 | 说明 |
+| --- | --- |
+| `flint plugins list [--workspace PATH] [--json]` | 查看工作区和全局插件，包括已停用的插件包及被拒绝文件的诊断。 |
+| `flint plugins enable ID [--workspace PATH] [--json]` | 按目录 ID 保存明确的启用偏好。 |
+| `flint plugins disable ID [--workspace PATH] [--json]` | 保存停用偏好，保留原文件。 |
+| `flint plugins reset ID [--workspace PATH] [--json]` | 移除个人覆盖，恢复清单默认值，包括 `"disabled": true`。 |
+| `flint plugins init NAME [--scope workspace\|global] [--workspace PATH] [--force]` | 默认创建工作区插件，使用 `--scope global` 安装到 Flint 私有目录。 |
+
+目录名就是 ID。工作区副本会整体遮蔽同名全局副本，即使已停用或损坏。表格显示生效状态及其来源（`default` 或 `override`）。`list --json` 输出一个包含 `plugins` 和 `diagnostics` 的对象。每行包括 `id`、`scope`、`enabled`、`enabled_override`（默认值为 `null`）和 `shadows_global`。`skills` 与 `rules` 统计 Markdown 文件数，`hooks` 与 `mcp` 表示配置文件是否存在（0 或 1）。诊断中列出被拒绝的路径和原因。
+
+开关保存在私有 `config.json` 中，按 ID **跨工作区生效**。工作区用于选择要检查的副本。修改成功时，文本显示生效范围和遮蔽关系，`--json` 返回更新后的一行。ID 不存在或不可用时返回 4，保留原偏好。执行 `init --scope global` 时，可传入 `--workspace PATH` 检查该工作区是否有同名副本遮蔽新插件。
+
+`NAME` 限 1–64 个 ASCII 字母、数字、短横线或下划线，不能以短横线开头或使用保留设备名。插件位于项目下的 `.flint/plugins/NAME` 或私有目录下的 `plugins/NAME`（Windows 为 `%LOCALAPPDATA%/Flint`，Unix 为 `~/.flint`）。目录已存在时必须显式传入 `--force`，仅覆盖 `plugin.json`、`rules/style.md`、`skills/sample/SKILL.md` 和 `hooks.json`。即使传入 `--force` 也会拒绝符号链接目录。
+
+`plugins/`、`rules/` 和 `skills/` 每个目录最多容纳 128 个条目，隐藏文件也计入。达到上限后，仍可用 `--force` 替换已有模板。
+
+试用示例时，可修改 `rules/style.md` 中的 Python 缩进规则，或调整 `skills/sample/SKILL.md` 中的审查步骤。运行 `flint plugins list`，确认插件已启用，规则和技能各一项。审阅 Markdown 后，在下一轮请模型写一个简短的 Python 函数或做一次示例审查。
+
+示例钩子默认关闭。启用插件不会授予钩子信任或注册 MCP 服务。按[钩子授信步骤](HOOKS.md#授信工作区或插件)审阅命令和参数，再在私有 `hooks.json` 中填入可执行文件、文件参数和最终配置的 BLAKE3 小写摘要。生成的 `_comment` 会给出当前作用域对应的配置键。文件变化后请重新审阅再授信。
+
 ### 发送、流式订阅与计量
 
 | 命令 | 说明 |
@@ -195,4 +228,4 @@ flint sessions tag chat-1 --clear
 | `1` | 体检发现错误、`doctor --strict` 发现警告、命令运行出错，或同步任务失败、取消或超出预算 |
 | `2` | 参数或选项组合错误 |
 | `3` | 后台服务不可达或连接中断 |
-| `4` | 指定的会话、工作区或本地历史库不存在 |
+| `4` | 指定的会话、工作区、插件或本地历史库不可用 |

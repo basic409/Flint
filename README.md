@@ -87,7 +87,7 @@ Change the first five defaults in **设置 → 常规与快捷键**. Text editin
 | Troubleshoot startup, storage or logs | [FAQ](docs/FAQ.md) | [常见问题](docs/zh-CN/FAQ.md) |
 | Run commands and follow tasks | [CLI](docs/CLI.md) | [命令行](docs/zh-CN/CLI.md) |
 | Configure models and check costs | [Protocols](docs/PROTOCOLS.md) | [协议与计量](docs/zh-CN/PROTOCOLS.md) |
-| Review MCP server configuration drafts | [MCP templates](docs/MCP_TEMPLATES.md) | [MCP 配置模板](docs/zh-CN/MCP_TEMPLATES.md) |
+| Review MCP templates and limit tool access | [MCP templates](docs/MCP_TEMPLATES.md) | [MCP 配置模板](docs/zh-CN/MCP_TEMPLATES.md) |
 | Configure and review lifecycle hooks | [Hooks](docs/HOOKS.md) | [生命周期钩子](docs/zh-CN/HOOKS.md) |
 | Understand permissions and data flow | [Security](docs/SECURITY.md) | [安全说明](docs/zh-CN/SECURITY.md) |
 | Review process isolation and Linux sandbox options | [Sandbox](docs/SANDBOX.md) | [沙箱说明](docs/zh-CN/SANDBOX.md) |
