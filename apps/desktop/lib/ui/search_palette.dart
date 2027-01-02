@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -54,6 +55,9 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
 
   Timer? _debounce;
   int _seq = 0;
+  String _query = '';
+  bool _composing = false;
+  static final _searchable = RegExp(r'[\p{Alphabetic}\p{N}]', unicode: true);
   bool _scopeCurrentWorkspace = false;
   bool _loading = false;
   String? _error;
@@ -79,7 +83,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   }
 
   List<QuickPaletteCommand> get _filteredCommands {
-    final q = _ctrl.text.trim().toLowerCase();
+    final q = _query.toLowerCase();
     if (q.isEmpty) return widget.commands;
     return [
       for (final c in widget.commands)
@@ -92,24 +96,39 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   int get _totalItems => _hits.length + _filteredCommands.length;
 
   void _onQueryChanged() {
+    final query = _ctrl.text.trim();
+    final composing = isComposingText(_ctrl.value);
+    if (query == _query && composing == _composing) return;
+    _query = query;
+    _composing = composing;
+    _scheduleSearch();
+  }
+
+  void _scheduleSearch() {
+    // Invalidate a pending reply even when the new query never leaves the window.
     _debounce?.cancel();
-    final q = _ctrl.text.trim();
+    final token = ++_seq;
+    final q = _query;
     setState(() {
       _selectedIndex = 0;
+      _hits = const [];
+      _loading = false;
       _error = null;
-      if (q.isEmpty) {
-        _hits = const [];
-        _loading = false;
+      if (_composing) return;
+      // Match the daemon's search_history byte limit without truncating a paste.
+      if (q.length > 256 || utf8.encode(q).length > 256) {
+        _error = '搜索内容过长，请缩短后重试。';
+      } else if (q.contains('\u0000')) {
+        _error = '搜索内容含有无效字符，请修改后重试。';
       }
     });
-    if (q.isEmpty) return;
+    if (_composing || _error != null || !_searchable.hasMatch(q)) return;
     _debounce = Timer(const Duration(milliseconds: 140), () {
-      unawaited(_runSearch(q));
+      unawaited(_runSearch(q, token));
     });
   }
 
-  Future<void> _runSearch(String query) async {
-    final token = ++_seq;
+  Future<void> _runSearch(String query, int token) async {
     if (mounted) setState(() => _loading = true);
     try {
       final wsId = _scopeCurrentWorkspace
@@ -118,34 +137,31 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       final hits = await widget.onSearch(query, wsId);
       if (!mounted || token != _seq) return;
       setState(() {
+        // A delayed reply must not turn a keyboard-selected command into a hit.
+        if (_selectedIndex > 0) _selectedIndex += hits.length;
         _hits = hits;
         _loading = false;
-        _selectedIndex = 0;
       });
-    } on BackendErrorRejected catch (e) {
+    } on BackendErrorRejected {
       if (!mounted || token != _seq) return;
       setState(() {
         _hits = const [];
         _loading = false;
-        _error = e.reason;
+        _error = '无法搜索历史记录，请检查搜索内容后重试。';
       });
     } on Object {
       if (!mounted || token != _seq) return;
       setState(() {
         _hits = const [];
         _loading = false;
-        _error = '搜索失败，请检查本地服务连接';
+        _error = '搜索失败，请检查服务连接';
       });
     }
   }
 
   void _toggleScope() {
-    setState(() => _scopeCurrentWorkspace = !_scopeCurrentWorkspace);
-    final q = _ctrl.text.trim();
-    if (q.isNotEmpty) {
-      _debounce?.cancel();
-      unawaited(_runSearch(q));
-    }
+    _scopeCurrentWorkspace = !_scopeCurrentWorkspace;
+    _scheduleSearch();
   }
 
   void _activateCurrent() {
