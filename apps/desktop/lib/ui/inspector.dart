@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
@@ -10,14 +11,12 @@ import '../session_controller.dart';
 import 'git_panel.dart';
 import 'markdown.dart';
 import 'primitives.dart';
+import 'snapshot_panel.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 import 'transcript.dart';
 
-/// Clean right-hand desktop Inspector drawer (`计划 / 变更 / 审批 / 终端`) with
-/// borderless `FlintPillTabs`, single-child `FlintFadeIn` tab switching,
-/// semantic `+N -M` file diff cards, worktree verification, per-turn undo,
-/// shared `FlintApprovalCard`, and live-visibility bounded read-only terminal.
+/// Inspector for live task state, changes, and read-only output previews.
 class FlintInspector extends StatefulWidget {
   const FlintInspector({
     super.key,
@@ -62,6 +61,7 @@ class FlintInspector extends StatefulWidget {
   State<FlintInspector> createState() => _FlintInspectorState();
 }
 
+const snapshotTab = 6;
 const List<({String label, String description, FlintGlyph icon})>
 kInspectorPanels = [
   (label: '计划', description: '任务步骤与进度', icon: FlintGlyph.plan),
@@ -70,6 +70,7 @@ kInspectorPanels = [
   (label: '终端', description: '受控命令输出', icon: FlintGlyph.terminal),
   (label: 'Git', description: '分支与远端推送', icon: FlintGlyph.branch),
   (label: '文件', description: '代码侧栏预览', icon: FlintGlyph.fileCode),
+  (label: '快照', description: '变更时间线与回滚', icon: FlintGlyph.archive),
 ];
 
 class _FlintInspectorState extends State<FlintInspector> {
@@ -95,7 +96,7 @@ class _FlintInspectorState extends State<FlintInspector> {
     ];
 
     return ColoredBox(
-      color: p.sidebar,
+      color: p.bg,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -159,6 +160,36 @@ class _FlintInspectorState extends State<FlintInspector> {
               ],
             ),
           ),
+          Padding(
+            // Seven square targets and six 4px gaps fit the 260px pane.
+            padding: const EdgeInsets.fromLTRB(6, 0, 6, 10),
+            child: Row(
+              spacing: 4,
+              children: [
+                for (final (i, item) in kInspectorPanels.indexed)
+                  Expanded(
+                    child: Center(
+                      child: Semantics(
+                        selected: i == safeTab,
+                        child: DecoratedBox(
+                          key: ValueKey('inspector-tab-$i'),
+                          decoration: BoxDecoration(
+                            color: i == safeTab ? p.elevated : p.bg,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: FlintButton(
+                            icon: item.icon,
+                            tooltip: item.description,
+                            size: FlintButtonSize.toolbar,
+                            onPressed: () => widget.onTabChanged(i),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
           Expanded(
             child: safeTab == 5
                 ? _FilesTab(
@@ -200,6 +231,11 @@ class _FlintInspectorState extends State<FlintInspector> {
                           onRequestFileChange: widget.onRequestFileChange,
                         ),
                         2 => _ApprovalsTab(session: session),
+                        snapshotTab => SnapshotPanel(
+                          session: session,
+                          workspaceRunning: widget.workspaceRunning,
+                          visible: widget.visible,
+                        ),
                         _ => _TerminalTab(
                           session: session,
                           visible: widget.visible,
@@ -273,6 +309,8 @@ class _ChangesTabState extends State<_ChangesTab> {
   int _loadedVersion = -1;
 
   final Set<String> _expanded = {};
+  String? _focused;
+  final _scroll = ScrollController();
   final Map<String, String> _externalDiffs = {};
   final Map<String, int?> _externalOffsets = {};
   final Set<String> _loadingDiffs = {};
@@ -286,6 +324,12 @@ class _ChangesTabState extends State<_ChangesTab> {
   void initState() {
     super.initState();
     widget.session.reviewRevision.addListener(_onRevision);
+    // A click from a live edit can paint immediately from the daemon cache.
+    final session = widget.session;
+    if (widget.focusPath != null && session.length > 0) {
+      _files = session.liveChangesFor(session[0]);
+      _autoExpandFocused(_files);
+    }
     unawaited(_refresh());
   }
 
@@ -296,9 +340,14 @@ class _ChangesTabState extends State<_ChangesTab> {
       oldWidget.session.reviewRevision.removeListener(_onRevision);
       widget.session.reviewRevision.addListener(_onRevision);
       _resetAndRefresh();
-    } else if (oldWidget.focusPath != widget.focusPath &&
-        widget.focusPath != null) {
+    } else if (oldWidget.focusPath != widget.focusPath) {
+      _focused = null;
       _autoExpandFocused(_files);
+      if (widget.focusPath != null) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _scroll.hasClients) _scroll.jumpTo(0);
+        });
+      }
       unawaited(_refresh());
     }
   }
@@ -309,19 +358,25 @@ class _ChangesTabState extends State<_ChangesTab> {
         .replaceFirst(RegExp(r'^(?:\./)+'), '')
         .toLowerCase();
     if (target == null || target.isEmpty) return;
-    for (final f in files) {
-      final norm = f.path.replaceAll(r'\', '/').toLowerCase();
-      if (norm == target ||
-          target.endsWith('/$norm') ||
-          norm.endsWith('/$target')) {
-        final key = '${f.turnId}:${f.diff.callId}';
-        _expanded.add(key);
-        if (f.diff.body is HistoryBodyExternal &&
-            !_externalDiffs.containsKey(key)) {
-          unawaited(_loadExternalDiff(f));
-        }
+    FileChange? match;
+    for (final file in files) {
+      final path = file.path.replaceAll(r'\', '/').toLowerCase();
+      if (path == target) {
+        match = file;
         break;
       }
+      if ((target.endsWith('/$path') || path.endsWith('/$target')) &&
+          (match == null || path.length > match.path.length)) {
+        match = file;
+      }
+    }
+    if (match == null) return;
+    final key = '${match.turnId}:${match.diff.callId}';
+    _focused = key;
+    _expanded.add(key);
+    if (match.diff.body is HistoryBodyExternal &&
+        !_externalDiffs.containsKey(key)) {
+      unawaited(_loadExternalDiff(match));
     }
   }
 
@@ -337,6 +392,7 @@ class _ChangesTabState extends State<_ChangesTab> {
     _files = const [];
     _worktrees = const {};
     _nextBefore = null;
+    _focused = null;
     _expanded.clear();
     _externalDiffs.clear();
     _externalOffsets.clear();
@@ -347,6 +403,7 @@ class _ChangesTabState extends State<_ChangesTab> {
 
   @override
   void dispose() {
+    _scroll.dispose();
     widget.session.reviewRevision.removeListener(_onRevision);
     super.dispose();
   }
@@ -454,18 +511,32 @@ class _ChangesTabState extends State<_ChangesTab> {
     // Group files by turnId preserving daemon order (newest first).
     final turnOrder = <String>[];
     final grouped = <String, List<FileChange>>{};
+    String? focusTurn;
     for (final f in _files) {
-      if (grouped.putIfAbsent(f.turnId, () => []).isEmpty) {
-        turnOrder.add(f.turnId);
+      final files = grouped.putIfAbsent(f.turnId, () => []);
+      if (files.isEmpty) turnOrder.add(f.turnId);
+      if ('${f.turnId}:${f.diff.callId}' == _focused) {
+        focusTurn = f.turnId;
+        files.insert(0, f);
+      } else {
+        files.add(f);
       }
-      grouped[f.turnId]!.add(f);
+    }
+    if (focusTurn != null) {
+      turnOrder.remove(focusTurn);
+      turnOrder.insert(0, focusTurn);
     }
 
+    final checks = {
+      for (final entry in _checks.entries)
+        for (final check in entry.value) (entry.key, check.path): check.matches,
+    };
     final undoNote = widget.session.undoNotice;
     if (undoNote != null) _lastUndoNotice = undoNote;
     if (_checkNotice != null) _lastCheckNotice = _checkNotice!;
 
     return ListView(
+      controller: _scroll,
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 16),
       children: [
         FlintAccordion(
@@ -500,8 +571,18 @@ class _ChangesTabState extends State<_ChangesTab> {
             ),
           ),
         ),
-        for (final turnId in turnOrder)
-          _buildTurnGroup(p, turnId, grouped[turnId]!),
+        for (final turnId in turnOrder) ...[
+          _buildTurnHeader(p, turnId, grouped[turnId]!),
+          for (final file in grouped[turnId]!)
+            Builder(
+              key: ValueKey('change-row-${file.turnId}-${file.diff.callId}'),
+              builder: (context) => Padding(
+                padding: const EdgeInsets.only(bottom: 4),
+                child: _buildFileCard(p, file, checks[(turnId, file.path)]),
+              ),
+            ),
+          const SizedBox(height: 12),
+        ],
         if (_nextBefore != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
@@ -519,20 +600,15 @@ class _ChangesTabState extends State<_ChangesTab> {
     );
   }
 
-  Widget _buildTurnGroup(
+  Widget _buildTurnHeader(
     FlintPalette p,
     String turnId,
     List<FileChange> files,
   ) {
     final first = files.first;
     final tree = _worktrees[turnId];
-    final checks = _checks[turnId];
-    final checkByPath = {
-      for (final c in checks ?? const <WorktreeFileCheck>[]) c.path: c.matches,
-    };
-
     return Padding(
-      padding: const EdgeInsets.only(bottom: 18),
+      padding: const EdgeInsets.only(bottom: 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 8,
@@ -681,33 +757,21 @@ class _ChangesTabState extends State<_ChangesTab> {
                 ),
               ),
             ),
-          for (final file in files)
-            _buildFileCard(p, file, checkByPath[file.path]),
         ],
       ),
     );
   }
 
-  static ({String name, String? dir}) _splitFilePath(String raw) {
-    final norm = raw.replaceAll(r'\', '/');
-    final slash = norm.lastIndexOf('/');
-    if (slash < 0 || slash == norm.length - 1) {
-      return (name: norm, dir: null);
-    }
-    return (name: norm.substring(slash + 1), dir: norm.substring(0, slash));
-  }
-
   Widget _buildFileCard(FlintPalette p, FileChange file, bool? matchStatus) {
     final key = '${file.turnId}:${file.diff.callId}';
     final expanded = _expanded.contains(key);
-    final parts = _splitFilePath(file.path);
+    final path = file.path.replaceAll(r'\', '/');
     final inline = switch (file.diff.body) {
       HistoryBodyInline(:final text) => text.value,
       HistoryBodyExternal() => null,
     };
     final external = _externalDiffs[key];
     final body = inline ?? external;
-    final delta = countDiffDelta(file.diff, loadedBody: body);
     final hasMore =
         file.diff.body is HistoryBodyExternal &&
         (_externalOffsets.containsKey(key)
@@ -716,8 +780,8 @@ class _ChangesTabState extends State<_ChangesTab> {
 
     return DecoratedBox(
       decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(10),
+        color: expanded ? p.elevated : p.surface,
+        borderRadius: BorderRadius.circular(8),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -741,85 +805,69 @@ class _ChangesTabState extends State<_ChangesTab> {
                 }
               },
               child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 10,
-                  vertical: 8,
-                ),
-                child: Row(
-                  spacing: 7,
-                  children: [
-                    AnimatedRotation(
-                      turns: expanded ? 0.25 : 0.0,
-                      duration: FlintMotion.fast,
-                      curve: FlintMotion.easeOut,
-                      child: FlintIcon(
-                        FlintGlyph.chevronRight,
-                        size: 12,
-                        color: p.muted,
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 28),
+                  child: Row(
+                    spacing: 6,
+                    children: [
+                      AnimatedRotation(
+                        turns: expanded ? 0.25 : 0.0,
+                        duration: FlintMotion.fast,
+                        curve: FlintMotion.easeOut,
+                        child: FlintIcon(
+                          FlintGlyph.chevronRight,
+                          size: 12,
+                          color: p.muted,
+                        ),
                       ),
-                    ),
-                    Expanded(
-                      child: Tooltip(
-                        message: file.path.replaceAll(r'\', '/'),
-                        waitDuration: const Duration(milliseconds: 450),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          spacing: 1,
-                          children: [
-                            Text(
-                              parts.name,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style:
-                                  FlintText.style(
-                                    size: 12.5,
-                                    weight: FontWeight.w500,
-                                    color: file.undone ? p.muted : p.fg,
-                                    monospace: true,
-                                  ).copyWith(
-                                    decoration: file.undone
-                                        ? TextDecoration.lineThrough
-                                        : null,
-                                  ),
-                            ),
-                            if (parts.dir case final dir?)
-                              Text(
-                                dir,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FlintText.style(
-                                  size: 11,
-                                  color: p.muted,
+                      Expanded(
+                        child: Tooltip(
+                          message: path,
+                          waitDuration: const Duration(milliseconds: 450),
+                          child: Text(
+                            path,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style:
+                                FlintText.style(
+                                  size: 12.5,
+                                  weight: expanded
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                  color: file.undone ? p.muted : p.fg,
                                   monospace: true,
+                                ).copyWith(
+                                  decoration: file.undone
+                                      ? TextDecoration.lineThrough
+                                      : null,
                                 ),
-                              ),
-                          ],
+                          ),
                         ),
                       ),
-                    ),
-                    if (matchStatus != null)
-                      Text(
-                        matchStatus ? '一致' : '有差异',
-                        style: FlintText.style(
-                          size: 11,
-                          color: matchStatus ? p.diffAddFg : p.dangerFg,
+                      if (matchStatus != null)
+                        Text(
+                          matchStatus ? '一致' : '有差异',
+                          style: FlintText.style(
+                            size: 11,
+                            color: matchStatus ? p.diffAddFg : p.dangerFg,
+                          ),
                         ),
+                      _ChangeDelta(
+                        artifact: file.diff,
+                        body: hasMore ? null : body,
                       ),
-                    if (delta != null)
-                      DiffDeltaBadges(
-                        added: delta.added,
-                        removed: delta.removed,
-                      ),
-                    if (widget.onRequestFileChange != null)
-                      FlintButton(
-                        size: FlintButtonSize.compact,
-                        key: ValueKey('change-ask-${file.path}'),
-                        icon: FlintGlyph.quote,
-                        tooltip: '针对此文件提要求',
-                        onPressed: () => widget.onRequestFileChange!(file.path),
-                      ),
-                  ],
+                      if (widget.onRequestFileChange != null)
+                        FlintButton(
+                          size: FlintButtonSize.compact,
+                          key: ValueKey('change-ask-${file.path}'),
+                          icon: FlintGlyph.quote,
+                          tooltip: '针对此文件提要求',
+                          onPressed: () =>
+                              widget.onRequestFileChange!(file.path),
+                        ),
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -841,7 +889,9 @@ class _ChangesTabState extends State<_ChangesTab> {
                                   .preview
                                   .value
                             : ''),
-                    maxHeight: 320,
+                    maxHeight: _focused == key
+                        ? MediaQuery.sizeOf(context).height * .6
+                        : 320,
                   ),
                   if (hasMore)
                     Align(
@@ -861,6 +911,53 @@ class _ChangesTabState extends State<_ChangesTab> {
           ),
         ],
       ),
+    );
+  }
+}
+
+class _ChangeDelta extends StatefulWidget {
+  const _ChangeDelta({required this.artifact, required this.body});
+
+  final HistoryArtifact artifact;
+  final String? body;
+
+  @override
+  State<_ChangeDelta> createState() => _ChangeDeltaState();
+}
+
+class _ChangeDeltaState extends State<_ChangeDelta> {
+  late Future<({int added, int removed})?> _large;
+
+  void _prepare() {
+    if ((widget.body?.length ?? 0) > 32 * 1024) {
+      _large = compute(diffStats, widget.body!, debugLabel: 'flint-diff-stats');
+    }
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _prepare();
+  }
+
+  @override
+  void didUpdateWidget(_ChangeDelta oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.body != widget.body) _prepare();
+  }
+
+  Widget _badge(({int added, int removed})? delta) => delta == null
+      ? const SizedBox.shrink()
+      : DiffDeltaBadges(added: delta.added, removed: delta.removed);
+
+  @override
+  Widget build(BuildContext context) {
+    if ((widget.body?.length ?? 0) <= 32 * 1024) {
+      return _badge(countDiffDelta(widget.artifact, loadedBody: widget.body));
+    }
+    return FutureBuilder(
+      future: _large,
+      builder: (_, snapshot) => _badge(snapshot.data),
     );
   }
 }
@@ -1196,14 +1293,14 @@ class _TerminalLogState extends State<_TerminalLog> {
             Expanded(
               child: DecoratedBox(
                 decoration: BoxDecoration(
-                  color: p.bg,
+                  color: p.surface,
                   borderRadius: BorderRadius.circular(10),
                 ),
                 child: widget.lines.isEmpty
                     ? const _EmptyInspectorState(
                         icon: FlintGlyph.terminal,
                         title: '暂无终端输出',
-                        subtitle: '执行经批准的验证命令或只读 CLI 时，只读流式日志将显示在这里。',
+                        subtitle: '运行经批准的验证命令或只读命令时，输出会实时显示在这里。',
                       )
                     : matches.isEmpty
                     ? Center(
@@ -1346,7 +1443,7 @@ class _FilesTab extends StatelessWidget {
                 final selected = i == idx;
                 return DecoratedBox(
                   decoration: BoxDecoration(
-                    color: selected ? p.accentSurface : p.surface,
+                    color: selected ? p.popover : p.elevated,
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Row(
@@ -1435,6 +1532,23 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
   bool _loadingMore = false;
   String? _loadError;
 
+  @override
+  void initState() {
+    super.initState();
+    final session = widget.session;
+    final turn = widget.preview.turn;
+    final artifact = widget.preview.artifact;
+    // Paint the preview immediately. Request only the first uncached page
+    // through the session so inline disclosures and the pane share a cursor.
+    if (session != null &&
+        turn != null &&
+        artifact != null &&
+        artifact.body is HistoryBodyExternal &&
+        session.loadedArtifactText(turn, artifact) == null) {
+      unawaited(_loadMore());
+    }
+  }
+
   String _currentText() {
     final s = widget.session;
     final turn = widget.preview.turn;
@@ -1489,13 +1603,12 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final s = widget.session;
     final turn = widget.preview.turn;
     final art = widget.preview.artifact;
-    final badge = fileTypeBadge(
-      widget.preview.languageHint ?? widget.preview.path,
-    );
+    final badge = widget.preview.isCommand
+        ? '终端'
+        : fileTypeBadge(widget.preview.languageHint ?? widget.preview.path);
     final cleanPath = widget.preview.path?.split(' #L').first.trim();
 
     Widget buildBody() {
@@ -1562,41 +1675,52 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                     tooltip: '针对此文件提要求',
                     onPressed: () => widget.onRequestFileChange!(cleanPath),
                   ),
-                FlintButton(
-                  size: FlintButtonSize.toolbar,
-                  icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
-                  tooltip: _copied ? '已复制' : '复制全文',
-                  onPressed: _copy,
-                ),
+                if (!widget.preview.isCommand)
+                  FlintButton(
+                    size: FlintButtonSize.toolbar,
+                    icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
+                    tooltip: _copied ? '已复制' : '复制全文',
+                    onPressed: _copy,
+                  ),
               ],
             ),
             Expanded(
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: dark ? p.bg : p.popover,
-                    borderRadius: BorderRadius.circular(12),
-                    border: widget.preview.isDiff
-                        ? null
-                        : Border.all(color: p.divider),
-                  ),
-                  child: widget.preview.isDiff
-                      ? FlintDiffView(text: text, maxHeight: double.infinity)
-                      : SingleChildScrollView(
-                          padding: const EdgeInsets.symmetric(vertical: 10),
-                          child: Align(
-                            alignment: Alignment.topLeft,
-                            child: buildFlintCodeBody(
-                              context: context,
-                              text: text,
-                              languageHint: widget.preview.languageHint,
-                              fontSize: 12.5,
-                            ),
-                          ),
-                        ),
-                ),
-              ),
+              child: widget.preview.isCommand
+                  ? _TerminalLog(
+                      key: const ValueKey('inspector-command-output'),
+                      lines: text
+                          .split('\n')
+                          .map(_displayLine)
+                          .toList(growable: false),
+                      dropped: false,
+                    )
+                  : ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: ColoredBox(
+                        color: p.surface,
+                        child: widget.preview.isDiff
+                            ? FlintDiffView(
+                                text: text,
+                                maxHeight: double.infinity,
+                              )
+                            : SelectionArea(
+                                child: SingleChildScrollView(
+                                  padding: const EdgeInsets.symmetric(
+                                    vertical: 12,
+                                  ),
+                                  child: Align(
+                                    alignment: Alignment.topLeft,
+                                    child: buildFlintCodeBody(
+                                      context: context,
+                                      text: text,
+                                      languageHint: widget.preview.languageHint,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                      ),
+                    ),
             ),
             if (isExternal && (!complete && !full || _loadError != null))
               Row(

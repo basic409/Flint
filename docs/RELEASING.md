@@ -47,11 +47,21 @@ shasum -a 256 -c SHA256SUMS.txt  # macOS
 If a file is missing or a checksum differs, check the version and rerun the
 affected build before publishing.
 
+## Offline preflight
+
+From the repository root, use Python 3.10 or later with PyYAML or Ruby for YAML parsing. The staging tests also need Bash and standard Unix tools. Git Bash works on Windows.
+
+```bash
+python scripts/check-docs.py
+python scripts/check-packaging-templates.py
+python -m unittest discover -s scripts -p "test_*.py" -v
+```
+
+The documentation check verifies local anchors, language links and matching guide sections. The package check validates the three manifest templates before and after in-memory substitution. It also compares the Windows installer, Linux launchers and macOS bundle metadata with the expected layout. Follow the [desktop build guide](CROSS_PLATFORM_BUILD.md#desktop-package-checks) to check local build outputs.
+
 ## Render and verify manifests locally
 
-Use Python 3.10 or later with PyYAML or Ruby available for YAML parsing.
-The last command requires Ruby.
-Run these commands from the repository root with the checked files in `dist/`.
+Run these commands from the repository root with verified files in `dist/`. The last command requires Ruby.
 
 ```bash
 python -m unittest packaging/test_packaging.py -v

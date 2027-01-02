@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [简体中文](zh-CN/USER_GUIDE.md)
 
-[Workspaces](#workspaces) · [Models](#models-and-context) · [Permissions](#session-permissions) · [Inspector](#review-a-turn) · [Shortcuts](#navigation-and-shortcuts) · [Maintenance](#updates-and-backups)
+[Workspaces](#workspaces) · [Runtime](#workspace-runtime) · [Models](#models-and-context) · [Permissions](#session-permissions) · [Inspector](#review-a-turn) · [Shortcuts](#navigation-and-shortcuts) · [Export](#export-a-session) · [Maintenance](#updates-and-backups)
 
 These steps use the [Windows x64 app](../README.md#quick-start). Chinese labels match the controls on screen.
 
@@ -13,6 +13,13 @@ These steps use the [Windows x64 app](../README.md#quick-start). Chinese labels 
 3. Try “Which files implement search? Explain the call path without changing files.” A prompt communicates intent. Use the [permission controls](#session-permissions) to enforce limits. For chat without project access, choose **仅对话（无工作区）** in a new session.
 4. Use the session menu to rename, pin or archive. Restore a session from the archive list. To unbind a workspace, finish its tasks and choose **解绑工作区**. The folder stays on disk. Deleting session history is a separate, permanent action.
 
+## Workspace runtime
+
+Open a session in the project, then **设置 → 工作区运行环境**. Check the workspace name before selecting **本机环境** (default), **WSL2 发行版** or **Docker 容器**. Choose **保存运行环境**. Flint saves the selection for this workspace only. **Tools and verification still run on the host.** Saving does not start a distribution, pull an image or isolate a command.
+
+- For WSL2, use a Windows workspace on a drive with a letter and enter the distribution name, such as `Ubuntu-24.04`. UNC paths and names containing spaces are rejected.
+- For Docker, enter an image reference such as `ubuntu:24.04`. The network and read-only options describe the container configuration. The planned workspace mount remains writable. If saving fails, check for commas or quotes in the path and for a `docker.sock` entry at the workspace root. Use a separate project folder away from the control socket.
+
 ## Models and context
 
 1. Press `Ctrl+,` and open **厂商与密钥**. Select **添加厂商**, choose the protocol, enter a name and base URL, supply your own API key in the key field and save. See [endpoint rules](PROTOCOLS.md).
@@ -20,6 +27,8 @@ These steps use the [Windows x64 app](../README.md#quick-start). Chinese labels 
 3. In **编排与路由**, set **默认执行模型**. For a small edit, select a model directly in the composer. For multi-step work, also set **编排模型** and choose **编排** from the model menu in a workspace session.
 4. Give a verifiable goal such as “Add a test for blank search input and report the result.” The planner can inspect the project, delegate edits within a file scope to the executor and review its report. Follow the steps in **计划**. Both roles may receive project context and incur charges.
 5. Click the circular usage indicator. Compare the two roles when both have usage. During streaming, **裁剪工具输出释放上下文** can mark eligible tool results for summaries in later requests. Local history is preserved. If the control is absent or context is still full, start a new session with a concise summary and relevant file names.
+
+For spending reminders, open [budget settings](PROTOCOLS.md#budget-reminders). To inspect a registered MCP server and limit the tools visible to models, see [connection tests and tool access](MCP_TEMPLATES.md#test-a-connection-and-limit-tools).
 
 ## Session permissions
 
@@ -50,10 +59,15 @@ Open the Inspector with `Ctrl+Alt+B`.
 - A partial CLI setting can swap defaults. After `flint shortcuts set search=Ctrl+N`, search uses `Ctrl+N` and new session uses `Ctrl+K`. Check the effective keys in Settings. Use `flint shortcuts reset` to clear all overrides.
 - Finish Chinese IME candidate selection first. `Enter` sends and `Shift+Enter` inserts a line break after composition. Paste text or a supported screenshot with `Ctrl+V`.
 
+## Export a session
+
+1. Wait for the task to finish. In the sidebar session menu choose **导出会话**. Select **Markdown** or **纯文本** and review the preview.
+2. Both summaries start off. The tool summary counts tool calls and file changes. The thinking summary counts only loaded entries and their characters. Neither includes the underlying tool output or reasoning text.
+3. Choose **复制到剪贴板** or **保存到文件夹**. Flint creates a timestamped `.md` or `.txt` file. If saving fails, pick a writable private folder and retry. Review the full export for sensitive content before sharing. For JSON, use [CLI export](CLI.md#workspaces-and-sessions).
+
 ## Updates and backups
 
-1. For a readable copy, wait for a session to finish and choose **导出 Markdown** or **导出 JSON** from its menu. Paste the clipboard contents into a private file. The [CLI](CLI.md#workspaces-and-sessions) can export directly to a file.
-2. For a backup, finish tasks, fully exit Flint from the tray and stop any standalone daemon. Copy the entire [private directory](FAQ.md#where-are-my-data-and-keys) to protected storage, including `history.sqlite3`, sidecar files and `blobs`. Back up project files and Git worktrees separately. Transcripts cannot restore the store. Another account may require key re-entry.
-3. Windows builds with the updater check GitHub Releases at startup. In **设置 → 应用更新**, review any available notes and choose **下载更新**. Flint checks the portable ZIP against `SHA256SUMS.txt` from the same release. This integrity check relies on the release source. Finish tasks and approvals before **重启并更新**. Both installer and portable copies update in place and retain per-user data.
+1. For a backup, finish tasks, fully exit Flint from the tray and stop any standalone daemon. Copy the entire [private directory](FAQ.md#where-are-my-data-and-keys) to protected storage, including `history.sqlite3`, sidecar files and `blobs`. Back up project files and Git worktrees separately. Transcripts cannot restore the store. Another account may require key re-entry.
+2. Windows builds with the updater check GitHub Releases at startup. In **设置 → 应用更新**, review any available notes and choose **下载更新**. Flint checks the portable ZIP against `SHA256SUMS.txt` from the same release. This integrity check relies on the release source. Finish tasks and approvals before **重启并更新**. Both installer and portable copies update in place and retain per-user data.
 
 If startup, downloads or approvals fail, check the [FAQ](FAQ.md) before removing files or submitting a task again.

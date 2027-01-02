@@ -439,20 +439,19 @@ void main() {
         position.jumpTo(position.maxScrollExtent - 121);
         await advance();
         expect(jump, findsOneWidget);
-        final ring = tester
-            .widgetList<DecoratedBox>(
-              find.ancestor(of: jump, matching: find.byType(DecoratedBox)),
-            )
-            .map((box) => box.decoration)
-            .whereType<BoxDecoration>()
-            .singleWhere(
-              (box) => box.shape == BoxShape.circle && box.border != null,
-            );
-        expect(ring.border!.top.width, 1);
-        final color = ring.border!.top.color;
+        final jumpSurface =
+            tester
+                    .widget<DecoratedBox>(
+                      find.byKey(const ValueKey('transcript-jump')),
+                    )
+                    .decoration
+                as BoxDecoration;
+        expect(jumpSurface.border, isNull);
+        final color = jumpSurface.color!;
+        expect(color, FlintPalette.of(tester.element(jump)).elevated);
         expect(color.r, color.g);
         expect(color.g, color.b);
-        expect(ring.boxShadow, isNull);
+        expect(jumpSurface.boxShadow, isNull);
         position.jumpTo(200);
         await advance();
         expect(find.text('最新提问'), findsNothing);
@@ -480,7 +479,7 @@ void main() {
         expect(dotOpacity(), isNot(opacity));
         await tester.tap(jump);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 60));
+        await tester.pump(FlintMotion.normal ~/ 3);
         expect(position.pixels, greaterThan(200));
         expect(position.extentAfter, greaterThan(0));
         controller.accept(_evt('s-1', 2, PayloadTextDelta(text: '输出\n' * 24)));
@@ -499,7 +498,7 @@ void main() {
         await advance();
         await tester.tap(jump);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(FlintMotion.normal ~/ 3);
         final hold = await tester.startGesture(
           tester.getCenter(find.byType(ListView).first),
         );
@@ -512,7 +511,7 @@ void main() {
         await advance();
         await tester.tap(jump);
         await tester.pump();
-        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump(FlintMotion.normal ~/ 3);
         await tester.drag(find.byType(ListView).first, const Offset(0, 180));
         await advance();
         expect(position.extentAfter, greaterThan(120));
@@ -4177,7 +4176,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('待审批 · git_push'), findsOneWidget);
-      expect(find.textContaining('L3 远端写入'), findsOneWidget);
+      expect(find.text('风险提示 · 远端写入：将更新远端分支'), findsOneWidget);
       expect(find.textContaining('feat: desktop polish'), findsOneWidget);
 
       // Approve execution -> sends ResolveGit(approved: true) and displays Compare PR copy button.

@@ -82,6 +82,10 @@ impl History {
                 if data.len() as u64 != bytes {
                     return Err(HistoryError::Invalid("wrong snapshot length"));
                 }
+                // Verify the bytes actually used, including changes during the read.
+                if blake3::hash(&data) != hash {
+                    return Err(HistoryError::Invalid("snapshot Blob hash mismatch"));
+                }
                 data
             }
         };
@@ -126,7 +130,7 @@ impl History {
         if baseline.path != row.get::<_, String>(5)? {
             return Err(HistoryError::Invalid("snapshot target changed"));
         }
-        let diff = unified_diff(path, baseline.content.as_deref(), after);
+        let diff = unified_diff(path, baseline.content.as_deref(), after, usize::MAX);
         let body = self.blobs.put_text([Ok(diff)])?;
         Ok(Some(PendingChange {
             session,
@@ -512,8 +516,16 @@ impl PendingChange {
     }
 }
 
+/// Limit the IPC preview while retaining full bytes in the snapshot store.
+pub fn snapshot_diff(path: &str, current: Option<&[u8]>, saved: Option<&[u8]>) -> String {
+    if current == saved {
+        return String::new();
+    }
+    unified_diff(path, current, saved, 256 * 1024)
+}
+
 // Single unified hunk with unchanged edges removed. No quadratic line matrix.
-fn unified_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> String {
+fn unified_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>, limit: usize) -> String {
     use std::fmt::Write;
     let name = path.replace('\\', "/");
     let old = before.map_or_else(|| "/dev/null".to_owned(), |_| format!("a/{name}"));
@@ -559,8 +571,21 @@ fn unified_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>) -> Stri
         offset + usize::from(added != 0)
     )
     .expect("writing to String");
+    let mut preview_lines = 0;
     for (prefix, body) in [('-', left), ('+', right)] {
         for line in body.split_inclusive('\n') {
+            preview_lines += 1;
+            if limit != usize::MAX && preview_lines > 512 {
+                diff.push_str("… 差异预览已截断，恢复时将使用完整文件。\n");
+                return diff;
+            }
+            if diff.len() + line.len() > limit {
+                let remaining = limit.saturating_sub(diff.len()).min(line.len());
+                diff.push(prefix);
+                diff.push_str(&line[..line.floor_char_boundary(remaining)]);
+                diff.push_str("\n… 差异预览已截断，恢复时将使用完整文件。\n");
+                return diff;
+            }
             diff.push(prefix);
             diff.push_str(line);
             if !line.ends_with('\n') {

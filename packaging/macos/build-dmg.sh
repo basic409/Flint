@@ -2,8 +2,8 @@
 # Build the Flint arm64 macOS disk image.
 #
 # Examples:
-#   bash packaging/macos/build-dmg.sh --version 0.1.0 --app-bundle build/macos/Flint.app
-#   bash packaging/macos/build-dmg.sh --version 0.1.0 --app-bundle build/macos/Flint.app --dry-run
+#   bash packaging/macos/build-dmg.sh --version 0.1.0
+#   bash packaging/macos/build-dmg.sh --version 0.1.0 --app-bundle build/macos/flint.app --dry-run
 
 set -euo pipefail
 
@@ -18,7 +18,7 @@ usage() {
 
 Options:
   --version VERSION       Release version
-  --app-bundle DIRECTORY  Flint.app bundle to package
+  --app-bundle DIRECTORY  flint.app bundle to package
   --out-dir DIRECTORY     Directory for the DMG
   --dry-run               Validate the bundle and print the hdiutil plan
 EOF
@@ -60,31 +60,18 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]]; then
-  die "invalid version string: $VERSION"
-fi
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd -P)"
-APP_BUNDLE="${APP_BUNDLE:-$REPO_ROOT/apps/desktop/build/macos/Build/Products/Release/Flint.app}"
+APP_BUNDLE="${APP_BUNDLE:-$REPO_ROOT/apps/desktop/build/macos/Build/Products/Release/flint.app}"
 OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist}"
 DMG_NAME="flint-${VERSION}-macos-arm64.dmg"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 
-case "$APP_BUNDLE" in
-  *.app) ;;
-  *) die "--app-bundle must point to a .app bundle: $APP_BUNDLE" ;;
-esac
-[ -d "$APP_BUNDLE" ] || die "app bundle does not exist: $APP_BUNDLE"
-[ -f "$APP_BUNDLE/Contents/Info.plist" ] || die "missing app bundle file: Contents/Info.plist"
-[ -d "$APP_BUNDLE/Contents/MacOS" ] || die "missing app bundle directory: Contents/MacOS"
-
-if ! find "$APP_BUNDLE/Contents/MacOS" -type f -print -quit | grep -q .; then
-  die "Contents/MacOS does not contain an executable payload"
-fi
-if [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; then
-  die "output path is not a directory: $OUT_DIR"
-fi
+python=python3
+if [[ "${OS:-}" == Windows_NT ]]; then python=python; fi
+"$python" "$REPO_ROOT/scripts/check-packaging-templates.py" --app-bundle "$APP_BUNDLE" --version="$VERSION"
+[[ ! -L "$OUT_DIR" && ( ! -e "$OUT_DIR" || -d "$OUT_DIR" ) ]] || die "invalid output directory"
+[[ ! -e "$DMG_PATH" && ! -L "$DMG_PATH" ]] || die "output already exists: $DMG_PATH"
 
 echo "Plan: create $DMG_PATH from $APP_BUNDLE"
 echo "  volume name: Flint $VERSION"
@@ -101,16 +88,18 @@ case "$(uname -s)" in
     ;;
 esac
 command -v hdiutil >/dev/null 2>&1 || die "hdiutil is unavailable on this macOS host"
+for binary in flint flint-daemon; do
+  lipo -verify_arch arm64 "$APP_BUNDLE/Contents/MacOS/$binary" || die "missing arm64 slice in $binary"
+done
 
 mkdir -p "$OUT_DIR"
 stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/flint-dmg.XXXXXX")"
 trap 'rm -rf -- "$stage_dir"' EXIT
-ditto "$APP_BUNDLE" "$stage_dir/Flint.app"
+ditto "$APP_BUNDLE" "$stage_dir/flint.app"
 hdiutil create \
   -volname "Flint $VERSION" \
   -srcfolder "$stage_dir" \
   -format UDZO \
-  -ov \
   "$DMG_PATH"
 
 if command -v shasum >/dev/null 2>&1; then

@@ -42,10 +42,21 @@ shasum -a 256 -c SHA256SUMS.txt  # macOS
 
 若文件缺失或校验和不符，先核对版本号，重新运行对应平台的构建并复验，再发布。
 
+## 离线预检
+
+从仓库根目录运行，使用 Python 3.10 或更高版本，准备 PyYAML 或 Ruby 解析 YAML。暂存测试还需要 Bash 和常用 Unix 工具，Windows 可用 Git Bash。
+
+```bash
+python scripts/check-docs.py
+python scripts/check-packaging-templates.py
+python -m unittest discover -s scripts -p "test_*.py" -v
+```
+
+文档检查会核对本地锚点、语言互链和双语章节。打包检查会在内存替换占位符前后分别校验三种清单模板，也会核对 Windows 安装器、Linux 启动入口、macOS 应用元数据和预期目录布局。检查本机构建产物时请参阅[桌面端构建指南](CROSS_PLATFORM_BUILD.md#桌面包检查)。
+
 ## 本地生成和验证清单
 
-使用 Python 3.10 或更高版本，并准备 PyYAML 或 Ruby 来解析 YAML。最后一条命令需要 Ruby。
-把已校验的文件放进 `dist/`，在仓库根目录运行以下命令。
+把已校验的文件放进 `dist/`，在仓库根目录运行以下命令。最后一条命令需要 Ruby。
 
 ```bash
 python -m unittest packaging/test_packaging.py -v
