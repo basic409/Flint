@@ -199,15 +199,15 @@ fn leader_exited(pid: u32) -> io::Result<bool> {
 
 #[cfg(target_os = "macos")]
 fn watch_leader(pid: u32) -> io::Result<impl Fn() -> io::Result<bool>> {
-    use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
-    use nix::sys::time::TimeSpec;
+    use nix::libc::timespec;
+    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
     // NOTE_EXIT observes the leader without releasing its PID. A fast
     // command may already have exited before the filter is installed.
     let queue = Kqueue::new()?;
     let event = KEvent::new(
         pid as usize,
         EventFilter::EVFILT_PROC,
-        EventFlag::EV_ADD | EventFlag::EV_ONESHOT,
+        EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
         FilterFlag::NOTE_EXIT,
         0,
         0,
@@ -221,7 +221,11 @@ fn watch_leader(pid: u32) -> io::Result<impl Fn() -> io::Result<bool>> {
         if exited {
             return Ok(true);
         }
-        match queue.kevent(&[], &mut [event], Some(TimeSpec::new(0, 0))) {
+        let timeout = timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        match queue.kevent(&[], &mut [event], Some(timeout)) {
             Ok(n) => Ok(n != 0),
             Err(nix::errno::Errno::EINTR) => Ok(false),
             Err(error) => Err(error.into()),
