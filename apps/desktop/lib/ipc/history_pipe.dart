@@ -8,30 +8,53 @@ import 'dart:typed_data';
 import '../generated/protocol.dart';
 import 'terminal_tail.dart';
 
+part 'unix_endpoint.dart';
+
 base class PipeDisconnected implements Exception {
   const PipeDisconnected();
+
+  @override
+  String toString() => '与后台服务的连接已断开，请重试。';
+}
+
+/// Closing an opening subscription is local to its owner. It does not
+/// indicate that other connections to the same daemon should be torn down.
+final class PipeOpeningCancelled extends PipeDisconnected {
+  const PipeOpeningCancelled();
 }
 
 final class DesktopDaemonMismatch extends PipeDisconnected {
   const DesktopDaemonMismatch();
+
+  @override
+  String toString() => '本机服务与当前应用不匹配。';
 }
 
 final class DesktopDaemonMissing extends PipeDisconnected {
   const DesktopDaemonMissing();
+
+  @override
+  String toString() => '未找到后台服务，请检查服务是否已启动。';
 }
 
 final class DesktopDaemonPermissionDenied extends PipeDisconnected {
   const DesktopDaemonPermissionDenied();
+
+  @override
+  String toString() => '无法安全访问套接字，请检查路径、符号链接和访问权限（目录 0700，套接字 0600）。';
 }
 
 typedef HistoryPipeOpener = Future<HistoryPipe> Function();
+typedef CancellableHistoryPipeOpener = Future<HistoryPipe> Function({
+  void Function(HistoryPipe)? onOpening,
+});
 
 const int maxIpcFrameBytes = 16 * 1024 * 1024;
 const int maxIpcRequestBytes = 1024;
 const int maxDesktopIpcRequestBytes = 400 * 1024;
 // DomainSocket::validate rejects 100 bytes and above on both Unix targets.
 const int maxUnixEndpointBytes = 99;
-const _ioTimeout = Duration(seconds: 5);
+const ipcIoTimeout = Duration(seconds: 5);
 
 Uint8List encodeLengthFrame(
   List<int> payload, {
@@ -50,98 +73,89 @@ Uint8List encodeLengthFrame(
   return frame;
 }
 
+final class _TruncatedFrame extends FormatException {
+  const _TruncatedFrame() : super('Truncated frame');
+}
+
 final class LengthFrameDecoder {
-  LengthFrameDecoder({this.maxBytes = maxIpcFrameBytes}) {
+  LengthFrameDecoder({this.maxBytes = maxIpcFrameBytes}) : _response = false {
     _validateFrameBudget(maxBytes);
   }
 
+  LengthFrameDecoder.history() : maxBytes = maxIpcFrameBytes, _response = true;
+
+  final bool _response;
   final int maxBytes;
   final Uint8List _header = Uint8List(4);
-  int _headerLength = 0;
-  int? _expectedLength;
-  int _payloadLength = 0;
+  int _offset = 0;
   Uint8List? _payload;
 
   List<Uint8List> add(Iterable<int> chunk, {bool singleFrame = false}) {
     final frames = <Uint8List>[];
-    for (final byte in chunk) {
-      if (byte < 0 || byte > 255) {
-        throw const FormatException('Invalid frame byte');
-      }
-      if (_expectedLength == null) {
-        if (singleFrame && frames.isNotEmpty) {
-          throw const FormatException('Unexpected response frame');
+    if (chunk is Uint8List) {
+      read(chunk, frames.add, maxFrames: singleFrame ? 1 : null);
+    } else {
+      // Do not materialize a lazy input before validating its length prefix.
+      final input = Uint8List(1);
+      for (final byte in chunk) {
+        if (byte < 0 || byte > 255) {
+          throw const FormatException('Invalid frame byte');
         }
-        _header[_headerLength++] = byte;
-        if (_headerLength == _header.length) {
-          _headerLength = 0;
-          final length = ByteData.sublistView(_header).getUint32(0, Endian.big);
-          if (length == 0 || length > maxBytes) {
-            throw const FormatException('Invalid frame length');
-          }
-          _expectedLength = length;
-          _payloadLength = 0;
-          _payload = Uint8List(length);
-        }
-        continue;
-      }
-
-      _payload![_payloadLength++] = byte;
-      if (_payloadLength == _expectedLength) {
-        frames.add(_payload!);
-        _expectedLength = null;
-        _payloadLength = 0;
-        _payload = null;
+        input[0] = byte;
+        read(
+          input,
+          frames.add,
+          maxFrames: singleFrame ? 1 - frames.length : null,
+        );
       }
     }
     return frames;
   }
 
+  /// Deliver in wire order so a bad later frame cannot undo an earlier reply.
+  /// Only requests already outstanding can authorize bytes in this chunk.
+  void read(Uint8List chunk, void Function(Uint8List) emit, {int? maxFrames}) {
+    var start = 0;
+    while (start < chunk.length) {
+      if (maxFrames != null && maxFrames <= 0) {
+        throw const FormatException('Unexpected response frame');
+      }
+      final target = _payload ?? _header;
+      final count = (chunk.length - start).clamp(0, target.length - _offset);
+      target.setRange(_offset, _offset + count, chunk, start);
+      start += count;
+      _offset += count;
+      if (_offset < target.length) return;
+      _offset = 0;
+      if (_payload == null) {
+        final length = _response
+            ? historyFrameLength(_header)
+            : ByteData.sublistView(_header).getUint32(0, Endian.big);
+        if (length == 0 || length > maxBytes) {
+          throw const FormatException('Invalid frame length');
+        }
+        _payload = Uint8List(length);
+        continue;
+      }
+      _payload = null;
+      if (maxFrames != null) maxFrames--;
+      if (maxFrames == 0 && start < chunk.length) {
+        throw const FormatException('Unexpected response frame');
+      }
+      emit(target);
+    }
+  }
+
   void finish() {
-    if (_headerLength != 0 || _expectedLength != null) {
-      throw const FormatException('Truncated frame');
+    if (_offset != 0 || _payload != null) {
+      throw const _TruncatedFrame();
     }
   }
 
   void reset() {
-    _headerLength = 0;
-    _expectedLength = null;
-    _payloadLength = 0;
+    _offset = 0;
     _payload = null;
   }
-}
-
-void validateUnixEndpoint(String path) => _validateUnixEndpointPath(path);
-
-void _validateUnixEndpointPath(String path) {
-  if (path.length > maxUnixEndpointBytes) {
-    throw const FormatException('Invalid Unix history endpoint');
-  }
-  final bytes = utf8.encode(path);
-  if (!path.startsWith('/') ||
-      path.contains('//') ||
-      path.endsWith('/') ||
-      bytes.length > maxUnixEndpointBytes ||
-      utf8.decode(bytes) != path ||
-      path.runes.any((rune) => rune < 0x20 || (rune >= 0x7f && rune <= 0x9f)) ||
-      path.split('/').any((part) => part == '.' || part == '..')) {
-    throw const FormatException('Invalid Unix history endpoint');
-  }
-}
-
-String defaultUnixEndpoint() =>
-    unixEndpointForHome(Platform.environment['HOME']);
-
-String unixEndpointForHome(String? home) {
-  if (home == null ||
-      !home.startsWith('/') ||
-      home.length > maxUnixEndpointBytes) {
-    throw const FormatException('Invalid Unix home directory');
-  }
-  final prefix = home.endsWith('/') ? home : '$home/';
-  final path = '$prefix.flint/history.sock';
-  _validateUnixEndpointPath(path);
-  return path;
 }
 
 void _validateFrameBudget(int maxBytes) {
@@ -209,38 +223,57 @@ abstract base class HistoryPipe {
 
   static const desktop = 'flint:desktop';
 
-  static Future<HistoryPipe> connect(String endpoint) async {
-    if (endpoint == desktop) {
-      if (!Platform.isWindows) defaultUnixEndpoint();
-    } else if (Platform.isWindows) {
-      validateEndpoint(endpoint);
-    } else {
+  static Future<HistoryPipe> connect(
+    String endpoint, {
+    void Function(HistoryPipe)? onOpening,
+    UnixSocketHost? unixHost,
+  }) async {
+    final unix =
+        unixHost ?? (Platform.isWindows ? null : const UnixSocketHost());
+    if (unix != null) {
+      if (endpoint == desktop) endpoint = unixEndpointForHome(unix.home);
       validateUnixEndpoint(endpoint);
+    } else if (endpoint != desktop) {
+      validateEndpoint(endpoint);
     }
     final port = ReceivePort();
     final replies = StreamIterator(port);
+    _NativeHistoryPipe? opening;
     try {
       await Isolate.spawn(
         _serve,
-        (endpoint, port.sendPort),
+        (endpoint, port.sendPort, unix),
         onExit: port.sendPort,
         onError: port.sendPort,
         debugName: 'flint-history',
       );
-      if (await replies.moveNext()) {
+      while (await replies.moveNext()) {
         final first = replies.current;
-        if (first is SendPort) {
-          return _NativeHistoryPipe(first, replies);
+        if (first case (SendPort cancel,)) {
+          opening = _NativeHistoryPipe(replies, cancel);
+          onOpening?.call(opening);
+          if (opening.isClosed) throw const PipeOpeningCancelled();
+          continue;
         }
-        if (first is PipeDisconnected) {
+        // An isolate exit delivers null, not a stream done event.
+        if (first == null) throw const PipeDisconnected();
+        if (first is SendPort) {
+          final pipe = opening ?? _NativeHistoryPipe(replies);
+          if (pipe.isClosed) throw const PipeOpeningCancelled();
+          pipe._requests = first;
+          return pipe;
+        }
+        if (first is PipeDisconnected || first is FormatException) {
           throw first;
         }
         if (first is List) {
           throw StateError('History worker failed to start');
         }
       }
-      throw const PipeDisconnected();
+      // The owner cancelled the reply iterator while waiting for the dial.
+      throw const PipeOpeningCancelled();
     } catch (_) {
+      await opening?.close();
       port.close();
       rethrow;
     }
@@ -317,26 +350,28 @@ abstract base class HistoryPipe {
 // Exactly one request may be outstanding on the native pipe. Keep blocking
 // Windows I/O and bounded JSON decode on its long-lived worker.
 final class _NativeHistoryPipe extends HistoryPipe {
-  _NativeHistoryPipe(this._requests, this._responses);
+  _NativeHistoryPipe(this._responses, [this._cancel]);
 
-  final SendPort _requests;
+  final SendPort? _cancel;
+  SendPort? _requests;
   final StreamIterator<dynamic> _responses;
   bool _busy = false;
 
   @override
   Future<T> request<T>(Object message) async {
-    if (isClosed) throw const PipeDisconnected();
+    final requests = _requests;
+    if (isClosed || requests == null) throw const PipeDisconnected();
     if (_busy) throw StateError('A pipe request is already outstanding');
     _busy = true;
     try {
-      _requests.send(message);
+      requests.send(message);
       if (!await _responses.moveNext() || isClosed) {
         throw const PipeDisconnected();
       }
       final result = _responses.current;
       if (result is T) return result;
       if (result is BackendError) throw result;
-      if (result is FormatException) throw result;
+      if (result is FormatException || result is PipeDisconnected) throw result;
       if (result is List) throw StateError('History worker failed');
       throw const PipeDisconnected();
     } on BackendError {
@@ -358,7 +393,7 @@ final class _NativeHistoryPipe extends HistoryPipe {
 
   @override
   Future<void> closeTransport() async {
-    _requests.send(null);
+    (_cancel ?? _requests)?.send(null);
     await _responses.cancel();
   }
 }
@@ -403,12 +438,13 @@ abstract interface class _HistoryTransport {
   void dispose();
 }
 
-void _serve((String, SendPort) init) async {
-  final (endpoint, output) = init;
+void _serve((String, SendPort, UnixSocketHost?) init) async {
+  final (endpoint, output, unix) = init;
   _HistoryTransport? transport;
   final requests = ReceivePort();
+  ReceivePort? cancel;
   try {
-    if (Platform.isWindows) {
+    if (unix == null) {
       final pipe = _WindowsPipe();
       transport = pipe;
       pipe.connect(
@@ -417,9 +453,17 @@ void _serve((String, SendPort) init) async {
             : endpoint.substring(HistoryPipe._prefix.length),
       );
     } else {
-      transport = await UnixSocketPipe.connect(
-        endpoint == HistoryPipe.desktop ? defaultUnixEndpoint() : endpoint,
-      );
+      // A normal request queues behind a long poll. Cancellation must also
+      // reach a worker still waiting for its first socket or a peer reply.
+      final connection = UnixSocketConnection(unix);
+      cancel = ReceivePort()
+        ..listen((_) {
+          connection.cancel();
+          transport?.dispose();
+          requests.close();
+        });
+      output.send((cancel.sendPort,));
+      transport = UnixSocketPipe(await connection.open(endpoint));
     }
     output.send(requests.sendPort);
     await for (final request in requests) {
@@ -440,9 +484,14 @@ void _serve((String, SendPort) init) async {
     }
   } on PipeDisconnected catch (error) {
     output.send(error);
+  } on _TruncatedFrame {
+    // EOF mid-reply loses the connection, just like a short native read or
+    // loopback EOF. Resume subscriptions only from their accepted cursor.
+    output.send(const PipeDisconnected());
   } on FormatException {
     output.send(const FormatException('Invalid history frame'));
   } finally {
+    cancel?.close();
     transport?.dispose();
     requests.close();
   }
@@ -465,29 +514,13 @@ final class UnixSocketPipe implements _HistoryTransport {
 
   final Socket _socket;
   late final StreamSubscription<Uint8List> _input;
-  final LengthFrameDecoder _decoder = LengthFrameDecoder();
+  final LengthFrameDecoder _decoder = LengthFrameDecoder.history();
   Completer<Uint8List>? _pending;
   Exception? _failure;
   bool _busy = false;
 
-  static Future<UnixSocketPipe> connect(String path) async {
-    validateUnixEndpoint(path);
-    try {
-      _checkUnixPermissions(path);
-      final socket = await Socket.connect(
-        InternetAddress(path, type: InternetAddressType.unix),
-        0,
-        timeout: _ioTimeout,
-      );
-      return UnixSocketPipe(socket);
-    } on SocketException catch (error) {
-      throw unixConnectError(error.osError?.errorCode);
-    } on FileSystemException catch (error) {
-      throw _unixFileError(error.osError?.errorCode);
-    } on UnsupportedError {
-      throw const PipeDisconnected();
-    }
-  }
+  static Future<UnixSocketPipe> connect(String path) async =>
+      UnixSocketPipe(await UnixSocketConnection().open(path));
 
   @override
   Future<Object> exchange(Object request) async {
@@ -500,7 +533,7 @@ final class UnixSocketPipe implements _HistoryTransport {
       await Future.wait<void>([
         reply.future,
         _write(request),
-      ], eagerError: true).timeout(_ioTimeout);
+      ], eagerError: true).timeout(ipcIoTimeout);
       return decodeIpcResponse(request, await reply.future);
     } on FormatException catch (error) {
       _fail(error);
@@ -576,56 +609,6 @@ final class UnixSocketPipe implements _HistoryTransport {
   void dispose() => _fail(const PipeDisconnected());
 }
 
-// The daemon alone creates the private directory and reclaims stale sockets.
-void _checkUnixPermissions(String path) {
-  final parent = File(path).parent;
-  // As in private-fs, macOS's system aliases are the only allowed links.
-  final expected =
-      Platform.isMacOS && RegExp(r'^/(var|tmp|etc)(/|$)').hasMatch(parent.path)
-      ? '/private${parent.path}'
-      : parent.path;
-  const directoryMode = 0x1c0; // 0700
-  const socketMode = 0x180; // 0600
-  // A dangling store link must not be treated as a first launch.
-  if (FileSystemEntity.isLinkSync(parent.path)) {
-    throw const DesktopDaemonPermissionDenied();
-  }
-  final resolved = parent.resolveSymbolicLinksSync();
-  final directory = parent.statSync();
-  if (directory.type == FileSystemEntityType.notFound) {
-    throw const DesktopDaemonMissing();
-  }
-  if (resolved != expected ||
-      directory.type != FileSystemEntityType.directory ||
-      directory.mode & 0xfff != directoryMode) {
-    throw const DesktopDaemonPermissionDenied();
-  }
-  final socket = FileSystemEntity.typeSync(path, followLinks: false);
-  if (socket == FileSystemEntityType.notFound) {
-    // typeSync also returns notFound on EACCES. Preserve errno in that case.
-    File(path).resolveSymbolicLinksSync();
-    throw const DesktopDaemonMissing();
-  }
-  if (socket != FileSystemEntityType.unixDomainSock ||
-      FileStat.statSync(path).mode & 0x1ff != socketMode) {
-    throw const DesktopDaemonPermissionDenied();
-  }
-}
-
-PipeDisconnected unixConnectError(int? errno, {bool? isMacOS}) {
-  // Darwin's ECONNREFUSED is ENODATA on Linux. Only a refused connection
-  // or a missing file should cause the desktop to launch a daemon.
-  final refused = (isMacOS ?? Platform.isMacOS) ? 61 : 111;
-  if (errno == refused) return const DesktopDaemonMissing();
-  return _unixFileError(errno);
-}
-
-PipeDisconnected _unixFileError(int? errno) => switch (errno) {
-  1 || 13 => const DesktopDaemonPermissionDenied(), // EPERM, EACCES
-  2 => const DesktopDaemonMissing(), // ENOENT
-  _ => const PipeDisconnected(),
-};
-
 // All transports receive a status byte followed by UTF-8 JSON. A complete
 // backend rejection keeps the connection usable, a malformed frame does not.
 Object decodeIpcResponse(Object request, Uint8List payload) {
@@ -633,14 +616,19 @@ Object decodeIpcResponse(Object request, Uint8List payload) {
     throw const FormatException('Invalid response length');
   }
   if (payload.first > 1) throw const FormatException('Unknown frame status');
-  final value = jsonDecode(utf8.decode(Uint8List.sublistView(payload, 1)));
-  if (payload.first == 1) return BackendError.fromJson(value);
-  return switch (request) {
-    DesktopCommand() => DesktopReply.fromJson(value),
-    HistoryQuery() => HistoryPage.fromJson(value),
-    Subscribe() || EventQuery() => EventPage.fromJson(value),
-    _ => throw const FormatException('Unknown request type'),
-  };
+  try {
+    final value = jsonDecode(utf8.decode(Uint8List.sublistView(payload, 1)));
+    if (payload.first == 1) return BackendError.fromJson(value);
+    return switch (request) {
+      DesktopCommand() => DesktopReply.fromJson(value),
+      HistoryQuery() => HistoryPage.fromJson(value),
+      Subscribe() || EventQuery() => EventPage.fromJson(value),
+      _ => throw const FormatException('Unknown request type'),
+    };
+  } on FormatException {
+    // UTF-8 and JSON parsers can attach the original response to the error.
+    throw const FormatException('Invalid history frame');
+  }
 }
 
 final class _WindowsPipe implements _HistoryTransport {
