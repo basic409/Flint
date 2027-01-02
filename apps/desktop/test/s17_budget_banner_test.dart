@@ -240,7 +240,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text(alert.title), findsOneWidget);
+      expect(find.text(alert.title), findsNothing);
       expect(find.byType(TextButton), findsNothing);
       expect(find.byType(Dialog), findsNothing);
     },
@@ -259,15 +259,18 @@ void main() {
       _host(FlintBudgetBanner(alert: alert, onCompact: () => compact++)),
     );
     await tester.pumpAndSettle();
-    expect(find.text(alert.title), findsOneWidget);
-    expect(find.textContaining('80%'), findsOneWidget);
-    final gauge = tester.widget<CircularProgressIndicator>(
-      find.byType(CircularProgressIndicator),
+    expect(find.text(alert.title), findsNothing);
+    expect(find.textContaining('80%'), findsNothing);
+    expect(find.byType(CircularProgressIndicator), findsNothing);
+    expect(tester.getSize(find.byType(FlintBudgetBanner)), Size.zero);
+    expect(
+      await FlintNextTurnBudgetDialog.show(
+        context: tester.element(find.byType(Scaffold)),
+        alert: alert,
+      ),
+      isTrue,
     );
-    expect(gauge.value, 0.9);
-    await tester.tap(find.text('立即压缩'));
-    await tester.pumpAndSettle();
-    expect(compact, 1);
+    expect(compact, 0);
     expect(find.byType(Dialog), findsNothing);
   });
 
@@ -275,7 +278,9 @@ void main() {
     testWidgets('flat banner renders and dispatches actions in $brightness', (
       tester,
     ) async {
-      final alert = evaluateBudgetAlert(meter: _high);
+      final alert = evaluateBudgetAlert(
+        meter: const ContextMeter(used: 100, limit: 100),
+      );
       var compact = 0;
       var dismiss = 0;
       await tester.pumpWidget(
@@ -293,20 +298,10 @@ void main() {
       );
       await tester.pumpAndSettle();
       final banner = find.byType(FlintBudgetBanner);
-      expect(find.text(alert.title), findsOneWidget);
-      expect(find.text(alert.subtitle), findsOneWidget);
-      final gauge = tester.widget<CircularProgressIndicator>(
-        find.byType(CircularProgressIndicator),
-      );
-      expect(gauge.value, 0.8);
-      final boxes = find.descendant(
-        of: banner,
-        matching: find.byType(DecoratedBox),
-      );
-      final surface =
-          tester.widget<DecoratedBox>(boxes.first).decoration as BoxDecoration;
-      expect((surface.border as Border).top.width, 1);
-      expect(surface.color, FlintPalette.of(tester.element(banner)).popover);
+      expect(find.text('上下文已用 100%'), findsOneWidget);
+      expect(find.text(alert.subtitle), findsNothing);
+      expect(find.byType(CircularProgressIndicator), findsNothing);
+      expect(tester.getSize(banner).height, lessThanOrEqualTo(32));
       _expectFlat(tester, banner);
 
       await tester.tap(find.text('立即压缩'));
@@ -325,7 +320,7 @@ void main() {
       );
       final alert = evaluateBudgetAlert(
         config: _limits,
-        sessionCostUsd: brightness == Brightness.light ? 8.5 : 11,
+        sessionCostUsd: brightness == Brightness.light ? 10 : 11,
       );
       for (final action in ['取消', 'Escape', '继续发送']) {
         final send = FlintNextTurnBudgetDialog.show(

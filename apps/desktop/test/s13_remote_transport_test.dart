@@ -866,7 +866,7 @@ void main() {
       await tester.pump();
       await tester.pump();
       final start = tester.binding.clock.now();
-      await openSettingsSection(tester, '连接与远端服务');
+      await openSettingsSection(tester, '远端连接');
       final retry = tester.widget<FlintButton>(
         find.ancestor(
           of: find.text('立即重连'),
@@ -951,7 +951,7 @@ void main() {
       await until(() => a.requests.length == startup.length);
       expect(find.textContaining('开发机'), findsNothing);
       expect(a.requests.map((r) => r['type']), startup);
-      await openSettingsSection(tester, '连接与远端服务');
+      await openSettingsSection(tester, '远端连接');
       expect(find.text('当前连接 · 开发机'), findsOneWidget);
       expect(find.text('已连接'), findsOneWidget);
       expect(find.text('连接管理'), findsOneWidget);
@@ -967,7 +967,7 @@ void main() {
       expect(b.requests.map((r) => r['type']), startup);
       expect(find.textContaining('构建机'), findsNothing);
       expect(find.text('新对话'), findsWidgets);
-      await openSettingsSection(tester, '连接与远端服务');
+      await openSettingsSection(tester, '远端连接');
       expect(find.text('当前连接 · 构建机'), findsOneWidget);
       expect(find.text('已连接'), findsOneWidget);
       b.peers.single.destroy();
@@ -1024,7 +1024,7 @@ void main() {
         expect(find.textContaining('已断开'), findsNothing);
         expect(find.textContaining('开发机'), findsNothing);
         expect(find.text('立即重连'), findsNothing);
-        await openSettingsSection(tester, '连接与远端服务');
+        await openSettingsSection(tester, '远端连接');
         expect(find.textContaining('已断开'), findsOneWidget);
         reject = false;
         await tester.tap(find.text('立即重连'));

@@ -93,6 +93,7 @@ Future<void> _open(WidgetTester tester, _Review service) async {
     ),
   );
   await tester.pumpAndSettle();
+  await _tap(tester, '技能与 MCP');
   await _tap(tester, 'MCP 服务');
   await _tap(tester, '预设模板');
 }
@@ -262,7 +263,10 @@ void main() {
     expect(find.text('批准登记'), findsNothing);
     expect(find.text('登记本地 MCP 服务'), findsOneWidget);
     expect(service.decisions, isEmpty);
-    expect(service.commands.single, isA<DesktopCommandMcpServers>());
+    expect(service.commands, [
+      isA<DesktopCommandListSkills>(),
+      isA<DesktopCommandMcpServers>(),
+    ]);
   });
 
   testWidgets('a DevTools draft needs a loopback MCP address and a review', (
@@ -292,7 +296,10 @@ void main() {
     expect(find.textContaining('未收到与草稿匹配'), findsOneWidget);
     expect(find.text('批准登记'), findsNothing);
     expect(service.decisions, isEmpty);
-    expect(service.commands, hasLength(1));
+    expect(service.commands, [
+      isA<DesktopCommandListSkills>(),
+      isA<DesktopCommandMcpServers>(),
+    ]);
 
     service.proposalReply = null;
     service.resolutionReply = const DesktopReplyMcpServers(servers: []);
@@ -301,7 +308,10 @@ void main() {
     expect(find.textContaining('未能确认 MCP 审批结果'), findsOneWidget);
     expect(find.text('登记本地 MCP 服务'), findsOneWidget);
     expect(find.text('测试连接'), findsNothing);
-    expect(service.commands, hasLength(1));
+    expect(service.commands, [
+      isA<DesktopCommandListSkills>(),
+      isA<DesktopCommandMcpServers>(),
+    ]);
   });
 
   for (final t in kFlintMcpTemplates) {
@@ -327,7 +337,10 @@ void main() {
         tester.widget<FlintSwitch>(find.byType(FlintSwitch)).value,
         t.suggestedReadOnly,
       );
-      expect(service.commands.single, isA<DesktopCommandMcpServers>());
+      expect(service.commands, [
+        isA<DesktopCommandListSkills>(),
+        isA<DesktopCommandMcpServers>(),
+      ]);
       expect(service.requests, isEmpty);
       expect(service.decisions, isEmpty);
 
@@ -371,12 +384,15 @@ void main() {
       staleApprove();
       await tester.pumpAndSettle();
       expect(service.decisions, hasLength(1));
-      expect(service.commands, hasLength(1));
+      expect(service.commands, [
+        isA<DesktopCommandListSkills>(),
+        isA<DesktopCommandMcpServers>(),
+      ]);
       await _tap(tester, '批准登记');
       expect(service.decisions, hasLength(2));
       expect(service.decisions.last.requestId, 'review-2');
       expect(service.decisions.last.approved, isTrue);
-      expect(service.commands, hasLength(2));
+      expect(service.commands, hasLength(3));
       expect(service.commands.last, isA<DesktopCommandMcpServers>());
       expect(find.text('测试连接'), findsOneWidget);
     });

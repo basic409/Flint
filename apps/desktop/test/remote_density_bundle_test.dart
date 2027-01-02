@@ -223,7 +223,7 @@ void main() {
       },
     );
     expect(_retry, findsNothing);
-    await openSettingsSection(tester, '连接与远端服务');
+    await openSettingsSection(tester, '远端连接');
     await _tap(tester, _retry);
     await tester.pump(const Duration(seconds: 1));
     expect(_retry, findsNothing);
@@ -252,7 +252,7 @@ void main() {
     final time = find.textContaining('最近请求往返');
     expect(time, findsNothing);
     expect(find.textContaining('可达 · 9999 ms'), findsNothing);
-    await openSettingsSection(tester, '连接与远端服务');
+    await openSettingsSection(tester, '远端连接');
     final text = tester.widget<Text>(time);
     final ms = int.parse(
       RegExp(r'([0-9]+) ms').firstMatch(text.data!)!.group(1)!,
@@ -294,7 +294,7 @@ void main() {
     await _until(tester, () => _templatesReceived(tester));
     await tester.enterText(_composer, '重连时保留的草稿');
 
-    await openSettingsSection(tester, '连接与远端服务');
+    await openSettingsSection(tester, '远端连接');
     final prefs = _prefs(tester);
     server.peers.single.destroy();
     for (final (i, delay) in [500, 1000, 2000].indexed) {
@@ -470,7 +470,7 @@ void main() {
         return _reply(command);
       },
     );
-    await openSettingsSection(tester, '连接与远端服务');
+    await openSettingsSection(tester, '远端连接');
     expect(find.textContaining('已断开'), findsOneWidget);
     await tester.pump(const Duration(seconds: 2));
     expect(attempts, 1);
@@ -492,7 +492,7 @@ void main() {
         return _reply(command);
       },
     );
-    await openSettingsSection(tester, '连接与远端服务');
+    await openSettingsSection(tester, '远端连接');
     expect(find.text('连接管理'), findsOneWidget);
     await _tap(tester, find.text('设为默认'));
     await tester.pumpAndSettle();
@@ -550,7 +550,7 @@ void main() {
     );
     final count = commands.length;
     final initial = tester.getRect(_inspector);
-    await openSettingsSection(tester, '常规与快捷键');
+    await openSettingsSection(tester, '通用');
     for (final (key, size) in [
       (LogicalKeyboardKey.minus, ReadingSize.small),
       (LogicalKeyboardKey.digit0, ReadingSize.standard),
@@ -610,7 +610,7 @@ void main() {
   testWidgets('常规设置只列出字号快捷键，不重复提供排版控制', (tester) async {
     await _mount(tester);
     await _ctrl(tester, LogicalKeyboardKey.equal);
-    await openSettingsSection(tester, '常规与快捷键');
+    await openSettingsSection(tester, '通用');
     await tester.pumpAndSettle();
     for (final chord in ['Ctrl+=', 'Ctrl+-', 'Ctrl+0']) {
       expect(find.text(chord), findsOneWidget);
@@ -662,13 +662,14 @@ void main() {
     addTearDown(server.close);
     await _mount(tester, command: null, port: server.port);
     await _until(tester, () => _templatesReceived(tester));
-    await openSettingsSection(tester, '连接与远端服务');
+    await openSettingsSection(tester, '远端连接');
     expect(find.text('连接管理'), findsOneWidget);
     expect(find.text('应用更新'), findsOneWidget);
-    await _tap(tester, find.text('工作区设置'));
+    await _tap(tester, find.text('工作区'));
     await tester.pumpAndSettle();
     await _until(tester, () => find.text('Ubuntu').evaluate().isNotEmpty);
     expect(peers['GetWorkspaceRuntimeEnv'], same(peers['Sessions']));
+    await _tap(tester, find.text('技能与 MCP'));
     await _tap(tester, find.text('MCP 服务'));
     await tester.pumpAndSettle();
     await _until(
@@ -760,7 +761,7 @@ void main() {
       await _mount(tester, brightness: brightness);
       expect(tester.getSize(_inspector).height, 32);
       await _ctrl(tester, LogicalKeyboardKey.equal);
-      await openSettingsSection(tester, '连接与远端服务');
+      await openSettingsSection(tester, '远端连接');
       await tester.pumpAndSettle();
       _expectFlat(tester, find.byType(RemoteDaemonPanel));
       final add = find.ancestor(
@@ -785,7 +786,7 @@ void main() {
       expect(find.textContaining('正在重连'), findsNothing);
       expect(find.textContaining('开发机'), findsNothing);
       expect(find.text('新对话').hitTestable(), findsWidgets);
-      await openSettingsSection(tester, '连接与远端服务');
+      await openSettingsSection(tester, '远端连接');
       expect(find.textContaining('正在重连'), findsOneWidget);
       expect(_retry.hitTestable(), findsOneWidget);
       expect(tester.takeException(), isNull);

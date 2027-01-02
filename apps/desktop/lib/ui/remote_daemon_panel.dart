@@ -21,7 +21,13 @@ extension on DaemonHealth {
 }
 
 class RemoteDaemonPanel extends StatefulWidget {
-  const RemoteDaemonPanel({super.key, required this.store, this.transport});
+  const RemoteDaemonPanel({
+    super.key,
+    required this.store,
+    this.transport,
+    this.embedded = false,
+  });
+  final bool embedded;
 
   final DaemonProfileStore store;
   final DaemonTransport? transport;
@@ -72,7 +78,14 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
         final editing = _editing;
         return ListView(
           key: ValueKey(editing?.id),
-          padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+          shrinkWrap: widget.embedded,
+          primary: !widget.embedded,
+          physics: widget.embedded
+              ? const NeverScrollableScrollPhysics()
+              : null,
+          padding: widget.embedded
+              ? const EdgeInsets.symmetric(vertical: 12)
+              : const EdgeInsets.fromLTRB(28, 24, 28, 36),
           children: [
             Wrap(
               alignment: WrapAlignment.spaceBetween,
@@ -87,7 +100,7 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
                       ? '新增连接'
                       : '编辑连接',
                   style: FlintText.style(
-                    size: 22,
+                    size: 16,
                     weight: FontWeight.w600,
                     color: p.fg,
                   ),
@@ -204,8 +217,9 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
       margin: const EdgeInsets.only(bottom: 14),
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
       decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(14),
+        color: p.bg,
+        border: p.hairline,
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

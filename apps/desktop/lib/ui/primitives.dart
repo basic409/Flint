@@ -777,6 +777,26 @@ class FlintFocusRing extends StatelessWidget {
   }
 }
 
+/// A group of controls with matching corners, inset field borders and timing.
+class FlintControlTheme extends InheritedWidget {
+  const FlintControlTheme({
+    super.key,
+    required this.radius,
+    required this.duration,
+    required super.child,
+  });
+
+  final double radius;
+  final Duration duration;
+
+  static FlintControlTheme? maybeOf(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<FlintControlTheme>();
+
+  @override
+  bool updateShouldNotify(FlintControlTheme oldWidget) =>
+      oldWidget.radius != radius || oldWidget.duration != duration;
+}
+
 /// Single-click tactile desktop button with keyboard-only focus feedback.
 class FlintButton extends StatefulWidget {
   const FlintButton({
@@ -892,11 +912,11 @@ class _FlintButtonState extends State<FlintButton> {
     final reason = enabled ? null : widget.disabledTooltip;
     final locked = !enabled && widget.showLockBadge;
     final iconOnly = widget.label == null && widget.icon != null;
+    final controls = FlintControlTheme.maybeOf(context);
+    final radius = controls?.radius ?? FlintButtonSize.radius;
     final OutlinedBorder shape = widget.circular
         ? const CircleBorder()
-        : RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(FlintButtonSize.radius),
-          );
+        : RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius));
 
     Color bg(Set<WidgetState> states) {
       if (widget.danger) {
@@ -1009,12 +1029,14 @@ class _FlintButtonState extends State<FlintButton> {
     // Animate the fill only. Pointer targets and glyphs stay pixel-aligned,
     // and a fast release interpolates from the current shade.
     Widget button = TweenAnimationBuilder<Color?>(
-      duration: FlintMotion.resolve(
-        context,
-        _states.value.contains(WidgetState.pressed)
-            ? FlintMotion.press
-            : FlintMotion.hover,
-      ),
+      duration:
+          controls?.duration ??
+          FlintMotion.resolve(
+            context,
+            _states.value.contains(WidgetState.pressed)
+                ? FlintMotion.press
+                : FlintMotion.hover,
+          ),
       curve: Curves.easeOut,
       tween: ColorTween(end: bg(_states.value)),
       child: child,
@@ -1089,6 +1111,7 @@ class _FlintButtonState extends State<FlintButton> {
 
     button = FlintFocusRing(
       focusNode: widget.focusNode,
+      radius: radius,
       circular: widget.circular,
       inverse: widget.primary && !widget.danger,
       child: button,
@@ -1620,6 +1643,8 @@ class _FlintPillTabsState extends State<FlintPillTabs>
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final count = widget.labels.length;
+    final controls = FlintControlTheme.maybeOf(context);
+    final radius = controls?.radius ?? _itemRadius;
     if (count == 0) return const SizedBox.shrink();
     final totalHeight =
         (widget.vertical ? count : 1) * widget.itemHeight +
@@ -1627,7 +1652,9 @@ class _FlintPillTabsState extends State<FlintPillTabs>
         6 +
         (widget.vertical ? widget.groupTitles.length * _headingHeight : 0);
     // The outline uses one pixel of the existing three-pixel inset.
-    final outerRadius = widget.outlined ? 10.0 : FlintButtonSize.radius + 3;
+    final outerRadius = widget.outlined
+        ? 10.0
+        : (controls?.radius ?? FlintButtonSize.radius) + 3;
 
     return Container(
       height: totalHeight,
@@ -1671,7 +1698,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           color: p.accentSurface,
-                          borderRadius: BorderRadius.circular(_itemRadius),
+                          borderRadius: BorderRadius.circular(radius),
                         ),
                         child: widget.vertical
                             ? Align(
@@ -1737,11 +1764,16 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                       width: width(i),
                       height: widget.itemHeight,
                       child: FlintFocusRing(
-                        radius: widget.vertical ? 9 : 7,
+                        radius: controls?.radius ?? (widget.vertical ? 9 : 7),
                         child: ValueListenableBuilder(
                           valueListenable: FlintFocusRing._navigation,
-                          builder: (_, keyboard, _) =>
-                              _buildTabItem(p, i, keyboard),
+                          builder: (_, keyboard, _) => _buildTabItem(
+                            p,
+                            i,
+                            keyboard,
+                            radius,
+                            controls?.duration,
+                          ),
                         ),
                       ),
                     ),
@@ -1755,7 +1787,13 @@ class _FlintPillTabsState extends State<FlintPillTabs>
     );
   }
 
-  Widget _buildTabItem(FlintPalette p, int i, bool keyboard) {
+  Widget _buildTabItem(
+    FlintPalette p,
+    int i,
+    bool keyboard,
+    double radius,
+    Duration? duration,
+  ) {
     final selected = i == widget.index;
     Color foreground(Set<WidgetState> states) {
       if (states.contains(WidgetState.pressed)) return p.fg;
@@ -1771,7 +1809,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
       child: TextButton(
         onPressed: () => widget.onChanged(i),
         style: ButtonStyle(
-          animationDuration: FlintMotion.instant,
+          animationDuration: duration ?? FlintMotion.instant,
           minimumSize: const WidgetStatePropertyAll(Size.zero),
           tapTargetSize: MaterialTapTargetSize.shrinkWrap,
           overlayColor: const WidgetStatePropertyAll(Colors.transparent),
@@ -1788,9 +1826,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
             return Colors.transparent;
           }),
           shape: WidgetStatePropertyAll(
-            RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(_itemRadius),
-            ),
+            RoundedRectangleBorder(borderRadius: BorderRadius.circular(radius)),
           ),
           side: const WidgetStatePropertyAll(BorderSide.none),
           alignment: widget.vertical ? Alignment.centerLeft : Alignment.center,
@@ -1848,6 +1884,12 @@ class _FlintSwitchState extends State<FlintSwitch>
     final target = widget.value ? 1.0 : 0.0;
     if (MediaQuery.disableAnimationsOf(context)) {
       _ctrl.value = target;
+    } else if (FlintControlTheme.maybeOf(context) != null) {
+      _ctrl.animateTo(
+        target,
+        duration: FlintMotion.close,
+        curve: Curves.easeOut,
+      );
     } else {
       _ctrl.animateWith(
         SpringSimulation(
@@ -1883,7 +1925,9 @@ class _FlintSwitchState extends State<FlintSwitch>
         child: TextButton(
           onPressed: widget.onChanged,
           style: ButtonStyle(
-            animationDuration: FlintMotion.resolve(context, FlintMotion.hover),
+            animationDuration:
+                FlintControlTheme.maybeOf(context)?.duration ??
+                FlintMotion.resolve(context, FlintMotion.hover),
             minimumSize: const WidgetStatePropertyAll(Size.zero),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             alignment: Alignment.centerLeft,
@@ -1964,13 +2008,14 @@ class _FlintFieldFrameState extends State<FlintFieldFrame> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final radius = BorderRadius.circular(widget.radius);
+    final controls = FlintControlTheme.maybeOf(context);
+    final radius = BorderRadius.circular(controls?.radius ?? widget.radius);
     final edge = !widget.enabled
         ? null
         : widget.keyboardFocused
         ? p.fg
         : widget.focused
-        ? p.divider.withValues(alpha: .36)
+        ? p.divider.withValues(alpha: controls == null ? .36 : .66)
         : _hover
         ? p.divider.withValues(alpha: .18)
         : null;
@@ -1987,7 +2032,7 @@ class _FlintFieldFrameState extends State<FlintFieldFrame> {
             borderRadius: radius,
             border: edge != null
                 ? Border.all(color: edge)
-                : widget.outlined
+                : widget.outlined || controls != null
                 ? p.hairline
                 : null,
           ),
@@ -2377,7 +2422,11 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 
   Widget _popupSurface(FlintPalette p, {required Widget child}) {
     final radius = BorderRadius.circular(
-      widget.outlined ? 10 : FlintButtonSize.radius + _inset,
+      widget.outlined
+          ? 10
+          : (FlintControlTheme.maybeOf(context)?.radius ??
+                    FlintButtonSize.radius) +
+                _inset,
     );
     final surface = DecoratedBox(
       decoration: BoxDecoration(
@@ -2727,6 +2776,7 @@ class _MenuRowState extends State<_MenuRow>
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final controls = FlintControlTheme.maybeOf(context);
     return MouseRegion(
       cursor: SystemMouseCursors.click,
       onHover: (_) => widget.onHover(),
@@ -2739,7 +2789,8 @@ class _MenuRowState extends State<_MenuRow>
         onTapUp: (_) => setState(() => _pressed = false),
         onTapCancel: () => setState(() => _pressed = false),
         onTap: widget.onTap,
-        child: Container(
+        child: AnimatedContainer(
+          duration: controls?.duration ?? Duration.zero,
           margin: const EdgeInsets.symmetric(vertical: 2),
           padding: const EdgeInsets.symmetric(horizontal: 10),
           clipBehavior: widget.outlined ? Clip.antiAlias : Clip.none,
@@ -2757,8 +2808,10 @@ class _MenuRowState extends State<_MenuRow>
                 ? p.popoverActive
                 : widget.highlighted
                 ? p.popoverHover
-                : null,
-            borderRadius: BorderRadius.circular(8),
+                : controls == null
+                ? null
+                : Colors.transparent,
+            borderRadius: BorderRadius.circular(controls?.radius ?? 8),
           ),
           child: Row(
             spacing: 8,

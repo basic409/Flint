@@ -304,7 +304,7 @@ void main() {
           provider: 'p',
           model: 'worker',
           role: ModelRole.executor,
-          contextUsed: 80,
+          contextUsed: 100,
           confidence: Confidence.reported,
         ),
       ),
@@ -337,7 +337,7 @@ void main() {
           provider: 'p',
           model: 'plan',
           role: ModelRole.planner,
-          contextUsed: 190,
+          contextUsed: 200,
           confidence: Confidence.reported,
         ),
       ),
@@ -372,8 +372,8 @@ void main() {
     await tester.tap(find.text('本地 · 执行模型'));
     await tester.pumpAndSettle();
     expect(find.textContaining('规划模型 · '), findsNothing);
-    expect(find.textContaining('上下文已用 80%'), findsOneWidget);
-    expect(find.text('80 / 100'), findsOneWidget);
+    expect(find.textContaining('上下文已用 100%'), findsOneWidget);
+    expect(find.text('100 / 100'), findsOneWidget);
   });
 
   testWidgets('会话菜单和 Git 操作跟随同一项目中任务的开始与结束', (tester) async {

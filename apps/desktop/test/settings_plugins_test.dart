@@ -104,7 +104,6 @@ void main() {
       for (final text in [
         '项目样式',
         'style',
-        '工作区',
         '覆盖全局',
         'Hooks 1',
         'Skills 3',
@@ -115,6 +114,10 @@ void main() {
       ]) {
         expect(find.text(text), findsOneWidget);
       }
+      expect(
+        find.descendant(of: find.byType(ListView), matching: find.text('工作区')),
+        findsOneWidget,
+      );
       expect(find.textContaining('flint plugins init <name>'), findsOneWidget);
       expect(find.textContaining('BLAKE3'), findsOneWidget);
       expect(find.text('恢复默认'), findsNothing);

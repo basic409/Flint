@@ -65,7 +65,15 @@ void expectPalette(WidgetTester tester, Finder root, {bool highRisk = false}) {
       expect(decoration.boxShadow, isNull);
       expect(decoration.gradient, isNull);
       checkColor(decoration.color, p.dangerBg);
-      expect(decoration.border, anyOf(isNull, p.hairline));
+      expect(
+        decoration.border,
+        anyOf(
+          isNull,
+          p.hairline,
+          Border(right: BorderSide(color: p.divider)),
+          Border(bottom: BorderSide(color: p.divider)),
+        ),
+      );
     }
   }
   for (final text in descendants<Text>()) {
@@ -194,7 +202,7 @@ void main() {
       await tap(tester, find.text('本地 CLI 引擎'));
       expect(find.text('我的引擎'), findsOneWidget);
       expectPalette(tester, find.byType(FlintSettings));
-      await tap(tester, find.text('编排与路由'));
+      await tap(tester, find.text('角色编排'));
       expect(find.text('规划：Codex → 执行：Claude Code'), findsOneWidget);
       expectPalette(tester, find.byType(FlintSettings));
     });
@@ -226,22 +234,24 @@ void main() {
     await tester.binding.setSurfaceSize(const Size(960, 540));
     await tester.pumpAndSettle();
     for (final (label, content) in [
-      ('编排与路由', '规划：Codex → 执行：One'),
+      ('角色编排', '规划：Codex → 执行：One'),
+      ('技能与 MCP', '本地技能'),
       ('MCP 服务', '尚未登记任何 MCP 服务'),
-      ('工作区设置', '尚未选择工作区'),
+      ('提示模板', '新增模板'),
+      ('工作区', '尚未选择工作区'),
       ('项目记忆', '请先在当前会话中选择工作区，再管理项目记忆。'),
-      ('本地 CLI 引擎', '探测本机 CLI'),
-      ('预算与上下文', '费用上限与上下文提醒'),
       ('项目验证', '任务结束前验证'),
-      ('常用提示模板', '新增模板'),
-      ('编排与路由', '规划：Codex → 执行：One'),
+      ('模型与厂商', '添加厂商'),
+      ('本地 CLI 引擎', '探测本机 CLI'),
+      ('通用', '暗色外观'),
+      ('角色编排', '规划：Codex → 执行：One'),
     ]) {
       await tap(tester, find.text(label));
       expect(tester.takeException(), isNull, reason: label);
       expect(find.text(content), findsOneWidget, reason: label);
     }
     expect(commands.whereType<DesktopCommandMcpServers>(), hasLength(1));
-    expect(commands.whereType<DesktopCommandGetBudgetSummary>(), hasLength(1));
+    expect(commands.whereType<DesktopCommandGetBudgetSummary>(), isEmpty);
     expect(commands.whereType<DesktopCommandSetRouting>(), isEmpty);
   });
 
@@ -270,7 +280,7 @@ void main() {
         ),
       ),
     );
-    await tap(tester, find.text('编排与路由'));
+    await tap(tester, find.text('角色编排'));
     expect(find.textContaining('本机官方登录态'), findsOneWidget);
     Future<void> choose(String role, String label) async {
       await tap(tester, find.byKey(ValueKey('routing-$role')));

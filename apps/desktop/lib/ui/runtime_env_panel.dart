@@ -24,8 +24,9 @@ class RuntimeEnvPanel extends StatelessWidget {
       width: double.infinity,
       padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
-        color: p.surface,
-        borderRadius: BorderRadius.circular(14),
+        color: p.bg,
+        border: p.hairline,
+        borderRadius: BorderRadius.circular(10),
       ),
       // Dispose drafts and ignore pending replies when switching workspaces.
       child: current == null
@@ -204,7 +205,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
     final note = FlintText.style(size: 13, color: p.muted, height: 1.45);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 14,
+      spacing: 12,
       children: [
         Text(
           widget.workspace.displayName,
@@ -214,6 +215,11 @@ class _RuntimeFormState extends State<_RuntimeForm> {
             weight: FontWeight.w600,
           ),
         ),
+        SelectableText(
+          widget.workspace.rootPath,
+          style: FlintText.style(size: 12, color: p.muted, monospace: true),
+        ),
+        Divider(height: 1, thickness: 1, color: p.divider),
         if (!_loaded && _busy) Text('正在读取工作区运行环境…', style: note),
         if (_loaded) ...[
           IgnorePointer(

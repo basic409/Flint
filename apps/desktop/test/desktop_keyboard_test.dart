@@ -1,6 +1,7 @@
 import 'package:flint/generated/protocol.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/desktop_shortcuts.dart';
+import 'package:flint/ui/display_prefs.dart';
 import 'package:flint/ui/search_palette.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
@@ -75,6 +76,47 @@ Future<void> _ctrl(WidgetTester tester, LogicalKeyboardKey key) async {
 }
 
 void main() {
+  testWidgets('设置快捷搜索、方向键过滤与对话字号联动', (tester) async {
+    await _mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.comma);
+    final search = _fields.first;
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isTrue);
+    await tester.enterText(search, 'CLI');
+    await tester.pumpAndSettle();
+    expect(find.text('工作区与扩展'), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    expect(find.text('探测本机 CLI'), findsOneWidget);
+    await tester.enterText(search, '');
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    expect(find.text('添加厂商'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
+    expect(find.text('暗色外观'), findsOneWidget);
+    expect(find.text('连接管理'), findsNothing);
+    await tester.tap(find.text('110%'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<FlintDisplay>(find.byType(FlintDisplay)).notifier!.size,
+      ReadingSize.large,
+    );
+    final shortcut = _fields.at(1);
+    await tester.tap(shortcut);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+    expect(tester.widget<TextField>(shortcut).focusNode!.hasFocus, isTrue);
+    await _ctrl(tester, LogicalKeyboardKey.keyF);
+    expect(tester.widget<TextField>(search).focusNode!.hasFocus, isTrue);
+    await tester.enterText(search, 'MCP');
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(find.text('添加服务'), findsOneWidget);
+    expect(find.text('引擎与编排'), findsNothing);
+  });
+
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
   test('desktop chords match the daemon vocabulary without debug labels', () {
     expect(
@@ -109,7 +151,7 @@ void main() {
       expect(_palette, findsNothing);
 
       await _ctrl(tester, LogicalKeyboardKey.comma);
-      await tester.tap(find.text('常规与快捷键'));
+      await tester.tap(find.text('通用'));
       await tester.pumpAndSettle();
       expect(
         tester.widget<TextField>(_fields.at(1)).controller!.text,
@@ -235,7 +277,7 @@ void main() {
     await _mount(tester);
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('常规与快捷键'));
+    await tester.tap(find.text('通用'));
     await tester.pumpAndSettle();
     await tester.enterText(_fields.at(2), 'f8');
     await tester.tap(find.text('保存快捷键'));
@@ -250,7 +292,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.escape);
     await tester.pumpAndSettle();
     await _ctrl(tester, LogicalKeyboardKey.comma);
-    await tester.tap(find.text('常规与快捷键'));
+    await tester.tap(find.text('通用'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('恢复默认'));
     await tester.pumpAndSettle();

@@ -388,7 +388,7 @@ void main() {
                   ),
                   FlintBudgetBanner(
                     alert: evaluateBudgetAlert(
-                      meter: const ContextMeter(used: 90, limit: 100),
+                      meter: const ContextMeter(used: 100, limit: 100),
                     ),
                     onCompact: () {},
                     onDismiss: () {},
@@ -683,8 +683,27 @@ void main() {
         await _mount(tester, size, brightness);
         await _tap(tester, find.text('设置'));
         Future<void> section(String name) async {
-          await _tap(tester, _inside(FlintPillTabs, find.text(name)));
+          await _tap(tester, find.text(name));
           _checkSurfaces(tester);
+        }
+
+        void checkFields() {
+          final fields = _inside(FlintSettings, find.byType(FlintField));
+          expect(fields, findsAtLeastNWidgets(2));
+          for (final field in tester.widgetList<FlintField>(fields)) {
+            final frame = find.byWidget(field);
+            final dimensions = tester.getSize(frame);
+            final text = find.descendant(
+              of: frame,
+              matching: find.byType(EditableText),
+            );
+            expect(
+              tester.getCenter(text).dy,
+              closeTo(tester.getCenter(frame).dy, 1.5),
+            );
+            expect(dimensions.height, 36);
+            expect(dimensions.width, greaterThanOrEqualTo(96));
+          }
         }
 
         Future<void> form(String open, String submit) async {
@@ -695,14 +714,7 @@ void main() {
           await tester.ensureVisible(save);
           await tester.pumpAndSettle();
           _checkRow(tester, [_button('取消'), save], height: 36, gap: 8);
-          for (final field in _inside(
-            FlintSettings,
-            find.byType(FlintField),
-          ).evaluate()) {
-            final dimensions = (field.renderObject! as RenderBox).size;
-            expect(dimensions.height, 36);
-            expect(dimensions.width, greaterThanOrEqualTo(96));
-          }
+          checkFields();
           _checkSurfaces(tester);
           await _tap(tester, _button('取消'));
         }
@@ -715,18 +727,10 @@ void main() {
         _checkSurfaces(tester);
         await _tap(tester, _button('关闭'));
         await form('添加厂商', '保存厂商');
-        await section('模型与费率');
+        await section('模型选择');
         await form('添加模型', '保存模型');
         await _tap(tester, _button('添加模型'));
-        final toggleRow = find
-            .ancestor(of: find.text('自定义单价与倍率'), matching: find.byType(Row))
-            .first;
-        final toggle = find.descendant(
-          of: toggleRow,
-          matching: find.byType(FlintSwitch),
-        );
-        await tester.ensureVisible(toggle);
-        await _tap(tester, toggle);
+        expect(find.text('自定义单价与倍率'), findsNothing);
         final modelId = find.byWidgetPredicate(
           (w) =>
               w is FlintField && (w.hint?.contains('deepseek-chat') ?? false),
@@ -736,8 +740,15 @@ void main() {
           'model',
         );
         await tester.pumpAndSettle();
-        expect(tester.getSize(_button('填入参考价')).height, 32);
+        expect(_button('填入参考价'), findsNothing);
         _checkSurfaces(tester);
+        await section('本地 CLI 引擎');
+        await _tap(tester, _button('添加自定义 CLI'));
+        await tester.ensureVisible(_button('保存引擎'));
+        await tester.pumpAndSettle();
+        checkFields();
+        _checkSurfaces(tester);
+        await section('工作区');
         await section('项目验证');
         expect(tester.getSize(_button('检测项目验证预设')).height, 36);
         await _tap(tester, _button('检测项目验证预设'));
@@ -746,7 +757,8 @@ void main() {
         await tester.ensureVisible(_button('保存验证预设'));
         expect(tester.getSize(_button('保存验证预设')).height, 36);
         _checkSurfaces(tester);
-        await section('常用提示模板');
+        await section('技能与 MCP');
+        await section('提示模板');
         _checkRow(
           tester,
           [_button('新增模板'), _button('导入 JSON'), _button('导出 JSON')],
@@ -763,8 +775,9 @@ void main() {
         _checkRow(tester, [_button('取消'), _button('保存模板')], height: 36, gap: 8);
         _checkSurfaces(tester);
         await _tap(tester, _button('取消'));
-        await section('编排与路由');
+        await section('角色编排');
         expect(find.text('默认执行模型'), findsOneWidget);
+        await section('技能与 MCP');
         await section('MCP 服务');
         _checkRow(tester, [
           find.byTooltip('刷新 MCP 列表'),
@@ -776,30 +789,19 @@ void main() {
         _checkSurfaces(tester);
         await _tap(tester, find.byTooltip('关闭模板'));
         await form('添加服务', '发起审批登记');
-        await section('常规与快捷键');
-        for (final field in [
-          find.widgetWithText(FlintField, '搜索设置'),
-          _key('shortcut-new_session'),
-          _key('shortcut-search'),
-          _key('shortcut-toggle_left'),
-        ]) {
-          final text = find.descendant(
-            of: field,
-            matching: find.byType(EditableText),
-          );
-          expect(
-            tester.getCenter(text).dy,
-            closeTo(tester.getCenter(field).dy, 1.5),
-          );
-        }
+        await section('通用');
+        expect(
+          _inside(FlintSettings, find.byType(FlintField)),
+          findsNWidgets(6),
+        );
+        checkFields();
         _checkRow(
           tester,
           [_button('恢复默认'), _button('保存快捷键')],
           height: 36,
           gap: 8,
         );
-        await section('预算与上下文');
-        expect(tester.getSize(_button('保存预算')).height, 36);
+        expect(_button('保存预算'), findsNothing);
         await _tap(tester, _button('应用更新'));
         expect(tester.getSize(_button('检查更新')).height, 32);
         _checkSurfaces(tester);

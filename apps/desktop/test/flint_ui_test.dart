@@ -308,10 +308,18 @@ void main() {
         expect(find.text('请检查网络后重试。'), findsNothing);
         await tester.tap(find.text('设置'));
         await tester.pumpAndSettle();
-        await tester.enterText(find.byType(TextField).first, '升级');
+        await tester.enterText(
+          find
+              .descendant(
+                of: find.byType(FlintSettings),
+                matching: find.byType(TextField),
+              )
+              .first,
+          '升级',
+        );
         await tester.pumpAndSettle();
-        expect(find.text('应用更新'), findsOneWidget);
-        await tester.tap(find.text('应用更新'));
+        expect(find.text('通用'), findsOneWidget);
+        await tester.tap(find.text('通用'));
         await tester.pumpAndSettle();
         expect(find.text('请检查网络后重试。'), findsOneWidget);
         expect(find.textContaining('上次检查'), findsNothing);
@@ -371,6 +379,8 @@ void main() {
         await tester.pump();
         expect(calls.whereType<DesktopCommandCreate>(), hasLength(1));
         await tester.tap(find.text('设置'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('通用'));
         await tester.pumpAndSettle();
         await tester.tap(find.text('应用更新'));
         await tester.pumpAndSettle();
@@ -707,6 +717,8 @@ void main() {
         },
       );
       await tester.tap(find.text('设置'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('技能与 MCP'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('MCP 服务'));
       await tester.pumpAndSettle();
@@ -1510,7 +1522,7 @@ void main() {
     });
   });
 
-  testWidgets('费用接近上限时确认再发送，取消保留草稿，未知费用直接发送', (tester) async {
+  testWidgets('费用达到已设上限时确认再发送，取消保留草稿，未知费用直接发送', (tester) async {
     final sends = <DesktopCommandSend>[];
     var known = true;
     await _pumpShell(tester, (cmd) async {
@@ -1524,7 +1536,7 @@ void main() {
                 currency: 'USD',
                 confidence: Confidence.reported,
                 requestCount: WireU64('1'),
-                amount: '8.5',
+                amount: '10',
               ),
           ],
         );
@@ -1752,7 +1764,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('双模型编排'));
     await tester.pumpAndSettle();
-    expect(find.text('上下文压缩'), findsOneWidget);
+    expect(find.text('编排方式'), findsOneWidget);
+    expect(find.text('高级压缩设置'), findsOneWidget);
   });
 
   testWidgets(
@@ -2919,40 +2932,40 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
-      final tabs = find.descendant(
-        of: find.byType(FlintSettings),
-        matching: find.byWidgetPredicate(
-          (w) => w is FlintPillTabs && w.vertical,
-        ),
-      );
-      final menu = tester.widget<FlintPillTabs>(tabs);
+      expect(find.text('引擎与编排'), findsOneWidget);
+      expect(find.text('工作区与扩展'), findsOneWidget);
+      final icons = <IconData?>{};
+      expect(find.text('应用'), findsOneWidget);
+      final pages = [
+        '模型与厂商',
+        '本地 CLI 引擎',
+        '角色编排',
+        '工作区',
+        '插件',
+        '技能与 MCP',
+        '通用',
+      ];
+      for (var i = 0; i < pages.length; i++) {
+        final row = find.byKey(ValueKey('settings-page-$i'));
+        expect(
+          find.descendant(of: row, matching: find.text(pages[i])),
+          findsOneWidget,
+        );
+        expect(tester.getSize(row).height, 38);
+        icons.add(
+          tester
+              .widget<Icon>(
+                find.descendant(of: row, matching: find.byType(Icon)),
+              )
+              .icon,
+        );
+      }
+      expect(icons, hasLength(pages.length));
       expect(
-        menu.labels,
-        containsAll([
-          '编排与路由',
-          'MCP 服务',
-          '工作区设置',
-          '本地 CLI 引擎',
-          '预算与上下文',
-          '本地技能',
-          '项目验证',
-          '常用提示模板',
-        ]),
+        find.byKey(ValueKey('settings-page-${pages.length}')),
+        findsNothing,
       );
-      expect(menu.itemHeight, FlintButtonSize.compact.height);
-      // Four pixels between rows and three on each outer edge.
-      expect(
-        tester.getSize(tabs).height,
-        lessThanOrEqualTo(
-          FlintButtonSize.compact.height * menu.labels.length +
-              4 * (menu.labels.length - 1) +
-              6,
-        ),
-      );
-      expect(
-        tester.getSize(tabs).height,
-        menu.labels.length * (FlintButtonSize.compact.height + 4) + 2,
-      );
+      expect(find.text('预算与上下文'), findsNothing);
 
       // Editing an existing provider expands downward directly below its card.
       final providerText = find.text('DeepSeek');
@@ -2962,14 +2975,14 @@ void main() {
       final formRect = tester.getRect(find.text('编辑厂商'));
       expect(formRect.top, greaterThan(providerRect.bottom));
 
-      await tester.tap(find.text('模型与费率'));
+      await tester.tap(find.text('模型选择'));
       await tester.pumpAndSettle();
       expect(find.text('一键获取远端模型'), findsOneWidget);
 
       await tester.tap(find.text('添加模型'));
       await tester.pumpAndSettle();
-      expect(find.text('自定义单价与倍率'), findsOneWidget);
-      // Custom pricing is OFF by default.
+      expect(find.text('模型配置'), findsOneWidget);
+      expect(find.text('自定义单价与倍率'), findsNothing);
       expect(find.text('启用输入阶梯定价'), findsNothing);
 
       // Close settings back to workbench.
@@ -3459,7 +3472,7 @@ void main() {
 
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('常规与快捷键'));
+      await tester.tap(find.text('通用'));
       await tester.pumpAndSettle();
       if (Platform.isWindows) {
         expect(find.text('关闭窗口时最小化到系统托盘'), findsOneWidget);
@@ -3651,7 +3664,7 @@ void main() {
       expect(find.text('Gemini'), findsOneWidget);
 
       // Verify remote model fetch pre-fills inputTokenLimit into model editor.
-      await tester.tap(find.text('模型与费率'));
+      await tester.tap(find.text('模型选择'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('获取模型'));
       await tester.pumpAndSettle();
@@ -4363,6 +4376,8 @@ void main() {
       // 2. Open Settings -> MCP 服务 -> register & approve.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
+      await tester.tap(find.text('技能与 MCP'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('MCP 服务'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('添加服务'));
@@ -4389,8 +4404,8 @@ void main() {
       expect(resolveMcp.approved, isTrue);
       expect(find.text('docs'), findsOneWidget);
 
-      // 3. Switch to 常规与快捷键 -> save custom shortcuts.
-      await tester.tap(find.text('常规与快捷键'));
+      // 3. Switch to 通用 -> save custom shortcuts.
+      await tester.tap(find.text('通用'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('保存快捷键'));
       await tester.pumpAndSettle();

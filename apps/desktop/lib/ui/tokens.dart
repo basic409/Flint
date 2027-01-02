@@ -372,9 +372,10 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
       t < 0.5 ? this : (other ?? this);
 }
 
-ThemeData buildFlintTheme(Brightness brightness) {
-  final isDark = brightness == Brightness.dark;
-  final p = isDark ? FlintPalette.dark : FlintPalette.light;
+ThemeData buildFlintTheme(Brightness brightness, {FlintPalette? palette}) {
+  final p =
+      palette ??
+      (brightness == Brightness.dark ? FlintPalette.dark : FlintPalette.light);
   final scheme =
       ColorScheme.fromSeed(
         seedColor: p.fg,

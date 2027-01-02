@@ -223,6 +223,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
+    await _tap(tester, find.text('技能与 MCP'));
     await _tap(tester, find.text('MCP 服务'));
     await _tap(tester, find.text('预设模板'));
     _flat(tester, find.byType(Dialog));

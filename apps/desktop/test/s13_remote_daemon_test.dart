@@ -761,16 +761,9 @@ void main() {
     );
     await tester.enterText(search, 'SSH');
     await tester.pumpAndSettle();
-    expect(
-      find.descendant(
-        of: find.byType(FlintPillTabs),
-        matching: find.text('连接与远端服务'),
-      ),
-      findsOneWidget,
-    );
-    await tester.enterText(search, '');
-    await tester.pumpAndSettle();
-    await tap('连接与远端服务');
+    expect(find.text('通用'), findsOneWidget);
+    expect(find.text('模型与厂商'), findsNothing);
+    await tap('通用');
     expect(find.text('当前连接 · 本机内置服务'), findsOneWidget);
     _expectFlatControls(tester, find.byType(FlintSettings));
     expect(find.textContaining('请先使用本机 SSH 端口转发'), findsOneWidget);
@@ -811,7 +804,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('可达 · 7 ms'), findsNothing);
     await tap('设置');
-    await tap('连接与远端服务');
+    await tap('通用');
+    await tap('远端连接');
     expect(find.text('连接管理'), findsOneWidget);
     expect(find.text('可达 · 7 ms'), findsOneWidget);
     await tap('编辑');
