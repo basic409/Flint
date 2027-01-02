@@ -44,6 +44,7 @@ class _Workbench {
   bool failGoalOnce = false;
   bool damagedGoal = false;
   List<ShortcutBinding>? shortcuts;
+  List<CliEngineProfile> cliEngines = const [];
   final goals = <String, SessionGoal?>{};
   final delayed = Completer<DesktopReply>();
   ChatSession chat(String id) => ChatSession(
@@ -60,6 +61,7 @@ class _Workbench {
         return DesktopReplySessions(
           settings: DesktopSettings(
             shortcuts: shortcuts,
+            cliEngines: cliEngines,
             providers: [],
             models: [],
             routing: const RoleRouting(),
@@ -620,6 +622,43 @@ void main() {
     await _type(tester, '/model');
     await _press(tester, LogicalKeyboardKey.enter);
     expect(find.text('厂商与密钥'), findsWidgets);
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
+  testWidgets('/model 选择本地引擎后，保存草稿目标和首次发送沿用同一会话与引擎', (tester) async {
+    final app = _Workbench()
+      ..cliEngines = const [
+        CliEngineProfile(
+          id: 'local',
+          name: '审阅 CLI',
+          kind: CliEngineKind.custom,
+          program: 'reader',
+          enabled: true,
+        ),
+      ];
+    await app.mount(tester);
+    await _type(tester, '/model');
+    await _press(tester, LogicalKeyboardKey.enter);
+    await _tap(tester, find.text('审阅 CLI'));
+    await _type(tester, '/goal');
+    await _press(tester, LogicalKeyboardKey.enter);
+    await tester.enterText(_key('goal-title'), '检查变更');
+    await _tap(tester, _key('goal-save'));
+    expect(app.goals['c']!.objective, '检查变更');
+    final binding = app.commands
+        .whereType<DesktopCommandSelectSessionCliEngine>()
+        .single;
+    expect(binding.sessionId, 'c');
+    expect(binding.profileId, 'local');
+    expect(app.commands.whereType<DesktopCommandSendCli>(), isEmpty);
+
+    await _type(tester, '开始审阅');
+    await _press(tester, LogicalKeyboardKey.enter);
+    final sent = app.commands.whereType<DesktopCommandSendCli>().single;
+    expect(sent.sessionId, binding.sessionId);
+    expect(sent.prompt, '开始审阅');
+    expect(app.commands.whereType<DesktopCommandCreate>(), hasLength(1));
+    expect(app.commands.whereType<DesktopCommandSelectCli>(), isEmpty);
     expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
   });
 

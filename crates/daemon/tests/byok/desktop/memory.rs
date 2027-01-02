@@ -38,6 +38,17 @@ fn setup(
     Ok((id, chat(client, Some(id))?))
 }
 
+pub(super) fn setup_with_note(
+    client: &mut LocalHistoryClient,
+    root: &Path,
+    listener: &TcpListener,
+    content: &str,
+) -> Outcome<String> {
+    let (id, session) = setup(client, root, listener)?;
+    save(client, id, None, draft(content))?;
+    Ok(session)
+}
+
 fn draft(content: &str) -> WorkspaceMemoryDraft {
     WorkspaceMemoryDraft {
         title: "项目约定".into(),
@@ -279,8 +290,8 @@ fn optional_notes_yield_to_long_history_and_stay_out_of_summary_routes() -> Test
     client.command(&Command::SetRouting {
         routing: RoleRouting {
             executor: Some(reference("p", "local")),
-            planner: None,
             summarizer: Some(reference("p", "local")),
+            ..Default::default()
         },
     })?;
     let worker = thread::spawn(move || {

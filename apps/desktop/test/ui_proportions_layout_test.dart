@@ -200,7 +200,7 @@ void _checkSurfaces(WidgetTester tester) {
     final name = button.label ?? button.tooltip ?? button.icon.toString();
     expect(size.height, anyOf(28.0, 32.0, 36.0, 38.0), reason: name);
     if (button.label == null) {
-      expect(size.width, size.height, reason: name);
+      expect(size.width, size.height, reason: '$name ${button.key}');
       if (button.key != const ValueKey('composer-send')) {
         expect(size.height, anyOf(28.0, 32.0), reason: name);
       }

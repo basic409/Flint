@@ -1215,19 +1215,42 @@ final class RoleRouting {
   final ModelRef? planner;
   final ModelRef? executor;
   final ModelRef? summarizer;
-  const RoleRouting({this.planner, this.executor, this.summarizer});
+  final String? plannerCli;
+  final String? executorCli;
+  final String? summarizerCli;
+  const RoleRouting({
+    this.planner,
+    this.executor,
+    this.summarizer,
+    this.plannerCli,
+    this.executorCli,
+    this.summarizerCli,
+  });
   factory RoleRouting.fromJson(Object? value) {
-    final json = _object(value, const {'planner', 'executor', 'summarizer'});
+    final json = _object(value, const {
+      'planner',
+      'executor',
+      'summarizer',
+      'planner_cli',
+      'executor_cli',
+      'summarizer_cli',
+    });
     return RoleRouting(
       planner: _optional(json['planner'], ModelRef.fromJson),
       executor: _optional(json['executor'], ModelRef.fromJson),
       summarizer: _optional(json['summarizer'], ModelRef.fromJson),
+      plannerCli: _optional(json['planner_cli'], _string),
+      executorCli: _optional(json['executor_cli'], _string),
+      summarizerCli: _optional(json['summarizer_cli'], _string),
     );
   }
   Map<String, Object?> toJson() => {
     'planner': planner?.toJson(),
     'executor': executor?.toJson(),
     'summarizer': summarizer?.toJson(),
+    'planner_cli': _optional(plannerCli, _string),
+    'executor_cli': _optional(executorCli, _string),
+    'summarizer_cli': _optional(summarizerCli, _string),
   };
 }
 
@@ -1423,6 +1446,106 @@ final class McpServer {
     'arguments': arguments.map((v) => _string(v)).toList(growable: false),
     'read_only': _boolean(readOnly),
     'endpoint': _optional(endpoint, _string),
+  };
+}
+
+enum CliEngineKind {
+  codex('Codex'),
+  claudeCode('ClaudeCode'),
+  antigravity('Antigravity'),
+  custom('Custom');
+
+  const CliEngineKind(this._wire);
+  final String _wire;
+  factory CliEngineKind.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('CliEngineKind'),
+  );
+  String toJson() => _wire;
+}
+
+final class CliEngineProfile {
+  final String id;
+  final String name;
+  final CliEngineKind kind;
+  final String program;
+  final List<String> args;
+  final String? detectedVersion;
+  final bool enabled;
+  final String? verifiedDigestShort;
+  const CliEngineProfile({
+    required this.id,
+    required this.name,
+    required this.kind,
+    required this.program,
+    this.args = const [],
+    this.detectedVersion,
+    required this.enabled,
+    this.verifiedDigestShort,
+  });
+  factory CliEngineProfile.fromJson(Object? value) {
+    final json = _object(value, const {
+      'id',
+      'name',
+      'kind',
+      'program',
+      'args',
+      'detected_version',
+      'enabled',
+      'verified_digest_short',
+    });
+    return CliEngineProfile(
+      id: _string(json['id']),
+      name: _string(json['name']),
+      kind: CliEngineKind.fromJson(json['kind']),
+      program: _string(json['program']),
+      args: json.containsKey('args') ? _list(json['args'], _string) : const [],
+      detectedVersion: _optional(json['detected_version'], _string),
+      enabled: _boolean(json['enabled']),
+      verifiedDigestShort: _optional(json['verified_digest_short'], _string),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'id': _string(id),
+    'name': _string(name),
+    'kind': kind.toJson(),
+    'program': _string(program),
+    'args': args.map((v) => _string(v)).toList(growable: false),
+    'detected_version': _optional(detectedVersion, _string),
+    'enabled': _boolean(enabled),
+    'verified_digest_short': _optional(verifiedDigestShort, _string),
+  };
+}
+
+final class DetectedCliEngine {
+  final CliEngineKind kind;
+  final String name;
+  final String? programPath;
+  final bool available;
+  final String? versionHint;
+  const DetectedCliEngine({
+    required this.kind,
+    required this.name,
+    this.programPath,
+    required this.available,
+    this.versionHint,
+  });
+  factory DetectedCliEngine.fromJson(Object? value) {
+    final json = _object(value);
+    return DetectedCliEngine(
+      kind: CliEngineKind.fromJson(json['kind']),
+      name: _string(json['name']),
+      programPath: _optional(json['program_path'], _string),
+      available: _boolean(json['available']),
+      versionHint: _optional(json['version_hint'], _string),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'kind': kind.toJson(),
+    'name': _string(name),
+    'program_path': _optional(programPath, _string),
+    'available': _boolean(available),
+    'version_hint': _optional(versionHint, _string),
   };
 }
 
@@ -1642,6 +1765,7 @@ final class BudgetSummary {
 }
 
 final class DesktopSettings {
+  final List<CliEngineProfile> cliEngines;
   final BudgetConfig budget;
   final CompressionConfig compression;
   final List<ShortcutBinding>? shortcuts;
@@ -1651,6 +1775,7 @@ final class DesktopSettings {
   final int leftWidth;
   final int rightWidth;
   const DesktopSettings({
+    this.cliEngines = const [],
     this.budget = const BudgetConfig(),
     this.compression = const CompressionConfig(),
     this.shortcuts,
@@ -1662,6 +1787,7 @@ final class DesktopSettings {
   });
   factory DesktopSettings.fromJson(Object? value) {
     final json = _object(value, const {
+      'cli_engines',
       'budget',
       'compression',
       'shortcuts',
@@ -1672,6 +1798,9 @@ final class DesktopSettings {
       'right_width',
     });
     return DesktopSettings(
+      cliEngines: json.containsKey('cli_engines')
+          ? _list(json['cli_engines'], CliEngineProfile.fromJson)
+          : const [],
       budget: json.containsKey('budget')
           ? BudgetConfig.fromJson(json['budget'])
           : const BudgetConfig(),
@@ -1690,6 +1819,7 @@ final class DesktopSettings {
     );
   }
   Map<String, Object?> toJson() => {
+    'cli_engines': cliEngines.map((v) => v.toJson()).toList(growable: false),
     'budget': budget.toJson(),
     'compression': compression.toJson(),
     'shortcuts': shortcuts?.map((v) => v.toJson()).toList(growable: false),
@@ -1740,8 +1870,8 @@ final class WorkspaceRuntimeEnvDocker extends WorkspaceRuntimeEnv {
   final bool readOnlyRootfs;
   const WorkspaceRuntimeEnvDocker({
     required this.image,
-    this.networkDisabled = false,
-    this.readOnlyRootfs = false,
+    required this.networkDisabled,
+    required this.readOnlyRootfs,
   });
   factory WorkspaceRuntimeEnvDocker._decode(Object? value) {
     final json = _object(value, const {
@@ -2109,6 +2239,14 @@ sealed class DesktopCommand {
     'GetBudgetSummary' => DesktopCommandGetBudgetSummary._decode(value),
     'SelectModel' => DesktopCommandSelectModel._decode(value),
     'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
+    'ProbeCliEngines' => DesktopCommandProbeCliEngines._decode(value),
+    'SaveCliEngineProfile' => DesktopCommandSaveCliEngineProfile._decode(value),
+    'RemoveCliEngineProfile' => DesktopCommandRemoveCliEngineProfile._decode(
+      value,
+    ),
+    'SelectSessionCliEngine' => DesktopCommandSelectSessionCliEngine._decode(
+      value,
+    ),
     'SelectCli' => DesktopCommandSelectCli._decode(value),
     'SetWidths' => DesktopCommandSetWidths._decode(value),
     'SelectMode' => DesktopCommandSelectMode._decode(value),
@@ -3438,6 +3576,68 @@ final class DesktopCommandSelectPlanner extends DesktopCommand {
   };
 }
 
+final class DesktopCommandProbeCliEngines extends DesktopCommand {
+  const DesktopCommandProbeCliEngines();
+  factory DesktopCommandProbeCliEngines._decode(Object? value) {
+    _object(value, const {'type'});
+    return DesktopCommandProbeCliEngines();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'ProbeCliEngines'};
+}
+
+final class DesktopCommandSaveCliEngineProfile extends DesktopCommand {
+  final CliEngineProfile profile;
+  const DesktopCommandSaveCliEngineProfile({required this.profile});
+  factory DesktopCommandSaveCliEngineProfile._decode(Object? value) {
+    final json = _object(value, const {'type', 'profile'});
+    return DesktopCommandSaveCliEngineProfile(
+      profile: CliEngineProfile.fromJson(json['profile']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SaveCliEngineProfile',
+    'profile': profile.toJson(),
+  };
+}
+
+final class DesktopCommandRemoveCliEngineProfile extends DesktopCommand {
+  final String id;
+  const DesktopCommandRemoveCliEngineProfile({required this.id});
+  factory DesktopCommandRemoveCliEngineProfile._decode(Object? value) {
+    final json = _object(value, const {'type', 'id'});
+    return DesktopCommandRemoveCliEngineProfile(id: _string(json['id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'RemoveCliEngineProfile',
+    'id': _string(id),
+  };
+}
+
+final class DesktopCommandSelectSessionCliEngine extends DesktopCommand {
+  final String sessionId;
+  final String? profileId;
+  const DesktopCommandSelectSessionCliEngine({
+    required this.sessionId,
+    this.profileId,
+  });
+  factory DesktopCommandSelectSessionCliEngine._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'profile_id'});
+    return DesktopCommandSelectSessionCliEngine(
+      sessionId: _string(json['session_id']),
+      profileId: _optional(json['profile_id'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SelectSessionCliEngine',
+    'session_id': _string(sessionId),
+    'profile_id': _optional(profileId, _string),
+  };
+}
+
 final class DesktopCommandSelectCli extends DesktopCommand {
   final String sessionId;
   const DesktopCommandSelectCli({required this.sessionId});
@@ -4064,6 +4264,7 @@ final class ChatSession {
   final bool? pinned;
   final bool? archived;
   final bool? cli;
+  final String? cliEngineId;
   final bool? planner;
   final AgentMode? mode;
   final int? workspaceId;
@@ -4075,6 +4276,7 @@ final class ChatSession {
     this.pinned,
     this.archived,
     this.cli,
+    this.cliEngineId,
     this.planner,
     this.mode,
     this.workspaceId,
@@ -4089,6 +4291,7 @@ final class ChatSession {
       pinned: _optional(json['pinned'], _boolean),
       archived: _optional(json['archived'], _boolean),
       cli: _optional(json['cli'], _boolean),
+      cliEngineId: _optional(json['cli_engine_id'], _string),
       planner: _optional(json['planner'], _boolean),
       mode: _optional(json['mode'], AgentMode.fromJson),
       workspaceId: _optional(json['workspace_id'], _u32),
@@ -4102,6 +4305,7 @@ final class ChatSession {
     'pinned': _optional(pinned, _boolean),
     'archived': _optional(archived, _boolean),
     'cli': _optional(cli, _boolean),
+    'cli_engine_id': _optional(cliEngineId, _string),
     'planner': _optional(planner, _boolean),
     'mode': mode?.toJson(),
     'workspace_id': _optional(workspaceId, _u32),
@@ -4683,6 +4887,7 @@ sealed class DesktopReply {
     'WorkspaceFiles' => DesktopReplyWorkspaceFiles._decode(value),
     'Skills' => DesktopReplySkills._decode(value),
     'SessionGoal' => DesktopReplySessionGoal._decode(value),
+    'DetectedCliEngines' => DesktopReplyDetectedCliEngines._decode(value),
     'PriceCatalog' => DesktopReplyPriceCatalog._decode(value),
     'StopHookPresets' => DesktopReplyStopHookPresets._decode(value),
     'StopHook' => DesktopReplyStopHook._decode(value),
@@ -4782,6 +4987,22 @@ final class DesktopReplySessionGoal extends DesktopReply {
     'type': 'SessionGoal',
     'chat_id': _string(chatId),
     'goal': goal?.toJson(),
+  };
+}
+
+final class DesktopReplyDetectedCliEngines extends DesktopReply {
+  final List<DetectedCliEngine> engines;
+  const DesktopReplyDetectedCliEngines({required this.engines});
+  factory DesktopReplyDetectedCliEngines._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyDetectedCliEngines(
+      engines: _list(json['engines'], DetectedCliEngine.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'DetectedCliEngines',
+    'engines': engines.map((v) => v.toJson()).toList(growable: false),
   };
 }
 

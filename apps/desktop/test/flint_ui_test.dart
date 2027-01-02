@@ -2912,7 +2912,6 @@ void main() {
       final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
       expect(widthCmd.leftWidth, greaterThan(248));
 
-      // Settings keeps compact 32px rows as more sections are added.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
@@ -2926,10 +2925,27 @@ void main() {
       final menu = tester.widget<FlintPillTabs>(tabs);
       expect(
         menu.labels,
-        containsAll(['工作区设置', '预算与上下文', '本地技能', '项目验证', '常用提示模板']),
+        containsAll([
+          '编排与路由',
+          'MCP 服务',
+          '工作区设置',
+          '本地 CLI 引擎',
+          '预算与上下文',
+          '本地技能',
+          '项目验证',
+          '常用提示模板',
+        ]),
       );
       expect(menu.itemHeight, FlintButtonSize.compact.height);
       // Four pixels between rows and three on each outer edge.
+      expect(
+        tester.getSize(tabs).height,
+        lessThanOrEqualTo(
+          FlintButtonSize.compact.height * menu.labels.length +
+              4 * (menu.labels.length - 1) +
+              6,
+        ),
+      );
       expect(
         tester.getSize(tabs).height,
         menu.labels.length * (FlintButtonSize.compact.height + 4) + 2,

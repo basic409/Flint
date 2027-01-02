@@ -23,7 +23,11 @@ pub enum AskOutcome<'a> {
     Cancelled,
     TimedOut,
     Failed,
-    FailedWith { message: String, retryable: bool },
+    FailedWith {
+        code: &'static str,
+        message: String,
+        retryable: bool,
+    },
     BudgetExceeded,
 }
 
@@ -341,13 +345,19 @@ impl History {
         {
             return Err(HistoryError::Invalid("Ask turn changed"));
         }
-        if hosted && let AskOutcome::FailedWith { message, retryable } = outcome {
+        if hosted
+            && let AskOutcome::FailedWith {
+                code,
+                message,
+                retryable,
+            } = outcome
+        {
             events::append(
                 &tx,
                 session,
                 turn,
                 &Payload::Error {
-                    code: "ask_failed".into(),
+                    code: code.into(),
                     message,
                     retryable,
                 },

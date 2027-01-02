@@ -12,7 +12,18 @@ use flint_storage::{
 };
 use std::time::Instant;
 
+mod engines;
+pub(crate) mod parsers;
 mod review;
+pub(super) mod routed;
+
+pub(super) enum Driver {
+    Registered(Adapter),
+    Profile {
+        profile: flint_protocol::CliEngineProfile,
+        digest: [u8; 32],
+    },
+}
 
 pub(super) struct Adapter {
     pub directory: PathBuf,
@@ -23,6 +34,13 @@ pub(super) struct Adapter {
 struct Launch {
     program: PinnedCli,
     review: Option<review::Review>,
+}
+
+enum Completion {
+    Answer(String),
+    Denied,
+    TimedOut,
+    Failed,
 }
 
 pub(crate) fn capabilities() -> BackendCapabilities {
@@ -41,7 +59,7 @@ pub(super) fn run(
     slot: &Slot,
     notify: &watch::Sender<Option<u64>>,
     desktop: DesktopTurn<'_>,
-    adapter: &Adapter,
+    driver: &Driver,
     constraints: &str,
 ) -> Result<()> {
     let Job {
@@ -60,10 +78,13 @@ pub(super) fn run(
             task.turn_id
         ),
         provider: "local-cli".into(),
-        model: match &adapter.kind {
-            flint_storage::CliAdapter::Ask => "flint-ask".into(),
-            flint_storage::CliAdapter::Review => "flint-review".into(),
-            flint_storage::CliAdapter::CodexLocal { model, .. } => model.to_owned(),
+        model: match driver {
+            Driver::Profile { profile, .. } => profile.id.clone(),
+            Driver::Registered(adapter) => match &adapter.kind {
+                flint_storage::CliAdapter::Ask => "flint-ask".into(),
+                flint_storage::CliAdapter::Review => "flint-review".into(),
+                flint_storage::CliAdapter::CodexLocal { model, .. } => model.to_owned(),
+            },
         },
         role: ModelRole::Executor,
         confidence: Confidence::Unknown,
@@ -114,7 +135,7 @@ pub(super) fn run(
     channel.publish(Payload::UsageUpdated {
         usage: Box::new(usage.clone()),
     })?;
-    let root = desktop.workspace.ok_or(ExecutionError::Workspace)?;
+    let root = desktop.workspace.unwrap_or(&owner.store);
     let deadline = allowance.deadline;
     let mut audit = History::open(&owner.store)?;
     // Pin and approve the actual expanded question, retaining the draft in history.
@@ -126,66 +147,97 @@ pub(super) fn run(
     )?;
     let launch = if !reserved {
         None
-    } else if adapter.kind.worktree() {
-        review::prepare(
-            &mut channel,
-            &mut audit,
-            &task,
-            adapter,
-            root,
-            &owner.store,
-            deadline,
-        )?
     } else {
-        PinnedCli::pin(
-            root,
-            &adapter.directory,
-            adapter.digest,
-            &task.prompt,
-            cancellation.native(),
-            deadline,
-        )
-        .ok()
-        .map(|program| Launch {
-            program,
-            review: None,
-        })
+        match driver {
+            Driver::Profile { profile, digest } => PinnedCli::pin_profile(
+                root,
+                profile,
+                *digest,
+                &task.prompt,
+                cancellation.native(),
+                deadline,
+            )
+            .ok()
+            .map(|program| Launch {
+                program,
+                review: None,
+            }),
+            Driver::Registered(adapter) if adapter.kind.worktree() => review::prepare(
+                &mut channel,
+                &mut audit,
+                &task,
+                adapter,
+                root,
+                &owner.store,
+                deadline,
+            )?,
+            Driver::Registered(adapter) => PinnedCli::pin(
+                root,
+                &adapter.directory,
+                adapter.digest,
+                &task.prompt,
+                cancellation.native(),
+                deadline,
+            )
+            .ok()
+            .map(|program| Launch {
+                program,
+                review: None,
+            }),
+        }
+    };
+    let stream = match driver {
+        Driver::Profile { profile, digest } => {
+            Some(engines::Stream::new(profile.kind, usage.clone(), *digest))
+        }
+        Driver::Registered(_) => None,
     };
     let result = match launch {
         Some(launch) if !cancellation.is_cancelled() && Instant::now() < deadline => invoke(
             &mut channel,
             &mut audit,
             &task,
-            launch,
+            (launch, stream),
             desktop.output,
             deadline,
             &owner.store,
         )?,
-        _ => None,
+        _ => Completion::Failed,
     };
     seal()?;
     let outcome = if cancellation.is_cancelled() {
         AskOutcome::Cancelled
     } else if !reserved || !allowance.budget.settle(None)? {
         AskOutcome::BudgetExceeded
-    } else if Instant::now() >= deadline {
+    } else if Instant::now() >= deadline || matches!(result, Completion::TimedOut) {
         AskOutcome::TimedOut
-    } else if let Some(text) = &result {
-        let mut remaining = text.as_str();
+    } else if let Completion::Answer(text) = &result {
+        let mut remaining = if matches!(driver, Driver::Registered(_)) {
+            text.as_str()
+        } else {
+            ""
+        };
         while !remaining.is_empty() {
             let (part, tail) = remaining.split_at(remaining.floor_char_boundary(8192));
             channel.publish(Payload::TextDelta { text: part.into() })?;
             remaining = tail;
         }
         AskOutcome::Answered(text)
-    } else {
-        channel.publish(Payload::Error {
-            code: "cli_ask_failed".into(),
+    } else if matches!(result, Completion::Denied) && matches!(driver, Driver::Profile { .. }) {
+        AskOutcome::FailedWith {
+            code: "cli_approval_denied",
             retryable: false,
-            message: "只读 CLI 未获批准、程序或工作树核验失败，或未返回有效回答。本轮已停止。"
-                .into(),
-        })?;
-        AskOutcome::Failed
+            message: "未批准启动本地 CLI，本轮已停止。".into(),
+        }
+    } else {
+        AskOutcome::FailedWith {
+            code: "cli_ask_failed",
+            retryable: false,
+            message: match driver {
+                Driver::Profile{..} => "本地 CLI 未获批准、程序核验失败或未返回有效回答。请检查安装版本和本机登录状态。",
+                Driver::Registered(_) => "只读 CLI 未获批准、程序或工作树核验失败，或未返回有效回答。本轮已停止。",
+            }.into(),
+        }
     };
     writer.finish(outcome, now_ms()?)?;
     notify.send_replace(None);
@@ -226,15 +278,20 @@ fn invoke(
     channel: &mut harness::Approval<'_, '_>,
     audit: &mut History,
     task: &StartTask,
-    launch: Launch,
+    (launch, stream): (Launch, Option<engines::Stream>),
     output: &Arc<flint_cli_host::Capture>,
     deadline: Instant,
     store: &Path,
-) -> Result<Option<String>> {
+) -> Result<Completion> {
     let Launch { program, review } = launch;
+    let routed = stream
+        .as_ref()
+        .and_then(|s| s.routed.as_ref())
+        .map(|r| r.call.clone());
     let call = match (&review, program.codex_route()) {
         (Some(_), Some(_)) => "cli-codex",
         (Some(_), None) => "cli-review",
+        (None, None) if stream.is_some() => routed.as_deref().unwrap_or("cli-engine"),
         (None, None) => "cli-ask",
         (None, Some(_)) => return Err(ExecutionError::Workspace),
     };
@@ -254,6 +311,18 @@ fn invoke(
             "Codex 以当前用户身份执行。只批准已审阅的原生程序和可信的本机离线模型服务。该服务可记录或转发问题，请先核对监听端口。无操作系统级隔离保证，费用未知。"
         ),
         (Some(review),None) => (review.impact(), offline_risk),
+        (None,_) if routed.is_some() => (
+            format!("{}将通过标准输入接收任务、相关历史或摘要及工具结果。仅授权本次启动。", match stream.as_ref().map(|s| &s.usage.role) {
+                Some(ModelRole::Planner) => "主力规划 CLI",
+                Some(ModelRole::Summarizer) => "后台摘要 CLI",
+                _ => "执行 CLI",
+            }),
+            "程序复用本机登录态，可联网并访问本机文件。Flint 无法拦截其内部操作，请核对程序和启动参数。"
+        ),
+        (None,_) if stream.is_some() => (
+            "仅通过标准输入发送本轮问题。程序可使用本机登录态，回答和用量会保存在本机。".into(),
+            "程序以当前用户身份运行，可联网并访问本机文件。Flint 无法拦截其内部操作，请核对程序和启动参数。"
+        ),
         (None,_) => (
             "启动一次已登记的只读 CLI。无命令行参数，仅向标准输入发送本轮问题，不传历史、工作区路径或厂商密钥。".into(),
             offline_risk,
@@ -279,6 +348,7 @@ fn invoke(
     let approved = channel.confirm(audit, call, &request, TaskState::AwaitingApproval, expires)?;
     let stop = channel.cancellation.native().clone();
     let mut runner = Invocation {
+        stream,
         program: approved.then_some(program),
         review,
         task,
@@ -301,7 +371,11 @@ fn invoke(
         &mut runner,
         audit,
         &StopHookRunIdentity {
-            run_id: format!("{}:{}", task.session_id, task.task_id),
+            run_id: if routed.is_some() {
+                request.request_id.clone()
+            } else {
+                format!("{}:{}", task.session_id, task.task_id)
+            },
             session_id: task.session_id.clone(),
             task_id: task.task_id.clone(),
             turn_id: task.turn_id.clone(),
@@ -322,25 +396,46 @@ fn invoke(
             approved: false,
         })?;
     }
-    let passed = matches!(outcome?, HookOutcome::Passed { .. }) && runner.answer.is_some();
+    if let Some(stream) = &mut runner.stream {
+        stream.close_tools(runner.channel)?;
+    }
+    // The command limit includes the approval wait and can expire well
+    // before the enclosing turn's deadline.
+    let completion = match (outcome?, runner.answer) {
+        (
+            HookOutcome::TimedOut { .. }
+            | HookOutcome::FailedCheck {
+                result: CheckResult {
+                    timed_out: true, ..
+                },
+            },
+            _,
+        ) => Completion::TimedOut,
+        (HookOutcome::Passed { .. }, Some(answer)) => Completion::Answer(answer),
+        _ if Instant::now() >= expires => Completion::TimedOut,
+        _ if !approved => Completion::Denied,
+        _ => Completion::Failed,
+    };
+    let passed = matches!(completion, Completion::Answer(_));
     runner.channel.writer.record_tool_result(
         call,
         passed,
         if passed {
-            "只读回答已校验"
+            "回答已校验"
         } else {
             "未获得有效回答"
         },
     )?;
     runner.channel.notify.send_replace(None);
-    Ok(runner.answer.filter(|_| passed))
+    Ok(completion)
 }
 
 struct Invocation<'a, 'b, 'w> {
+    stream: Option<engines::Stream>,
     program: Option<PinnedCli>,
     review: Option<review::Review>,
     task: &'a StartTask,
-    call: &'static str,
+    call: &'a str,
     request: &'a PermissionRequestRecord,
     channel: &'a mut harness::Approval<'b, 'w>,
     output: &'a Arc<flint_cli_host::Capture>,
@@ -348,6 +443,38 @@ struct Invocation<'a, 'b, 'w> {
     consumed: bool,
     deadline: Instant,
     store: &'a Path,
+}
+
+impl flint_core::CliObserver for Invocation<'_, '_, '_> {
+    fn consumed(&mut self) -> std::result::Result<(), StopHookError> {
+        self.consumed = true;
+        self.channel
+            .publish(Payload::ApprovalResolved {
+                request_id: self.request.request_id.clone(),
+                approved: true,
+            })
+            .and_then(|()| {
+                self.channel.publish(Payload::TaskStateChanged {
+                    state: TaskState::Running,
+                })
+            })
+            .map_err(|_| StopHookError::Runner("CLI authorization publication failed".into()))?;
+        self.output
+            .line(&format!("── {} ──", self.call))
+            .map_err(|_| StopHookError::Runner("CLI display unavailable".into()))
+    }
+    fn stdout(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        self.stream
+            .as_mut()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .push(self.channel, bytes)
+    }
+    fn finish(&mut self) -> std::io::Result<String> {
+        self.stream
+            .as_mut()
+            .ok_or(std::io::ErrorKind::InvalidInput)?
+            .finish(self.channel)
+    }
 }
 
 impl StopHookRunner for Invocation<'_, '_, '_> {
@@ -370,6 +497,11 @@ impl StopHookRunner for Invocation<'_, '_, '_> {
         let deadline = self.deadline.min(Instant::now() + timeout);
         let sink = Arc::clone(self.output);
         let mut db = History::open(self.store)?;
+        if let Some(stream) = &self.stream
+            && !stream.still_selected(&db, &self.task.session_id, check)?
+        {
+            return Ok(blocked("CLI selection changed before launch"));
+        }
         let _guards = match self.review.as_ref() {
             Some(review) => match review.lock(self.store, &db, self.task, stop) {
                 Ok(locks) => Some(locks),
@@ -377,32 +509,20 @@ impl StopHookRunner for Invocation<'_, '_, '_> {
             },
             None => None,
         };
-        let (result, answer) = program.launch(
-            &mut db,
-            self.request,
-            deadline,
-            stop,
-            || {
-                self.consumed = true;
-                self.channel
-                    .publish(Payload::ApprovalResolved {
-                        request_id: self.request.request_id.clone(),
-                        approved: true,
-                    })
-                    .and_then(|()| {
-                        self.channel.publish(Payload::TaskStateChanged {
-                            state: TaskState::Running,
-                        })
-                    })
-                    .map_err(|_| {
-                        StopHookError::Runner("CLI authorization publication failed".into())
-                    })?;
-                self.output
-                    .line(&format!("── {} ──", self.call))
-                    .map_err(|_| StopHookError::Runner("CLI display unavailable".into()))
-            },
-            move |line| sink.line(line),
-        )?;
+        let keys = self
+            .stream
+            .as_ref()
+            .and_then(|s| s.routed.as_ref())
+            .map(|r| r.keys.clone())
+            .unwrap_or_default();
+        let hidden = Mutex::new(false);
+        let (result, answer) =
+            program.launch_observed(&mut db, self.request, deadline, stop, self, move |line| {
+                let mut state = hidden
+                    .lock()
+                    .map_err(|_| std::io::Error::other("CLI display unavailable"))?;
+                sink.line(&crate::desktop::redact_chunk(line, &keys, &mut state))
+            })?;
         self.channel
             .publish(Payload::TaskStateChanged {
                 state: TaskState::Verifying,

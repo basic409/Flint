@@ -341,6 +341,35 @@ impl ToolConversation {
         Ok(())
     }
 
+    /// Local engines use the same transcript and tool definitions as a
+    /// chat-compatible provider, without an HTTP envelope or credentials.
+    pub fn local_context(&self, mut messages: Vec<Value>) -> Result<Value, ByokError> {
+        if self.format != ProviderFormat::OpenAiCompatible {
+            return Err(invalid());
+        }
+        messages.extend(self.messages.iter().cloned());
+        Ok(
+            json!({"messages":messages, "tools":self.definitions.values().map(|tool| &tool["function"]).collect::<Vec<_>>() }),
+        )
+    }
+
+    /// Only an explicitly offered tool may enter the host dispatch loop.
+    /// Assign the call ID locally, irrespective of any CLI-native events.
+    pub fn local_call(&self, id: &str, name: &str, args: Value) -> Result<ToolRound, ByokError> {
+        if self.format != ProviderFormat::OpenAiCompatible
+            || !self.definitions.contains_key(name)
+            || !args.is_object()
+        {
+            return Err(invalid());
+        }
+        let mut fragments = Fragments::default();
+        fragments.openai(&json!({"tool_calls":[{"index":0,"id":id,
+            "function":{"name":name,"arguments":args.to_string()}}]}))?;
+        fragments
+            .finish(self.format, Some("tool_calls"))?
+            .ok_or_else(invalid)
+    }
+
     pub(crate) fn apply(&self, payload: &mut Value) -> Result<(), ByokError> {
         let key = match self.format {
             ProviderFormat::OpenAiResponses => "input",

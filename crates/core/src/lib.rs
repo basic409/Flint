@@ -2,6 +2,7 @@
 
 mod accounting;
 mod conversation;
+pub mod hooks;
 mod http;
 pub mod mcp;
 pub mod memory;
@@ -50,9 +51,9 @@ pub use stable_prefix::{
     PrefixChange, PrefixEntry, PrefixFingerprint, StablePrefixError, StablePrefixInput,
 };
 pub use stop_hook::{
-    BudgetReason, CheckCommand, CheckResult, HookLimits, HookOutcome, PinnedCli, PinnedVerifier,
-    ProcessCommandRunner, SandboxCheck, SandboxHook, StopHook, StopHookError, StopHookRunContext,
-    StopHookRunIdentity, StopHookRunner, redact_line,
+    BudgetReason, CheckCommand, CheckResult, CliObserver, HookLimits, HookOutcome, PinnedCli,
+    PinnedVerifier, ProcessCommandRunner, SandboxCheck, SandboxHook, StopHook, StopHookError,
+    StopHookRunContext, StopHookRunIdentity, StopHookRunner, redact_line,
 };
 pub use web_tools::{
     BrowserInspectMode, BrowserInspectRequest, BrowserInspectResult, WebFetchRequest,
