@@ -50,13 +50,21 @@ final class ContentBlock {
 final class IncrementalBlockBuffer {
   static const int maxActiveChars = 2048;
 
+  IncrementalBlockBuffer() : _reading = false;
+
+  // The renderer needs one scroll position and copy target per fence and one
+  // grid per table. Workers still split long blocks at the usual line limit.
+  IncrementalBlockBuffer.forReading() : _reading = true;
+
+  final bool _reading;
   var _frozen = <ContentBlock>[];
   final StringBuffer _activeLines = StringBuffer();
   final StringBuffer _pendingLine = StringBuffer();
   bool _inCode = false;
   String _language = '';
   int _lineStart = 0;
-  int _blockStart = 0;
+  int? _blockStart;
+  bool _emptyFence = false;
   int _languageStart = 0;
 
   List<ContentBlock> get frozen => _frozen;
@@ -95,9 +103,9 @@ final class IncrementalBlockBuffer {
 
   /// Returns the current unclosed tail block, or null if everything is frozen.
   ContentBlock? currentActive() {
-    if (_activeLines.isEmpty && _pendingLine.isEmpty) return null;
+    if (_blockStart == null && _pendingLine.isEmpty) return null;
     final String text;
-    if (_activeLines.isEmpty) {
+    if (_blockStart == null) {
       text = _pendingLine.toString();
     } else if (_pendingLine.isEmpty) {
       text = _activeLines.toString();
@@ -108,9 +116,38 @@ final class IncrementalBlockBuffer {
       kind: _inCode ? BlockKind.code : BlockKind.paragraph,
       text: text,
       language: _inCode ? _language : '',
-      sourceStart: _activeLines.isEmpty ? _lineStart : _blockStart,
+      sourceStart: _blockStart ?? _lineStart,
       languageStart: _languageStart,
     );
+  }
+
+  /// Interpret a pending line (which may itself be a fence) as end of input
+  /// without closing the live stream or copying any completed paragraphs.
+  List<ContentBlock> previewTail() {
+    final line = _pendingLine.toString();
+    // Most deltas extend a normal line. Only delimiters, whitespace or a
+    // split CRLF need the final-line handling in finish().
+    if (line.isEmpty
+        ? !_emptyFence
+        : !line.endsWith('\r') &&
+              line.trim().isNotEmpty &&
+              !line.trimLeft().startsWith('```')) {
+      return [?currentActive()];
+    }
+    final tail =
+        (_reading
+              ? IncrementalBlockBuffer.forReading()
+              : IncrementalBlockBuffer())
+          .._inCode = _inCode
+          .._language = _language
+          .._languageStart = _languageStart
+          .._lineStart = _lineStart
+          .._blockStart = _blockStart
+          .._emptyFence = _emptyFence
+          .._activeLines.write(_activeLines)
+          .._pendingLine.write(_pendingLine)
+          ..finish();
+    return tail.frozen;
   }
 
   /// Flushes any trailing unclosed line or block into [frozen].
@@ -137,7 +174,9 @@ final class IncrementalBlockBuffer {
     _pendingLine.clear();
     _inCode = false;
     _language = '';
-    _lineStart = _blockStart = _languageStart = 0;
+    _lineStart = _languageStart = 0;
+    _blockStart = null;
+    _emptyFence = false;
   }
 
   void _commitLine(String line) {
@@ -146,6 +185,7 @@ final class IncrementalBlockBuffer {
       if (trimmed.startsWith('```')) {
         _freezeActive(BlockKind.paragraph);
         _inCode = true;
+        _emptyFence = true;
         _language = trimmed.substring(3).trim();
         _languageStart =
             _lineStart + line.indexOf(_language, line.indexOf('```') + 3);
@@ -162,13 +202,16 @@ final class IncrementalBlockBuffer {
       _languageStart = 0;
       return;
     }
-    if (_activeLines.isEmpty) {
+    _emptyFence = false;
+    if (_blockStart == null) {
       _blockStart = _lineStart;
     } else {
       _activeLines.write('\n');
     }
     _activeLines.write(line);
-    if (_activeLines.length >= maxActiveChars) {
+    if (_activeLines.length >= maxActiveChars &&
+        !(_reading &&
+            (_inCode || (trimmed.startsWith('|') && trimmed.endsWith('|'))))) {
       _freezeActive(
         _inCode ? BlockKind.code : BlockKind.paragraph,
         language: _language,
@@ -177,17 +220,21 @@ final class IncrementalBlockBuffer {
   }
 
   void _freezeActive(BlockKind kind, {String language = ''}) {
-    if (_activeLines.isEmpty) return;
+    // A blank first line still counts. A fence split at maxActiveChars
+    // already emitted its content and must not gain an extra empty block.
+    if (_blockStart == null && !_emptyFence) return;
     _frozen.add(
       ContentBlock(
         kind: kind,
         text: _activeLines.toString(),
         language: language,
-        sourceStart: _blockStart,
+        sourceStart: _blockStart ?? _lineStart,
         languageStart: _languageStart,
       ),
     );
     _activeLines.clear();
+    _blockStart = null;
+    _emptyFence = false;
   }
 }
 
