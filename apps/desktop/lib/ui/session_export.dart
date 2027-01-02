@@ -293,13 +293,16 @@ final class SessionExporter {
     r'''\b(?:error_code|status_code)["']?[ \t]*[:=][ \t]*(["']?)(?:unavailable|rejected|unsupported|cursor_expired)\b\2|'''
     r'\b[0-9a-fA-F]{64}\b',
   );
-  static const _pathStart = r'(?:\b[a-z]:[\\/]|(?<!\w)/(?:users|home)/)';
+  static const _pathStart =
+      r'(?:\b[a-z]:[\\/]|(?<!\w)/(?:users|home)/|(?<!\w)~[\\/]|'
+      r'(?<![\w\\])\\\\[^\\/\s]+[\\/])';
   static final _privatePath = RegExp(
     '''(["'`])$_pathStart.*?\\1|$_pathStart[^\\s"'<>()`]+''',
     caseSensitive: false,
   );
   static final _controls = RegExp(
-    r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b\u202a-\u202e\u2066-\u2069]',
+    r'[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200b\u200e\u200f'
+    r'\u202a-\u202e\u2060\u2066-\u2069\ufeff]',
   );
   static final _newlines = RegExp(r'\r\n?|[\u0085\u2028\u2029]');
   static String _clean(String text) => text
@@ -324,9 +327,10 @@ final class SessionExporter {
   // Goal fields are literal single lines. Only the exporter may introduce a
   // heading, a checkbox, or a line break, even for a pasted multiline goal.
   static String _goalText(String text) {
-    final line = _clean(
-      text.replaceAll(RegExp(r'[\u061c\u200e\u200f\u2060\ufeff]'), ''),
-    ).replaceAll(_diagnostic, '（已隐藏）').replaceAll(RegExp(r'\s+'), ' ').trim();
+    final line = _clean(text)
+        .replaceAll(_diagnostic, '（已隐藏）')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
     return line.isEmpty ? '（已隐藏）' : line;
   }
 
@@ -606,12 +610,22 @@ Future<void> showSessionExportDialog({
     transitionDuration: MediaQuery.disableAnimationsOf(context)
         ? Duration.zero
         : FlintMotion.fast,
-    pageBuilder: (_, _, _) => _ExportDialog(
-      sessionId: sessionId,
-      command: command,
-      session: session,
-      pickDirectory: pickDirectory,
-      isActive: () => context.mounted && route.isActive,
+    pageBuilder: (_, _, _) => TextButtonTheme(
+      data: const TextButtonThemeData(
+        style: ButtonStyle(
+          splashFactory: NoSplash.splashFactory,
+          overlayColor: WidgetStatePropertyAll(Colors.transparent),
+          elevation: WidgetStatePropertyAll(0),
+          shadowColor: WidgetStatePropertyAll(Colors.transparent),
+        ),
+      ),
+      child: _ExportDialog(
+        sessionId: sessionId,
+        command: command,
+        session: session,
+        pickDirectory: pickDirectory,
+        isActive: () => context.mounted && route.isActive,
+      ),
     ),
   );
   void selectionChanged() {
@@ -906,7 +920,11 @@ class _ExportDialogState extends State<_ExportDialog> {
       child: SizedBox(
         width: 158,
         child: TweenAnimationBuilder<double>(
-          duration: FlintMotion.resolve(context, FlintMotion.normal),
+          duration: FlintMotion.resolve(
+            context,
+            const Duration(milliseconds: 160),
+          ),
+          curve: Curves.easeInOut,
           tween: Tween(end: copied ? 1 : 0),
           builder: (context, progress, _) {
             final checked = progress >= 0.5;
@@ -937,7 +955,7 @@ class _ExportDialogState extends State<_ExportDialog> {
         padding: const EdgeInsets.all(16),
         child: Material(
           color: p.popover,
-          shape: p.popoverShape(16),
+          shape: p.popoverShape(12),
           child: SizedBox(
             width: 672,
             child: SingleChildScrollView(
@@ -978,6 +996,7 @@ class _ExportDialogState extends State<_ExportDialog> {
                     Text('正在读取会话…', style: FlintText.style(color: p.muted)),
                   if (exporter != null) ...[
                     FlintPillTabs(
+                      outlined: true,
                       vertical: MediaQuery.sizeOf(context).width < 300,
                       labels: [
                         for (final f in SessionExportFormat.values) f.label,
