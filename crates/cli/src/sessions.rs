@@ -1,7 +1,8 @@
 //! Read-only session views. The catalog cursor is an opaque ID, not a time.
 use super::{
     ARGUMENT, Command, HistoryQuery, LocalHistoryClient, LocalIpcError, MISSING, Reply, Result,
-    display, events, failure, line, next_cursor, positive,
+    display::{clip, field},
+    events, failure, line, next_cursor, positive,
 };
 use flint_daemon::{ReportChange as Change, ReportPage, ReportTurn as Turn};
 use flint_protocol::{AgentMode, BackendError, ChatSession, Workspace};
@@ -12,7 +13,7 @@ use std::{
     io::Write,
 };
 
-fn chat_number(id: &str) -> Option<u32> {
+pub(super) fn chat_number(id: &str) -> Option<u32> {
     positive(id.strip_prefix("chat-")?)
 }
 
@@ -164,23 +165,6 @@ impl Session {
             updated_at_ms,
         })
     }
-}
-
-// Redact the complete field first. Truncating before checking could split a marker.
-fn field(text: String) -> String {
-    let mut value = serde_json::Value::String(text);
-    display::redact_export(&mut value);
-    value
-        .as_str()
-        .unwrap_or_default()
-        .replace(['\n', '\t'], " ")
-}
-
-fn clip(text: &str, width: usize) -> String {
-    let Some((end, _)) = text.char_indices().nth(width) else {
-        return text.to_owned();
-    };
-    format!("{}…", &text[..end])
 }
 
 // Unix milliseconds in UTC. Bound the calendar range before doing arithmetic.

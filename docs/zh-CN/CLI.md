@@ -2,7 +2,7 @@
 
 [首页](../../README.zh-CN.md) · [English](../CLI.md) · **简体中文**
 
-[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
+[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [工作树与记忆](#工作树与项目记忆) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
 
 `flint` 连接本地后台服务 `flint-daemon`，与桌面端共享会话、工作区、审批、用量统计和运行中的任务。脚本可用 `--json` 读取诊断结果和用量汇总。
 
@@ -65,6 +65,25 @@ flint usage --days 7 --json
 使用 `sessions export` 时，加上 `--output FILE` 可将会话记录保存到文件。CLI 先在目标目录写入临时文件，写完后才会在目标路径显示完整文件。覆盖已有普通文件需要 `--force`。请使用本地路径，Windows 下不接受 UNC 路径。旧命令 `export` 默认覆盖已有文件并包含工具摘要。
 
 例如，在可写的私有目录运行 `flint sessions export chat-1 --format json --output conversation.json`。若文件已存在，可改用新文件名。即使指定 `--force`，目标也不能是目录或符号链接。[桌面导出窗口](USER_GUIDE.md#导出会话)提供 Markdown 和纯文本两种格式。
+
+### 工作树与项目记忆
+
+以下命令默认输出表格，加 `--json` 后在成功时向标准输出写入一个 JSON 对象。`list` 和 `prune` 的 `--workspace` 接受 `flint workspaces` 中的数字 ID 或指向已登记根目录的相对或绝对路径，例如在项目根目录使用 `--workspace .`。仅省略该选项时才从当前目录向上查找最近的已登记工作区。路径不存在或未匹配时退出码为 4。
+
+| 命令 | 结果 |
+| --- | --- |
+| `flint worktrees list [--workspace ID\|PATH] [--json]` | `worktrees[]` 各项包含受管工作树的 `worktree_id`、分支 `branch`、活跃状态 `active` 和合入本地默认分支的预检状态 `merge_check`。`stats` 包含当前提交 `head`、脏文件数 `dirty_files`、增删行数 `insertions` 和 `deletions`、领先与落后提交数 `ahead` 和 `behind`。无法统计时 `stats` 为 `null`。 |
+| `flint worktrees preflight <WORKTREE_ID> [--json]` | 只读预检，返回目标分支 `target_branch`、目标提交 `target_head`、合入状态 `merge_check` 和冲突文件的精确相对路径 `conflicts`。 |
+| `flint worktrees prune [--workspace ID\|PATH] [--apply] [--json]` | 默认预览全部候选项 `candidates` 及受保护原因。仅 `--apply` 申请清理。`pruned` 数组列出已确认回收的工作树分支名。 |
+| `flint memory list [--workspace ID\|PATH] [--json]` | 包含已停用条目。`memories[]` 仅含 `id`、脱敏标题 `title`、置顶状态 `pinned` 和启用状态 `enabled`。表格最多显示标题前 48 个 Unicode 字符，JSON 保留完整脱敏标题。两种格式均不输出正文。列表为空时返回 0，表格仅显示表头，JSON 中的 `memories` 为空数组。 |
+
+从列表复制 `worktree_id` 即可在任意目录预检，例如 `flint worktrees preflight 1:chat-2:edit --json`。ID 依次标识工作区、会话和轮次。会话已删除或轮次 ID 需脱敏时，列表中的 ID 为 `null`。列表和预检表格最多显示目标分支的前 48 个字符，JSON 保留完整脱敏分支名 `target_branch` 和完整目标提交 ID `target_head`。
+
+预检将任务工作树中已暂存、未暂存及未被忽略的未跟踪文件纳入计算，目标为本地分支已提交的版本，不含主工作区的未提交修改。增删行数（`+N -M`）从合并基点算起，领先和落后只统计提交。即使发现冲突，预检完成也返回 0。脚本应读取 `merge_check` 的 `Clean`、`Conflicts` 或 `Unavailable` 状态。预检通过不会授权合并。
+
+先运行 `flint worktrees prune --workspace 1` 只读预览（`dry_run: true`）。**传入 `--apply` 即授权回收，脚本和交互终端均不再询问。** CLI 重新预览，向标准错误逐棵披露 `Eligible` 项并在同一后台连接上分别批准。后台服务会复核清理条件，保留分支和提交。`Active`、`Dirty`、`Incomplete`、`Locked` 和 `Unverified` 项均跳过。
+
+审批被拒绝或结果未确认时停止整批操作。拒绝返回 1，连接中断返回 3。CLI 向标准错误报告已确认的回收数量，标准输出不写入部分 JSON。此前已完成的清理仍然生效，重试前请重新预览。
 
 ### 发送、流式订阅与计量
 
@@ -129,7 +148,7 @@ flint usage --days 7 --json
 | `flint git discard <SESSION> <TURN_ID> --confirm [--approve \| --deny]` | 丢弃未合并的工作树 |
 | `flint git push <WORKSPACE_ID> <REMOTE> <SRC> <DST> [--approve \| --deny]` | 推送分支到远端 |
 
-> 所有 Git 写操作与 MCP 登记均先向 `stderr` 披露真实目标与影响，默认拒绝。仅显式传入 `--approve` 才会执行。丢弃工作树时单用 `--confirm` 不足以授权。
+> `flint git` 下的写操作与 MCP 登记均先向 `stderr` 披露真实目标与影响，默认拒绝。仅显式传入 `--approve` 才会执行。丢弃工作树时单用 `--confirm` 不足以授权。独立的 `worktrees prune` 命令使用 `--apply` 授权清理。
 
 ### MCP、模板与快捷键
 

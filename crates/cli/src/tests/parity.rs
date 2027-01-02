@@ -193,39 +193,7 @@ pub(super) fn review_command(
     }
 }
 
-pub(super) fn init_repo(root: &Path) -> Result<std::path::PathBuf> {
-    let repo = root.join("repo");
-    std::fs::create_dir(&repo)?;
-    for args in [
-        &["init", "--quiet", "--initial-branch=main"][..],
-        &[
-            "-c",
-            "user.name=Flint Dev",
-            "-c",
-            concat!("user.email=flint-dev", "@", "local.invalid"),
-            "commit",
-            "--quiet",
-            "--allow-empty",
-            "--no-gpg-sign",
-            "-m",
-            "initial",
-        ],
-    ] {
-        let status = std::process::Command::new("git")
-            .current_dir(&repo)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", root.join("empty"))
-            .arg("-c")
-            .arg(format!("core.hooksPath={}", root.join("hooks").display()))
-            .args(args)
-            .status()?;
-        assert!(status.success(), "local fixture setup");
-    }
-    Ok(repo)
-}
+pub(super) use super::common::init_repo;
 
 #[test]
 fn git_switch_refuses_preview_then_approves_on_the_proposing_connection() -> Result<()> {
