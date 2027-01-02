@@ -1,31 +1,52 @@
 //! Verify newest-first history against the daemon's oldest-first, sanitized export.
-//! Only turn numbers spill to disk. Raw history bodies never enter the formatter.
+//! Only turn numbers are indexed in memory. Stdout exports create no files.
 use super::{
-    Action, Command, ExportFormat, HistoryPage, HistoryQuery, LocalHistoryClient, LocalIpcError,
-    Path, Reply, Result, display, history_page, next_cursor,
+    Action, Command, HistoryPage, HistoryQuery, LocalHistoryClient, LocalIpcError, Path, Reply,
+    Result, display, history_page, next_cursor,
 };
+use flint_protocol::ExportFormat as WireFormat;
 use serde_json::Value;
-use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::io::{self, BufWriter, Write};
 
 const PAGE_SIZE: u32 = 20;
 
-pub(super) fn parse<'a>(session: &'a str, args: &[&'a str]) -> Option<Action<'a>> {
-    if session.trim().is_empty() || session.chars().any(char::is_control) {
+#[derive(Clone, Copy)]
+pub(super) enum Format {
+    Markdown,
+    Text,
+    Json,
+}
+
+pub(super) struct Options<'a> {
+    pub session: &'a str,
+    pub format: Format,
+    pub output: Option<&'a Path>,
+    pub replace: bool,
+    pub include_tools: bool,
+    pub include_thinking: bool,
+}
+
+pub(super) fn parse<'a>(session: &'a str, args: &[&'a str], protected: bool) -> Option<Action<'a>> {
+    if session.starts_with('-')
+        || session.trim().is_empty()
+        || session.chars().any(char::is_control)
+    {
         return None;
     }
     let mut format = None;
     let mut output = None;
+    let mut force = false;
+    let mut include_tools = !protected;
+    let mut include_thinking = false;
     let mut flags = args.iter().copied();
     while let Some(flag) = flags.next() {
         match flag {
             "--format" if format.is_none() => {
                 format = Some(match flags.next()? {
-                    "markdown" => ExportFormat::Markdown,
-                    "json" => ExportFormat::Json,
+                    "markdown" => Format::Markdown,
+                    "md" if protected => Format::Markdown,
+                    "txt" if protected => Format::Text,
+                    "json" => Format::Json,
                     _ => return None,
                 });
             }
@@ -43,14 +64,20 @@ pub(super) fn parse<'a>(session: &'a str, args: &[&'a str]) -> Option<Action<'a>
                 }
                 output = Some(path);
             }
+            "--force" if protected && !force => force = true,
+            "--include-tools" if protected && !include_tools => include_tools = true,
+            "--include-thinking" if protected && !include_thinking => include_thinking = true,
             _ => return None,
         }
     }
-    Some(Action::Export {
+    Some(Action::Export(Options {
         session,
-        format: format.unwrap_or(ExportFormat::Markdown),
+        format: format.unwrap_or(Format::Markdown),
         output,
-    })
+        replace: !protected || force,
+        include_tools,
+        include_thinking,
+    }))
 }
 
 fn valid_path(path: &Path) -> bool {
@@ -61,7 +88,7 @@ fn valid_path(path: &Path) -> bool {
         use std::path::{Component, Prefix};
         let name = match component {
             Component::Normal(value) => value.to_string_lossy(),
-            Component::Prefix(p) => return matches!(p.kind(), Prefix::Disk(_) | Prefix::UNC(..)),
+            Component::Prefix(p) => return matches!(p.kind(), Prefix::Disk(_)),
             _ => return true,
         };
         let base = name
@@ -84,35 +111,10 @@ fn valid_path(path: &Path) -> bool {
     })
 }
 
-// Create exclusively in the destination directory. Close before publishing on Windows.
-fn temporary(
-    directory: &Path,
-    publish: Option<&Path>,
-    write: impl FnOnce(&mut File) -> Result<()>,
-) -> Result<()> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = directory.join(format!(".flint-{}-{nonce}.tmp", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path)?;
-    let result = write(&mut file);
-    drop(file);
-    let result = match (result, publish) {
-        (Ok(()), Some(target)) => match fs::rename(&path, target) {
-            Ok(()) => return Ok(()),
-            Err(error) => Err(error.into()),
-        },
-        (result, _) => result,
-    };
-    fs::remove_file(path)?;
-    result
-}
-
 fn destination(
     output: Option<&Path>,
     stdout: &mut dyn Write,
+    replace: bool,
     render: impl FnOnce(&mut dyn Write) -> Result<()>,
 ) -> Result<()> {
     let Some(target) = output else {
@@ -121,17 +123,29 @@ fn destination(
     };
     match target.symlink_metadata() {
         Ok(meta) if !meta.is_file() => return Err("输出路径必须是普通文件".into()),
+        Ok(_) if !replace => return Err("输出文件已存在，请使用 --force 明确覆盖".into()),
         Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
     let parent = target.parent().ok_or("无效的输出路径")?;
-    temporary(parent, Some(target), |file| {
-        let mut out = BufWriter::new(file);
+    let mut staged = tempfile::Builder::new()
+        .prefix(".flint-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    {
+        let mut out = BufWriter::new(staged.as_file_mut());
         render(&mut out)?;
         out.flush()?;
-        out.get_ref().sync_all()?;
-        Ok(())
-    })
+    }
+    staged.as_file().sync_all()?;
+    // The preflight check gives a useful message. Enforce no-clobber again
+    // at publication, even when another writer wins the race during render.
+    if replace {
+        staged.persist(target).map_err(|e| e.error)?;
+    } else {
+        staged.persist_noclobber(target).map_err(|e| e.error)?;
+    }
+    Ok(())
 }
 
 // A cursor is exclusive. Validate the entire page before trusting its last number.
@@ -165,125 +179,125 @@ fn chronological<C>(
         before: None,
         limit: PAGE_SIZE,
     };
-    let (ids, next) = numbers(&query, fetch(client, &query)?)?;
+    let (mut ids, mut next) = numbers(&query, fetch(client, &query)?)?;
     // The session may have changed between opening the export and reading history.
     if ids.first().copied().unwrap_or(0) != through {
         return Err(LocalIpcError::InvalidFrame.into());
     }
-    if next.is_none() {
-        for id in ids.into_iter().rev() {
-            emit(client, id)?;
-        }
-        return Ok(());
+    while let Some(before) = next {
+        query.before = Some(before);
+        let (page, cursor) = numbers(&query, fetch(client, &query)?)?;
+        ids.try_reserve(page.len())?;
+        ids.extend(page);
+        next = cursor;
     }
-
-    // Fixed-width reverse index, four bytes per turn, independent of transcript size.
-    temporary(&std::env::temp_dir(), None, |file| {
-        let mut writer = BufWriter::new(&mut *file);
-        let mut page = (ids, next);
-        loop {
-            for id in page.0 {
-                writer.write_all(&id.to_le_bytes())?;
-            }
-            query.before = page.1;
-            if query.before.is_none() {
-                break;
-            }
-            page = numbers(&query, fetch(client, &query)?)?;
-        }
-        writer.flush()?;
-        drop(writer);
-        let mut end = file.stream_position()?;
-        let mut buffer = [0; 4096];
-        while end != 0 {
-            let size = end.min(buffer.len() as u64) as usize;
-            end -= size as u64;
-            file.seek(SeekFrom::Start(end))?;
-            file.read_exact(&mut buffer[..size])?;
-            for &bytes in buffer[..size].as_chunks::<4>().0.iter().rev() {
-                emit(client, u32::from_le_bytes(bytes))?;
-            }
-        }
-        Ok(())
-    })
-}
-
-fn block(out: &mut dyn Write, value: &Value) -> Result<()> {
-    for line in value
-        .as_str()
-        .ok_or(LocalIpcError::InvalidFrame)?
-        .split('\n')
-    {
-        writeln!(out, "    {line}")?;
+    for id in ids.into_iter().rev() {
+        emit(client, id)?;
     }
-    writeln!(out)?;
     Ok(())
 }
 
-fn header(out: &mut dyn Write, format: ExportFormat, data: &Value) -> Result<()> {
+fn block(out: &mut dyn Write, format: Format, heading: &str, value: &Value) -> Result<()> {
+    let text = value.as_str().ok_or(LocalIpcError::InvalidFrame)?;
+    if matches!(format, Format::Text) {
+        writeln!(out, "{heading}\n{text}\n")?;
+    } else {
+        if !heading.is_empty() {
+            writeln!(out, "### {heading}\n")?;
+        }
+        for line in text.split('\n') {
+            writeln!(out, "    {line}")?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn header(out: &mut dyn Write, format: Format, data: &mut Value) -> Result<()> {
+    // Project through the wire schema so unknown metadata and object keys
+    // cannot pass straight from the daemon to any of the output formats.
+    let mut totals = serde_json::from_value(data["usage"].take())?;
+    display::redact_totals(&mut totals);
+    data["usage"] = serde_json::to_value(totals)?;
     match format {
-        ExportFormat::Json => {
+        Format::Json => {
             write!(
                 out,
                 "{{\"session_id\":{},\"title\":{},\"usage\":{},\"turns\":[",
                 data["session_id"], data["title"], data["usage"]
             )?;
         }
-        ExportFormat::Markdown => {
+        Format::Text => {
+            writeln!(out, "Flint")?;
+            block(out, format, "标题", &data["title"])?;
+            writeln!(out, "用量\n{}\n", data["usage"])?;
+        }
+        Format::Markdown => {
             writeln!(out, "# Flint\n")?;
-            block(out, &data["title"])?;
+            block(out, format, "", &data["title"])?;
             writeln!(out, "## 用量\n\n    {}\n", data["usage"])?;
         }
     }
     Ok(())
 }
 
-fn turn(out: &mut dyn Write, format: ExportFormat, data: &Value, first: bool) -> Result<()> {
+fn turn(out: &mut dyn Write, format: Format, data: &Value, first: bool) -> Result<()> {
     match format {
-        ExportFormat::Json => {
+        Format::Json => {
             if !first {
                 out.write_all(b",")?;
             }
             serde_json::to_writer(out, data)?;
+            return Ok(());
         }
-        ExportFormat::Markdown => {
-            writeln!(out, "## 第 {} 轮\n\n### 用户\n", data["turn_no"])?;
-            block(out, &data["user"])?;
-            for tool in data["tools"]
-                .as_array()
-                .ok_or(LocalIpcError::InvalidFrame)?
-            {
-                writeln!(out, "### 工具\n")?;
-                block(out, &tool["summary"])?;
-            }
-            writeln!(out, "### 助手\n")?;
-            block(out, &data["assistant"])?;
-        }
+        Format::Text => writeln!(out, "第 {} 轮", data["turn_no"])?,
+        Format::Markdown => writeln!(out, "## 第 {} 轮\n", data["turn_no"])?,
     }
-    Ok(())
+    block(out, format, "用户", &data["user"])?;
+    if let Some(thinking) = data.get("thinking") {
+        block(out, format, "思考", thinking)?;
+    }
+    for tool in data["tools"]
+        .as_array()
+        .ok_or(LocalIpcError::InvalidFrame)?
+    {
+        block(out, format, "工具", &tool["summary"])?;
+    }
+    block(out, format, "助手", &data["assistant"])
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ExportTurn {
+    turn_no: u32,
+    user: String,
+    assistant: String,
+    tools: Vec<ExportTool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking: Option<String>,
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ExportTool {
+    kind: flint_protocol::ArtifactKind,
+    summary: String,
 }
 
 // Each daemon fragment contains one turn, except the empty session. Keep its
 // configured-value masking and idle/snapshot checks, then scrub again locally.
 fn render<C>(
     client: &mut C,
-    session: &str,
-    format: ExportFormat,
+    options: &Options<'_>,
     out: &mut dyn Write,
     fetch: impl FnMut(&mut C, &HistoryQuery) -> Result<HistoryPage>,
-    mut request: impl FnMut(&mut C, Command) -> Result<Reply>,
+    mut request: impl FnMut(&mut C, Option<(u32, u32)>) -> Result<Reply>,
 ) -> Result<()> {
+    let session = options.session;
+    let format = options.format;
     let Reply::Exported {
         mut content,
         next_after,
         through,
-    } = request(
-        client,
-        Command::ExportSession {
-            session_id: session.into(),
-            format: ExportFormat::Json,
-        },
-    )?
+    } = request(client, None)?
     else {
         return Err(LocalIpcError::InvalidFrame.into());
     };
@@ -301,7 +315,10 @@ fn render<C>(
     if turns.len() != usize::from(through != 0) {
         return Err(LocalIpcError::InvalidFrame.into());
     }
-    let first = turns.pop();
+    let first = turns
+        .pop()
+        .map(serde_json::from_value::<ExportTurn>)
+        .transpose()?;
     display::redact_export(&mut data);
     let mut after = 0;
     let mut initial = first.map(|item| (item, next_after));
@@ -313,15 +330,7 @@ fn render<C>(
                 content,
                 next_after,
                 through: end,
-            } = request(
-                client,
-                Command::ContinueExport {
-                    session_id: session.into(),
-                    format: ExportFormat::Json,
-                    after,
-                    through,
-                },
-            )?
+            } = request(client, Some((after, through)))?
             else {
                 return Err(LocalIpcError::InvalidFrame.into());
             };
@@ -343,14 +352,21 @@ fn render<C>(
         };
         if number <= after
             || number > through
-            || item["turn_no"] != number
+            || item.turn_no != number
             || next != (number < through).then_some(number)
         {
             return Err(LocalIpcError::InvalidFrame.into());
         }
         if after == 0 {
-            header(out, format, &data)?;
+            header(out, format, &mut data)?;
         }
+        if !options.include_thinking {
+            item.thinking = None;
+        }
+        if !options.include_tools {
+            item.tools.clear();
+        }
+        let mut item = serde_json::to_value(item)?;
         display::redact_export(&mut item);
         turn(out, format, &item, after == 0)?;
         after = number;
@@ -360,9 +376,9 @@ fn render<C>(
         return Err(LocalIpcError::InvalidFrame.into());
     }
     if after == 0 {
-        header(out, format, &data)?;
+        header(out, format, &mut data)?;
     }
-    if matches!(format, ExportFormat::Json) {
+    if matches!(format, Format::Json) {
         out.write_all(b"]}\n")?;
     }
     Ok(())
@@ -370,20 +386,27 @@ fn render<C>(
 
 pub(super) fn run(
     client: &mut LocalHistoryClient,
-    session: &str,
-    format: ExportFormat,
-    output: Option<&Path>,
+    options: Options<'_>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    destination(output, out, |writer| {
-        render(
-            client,
-            session,
-            format,
-            writer,
-            history_page,
-            |client, command| Ok(client.command(&command)?),
-        )
+    destination(options.output, out, options.replace, |writer| {
+        render(client, &options, writer, history_page, |client, cursor| {
+            if options.include_thinking {
+                return Ok(client.export_with_thinking(options.session, cursor)?);
+            }
+            let session_id = options.session.into();
+            let format = WireFormat::Json;
+            let command = match cursor {
+                None => Command::ExportSession { session_id, format },
+                Some((after, through)) => Command::ContinueExport {
+                    session_id,
+                    format,
+                    after,
+                    through,
+                },
+            };
+            Ok(client.command(&command)?)
+        })
     })
 }
 
@@ -392,6 +415,7 @@ mod tests {
     use super::*;
     use flint_protocol::HistoryTurn;
     use serde_json::json;
+    use std::fs;
 
     fn page(ids: &[u32], next_before: Option<u32>) -> HistoryPage {
         HistoryPage {
@@ -490,12 +514,18 @@ mod tests {
         let mut stdout = Vec::new();
         let result = render(
             &mut (),
-            "chat-1",
-            ExportFormat::Json,
+            &Options {
+                session: "chat-1",
+                format: Format::Json,
+                output: None,
+                replace: false,
+                include_tools: true,
+                include_thinking: false,
+            },
             &mut stdout,
             |_, _| Ok(page(&[3, 2, 1], None)),
             |_, request| {
-                if !matches!(request, Command::ExportSession { .. }) {
+                if request.is_some() {
                     return Err(LocalIpcError::InvalidFrame.into());
                 }
                 let mut content = json!({
@@ -549,12 +579,130 @@ mod tests {
     }
 
     #[test]
+    fn no_clobber_survives_a_race_during_render() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("export.txt");
+        let result = destination(Some(&target), &mut Vec::new(), false, |file| {
+            file.write_all(b"new transcript")?;
+            fs::write(&target, "concurrent writer")?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(fs::read_to_string(&target)?, "concurrent writer");
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn private_paths_are_redacted_in_every_export_field() {
+        let mut data = json!({
+            "title":format!(r"folder {}:\fixture\sample project", 'Z'),
+            "user":"path: /fixture/sample project",
+            "assistant":r"\\fixture.invalid\share\project",
+            "tools":[{"summary":"open ~/folder"}],
+            "ordinary":"check src/file.rs"
+        });
+        display::redact_export(&mut data);
+        for key in ["title", "user", "assistant"] {
+            assert_eq!(data[key], "[redacted]");
+        }
+        assert_eq!(data["tools"][0]["summary"], "[redacted]");
+        assert_eq!(data["ordinary"], "check src/file.rs");
+    }
+
+    #[test]
+    fn export_masks_continuations_controls_and_quoted_paths() {
+        let mut data = json!([
+            "[redacted sensitive output]\ncontinuation",
+            concat!("a", "pi", "\u{200b}", "_to", "ken"),
+            concat!("to", "ken", " \t= value"),
+            "‘/fixture/reports/data’",
+            "open <file:/fixture/data>",
+            r"open \fixture\folder",
+            concat!("api", "\t", "key"),
+        ]);
+        display::redact_export(&mut data);
+        assert!(
+            data.as_array()
+                .expect("fields")
+                .iter()
+                .all(|v| v == "[redacted]")
+        );
+    }
+
+    #[test]
+    fn export_emits_only_public_tool_and_usage_fields() -> Result<()> {
+        let content = json!({
+            "session_id":"chat-1", "title":"example",
+            "usage":{
+                "request_count":"1", "extra":"omitted",
+                "original":{"unknown_requests":"0", "subtotals":[{
+                    "amount":"0", "currency":"omitted", "confidence":"Reported",
+                    "request_count":"1", "extra":"omitted"
+                }]},
+                "display":{"unknown_requests":"1","subtotals":[]}
+            },
+            "turns":[{
+                "turn_no":1, "user":"hello", "assistant":"reply", "thinking":"omitted",
+                "tools":[{"kind":"Tool","summary":"done","extra":"omitted"}]
+            }]
+        });
+        let mut stdout = Vec::new();
+        render(
+            &mut (),
+            &Options {
+                session: "chat-1",
+                format: Format::Json,
+                output: None,
+                replace: false,
+                include_tools: true,
+                include_thinking: false,
+            },
+            &mut stdout,
+            |_, _| Ok(page(&[1], None)),
+            |_, _| {
+                Ok(Reply::Exported {
+                    content: content.to_string(),
+                    next_after: None,
+                    through: 1,
+                })
+            },
+        )?;
+        let output: Value = serde_json::from_slice(&stdout)?;
+        assert!(!output.to_string().contains("omitted"));
+        assert_eq!(output["turns"][0]["tools"][0]["summary"], "done");
+        let charge = &output["usage"]["original"]["subtotals"][0];
+        assert_eq!(charge["currency"], "[redacted]");
+        assert_eq!(charge["amount"], "0");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_is_private_and_force_refuses_a_symlink() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("report");
+        destination(Some(&file), &mut Vec::new(), false, |out| {
+            out.write_all(b"original")?;
+            Ok(())
+        })?;
+        assert_eq!(file.metadata()?.permissions().mode() & 0o077, 0);
+        let link = dir.path().join("link");
+        symlink(&file, &link)?;
+        assert!(destination(Some(&link), &mut Vec::new(), true, |_| panic!("symlink")).is_err());
+        assert_eq!(fs::read(&file)?, b"original");
+        assert!(link.is_symlink());
+        Ok(())
+    }
+
+    #[test]
     fn failed_export_keeps_destination_and_removes_partial_file() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let target = dir.path().join("saved.json");
         fs::write(&target, "previous")?;
         let mut stdout = Vec::new();
-        let result = destination(Some(&target), &mut stdout, |file| {
+        let result = destination(Some(&target), &mut stdout, true, |file| {
             file.write_all(b"partial")?;
             Err(LocalIpcError::InvalidFrame.into())
         });
@@ -562,7 +710,12 @@ mod tests {
         assert!(stdout.is_empty());
         assert!(fs::read(&target)? == b"previous");
         assert_eq!(fs::read_dir(dir.path())?.count(), 1);
-        assert!(destination(Some(dir.path()), &mut stdout, |_| panic!("directory")).is_err());
+        assert!(
+            destination(Some(dir.path()), &mut stdout, false, |_| panic!(
+                "directory"
+            ))
+            .is_err()
+        );
         Ok(())
     }
 }

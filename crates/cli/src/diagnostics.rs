@@ -1,0 +1,375 @@
+//! Offline health checks and aggregate reports over the local history store.
+use super::{LocalHistoryClient, LocalHistoryEndpoint, Result, display, line};
+use flint_daemon::LocalReport;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::Write,
+    path::Path,
+    process::{Command, ExitCode},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const EXPECTED_SCHEMA_VERSION: u32 = 11;
+const DAY_MS: u64 = 86_400_000;
+
+pub(super) fn parse_stats(args: &[&str]) -> Option<(Option<u32>, bool)> {
+    let mut days = None;
+    let mut json = false;
+    let mut rest = args.iter().copied();
+    while let Some(flag) = rest.next() {
+        match flag {
+            "--days" if days.is_none() => days = Some(super::positive(rest.next()?)?),
+            "--json" if !json => json = true,
+            _ => return None,
+        }
+    }
+    Some((days, json))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CheckState {
+    Ok,
+    Warn,
+    Error,
+}
+
+impl CheckState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    fn attention(self) -> bool {
+        !matches!(self, Self::Ok)
+    }
+}
+
+struct Check {
+    name: &'static str,
+    state: CheckState,
+    detail: String,
+    suggestion: Option<&'static str>,
+}
+
+impl Check {
+    fn json(&self) -> Value {
+        let mut value = json!({
+            "name": self.name,
+            "status": self.state.as_str(),
+            "detail": self.detail,
+        });
+        if let Some(suggestion) = self.suggestion {
+            value["suggestion"] = json!(suggestion);
+        }
+        value
+    }
+}
+
+fn error(name: &'static str, detail: &'static str, suggestion: &'static str) -> Check {
+    Check {
+        name,
+        state: CheckState::Error,
+        detail: detail.into(),
+        suggestion: Some(suggestion),
+    }
+}
+
+fn store_check(root: Option<&Path>) -> Check {
+    let Some((root, meta)) = root.and_then(|path| Some((path, fs::symlink_metadata(path).ok()?)))
+    else {
+        return error(
+            "storage",
+            "本地私有存储目录不可用",
+            "确认目录存在且当前用户有访问权限",
+        );
+    };
+    if !meta.is_dir() || fs::read_dir(root).is_err() {
+        return error(
+            "storage",
+            "本地私有存储目录不可读",
+            "检查目录类型和读取权限",
+        );
+    }
+    if meta.permissions().readonly() {
+        return error(
+            "storage",
+            "本地私有存储目录为只读",
+            "检查当前用户对目录的写权限",
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Check {
+                name: "storage",
+                state: CheckState::Warn,
+                detail: "本地私有存储目录权限偏宽".into(),
+                suggestion: Some("收紧目录权限，使其只允许当前用户访问"),
+            };
+        }
+    }
+    Check {
+        name: "storage",
+        state: CheckState::Ok,
+        detail: "本地私有存储目录可读，未标记为只读".into(),
+        suggestion: None,
+    }
+}
+
+fn sqlite_check(version: Option<u32>) -> Check {
+    let Some(version) = version else {
+        return error(
+            "sqlite",
+            "无法只读打开 SQLite 历史库",
+            "备份后检查数据库、日志和内容目录是否完整",
+        );
+    };
+    let outdated = version < EXPECTED_SCHEMA_VERSION;
+    Check {
+        name: "sqlite",
+        state: if outdated {
+            CheckState::Warn
+        } else {
+            CheckState::Ok
+        },
+        detail: format!("SQLite 历史库可打开，表结构版本 {version}"),
+        suggestion: outdated.then_some("让 Flint 完成历史库迁移后再次运行体检"),
+    }
+}
+
+fn daemon_check(endpoint: &LocalHistoryEndpoint) -> Check {
+    let Ok(version) =
+        LocalHistoryClient::connect(endpoint).and_then(|mut client| client.report_version())
+    else {
+        return error(
+            "daemon",
+            "无法连接 flint-daemon",
+            "启动 flint-daemon 或 Flint 桌面端后重试",
+        );
+    };
+    let found = version == env!("CARGO_PKG_VERSION");
+    Check {
+        name: "daemon",
+        state: if found {
+            CheckState::Ok
+        } else {
+            CheckState::Warn
+        },
+        detail: if found {
+            format!("flint-daemon {version} 已连接")
+        } else {
+            "服务已连接，版本与 CLI 不一致".into()
+        },
+        suggestion: (!found).then_some("重新启动与当前 CLI 匹配的 flint-daemon"),
+    }
+}
+
+fn git_check() -> Check {
+    // Inherited Git trace settings can write to files even for --version.
+    let mut git = Command::new("git");
+    git.env_clear();
+    for name in ["PATH", "SystemRoot", "WINDIR"] {
+        if let Some(value) = std::env::var_os(name) {
+            git.env(name, value);
+        }
+    }
+    let output = git
+        .arg("--version")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output();
+    if let Ok(result) = output
+        && result.status.success()
+        && let Ok(text) = std::str::from_utf8(&result.stdout)
+        && let Some(version) = text.trim().strip_prefix("git version ")
+        && let Some(version) = version.split_whitespace().next()
+        && let Some((major, minor)) = version.split_once('.')
+        && !major.is_empty()
+        && major.bytes().all(|c| c.is_ascii_digit())
+        && minor.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return Check {
+            name: "git",
+            state: CheckState::Ok,
+            detail: format!(
+                "Git {major}.{} 可用",
+                minor
+                    .split(|c: char| !c.is_ascii_digit())
+                    .next()
+                    .unwrap_or_default()
+            ),
+            suggestion: None,
+        };
+    }
+    error("git", "无法确认 Git 版本", "安装 Git 并确保它位于 PATH 中")
+}
+
+fn catalog_check(report: Option<&LocalReport>) -> (Check, Value) {
+    let counts = report.and_then(|r| r.catalog_counts().ok());
+    let complete = matches!(counts, Some((1.., 1.., _)));
+    let catalog = json!({
+        "providers": {"count": counts.map(|c| c.0)},
+        "models": {"count": counts.map(|c| c.1)},
+        "mcp": {"count": counts.map(|c| c.2)}
+    });
+    let check = Check {
+        name: "catalog",
+        state: if complete {
+            CheckState::Ok
+        } else {
+            CheckState::Warn
+        },
+        detail: match counts {
+            Some((p, m, servers)) => {
+                format!("已配置 {p} 个厂商、{m} 个模型、{servers} 个 MCP 服务")
+            }
+            None => "无法读取厂商、模型和 MCP 配置计数".into(),
+        },
+        suggestion: if counts.is_none() {
+            Some("检查本地配置和历史库")
+        } else if !complete {
+            Some("在 Flint 设置中配置至少一个可用厂商和模型")
+        } else {
+            None
+        },
+    };
+    (check, catalog)
+}
+
+pub(super) fn doctor(
+    endpoint: &LocalHistoryEndpoint,
+    json_output: bool,
+    out: &mut dyn Write,
+) -> Result<ExitCode> {
+    let storage = store_check(endpoint.store_directory());
+    let report = LocalReport::open(endpoint).ok();
+    let version = report.as_ref().map(LocalReport::schema_version);
+    let sqlite = sqlite_check(version);
+    let (catalog, catalog_value) = catalog_check(report.as_ref());
+    drop(report);
+    let daemon = daemon_check(endpoint);
+    let git = git_check();
+    let checks = [storage, sqlite, daemon, git, catalog];
+    let healthy = checks.iter().all(|check| !check.state.attention());
+    if json_output {
+        line(
+            out,
+            &json!({
+                "ok": healthy,
+                "checks": checks.iter().map(Check::json).collect::<Vec<_>>(),
+                "catalog": catalog_value,
+                "schema_version": version,
+            }),
+        )?;
+    } else {
+        for check in &checks {
+            writeln!(
+                out,
+                "[{}] {}：{}",
+                check.state.as_str(),
+                check.name,
+                check.detail
+            )?;
+            if let Some(suggestion) = check.suggestion {
+                writeln!(out, "  建议：{suggestion}")?;
+            }
+        }
+        writeln!(
+            out,
+            "体检结果：{}",
+            if healthy { "正常" } else { "需要处理" }
+        )?;
+        out.flush()?;
+    }
+    Ok(if healthy {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
+pub(super) fn stats(
+    endpoint: &LocalHistoryEndpoint,
+    days: Option<u32>,
+    json_output: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let now = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
+    let window = days.map(|n| now.saturating_sub(u64::from(n).saturating_mul(DAY_MS))..=now);
+    let report =
+        LocalReport::open(endpoint).map_err(|_| "无法只读打开本地历史库，请运行 flint doctor")?;
+    let (data, mut charges) = report
+        .usage(window)
+        .map_err(|_| "无法读取完整的用量记录，请检查历史库和时间范围")?;
+    let totals = data.totals;
+    let tokens = json!({
+        "input": totals.input_tokens, "output": totals.output_tokens,
+        "reasoning": totals.reasoning_tokens, "cache_read": totals.cache_read_tokens,
+        "cache_write": totals.cache_write_tokens, "uncached": totals.uncached_tokens,
+        "context_used": totals.context_used,
+    });
+    let mut known = Vec::new();
+    display::redact_charges(&mut charges);
+    for charge in charges.subtotals {
+        known.push(json!({"currency": charge.currency, "amount": charge.amount,
+            "requests": charge.request_count.0, "confidence": charge.confidence}));
+    }
+    let unknown = charges.unknown_requests.0;
+    if json_output {
+        line(
+            out,
+            &json!({
+                "days": days, "sessions": data.session_count, "messages": data.message_count,
+                "requests": totals.request_count, "tokens": tokens,
+                "costs": {"known": known, "unknown_pricing_requests": unknown},
+            }),
+        )?;
+    } else {
+        writeln!(
+            out,
+            "统计范围：{}",
+            days.map_or("全部".into(), |n| format!("最近 {n} 天"))
+        )?;
+        writeln!(out, "会话数：{}", data.session_count)?;
+        writeln!(out, "消息数：{}", data.message_count)?;
+        writeln!(out, "请求数：{}", totals.request_count)?;
+        let show = |v: Option<u64>| v.map_or_else(|| "未知".to_owned(), |n| n.to_string());
+        writeln!(
+            out,
+            "Token 输入 {}，输出 {}，推理 {}，缓存读取 {}，缓存写入 {}，未缓存 {}，上下文 {}",
+            show(totals.input_tokens),
+            show(totals.output_tokens),
+            show(totals.reasoning_tokens),
+            show(totals.cache_read_tokens),
+            show(totals.cache_write_tokens),
+            show(totals.uncached_tokens),
+            show(totals.context_used)
+        )?;
+        for cost in known {
+            let source = if cost["confidence"] == "Estimated" {
+                "估算"
+            } else {
+                "上报"
+            };
+            writeln!(
+                out,
+                "{source}费用：{} {}（{} 次请求）",
+                cost["amount"].as_str().unwrap_or_default(),
+                cost["currency"].as_str().unwrap_or_default(),
+                cost["requests"]
+            )?;
+        }
+        writeln!(out, "未定价请求数：{unknown}")?;
+        out.flush()?;
+    }
+    Ok(())
+}

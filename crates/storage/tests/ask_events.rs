@@ -794,3 +794,61 @@ fn worktree_upgrade_preserves_ask_and_recovers_one_unfinished_step() -> Test {
     assert!(db.begin_code_write("run", 1, "a.txt", &digest).is_err());
     Ok(())
 }
+
+#[test]
+fn local_usage_window_counts_only_dated_turns_and_latest_request_snapshots() -> Test {
+    let dir = tempfile::tempdir()?;
+    let mut db = History::open(dir.path())?;
+    db.start_ask("old", "before", 1, "earlier", &initial("earlier"), 99)?
+        .finish(AskOutcome::Answered("answer"), 100)?;
+    let first = initial("first");
+    let mut turn = db.start_streamed_ask("active", "task", "turn", "question", &first, 100)?;
+    for count in [4, 9] {
+        turn.record_usage(&Usage {
+            input_tokens: Some(count),
+            output_tokens: Some(0),
+            confidence: Confidence::Reported,
+            ..initial("first")
+        })?;
+    }
+    turn.record_step_usage(&Usage {
+        input_tokens: Some(1),
+        role: ModelRole::Summarizer,
+        ..initial("step")
+    })?;
+    turn.finish(AskOutcome::Cancelled, 101)?;
+    let batch = db.begin()?;
+    batch.add_turn("legacy", 1, "undated", "answer")?;
+    batch.commit()?;
+    for version in [11, 12] {
+        if version == 12 {
+            db.enable_code_tasks()?;
+        }
+        let reader = History::report_reader(dir.path())?;
+        assert_eq!(reader.schema_version(), version);
+        let mut visited = Vec::new();
+        let stats = reader.usage_statistics_with(Some(100..=100), |usage| {
+            visited.push(usage.request_id.clone());
+            Ok(())
+        })?;
+        visited.sort();
+        assert_eq!(visited, ["first", "step"]);
+        assert_eq!((stats.session_count, stats.message_count), (1, 1));
+        assert_eq!(stats.totals.request_count, 2);
+        assert_eq!(stats.totals.input_tokens, Some(10));
+        assert_eq!(stats.totals.output_tokens, None);
+        let all = reader.usage_statistics_with(None, |_| Ok(()))?;
+        assert_eq!((all.session_count, all.message_count), (3, 5));
+        assert_eq!(all.totals.request_count, 3);
+        assert_eq!(
+            reader
+                .usage_statistics_with(Some(101..=200), |_| Ok(()))?
+                .totals
+                .request_count,
+            0
+        );
+        let early = reader.usage_statistics_with(Some(1..=99), |_| Ok(()))?;
+        assert_eq!((early.message_count, early.totals.request_count), (2, 1));
+    }
+    Ok(())
+}
