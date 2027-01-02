@@ -415,7 +415,7 @@ impl Plan {
                 target_branch,
                 strategy,
                 ..
-            } => self.publish_merge(target_branch, *strategy, cancelled)?,
+            } => self.publish_merge(target_branch, *strategy, store, cancelled)?,
             Cmd::WorktreeMerge { target_branch, .. } => {
                 let tip = self.tree()?.tip();
                 if self.current()? != *target_branch

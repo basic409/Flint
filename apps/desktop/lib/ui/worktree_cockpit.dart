@@ -831,6 +831,8 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
   Widget _file(String path, MergeFile? file, Color color) => TextButton(
     style: TextButton.styleFrom(
       alignment: Alignment.centerLeft,
+      enabledMouseCursor: SystemMouseCursors.click,
+      disabledMouseCursor: SystemMouseCursors.basic,
       padding: const EdgeInsets.symmetric(vertical: 4),
       minimumSize: const Size(0, 30),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
@@ -852,12 +854,12 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
         ),
         if (file != null)
           if (file.insertions != null && file.deletions != null)
-            Flexible(
-              fit: FlexFit.loose,
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 80),
               child: _delta(file.insertions!, file.deletions!),
             )
           else
-            const Flexible(child: Text('二进制文件')),
+            const Text('二进制文件'),
         FlintIcon(
           FlintGlyph.chevronRight,
           size: 12,
@@ -917,6 +919,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
               ),
               Text('${args[6]} · ${args[7]} 个提交 · ${args[8]} 个文件'),
               _delta(int.parse(args[9]), int.parse(args[10])),
+              Text('来源提交  ${args[3]}'),
               Text('目标提交  ${args[5]}'),
               for (final commit in approval.commits)
                 Text('${commit.hash}  ${commit.subject}'),

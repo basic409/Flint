@@ -399,6 +399,29 @@ fn directory_link(link: &Path, target: &Path) -> Test {
 }
 
 #[test]
+fn creation_rejects_redirected_checkout_pool_and_git_metadata() -> Test {
+    for location in ["pool", "worktrees", "refs/heads/flint"] {
+        let mut f = Fixture::new()?;
+        let outside = f.store.with_file_name("redirect");
+        fs::create_dir(&outside)?;
+        let link = if location == "pool" {
+            f.store.with_file_name("FlintWorktrees")
+        } else {
+            f.repo.join(".git").join(location)
+        };
+        directory_link(&link, &outside)?;
+        assert!(
+            f.request(json!({"type":"CreateWorktreeSession","workspace_id":1}))
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        assert!(git(&f.repo, &["branch", "--list", "flint/*"])?.is_empty());
+        f.server.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn preflight_ignores_the_main_index_and_includes_force_added_ignored_files() -> Test {
     let mut f = Fixture::new()?;
     let tree = f.tree(false)?;

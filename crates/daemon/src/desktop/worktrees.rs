@@ -136,7 +136,7 @@ impl Desktop {
         )
         .is_err()
         {
-            // Keep interrupted Git reservations for inspection like deleted chats.
+            // Only ambiguous, unrecoverable reservations remain for inspection.
             db.delete_session(self.chat_id(&session.session_id)?)
                 .map_err(unavailable)?;
             return Err(rejected(

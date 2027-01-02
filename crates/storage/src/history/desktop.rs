@@ -239,6 +239,17 @@ impl History {
         Ok(())
     }
 
+    /// Release only the unclaimed reservation that was safely rolled back.
+    pub fn cancel_checkout(&self, session: &str, branch: &str) -> Result<()> {
+        if self.db.execute(
+            "DELETE FROM desktop_session_checkouts WHERE session_id=?1 AND branch=?2 AND claimed_turn IS NULL",
+            params![session, branch],
+        )? != 1 {
+            return Err(HistoryError::Invalid("invalid checkout reservation"));
+        }
+        Ok(())
+    }
+
     pub fn pending_checkout(&self, session: &str) -> Result<Option<WorktreeRecord>> {
         Ok(self
             .db

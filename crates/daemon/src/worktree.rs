@@ -9,7 +9,7 @@ use flint_core::{
 };
 use flint_protocol::{AgentMode, StartTask};
 use flint_storage::{History, WorktreeRecord};
-pub(crate) use preview::Forecast;
+pub(crate) use preview::{Forecast, verify_clean_checkout};
 use std::{
     fs,
     io::{self, Read},
@@ -270,28 +270,36 @@ impl Worktree {
             turn_id: format!("prepare:{name}"),
             task_id: name,
         };
-        Self::provision(repository, &pool, store, &id, stop, base, |tree| {
-            if expected.is_some_and(|approved| approved != tree) || stop.is_cancelled() {
-                return Err(ExecutionError::Workspace);
-            }
-            let path = |p: &Path| {
-                p.to_str()
-                    .map(str::to_owned)
-                    .ok_or(ExecutionError::Workspace)
-            };
-            let record = WorktreeRecord {
-                repository: path(&tree.repository)?,
-                checkout: path(&tree.root)?,
-                branch: tree.branch.to_owned(),
-                base_commit: tree.base.to_owned(),
-            };
-            if turn.is_empty() {
-                audit.reserve_session_checkout(session, &record)?;
-            } else {
-                audit.reserve_desktop_worktree(session, turn, &record)?;
-            }
-            Ok(())
-        })
+        Self::provision(
+            repository,
+            &pool,
+            store,
+            &id,
+            stop,
+            base.map(|oid| (oid, audit)),
+            |tree| {
+                if expected.is_some_and(|approved| approved != tree) || stop.is_cancelled() {
+                    return Err(ExecutionError::Workspace);
+                }
+                let path = |p: &Path| {
+                    p.to_str()
+                        .map(str::to_owned)
+                        .ok_or(ExecutionError::Workspace)
+                };
+                let record = WorktreeRecord {
+                    repository: path(&tree.repository)?,
+                    checkout: path(&tree.root)?,
+                    branch: tree.branch.to_owned(),
+                    base_commit: tree.base.to_owned(),
+                };
+                if turn.is_empty() {
+                    audit.reserve_session_checkout(session, &record)?;
+                } else {
+                    audit.reserve_desktop_worktree(session, turn, &record)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     /// Resolve the journal owner before opening an undo target. A stale
@@ -503,6 +511,41 @@ fn repository_base(repository: &Path, stop: &NativeToolCancellationToken) -> Res
     Ok(base.to_owned())
 }
 
+/// Pin existing Git metadata directories before a worktree or ref write.
+/// A canonical repository root alone does not rule out a nested junction.
+pub(crate) fn guard_git_writes(repository: &Path, branch: &str) -> Result<Vec<fs::File>> {
+    let admin = repository.join(".git");
+    let mut locks = Vec::new();
+    for (leaf, directory) in [
+        (admin.join("worktrees"), true),
+        (admin.join("objects"), true),
+        (admin.join("index"), false),
+        (admin.join("logs/HEAD"), false),
+        (admin.join("refs/heads").join(branch), false),
+        (admin.join("logs/refs/heads").join(branch), false),
+    ] {
+        for parent in leaf.ancestors().skip(usize::from(!directory)) {
+            match fs::symlink_metadata(parent) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Ok(_) => {
+                    locks.extend(flint_core::lock_directories(parent)?);
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if directory {
+            continue;
+        }
+        match fs::symlink_metadata(&leaf) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(m) if m.is_file() && fs::canonicalize(&leaf)? == leaf => {}
+            _ => return Err(ExecutionError::Workspace),
+        }
+    }
+    Ok(locks)
+}
+
 fn check_config(repository: &Path, stop: &NativeToolCancellationToken) -> Result<()> {
     let marker = repository.join(".git");
     let file = marker.join("config");
@@ -643,7 +686,7 @@ impl Worktree {
         store: &Path,
         id: &StopHookRunIdentity,
         stop: &NativeToolCancellationToken,
-        selected_base: Option<&str>,
+        selected_base: Option<(&str, &History)>,
         reserve: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Self> {
         let repository = fs::canonicalize(repository)?;
@@ -672,7 +715,7 @@ impl Worktree {
         let head = repository_base(&repository, stop)?;
         let base = match selected_base {
             None => head,
-            Some(oid) if catalog::valid_hash(oid) => oid.to_owned(),
+            Some((oid, _)) if catalog::valid_hash(oid) => oid.to_owned(),
             _ => return Err(ExecutionError::Workspace),
         };
         let tree = Self {
@@ -685,7 +728,51 @@ impl Worktree {
         let target = dunce::simplified(&tree.root)
             .to_str()
             .ok_or(ExecutionError::Workspace)?;
+        let _admin = if selected_base.is_some() {
+            let guard = guard_git_writes(&tree.repository, &tree.branch)?;
+            let modes = git(
+                &tree.repository,
+                &["ls-tree", "-r", "--format=%(objectmode)", &tree.base, "--"],
+                stop,
+            )?;
+            if modes
+                .lines()
+                .any(|mode| !matches!(mode, "100644" | "100755"))
+            {
+                return Err(ExecutionError::Workspace);
+            }
+            Some(guard)
+        } else {
+            None
+        };
         reserve(&tree)?;
+        if let Some((_, audit)) = selected_base {
+            // Acquire the exact ref before checkout. If add fails, a pre-existing
+            // branch at the same commit must never become a cleanup candidate.
+            let reference = format!("refs/heads/{}", tree.branch);
+            let release = || audit.cancel_checkout(&id.session_id, &tree.branch);
+            if let Err(error) = git(
+                &tree.repository,
+                &["update-ref", "--no-deref", &reference, &tree.base, ""],
+                stop,
+            ) {
+                release()?;
+                return Err(error);
+            }
+            let result = git(
+                &tree.repository,
+                &["worktree", "add", "--quiet", "--", target, &tree.branch],
+                stop,
+            )
+            .and_then(|_| tree.recheck(stop))
+            .and_then(|_| sync_rules(&tree, store, id, stop));
+            if let Err(error) = result {
+                tree.rollback_session(target, &reference)?;
+                release()?;
+                return Err(error);
+            }
+            return Ok(tree);
+        }
         git(
             &tree.repository,
             &[
@@ -703,6 +790,67 @@ impl Worktree {
         tree.recheck(stop)?;
         sync_rules(&tree, store, id, stop)?;
         Ok(tree)
+    }
+
+    fn rollback_session(&self, target: &str, reference: &str) -> Result<()> {
+        let stop = &NativeToolCancellationToken::default();
+        match fs::symlink_metadata(&self.root) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => {
+                self.recheck(stop)?;
+                let status = git(
+                    &self.root,
+                    &[
+                        "--no-optional-locks",
+                        "status",
+                        "--porcelain",
+                        "-z",
+                        "--untracked-files=all",
+                        "--ignored=matching",
+                    ],
+                    stop,
+                )?;
+                let mut args = vec!["worktree", "remove"];
+                if !status.is_empty() {
+                    // Force only for files copied by sync_rules. Preserve an
+                    // externally edited checkout for inspection on any doubt.
+                    for row in status.split_terminator('\0') {
+                        let name = row.get(3..).ok_or(ExecutionError::Workspace)?;
+                        let source = self.repository.join(name);
+                        let copy = self.root.join(name);
+                        if !matches!(row.get(..3), Some(" M " | "?? " | "!! "))
+                            || !matches!(name, "AGENTS.md" | ".gitignore")
+                            || text_length(&source)?.is_none()
+                            || text_length(&copy)?.is_none()
+                            || fs::read(source)? != fs::read(copy)?
+                        {
+                            return Err(ExecutionError::Workspace);
+                        }
+                    }
+                    args.push("--force");
+                }
+                args.extend(["--", target]);
+                git(&self.repository, &args, stop)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let marker = format!("branch {reference}");
+        if git(
+            &self.repository,
+            &["worktree", "list", "--porcelain", "-z"],
+            stop,
+        )?
+        .split('\0')
+        .any(|row| row == marker)
+        {
+            return Err(ExecutionError::Workspace);
+        }
+        git(
+            &self.repository,
+            &["update-ref", "--no-deref", "-d", reference, &self.base],
+            stop,
+        )?;
+        Ok(())
     }
 }
 
@@ -841,16 +989,11 @@ pub(crate) fn git_process(
 
 enum GitObjects<'a> {
     Publish(&'a Path),
+    Index(&'a Path),
     Preview { scratch: &'a Path, common: &'a Path },
 }
 
-fn git_output(
-    root: &Path,
-    args: &[&str],
-    timeout: Duration,
-    cancelled: &dyn Fn() -> bool,
-    objects: Option<GitObjects<'_>>,
-) -> Result<(i32, String)> {
+pub(crate) fn git_command(root: &Path) -> Command {
     let mut command = Command::new("git");
     // Inherited Git directives can redirect the repository, index, config,
     // child executable or trace output away from our audited roots.
@@ -897,6 +1040,27 @@ fn git_output(
         )
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", "");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
+fn git_output(
+    root: &Path,
+    args: &[&str],
+    timeout: Duration,
+    cancelled: &dyn Fn() -> bool,
+    objects: Option<GitObjects<'_>>,
+) -> Result<(i32, String)> {
+    let mut command = git_command(root);
+    if let Some(GitObjects::Index(index)) = objects {
+        command
+            .args(["-c", "core.splitIndex=false", "-c", "core.ignoreStat=false"])
+            .env("GIT_INDEX_FILE", dunce::simplified(index));
+    }
     if let Some(GitObjects::Preview { scratch, common }) = objects {
         command
             .args(["-c", "core.splitIndex=false", "-c", "core.ignoreStat=false"])
@@ -934,8 +1098,6 @@ fn git_output(
     #[cfg(windows)]
     let mut command = {
         use process_wrap::std::{CommandWrap, JobObject, KillOnDrop};
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
         let mut wrapped = CommandWrap::from(command);
         wrapped.wrap(JobObject).wrap(KillOnDrop);
         wrapped
@@ -952,7 +1114,9 @@ fn git_output(
     let mut pipe = stdout.ok_or(ExecutionError::Worker)?;
     // Index verification reads one metadata row per tracked file, even
     // for a one-line change. None of these rows enter a reply.
-    let limit = if args == preview::INDEX {
+    let limit = if args == preview::INDEX
+        || args.starts_with(&["ls-tree", "-r", "--format=%(objectmode)"])
+    {
         8 * 1024 * 1024
     } else {
         65536

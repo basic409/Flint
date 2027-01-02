@@ -296,6 +296,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text(_clean.branch), findsNothing);
+      expect(find.byTooltip(_clean.branch), findsOneWidget);
       await _tap(tester, 'task/14cfbb');
       expect(copied, _clean.branch);
       expect(opened, isEmpty);
@@ -334,6 +335,16 @@ void main() {
       });
       await _tap(tester, '合并预检');
       expect(find.text('合入 main'), findsNothing);
+      final file = tester.widget<TextButton>(
+        find.ancestor(
+          of: find.text('docs/合并说明.md'),
+          matching: find.byType(TextButton),
+        ),
+      );
+      expect(
+        file.style?.mouseCursor?.resolve({WidgetState.disabled}),
+        SystemMouseCursors.basic,
+      );
       await _tap(tester, 'docs/合并说明.md');
       expect(find.byType(FlintDiffView), findsOneWidget);
       await tester.tap(find.byTooltip('返回合并预检'));
@@ -342,69 +353,103 @@ void main() {
     },
   );
 
-  for (final scenario in ['approve', 'deny', 'stale', 'busy']) {
-    testWidgets('merge proposal checks refs and exact disclosure · $scenario', (
+  for (final (scenario, width, brightness) in [
+    ('approve', 280.0, Brightness.light),
+    ('approve', 320.0, Brightness.dark),
+    ('squash', 280.0, Brightness.dark),
+    ('squash', 320.0, Brightness.light),
+    ('deny', 320.0, Brightness.light),
+    ('stale', 280.0, Brightness.light),
+    ('strategy', 280.0, Brightness.dark),
+    ('busy', 320.0, Brightness.dark),
+  ]) {
+    testWidgets('merge approval · $scenario · $width · $brightness', (
       tester,
     ) async {
+      final squash = scenario == 'squash' || scenario == 'strategy';
       var reads = 0;
       final resolutions = <bool>[];
-      await _mount(tester, (cmd) async {
-        if (cmd is DesktopCommandListWorkspaceWorktrees) {
-          reads++;
-          return _list([_clean]);
-        }
-        if (cmd is DesktopCommandPreflightMergeWorktree) return _cleanReview();
-        if (cmd is DesktopCommandMergeWorktreeBack) {
-          expect(cmd.sourceHead, 'tip2');
-          expect(cmd.targetHead, 'tip');
-          expect(cmd.strategy, MergeStrategy.merge);
-          return DesktopReplyGitApproval(
-            requestId: 'merge-1',
-            operation: 'git_merge',
-            target: 'repo',
-            arguments: [
-              'chat-4',
-              'first',
-              _clean.branch,
-              'tip2',
-              'main',
-              scenario == 'stale' ? 'moved' : 'tip',
-              'Merge',
-              '1',
-              '1',
-              '7',
-              '2',
-              'lib/search.dart',
-            ],
-            impact: '保留任务分支',
-            risk: '修改目标分支',
-            expiresAtMs: WireU64('9999999999999'),
-            commits: const [GitCommit(hash: 'tip2', subject: '新增高亮')],
-          );
-        }
-        final resolve = cmd as DesktopCommandResolveGit;
-        expect(resolve.requestId, 'merge-1');
-        resolutions.add(resolve.approved);
-        return resolve.approved
-            ? const DesktopReplyGitResult(
-                operation: 'git_merge',
-                head: 'new-head',
-              )
-            : const DesktopReplyAccepted();
-      }, running: scenario == 'busy');
+      await _mount(
+        tester,
+        (cmd) async {
+          if (cmd is DesktopCommandListWorkspaceWorktrees) {
+            reads++;
+            return _list([_clean]);
+          }
+          if (cmd is DesktopCommandPreflightMergeWorktree) {
+            return _cleanReview();
+          }
+          if (cmd is DesktopCommandMergeWorktreeBack) {
+            expect(cmd.sourceHead, 'tip2');
+            expect(cmd.targetHead, 'tip');
+            expect(cmd.workspaceId, 4);
+            expect(cmd.sessionId, _clean.sessionId);
+            expect(cmd.turnId, _clean.turnId);
+            expect(cmd.targetBranch, 'main');
+            expect(
+              cmd.strategy,
+              squash ? MergeStrategy.squash : MergeStrategy.merge,
+            );
+            return DesktopReplyGitApproval(
+              requestId: 'merge-1',
+              operation: 'git_merge',
+              target: 'repo',
+              arguments: [
+                'chat-4',
+                'first',
+                _clean.branch,
+                'tip2',
+                'main',
+                scenario == 'stale' ? 'moved' : 'tip',
+                scenario == 'squash' ? 'Squash' : 'Merge',
+                '1',
+                '1',
+                '7',
+                '2',
+                'lib/search.dart',
+              ],
+              impact: '保留任务分支',
+              risk: '修改目标分支',
+              expiresAtMs: WireU64('9999999999999'),
+              commits: const [GitCommit(hash: 'tip2', subject: '新增高亮')],
+            );
+          }
+          final resolve = cmd as DesktopCommandResolveGit;
+          expect(resolve.requestId, 'merge-1');
+          resolutions.add(resolve.approved);
+          return resolve.approved
+              ? const DesktopReplyGitResult(
+                  operation: 'git_merge',
+                  head: 'new-head',
+                )
+              : const DesktopReplyAccepted();
+        },
+        running: scenario == 'busy',
+        width: width,
+        brightness: brightness,
+      );
       await _tap(tester, '合并预检');
       if (scenario == 'busy') {
         expect(find.text('合入 main'), findsNothing);
         return;
       }
+      if (squash) {
+        await _tap(tester, 'Merge');
+        await _tap(tester, '压缩提交 · Squash');
+        expect(find.text('Squash'), findsOneWidget);
+      }
       await _tap(tester, '合入 main');
       expect(resolutions, isEmpty);
-      if (scenario == 'stale') {
+      if (scenario == 'stale' || scenario == 'strategy') {
         expect(find.text('批准并合入'), findsNothing);
         return;
       }
-      expect(find.text('Merge · 1 个提交 · 1 个文件'), findsOneWidget);
-      final approve = scenario == 'approve';
+      final label = squash ? 'Squash' : 'Merge';
+      expect(find.text('$label · 1 个提交 · 1 个文件'), findsOneWidget);
+      expect(find.text('来源提交  tip2'), findsOneWidget);
+      expect(find.text('目标提交  tip'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+      final approve = scenario == 'approve' || scenario == 'squash';
       await _tap(tester, approve ? '批准并合入' : '取消');
       expect(resolutions, [approve]);
       expect(reads, approve ? 2 : 1);

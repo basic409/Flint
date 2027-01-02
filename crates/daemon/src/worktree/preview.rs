@@ -51,6 +51,46 @@ fn index_bytes(path: &Path) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Verify the actual files against a fresh index, independent of saved stat
+/// data, assume-unchanged flags and the fsmonitor cache in the real index.
+pub(crate) fn verify_clean_checkout(
+    root: &Path,
+    head: &str,
+    store: &Path,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let scratch = tempfile::Builder::new()
+        .prefix("verify-checkout-")
+        .tempdir_in(store)?;
+    let index = scratch.path().join("index");
+    for args in [
+        &["read-tree", "--", head][..],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    ] {
+        let (status, output) = git_output(
+            root,
+            args,
+            deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(Workspace)?,
+            cancelled,
+            Some(GitObjects::Index(&index)),
+        )?;
+        if status != 0 || !output.is_empty() {
+            return Err(Workspace);
+        }
+    }
+    Ok(())
+}
+
 impl<'a> Preview<'a> {
     fn new(
         tree: &'a Worktree,
