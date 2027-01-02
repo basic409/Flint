@@ -21,6 +21,9 @@ String _string(Object? value) =>
 
 bool _boolean(Object? value) => value is bool ? value : _invalid('bool');
 
+int _u8(Object? value) =>
+    value is int && 0 <= value && value <= 255 ? value : _invalid('u8');
+
 int _u32(Object? value) =>
     value is int && 0 <= value && value <= 0xffffffff ? value : _invalid('u32');
 
@@ -1420,7 +1423,54 @@ final class McpServer {
   };
 }
 
+final class CompressionConfig {
+  final bool autoEnabled;
+  final int? thresholdTokens;
+  final int? thresholdPercent;
+  const CompressionConfig({
+    this.autoEnabled = true,
+    this.thresholdTokens,
+    this.thresholdPercent,
+  });
+  factory CompressionConfig.fromJson(Object? value) {
+    final json = _object(value, const {
+      'auto_enabled',
+      'threshold_tokens',
+      'threshold_percent',
+    });
+    return CompressionConfig(
+      autoEnabled: json.containsKey('auto_enabled')
+          ? _boolean(json['auto_enabled'])
+          : true,
+      thresholdTokens: _optional(json['threshold_tokens'], _u32),
+      thresholdPercent: _optional(json['threshold_percent'], _u8),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'auto_enabled': _boolean(autoEnabled),
+    'threshold_tokens': _optional(thresholdTokens, _u32),
+    'threshold_percent': _optional(thresholdPercent, _u8),
+  };
+}
+
+enum CompactionState {
+  running('Running'),
+  completed('Completed'),
+  partial('Partial'),
+  empty('Empty'),
+  failed('Failed');
+
+  const CompactionState(this._wire);
+  final String _wire;
+  factory CompactionState.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('CompactionState'),
+  );
+  String toJson() => _wire;
+}
+
 final class DesktopSettings {
+  final CompressionConfig compression;
   final List<ShortcutBinding>? shortcuts;
   final List<ProviderConfig> providers;
   final List<ModelConfig> models;
@@ -1428,6 +1478,7 @@ final class DesktopSettings {
   final int leftWidth;
   final int rightWidth;
   const DesktopSettings({
+    this.compression = const CompressionConfig(),
     this.shortcuts,
     required this.providers,
     required this.models,
@@ -1437,6 +1488,7 @@ final class DesktopSettings {
   });
   factory DesktopSettings.fromJson(Object? value) {
     final json = _object(value, const {
+      'compression',
       'shortcuts',
       'providers',
       'models',
@@ -1445,6 +1497,9 @@ final class DesktopSettings {
       'right_width',
     });
     return DesktopSettings(
+      compression: json.containsKey('compression')
+          ? CompressionConfig.fromJson(json['compression'])
+          : const CompressionConfig(),
       shortcuts: _optional(
         json['shortcuts'],
         (v) => _list(v, ShortcutBinding.fromJson),
@@ -1457,6 +1512,7 @@ final class DesktopSettings {
     );
   }
   Map<String, Object?> toJson() => {
+    'compression': compression.toJson(),
     'shortcuts': shortcuts?.map((v) => v.toJson()).toList(growable: false),
     'providers': providers.map((v) => v.toJson()).toList(growable: false),
     'models': models.map((v) => v.toJson()).toList(growable: false),
@@ -1550,6 +1606,7 @@ sealed class DesktopCommand {
         'SaveModel' => DesktopCommandSaveModel._decode(value),
         'RemoveModel' => DesktopCommandRemoveModel._decode(value),
         'SetRouting' => DesktopCommandSetRouting._decode(value),
+        'SetCompression' => DesktopCommandSetCompression._decode(value),
         'SelectModel' => DesktopCommandSelectModel._decode(value),
         'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
         'SelectCli' => DesktopCommandSelectCli._decode(value),
@@ -1564,6 +1621,8 @@ sealed class DesktopCommand {
         'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
         'Undo' => DesktopCommandUndo._decode(value),
         'Redo' => DesktopCommandRedo._decode(value),
+        'CompactContext' => DesktopCommandCompactContext._decode(value),
+        'CompactionStatus' => DesktopCommandCompactionStatus._decode(value),
         'TrimTools' => DesktopCommandTrimTools._decode(value),
         'SendCli' => DesktopCommandSendCli._decode(value),
         'UploadImage' => DesktopCommandUploadImage._decode(value),
@@ -2442,6 +2501,22 @@ final class DesktopCommandSetRouting extends DesktopCommand {
   };
 }
 
+final class DesktopCommandSetCompression extends DesktopCommand {
+  final CompressionConfig compression;
+  const DesktopCommandSetCompression({required this.compression});
+  factory DesktopCommandSetCompression._decode(Object? value) {
+    final json = _object(value, const {'type', 'compression'});
+    return DesktopCommandSetCompression(
+      compression: CompressionConfig.fromJson(json['compression']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetCompression',
+    'compression': compression.toJson(),
+  };
+}
+
 final class DesktopCommandSelectModel extends DesktopCommand {
   final String sessionId;
   final ModelRef? model;
@@ -2747,6 +2822,36 @@ final class DesktopCommandRedo extends DesktopCommand {
     'type': 'Redo',
     'session_id': _string(sessionId),
     'turn_id': _string(turnId),
+  };
+}
+
+final class DesktopCommandCompactContext extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandCompactContext({required this.sessionId});
+  factory DesktopCommandCompactContext._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandCompactContext(sessionId: _string(json['session_id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'CompactContext',
+    'session_id': _string(sessionId),
+  };
+}
+
+final class DesktopCommandCompactionStatus extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandCompactionStatus({required this.sessionId});
+  factory DesktopCommandCompactionStatus._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandCompactionStatus(
+      sessionId: _string(json['session_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'CompactionStatus',
+    'session_id': _string(sessionId),
   };
 }
 
@@ -3434,6 +3539,7 @@ sealed class DesktopReply {
         'UsageTotals' => DesktopReplyUsageTotals._decode(value),
         'Changes' => DesktopReplyChanges._decode(value),
         'WorktreeCheck' => DesktopReplyWorktreeCheck._decode(value),
+        'ContextCompaction' => DesktopReplyContextCompaction._decode(value),
         'Trimmed' => DesktopReplyTrimmed._decode(value),
         'Accepted' => DesktopReplyAccepted._decode(value),
         _ => _invalid('DesktopReply tag'),
@@ -4159,6 +4265,22 @@ final class DesktopReplyWorktreeCheck extends DesktopReply {
     'number': _u32(number),
     'worktree': worktree.toJson(),
     'files': files.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyContextCompaction extends DesktopReply {
+  final CompactionState state;
+  const DesktopReplyContextCompaction({required this.state});
+  factory DesktopReplyContextCompaction._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyContextCompaction(
+      state: CompactionState.fromJson(json['state']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ContextCompaction',
+    'state': state.toJson(),
   };
 }
 

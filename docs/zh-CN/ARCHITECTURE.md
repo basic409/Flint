@@ -1,10 +1,10 @@
 # Flint 架构说明
 
-[English](../ARCHITECTURE.md) &nbsp;|&nbsp; **简体中文**
+[首页](../../README.zh-CN.md) · [English](../ARCHITECTURE.md) · **简体中文**
 
-Flint 采用 **「常驻 Rust Daemon + 轻量多端客户端」** 架构。Flutter 桌面端与 `flint` CLI 连接同一个当前用户级本地服务：客户端负责界面与输入，持久化、权限校验、模型执行与工作区修改统一由 `flint-daemon` 管理。
+[系统拓扑](#系统拓扑) · [模块](#模块) · [请求流程](#请求流程) · [恢复](#存储与恢复) · [验证](#验证)
 
----
+Flutter 桌面端与 `flint` CLI 共用当前用户的 Rust 后台服务。客户端展示历史并接收输入，后台服务调度任务并执行权限检查。
 
 ## 系统拓扑
 
@@ -12,7 +12,7 @@ Flint 采用 **「常驻 Rust Daemon + 轻量多端客户端」** 架构。Flutt
 flowchart TB
   subgraph Clients["客户端"]
     direction LR
-    UI["<b>Flutter 桌面端</b><br/>Windows x64 · Skia"]
+    UI["<b>Flutter 桌面端</b><br/>Windows x64"]
     CLI["<b>flint CLI</b><br/>Win · Linux · macOS"]
   end
 
@@ -21,7 +21,7 @@ flowchart TB
   subgraph CoreLayer["后端模块"]
     direction LR
     Storage["<b>flint-storage</b><br/>SQLite WAL · FTS5 · Blob"]
-    Creds["<b>系统密钥库</b><br/>DPAPI · Keychain · Secret Service"]
+    Creds["<b>系统凭据保护</b><br/>DPAPI · Keychain · Secret Service"]
     Core["<b>flint-core</b><br/>BYOK · 工具 · MCP · 权限"]
     Host["<b>flint-cli-host</b><br/>ConPTY · POSIX PTY"]
   end
@@ -44,69 +44,32 @@ flowchart TB
   style CoreLayer fill:transparent,stroke:#A1A1AA,stroke-width:1px,stroke-dasharray:4 4;
 ```
 
----
+## 模块
 
-## 核心模块与边界
+| 源码 | 职责 |
+| --- | --- |
+| [协议](../../crates/protocol) | IPC 消息、事件与 Dart 绑定生成器 |
+| [存储](../../crates/storage) | SQLite 历史、FTS5 检索、大对象、快照和用量记录 |
+| [核心](../../crates/core) | 厂商协议、计费、工作区工具、MCP 客户端、权限规则和完成检查 |
+| [CLI 托管](../../crates/cli-host) | 使用 ConPTY 和 POSIX PTY 管理进程，限制输出缓冲大小 |
+| [后台服务](../../crates/daemon) | 会话、调度、审批、工作树、凭据访问、本地 IPC 和 Windows 更新 |
+| [命令行](../../crates/cli) | 命令解析、服务请求、流式订阅和导出 |
+| [桌面端](../../apps/desktop) | Flutter 界面、本地客户端和 Windows 系统集成 |
 
-| 模块 | 职责 | 边界约定 |
-| --- | --- | --- |
-| `crates/protocol` | IPC 控制帧、事件流定义与 Dart 绑定生成 | 唯一协议源，不手改生成文件 |
-| `crates/storage` | SQLite WAL、FTS5 检索、BLAKE3 大对象外置、写前快照与费用账本 | 仅由 Daemon 持有与读写 |
-| `crates/core` | BYOK 适配、价目表与计量、工作区工具、MCP 客户端、权限判定、Stop Hook | 与桌面框架解耦 |
-| `crates/cli-host` | Windows ConPTY / POSIX PTY 进程托管与有界环形终端缓冲 | 终端输出仅作诊断展示，不作为授权依据 |
-| `crates/daemon` | 会话与任务调度、恢复、Git Worktree 管理、系统密钥库、本地 IPC | 独立于窗口存活，持有执行权限 |
-| `crates/cli` | 与桌面共用本地 Daemon 的薄命令行客户端 | 不重复实现引擎，不直连数据库 |
-| `apps/desktop` | Flutter 桌面客户端与平台托盘壳 | 仅通过本地 IPC 与 Daemon 通信 |
+## 请求流程
 
----
-
-## 生命周期与本地 IPC
-
-- **常驻服务与托盘**：桌面端启动时自动拉起并连接同目录的 `flint-daemon`。关闭窗口默认隐藏至系统托盘，后台任务继续运行；完全退出前会检查活跃任务，确认后回收任务、刷新 WAL 检查点再停服。
-- **本地传输**：Windows 使用当前用户 SID 限制的 Named Pipe，Linux / macOS 使用私有目录（`0700`）内的 `0600` Unix Domain Socket，不监听网络端口。
-- **事件流与断线续传**：客户端通过递增游标订阅思考、工具调用、计划步骤、审批请求、正文与用量增量；重连后从最后确认序号续拉，不会重复触发写操作或审批。
-- **托管终端流**：外部进程输出经 5 MB 环形缓冲按固定节拍合并推送，避免大日志阻塞界面或污染主对话上下文。
-
----
+1. 启动 Windows 应用或运行 `flint-daemon desktop-serve`。Windows 命名管道限制为当前用户 SID。Unix 在权限为 `0700` 的私有目录内使用权限为 `0600` 的套接字。这些客户端连接无需监听 TCP 端口。
+2. [请求分发逻辑](../../crates/daemon/src/desktop.rs)核对会话、所选引擎与保存的权限策略。每个会话同时只能生成一个回复，跨会话最多同时生成四个。未绑定工作区的对话只读。
+3. 后台服务解析启用的模型和凭据，组装上下文并调用[配置的厂商](PROTOCOLS.md)。双模型编排时，编排模型明确委派文件范围。执行模型受本轮权限与委派范围共同约束。
+4. [权限检查](../../crates/core/src/permission.rs)核对操作和解析后的目标。内置工具在 Git 仓库中编辑时使用独立工作树。仓库边界无效时会阻止直接编辑，例如选中仓库内的子目录。独立的非 Git 目录则在原地修改。详见[审批与撤销边界](SECURITY.md)。
+5. 客户端按序号订阅输出、工具、计划、审批和用量事件，断线后可从游标续读。修改请求未收到确认时，先检查事件流再决定是否重发。托管终端保留最后 5,000,000 字节，读取时会报告丢失的区间。
 
 ## 存储与恢复
 
-- **持久化**：SQLite（WAL 模式）记录会话、轮次正文、事件日志、任务检查点、快照引用与十进制费用明细。
-- **大对象外置**：超过 4 KiB 的工具输出与 Diff 存为 BLAKE3 内容寻址 Blob，展开时按需分页读取。
-- **中断恢复**：服务重启或任务中断时自动撤销未决审批，并将脱敏后的计划步骤、变更文件与阶段摘要带入后续轮次。
+SQLite 使用 WAL 模式，保存会话历史、事件、检查点、快照引用和费用记录。较大的工具结果和 Diff 可按 BLAKE3 摘要单独存放。查询最近历史时可先读取摘要，按需加载大对象。
 
----
+启用关闭到托盘后，关闭窗口会保留后台服务。完全退出可能停止活跃任务。重启后需要复核中断的工作和待审批项，继续前先检查[历史](CLI.md#发送流式订阅与计量)与[变更](CLI.md#审批变更审查与回滚)。[备份](USER_GUIDE.md#更新与备份)时要将数据库和大对象一起保存。
 
-## 安全与执行边界
+## 验证
 
-权限判定（`crates/core/src/permission.rs`）在每次副作用前执行。模型输出、项目文件、工具结果或终端日志均不能自行授予权限。
-
-| 类型 | 覆盖操作 | 约束 |
-| --- | --- | --- |
-| **只读操作** | 文件读取、目录浏览、代码检索、只读 Git 查询 | 校验真实规范路径，拦截符号链接逃逸与越界遍历 |
-| **可逆写入** | 新建与修改工作区文件 | 每轮首次写入前强制保存快照并记录审计。可在该轮变更卡片上点击「撤销」，或在命令行使用 `flint undo`。撤销后如可恢复，仅桌面端提供「恢复更改」按钮。 |
-| **敏感 / 外联操作** | 文件删除、受控命令、网页抓取、MCP 调用、Git 推送、外部 CLI | 披露真实目标、参数、影响与风险，单次审批生效 |
-
-- **自主执行（`FullAuto`）**：工作区内免去重复的人工确认，同时保留写前快照、委派文件范围与越界拦截。
-- **Git Worktree 隔离**：Git 项目在独立任务分支和 Worktree 中修改代码，不覆盖主目录未提交内容；提交、合并、推送与清理均需显式审批。非 Git 目录明确标注为直接修改。
-- **Stop Hook**：任务结束前核对预设检查项，未通过时返回精简诊断进入有界修复。
-
----
-
-## 凭据管理
-
-各平台使用操作系统原生密钥库，凭据与厂商 ID、协议及规范化端点绑定，服务不可用时直接拒绝、不回退明文：
-
-| 平台 | 凭据后端 |
-| --- | --- |
-| **Windows** | 当前用户范围 DPAPI |
-| **macOS** | 系统 Keychain |
-| **Linux** | Secret Service (`libsecret`) |
-
----
-
-## 相关文档
-
-- [BYOK 协议与计量说明](PROTOCOLS.md)
-- [CLI 参考手册](CLI.md)
-- [安全策略](../../SECURITY.md)
+在仓库根目录执行适用的[贡献者检查](../../CONTRIBUTING.md#verification-commands)。协议变更后重新生成桌面绑定并审查差异。涉及存储或进程托管改动时，运行[性能检查](../../benches/perf-gate.md)，记录正确性与计时结果。

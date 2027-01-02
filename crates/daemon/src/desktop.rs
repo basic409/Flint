@@ -9,9 +9,9 @@ use flint_core::{
     ProviderFormat, chat_endpoint,
 };
 use flint_protocol::{
-    AgentBackend, AgentMode, BackendControl, BackendError, ByokFormat, DesktopCommand,
-    DesktopReply, DesktopSettings, ModelConfig, ModelRef, ModelRole, ProviderConfig, RemoteModel,
-    SessionUsageTotals, StartTask, UsageEntry, WireU64,
+    AgentBackend, AgentMode, BackendControl, BackendError, ByokFormat, CompactionState,
+    DesktopCommand, DesktopReply, DesktopSettings, ModelConfig, ModelRef, ModelRole,
+    ProviderConfig, RemoteModel, SessionUsageTotals, StartTask, UsageEntry, WireU64,
 };
 use flint_storage::{CliAdapter, History, StoredText, UsageScope, VerifiedBlob};
 use std::{
@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::runtime::{Builder, Runtime};
 
+mod compaction;
 mod credentials;
 mod export;
 mod git;
@@ -570,18 +571,21 @@ fn routes(
     } else {
         None
     };
-    let summarizer = if primary.role == ModelRole::Executor || executor.is_some() {
-        settings
+    let summarizer = if settings.compression.auto_enabled && primary.role != ModelRole::Summarizer {
+        let summary_choice = settings
             .routing
             .summarizer
             .as_ref()
             .filter(|choice| resolve(&settings, choice).is_ok())
-            .map(|choice| build(choice, ModelRole::Summarizer))
-            .transpose()?
+            .unwrap_or(choice);
+        Some(build(summary_choice, ModelRole::Summarizer)?)
     } else {
         None
     };
     let mut mcp = mcp::Registrations::load(db, id, policy)?;
+    if (summarizer.is_some() || primary.role == ModelRole::Summarizer) && mcp.keys.is_empty() {
+        mcp.keys = mcp::keys(db)?;
+    }
     // Web tools use the same outbound filter even without an MCP server.
     if policy != AgentMode::Ask && mcp.keys.is_empty() {
         mcp.keys.push(primary.api_key.clone());
@@ -608,6 +612,7 @@ pub(crate) struct Desktop {
     mcp: mcp::Pending,
     uploads: images::Uploads,
     active: HashMap<String, SessionBackend>,
+    compactions: compaction::Jobs,
     terminals: VecDeque<(String, String, flint_cli_host::Terminal)>,
     runtime: Runtime,
     page_blob: Option<VerifiedBlob>,
@@ -685,6 +690,7 @@ impl Desktop {
             mcp: mcp::Pending::default(),
             uploads: images::Uploads::default(),
             active: HashMap::new(),
+            compactions: compaction::Jobs::default(),
             terminals: VecDeque::new(),
             page_blob: None,
             runtime: Builder::new_current_thread()
@@ -716,6 +722,7 @@ impl Desktop {
         for backend in self.active.values() {
             result = result.and(backend.cancel_active());
         }
+        self.compactions.shutdown();
         for (_, backend) in self.active.drain() {
             result = result.and(self.runtime.block_on(backend.shutdown()));
         }
@@ -723,6 +730,7 @@ impl Desktop {
     }
 
     fn reap(&mut self) -> Result<()> {
+        self.compactions.reap();
         let mut done = Vec::new();
         for (id, backend) in &self.active {
             if !backend.busy().map_err(unavailable)? {
@@ -753,6 +761,9 @@ impl Desktop {
     fn idle_chat(&mut self, session: &str) -> Result<u32> {
         let id = self.chat_id(session)?;
         self.reap()?;
+        if self.compactions.running(session) {
+            return Err(rejected("正在压缩上下文，请稍后再试"));
+        }
         if self.active.contains_key(session) {
             return Err(rejected("请先结束此会话的当前任务或审批"));
         }
@@ -853,6 +864,14 @@ impl Desktop {
                     resolve(&settings, choice)?;
                 }
                 settings.routing = routing;
+            }
+            DesktopCommand::SetCompression { compression } => {
+                if !compression.is_valid() {
+                    return Err(rejected(
+                        "请选择一种阈值，输入正整数 Token 数或 1% 到 100% 的比例",
+                    ));
+                }
+                settings.compression = compression;
             }
             DesktopCommand::SetShortcuts { shortcuts } => {
                 preferences::validate(shortcuts.as_deref().unwrap_or_default())?;
@@ -1088,7 +1107,8 @@ impl Desktop {
                 desktop_pid,
             } => {
                 self.reap()?;
-                let active = self.active.len() + self.git.len() + self.mcp.len();
+                let active =
+                    self.active.len() + self.compactions.len() + self.git.len() + self.mcp.len();
                 if active > 0 {
                     return Ok(DesktopReply::ShutdownBusy {
                         active_tasks: active as u32,
@@ -1171,9 +1191,10 @@ impl Desktop {
             DesktopCommand::Shutdown { force } => {
                 if !force {
                     self.reap()?;
-                    if !self.active.is_empty() {
+                    let active = self.active.len() + self.compactions.len();
+                    if active > 0 {
                         return Ok(DesktopReply::ShutdownBusy {
-                            active_tasks: self.active.len() as u32,
+                            active_tasks: active as u32,
                         });
                     }
                 }
@@ -1407,6 +1428,11 @@ impl Desktop {
                     })?;
                 Ok(DesktopReply::Accepted {})
             }
+            DesktopCommand::CompactContext { session_id } => self.compact_context(session_id),
+            DesktopCommand::CompactionStatus { session_id } => {
+                self.chat_id(&session_id)?;
+                self.compactions.status(&session_id)
+            }
             DesktopCommand::TrimTools { session_id } => {
                 self.chat_id(&session_id)?;
                 let count = self
@@ -1568,10 +1594,12 @@ impl Desktop {
                 })
             }
             DesktopCommand::SelectCli { session_id } => {
-                let id = self.chat_id(&session_id)?;
+                let id = self.idle_chat(&session_id)?;
                 self.workspace_root(id)?
                     .ok_or_else(|| rejected("只读 CLI 需要已登记的项目"))?;
-                db.select_cli(id)
+                self.owner
+                    .history
+                    .select_cli(id)
                     .map_err(|_| rejected("此项目没有已登记的只读 CLI"))?;
                 Ok(DesktopReply::Accepted {})
             }
@@ -1579,7 +1607,8 @@ impl Desktop {
                 session_id,
                 enabled,
             } => {
-                let id = self.chat_id(&session_id)?;
+                let id = self.idle_chat(&session_id)?;
+                let db = &self.owner.history;
                 if enabled {
                     let settings = db.desktop_settings().map_err(unavailable)?;
                     resolve(&settings, planner_model(&settings)?)?;
@@ -1588,7 +1617,8 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::SelectModel { session_id, model } => {
-                let id = self.chat_id(&session_id)?;
+                let id = self.idle_chat(&session_id)?;
+                let db = &self.owner.history;
                 if let Some(choice) = &model {
                     resolve(&db.desktop_settings().map_err(unavailable)?, choice)?;
                 }
@@ -1674,7 +1704,10 @@ impl Desktop {
                 if self.active.contains_key(&session_id) {
                     return Err(rejected("当前会话正在生成"));
                 }
-                if self.active.len() >= MAX_ACTIVE {
+                if self.compactions.running(&session_id) {
+                    return Err(rejected("正在压缩上下文，请稍后再试"));
+                }
+                if self.active.len() + self.compactions.len() >= MAX_ACTIVE {
                     return Err(rejected("已有 4 个会话正在生成，请稍后再试"));
                 }
                 let db = &self.owner.history;

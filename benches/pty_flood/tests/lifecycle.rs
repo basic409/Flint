@@ -35,12 +35,63 @@ fn deadline_stops_the_whole_job() -> io::Result<()> {
 
 #[test]
 fn unknown_commands_and_extra_arguments_are_rejected() -> io::Result<()> {
-    for args in [vec!["unknown"], vec!["probe", "unexpected"]] {
+    for args in [
+        vec!["unknown"],
+        vec!["probe", "unexpected"],
+        vec!["check", "--min-lines-per-sec", "0"],
+    ] {
         let result = Command::new(env!("CARGO_BIN_EXE_pty_flood"))
             .args(args)
             .output()?;
-        assert!(!result.status.success());
+        assert_eq!(result.status.code(), Some(1));
         assert!(result.stdout.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn producer_emits_exactly_the_declared_ansi_rows() -> io::Result<()> {
+    let result = Command::new(env!("CARGO_BIN_EXE_pty_flood"))
+        .arg("emit")
+        .output()?;
+    assert!(result.status.success());
+    let text = std::str::from_utf8(&result.stdout).map_err(io::Error::other)?;
+    let mut rows = text.lines();
+    for n in 0..100_000 {
+        let row = rows.next().expect("missing ANSI row");
+        let label = if n == 99_999 { "end" } else { "row" };
+        assert!(row.starts_with(&format!("\x1b[3{}m{label}-{n:06} ", n % 8)));
+        assert!(row.contains("中文日志") && row.ends_with("\x1b[0m"));
+    }
+    assert!(rows.next().is_none() && text.ends_with('\n'));
+    Ok(())
+}
+
+#[test]
+fn flood_reports_validated_metrics_even_when_below_the_requested_rate() -> io::Result<()> {
+    let result = Command::new(env!("CARGO_BIN_EXE_pty_flood"))
+        .args(["check", "--min-lines-per-sec", "1000000000", "--markdown"])
+        .output()?;
+    assert_eq!(
+        result.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let table = String::from_utf8_lossy(&result.stdout);
+    assert!(table.contains("33 ms") && table.contains("| 100000 |") && table.contains("| FAIL |"));
+    let counts = table
+        .trim_end()
+        .lines()
+        .last()
+        .ok_or_else(|| io::Error::other("missing summary"))?;
+    let numbers: Vec<_> = counts
+        .split('|')
+        .filter_map(|s| s.trim().parse::<u64>().ok())
+        .collect();
+    assert_eq!(numbers.len(), 6);
+    assert_eq!(numbers[1], 5_000_000);
+    assert_eq!(numbers[0], numbers[1] + numbers[2]);
+    assert!(numbers[2] > 0 && numbers[4] > 1);
     Ok(())
 }
