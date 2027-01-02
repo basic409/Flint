@@ -32,7 +32,7 @@ mod process;
 #[cfg(any(unix, windows))]
 pub use process::{Exit, relay};
 mod stdio;
-pub use stdio::StdioPeer;
+pub use stdio::{StdioPeer, run_hook};
 
 #[cfg(test)]
 mod tests;

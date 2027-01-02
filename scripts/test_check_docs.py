@@ -123,7 +123,7 @@ class DocumentationTests(unittest.TestCase):
         with patch.dict(check.__globals__, inventory=lambda root: (set(self.pages), self.pages)):
             with redirect_stderr(stderr):
                 self.assertEqual(check(Path(".")), 1)
-        for name in ("README.md", "README.zh-CN.md", "docs/FAQ.md"):
+        for name in ("README.md", "README.zh-CN.md", "docs/FAQ.md", "docs/HOOKS.md"):
             self.assertIn(f"{name}: required documentation missing", stderr.getvalue())
 
     def test_different_heading_levels_or_counts(self):

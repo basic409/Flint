@@ -22,7 +22,7 @@ OUTPUT = {"target", "dist", "TMP", "apps/desktop/build"}
 HOMES = ("README.md", "README.zh-CN.md")
 GUIDES = (
     "USER_GUIDE", "FAQ", "CLI", "PROTOCOLS", "SECURITY", "ARCHITECTURE",
-    "CROSS_PLATFORM_BUILD", "MCP_TEMPLATES", "RELEASING", "SANDBOX",
+    "CROSS_PLATFORM_BUILD", "MCP_TEMPLATES", "HOOKS", "RELEASING", "SANDBOX",
 )
 
 # Scan raw text, including comments and code examples. Never print matching text.
