@@ -88,7 +88,10 @@ flint status
 | 排查启动、存储或日志问题 | [FAQ](docs/FAQ.md) | [常见问题](docs/zh-CN/FAQ.md) |
 | 执行命令并跟进任务 | [CLI](docs/CLI.md) | [命令行](docs/zh-CN/CLI.md) |
 | 配置模型并核对费用 | [Protocols](docs/PROTOCOLS.md) | [协议与计量](docs/zh-CN/PROTOCOLS.md) |
+| 审查 MCP 服务配置草稿 | [MCP templates](docs/MCP_TEMPLATES.md) | [MCP 配置模板](docs/zh-CN/MCP_TEMPLATES.md) |
 | 了解权限与数据流向 | [Security](docs/SECURITY.md) | [安全说明](docs/zh-CN/SECURITY.md) |
 | 从源码追踪请求流程 | [Architecture](docs/ARCHITECTURE.md) | [架构说明](docs/zh-CN/ARCHITECTURE.md) |
+| 在本地构建 Linux 和 macOS 桌面端 | [Cross-platform builds](docs/CROSS_PLATFORM_BUILD.md) | [跨平台构建](docs/zh-CN/CROSS_PLATFORM_BUILD.md) |
+| 校验发布包和清单 | [Releasing](docs/RELEASING.md) | [发版指南](docs/zh-CN/RELEASING.md) |
 
 [构建与贡献](CONTRIBUTING.md) · [私下报告漏洞](SECURITY.md) · [变更记录](CHANGELOG.md)
