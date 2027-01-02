@@ -4,8 +4,11 @@ use serde_json::{Value, json};
 use std::env;
 
 mod arguments;
+#[path = "../tests/common/mod.rs"]
+mod common;
 mod decisions;
 mod parity;
+mod project_views;
 
 fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>) -> ExitCode {
     super::dispatch(args, &mut io::sink(), &mut io::sink(), |action, _, _| {
@@ -538,6 +541,113 @@ mod windows {
                 )?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cockpit_preflights_real_conflicts_and_reclaims_only_clean_checkouts() -> Result<()> {
+        use super::{
+            common::{git, init_repo},
+            parity::review_command,
+        };
+        let temp = tempfile::tempdir()?;
+        let repo = init_repo(temp.path())?;
+        let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+        let listener = configure(&server)?;
+        let project = repo.to_str().expect("repo");
+        query(&server, &["add-workspace", project])?;
+        query(&server, &["new", "1"])?;
+        let name = "待 合并.txt";
+        let worker = thread::spawn(move || serve_edits(listener, &[name]));
+        let events = decode(&invoke(&server, &["send", "chat-2"], "创建文件")?)?;
+        worker.join().expect("loopback fixture")?;
+        let turn = events.first().ok_or("missing turn")?.turn_id.as_str();
+        let tree = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                Payload::WorktreeUpdated { path, .. } => Some(Path::new(path)),
+                _ => None,
+            })
+            .ok_or("missing checkout")?;
+        let list = ["worktrees", "list", "--workspace", project, "--json"];
+        let inventory = query(&server, &list)?;
+        let item = &inventory["worktrees"][0];
+        let id = item["worktree_id"].as_str().ok_or("worktree id")?;
+        assert_eq!(id, format!("1:chat-2:{turn}"));
+        assert_eq!(item["stats"]["dirty_files"], 1);
+        assert_eq!(item["stats"]["insertions"], 1);
+        let table = String::from_utf8(invoke(&server, &list[..4], "")?)?;
+        assert!(table.contains("BRANCH\tACTIVE\tDIRTY") && table.contains("\tfalse\t1\t"));
+        assert!(table.contains(id) && table.contains("+1 -0\t0\t0"));
+        let check = ["worktrees", "preflight", id, "--json"];
+        assert_eq!(query(&server, &check)?["merge_check"], "Clean");
+        let prune = [
+            "worktrees",
+            "prune",
+            "--workspace",
+            "1",
+            "--json",
+            "--apply",
+        ];
+        let dirty = query(&server, &prune)?;
+        assert_eq!(dirty["candidates"][0]["status"], "Dirty");
+        assert_eq!(dirty["pruned"], json!([]));
+
+        std::fs::write(repo.join(name), "other\n")?;
+        git(&repo, &["add", "--", name])?;
+        git(
+            &repo,
+            &["commit", "-q", "--no-gpg-sign", "-m", "parallel edit"],
+        )?;
+        std::fs::write(repo.join(name), "uncommitted\n")?;
+        let admin = git(tree, &["rev-parse", "--absolute-git-dir"])?;
+        let snapshot = || -> Result<_> {
+            Ok((
+                std::fs::read(repo.join(".git/index"))?,
+                std::fs::read(Path::new(&admin).join("index"))?,
+                git(&repo, &["show-ref"])?,
+                git(&repo, &["count-objects", "-v"])?,
+            ))
+        };
+        let before = snapshot()?;
+        let forecast = query(&server, &check)?;
+        assert_eq!(forecast["merge_check"], "Conflicts");
+        assert_eq!(forecast["target_branch"], "main");
+        assert_eq!(forecast["conflicts"], json!([name]));
+        let text = String::from_utf8(invoke(&server, &check[..3], "")?)?;
+        assert!(text.contains("Conflicts") && text.contains(name));
+        assert_eq!(snapshot()?, before);
+        assert_eq!(std::fs::read_to_string(tree.join(name))?, "created");
+
+        let (_, commit) = review_command(
+            &server,
+            &[
+                "git",
+                "commit",
+                "chat-2",
+                turn,
+                "--message",
+                "finished",
+                "--approve",
+            ],
+            true,
+        )?;
+        let before_preview = snapshot()?;
+        let preview = query(&server, &prune[..5])?;
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["candidates"][0]["status"], "Eligible");
+        assert_eq!(preview["pruned"], json!([]));
+        assert_eq!(snapshot()?, before_preview);
+        assert!(tree.exists());
+        let (approval, result) = review_command(&server, &prune, true)?;
+        assert_eq!(approval["arguments"][2], item["branch"]);
+        assert_eq!(result["pruned"], json!([item["branch"]]));
+        assert!(!tree.exists());
+        assert_eq!(query(&server, &list)?["worktrees"], json!([]));
+        let branch = item["branch"].as_str().ok_or("branch")?;
+        assert_eq!(git(&repo, &["rev-parse", branch])?, commit["head"]);
+        assert_eq!(std::fs::read_to_string(repo.join(name))?, "uncommitted\n");
+        server.shutdown()?;
         Ok(())
     }
 
