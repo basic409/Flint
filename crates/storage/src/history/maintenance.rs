@@ -2,7 +2,7 @@
 use super::{History, HistoryError, Result, checked_version};
 use crate::blob::{BlobStore, marker_hash_from_name, regular_file};
 use blake3::Hash;
-use rusqlite::{Connection, Transaction, TransactionBehavior, types::ValueRef};
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, types::ValueRef};
 use std::{
     collections::HashSet,
     fs, io,
@@ -87,6 +87,37 @@ impl History {
         dry_run: bool,
         min_age: Duration,
     ) -> Result<BlobPruneReport> {
+        self.prune_with(dry_run, min_age, |path, _| fs::remove_file(path))
+    }
+
+    /// Explicit GC must not run History::open's migrations or crash recovery:
+    /// recovery can unlink a new publication before its grace period expires.
+    /// The caller pins the store and unlinks relative to that directory.
+    /// A checkpoint error leaves the completed deletion report intact.
+    pub fn apply_blob_gc(
+        root: &Path,
+        min_age: Duration,
+        unlink: impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,
+    ) -> Result<(BlobPruneReport, Result<()>)> {
+        // Refuse a missing store, unsafe sidecars or an unknown schema before
+        // opening for writes. Recheck the schema on the actual connection.
+        Self::report_reader(root)?;
+        let db = Connection::open_with_flags(
+            root.join("history.sqlite3"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA temp_store=MEMORY;")?;
+        let history = Self::from_existing(root, db, true)?;
+        let report = history.prune_with(false, min_age, unlink)?;
+        Ok((report, history.checkpoint_wal()))
+    }
+
+    fn prune_with(
+        &self,
+        dry_run: bool,
+        min_age: Duration,
+        mut unlink: impl FnMut(&Path, &fs::Metadata) -> io::Result<()>,
+    ) -> Result<BlobPruneReport> {
         let tx = if dry_run {
             self.db.unchecked_transaction()?
         } else {
@@ -97,7 +128,7 @@ impl History {
         let _lock = if dry_run {
             None
         } else {
-            Some(self.blobs.lock_publications()?)
+            Some(self.blobs.try_lock_publications()?)
         };
         let now = SystemTime::now();
         let dir = self.blobs.directory()?;
@@ -120,7 +151,7 @@ impl History {
             if !dry_run {
                 // Revalidate after the potentially long database scan.
                 self.blobs.directory()?;
-                fs::remove_file(path)?;
+                unlink(path, meta)?;
                 report.removed_files += 1;
                 report.bytes_freed = total;
             }

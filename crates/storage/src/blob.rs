@@ -141,6 +141,14 @@ impl BlobStore {
     // to a sweep, even when reusing an old file whose mtime doesn't change.
     // Never wait for a SQLite writer while holding this file lock.
     pub(crate) fn lock_publications(&self) -> io::Result<PublicationLock> {
+        self.publication_lock(true)
+    }
+
+    pub(crate) fn try_lock_publications(&self) -> io::Result<PublicationLock> {
+        self.publication_lock(false)
+    }
+
+    fn publication_lock(&self, wait: bool) -> io::Result<PublicationLock> {
         let dir = self.directory()?;
         if !regular_file(&dir.with_file_name("history.sqlite3").symlink_metadata()?) {
             return Err(invalid("expected a regular history database"));
@@ -156,7 +164,15 @@ impl BlobStore {
             }
             Err(e) => return Err(e),
         };
-        file.lock_exclusive()?;
+        if wait {
+            file.lock_exclusive()?;
+        } else if let Err(e) = file.try_lock_exclusive() {
+            return Err(if lock_is_held(&e) {
+                io::ErrorKind::WouldBlock.into()
+            } else {
+                e
+            });
+        }
         let lock = PublicationLock {
             _file: file,
             #[cfg(windows)]
