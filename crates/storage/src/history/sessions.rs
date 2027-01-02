@@ -210,6 +210,9 @@ impl History {
         if blocked {
             return Err(HistoryError::Invalid("session requires resolution"));
         }
+        // Transfer only the checkout registration and reviewed tip. A failed
+        // deletion rolls back the transfer along with the rest of the chat.
+        self.retain_worktrees(&session)?;
         changed(tx.execute("DELETE FROM desktop_sessions WHERE id=?1", [id])?)?;
         // Match the length-prefixed keys used by WriteBatch, never LIKE or a
         // prefix comparison (chat-1 and chat-10 can share the same content).

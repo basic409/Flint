@@ -27,12 +27,28 @@ impl LocalGit {
         Ok(runner)
     }
 
-    pub(crate) fn read(&self, root: &Path, args: &[&str]) -> Result<String> {
-        let time = self
-            .deadline
+    fn remaining(&self) -> Result<Duration> {
+        self.deadline
             .checked_duration_since(Instant::now())
-            .ok_or(Workspace)?;
-        run_git(root, args, &self.stop, time.min(Duration::from_secs(1)))
+            .filter(|time| !time.is_zero())
+            .ok_or(Workspace)
+    }
+
+    pub(crate) fn read(&self, root: &Path, args: &[&str]) -> Result<String> {
+        let timeout = self.remaining()?.min(Duration::from_secs(1));
+        run_git(root, args, &self.stop, timeout)
+    }
+
+    // Killing a write at the metadata probe limit can leave an updated
+    // index or ref. Share the original plan deadline across all writes.
+    pub(crate) fn write(
+        &self,
+        root: &Path,
+        args: &[&str],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        super::git_process(root, args, self.remaining()?, cancelled, None)?;
+        Ok(())
     }
 
     pub(crate) fn head(&self, root: &Path) -> Result<String> {
@@ -347,6 +363,30 @@ pub(crate) fn summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelled_or_expired_writes_leave_the_repository_untouched() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mut git = LocalGit {
+            deadline: Instant::now() + Duration::from_secs(4),
+            stop: NativeToolCancellationToken::default(),
+        };
+        let init = ["init", "--quiet", "--template="];
+        assert!(git.write(root, &init, &|| true).is_err());
+        assert!(!root.join(".git").exists());
+        git.write(root, &init, &|| false)?;
+        assert!(root.join(".git").is_dir());
+
+        git.deadline = Instant::now();
+        let config = root.join(".git/config");
+        let before = std::fs::read(&config)?;
+        let edit = ["config", "--local", "test.changed", "true"];
+        assert!(git.write(root, &edit, &|| false).is_err());
+        assert_eq!(std::fs::read(config)?, before);
+        Ok(())
+    }
+
     #[test]
     fn displays_only_the_safe_repository_location() {
         for raw in [

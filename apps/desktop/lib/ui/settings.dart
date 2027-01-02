@@ -5,7 +5,9 @@ import 'package:material_ui/material_ui.dart';
 
 import '../budget_monitor.dart';
 import '../generated/protocol.dart';
+import '../ipc/daemon_transport.dart';
 import '../ipc/history_pipe.dart';
+import '../ipc/remote_profiles.dart';
 import '../session_controller.dart' show CompressionLabel;
 import 'config_template.dart';
 import 'desktop_shortcuts.dart';
@@ -13,6 +15,7 @@ import 'markdown.dart';
 import 'mcp_templates.dart';
 import 'primitives.dart';
 import 'prompt_snippets.dart';
+import 'remote_daemon_panel.dart';
 import 'runtime_env_panel.dart';
 import 'tokens.dart';
 import 'updates.dart';
@@ -37,8 +40,12 @@ class FlintSettings extends StatefulWidget {
     this.workspaces = const [],
     this.activeWorkspaceId,
     this.reviewCommand,
+    this.openPipe,
     this.updates,
     this.showUpdates = false,
+    this.profiles,
+    this.transport,
+    this.showConnections = false,
     this.showRouting = false,
     this.shortcutRequest = 0,
     this.snippetStore = const PromptSnippetStore(),
@@ -51,6 +58,9 @@ class FlintSettings extends StatefulWidget {
   final BudgetSummary? budgetSummary;
   final FlintUpdates? updates;
   final bool showUpdates;
+  final DaemonProfileStore? profiles;
+  final DaemonTransport? transport;
+  final bool showConnections;
   final bool showRouting;
   final int shortcutRequest;
   final PromptSnippetStore snippetStore;
@@ -61,6 +71,7 @@ class FlintSettings extends StatefulWidget {
   final List<Workspace> workspaces;
   final int? activeWorkspaceId;
   final Future<DesktopReply> Function(DesktopCommand)? reviewCommand;
+  final HistoryPipeOpener? openPipe;
   final Future<DesktopReply> Function(DesktopCommand) onCommand;
   final ValueChanged<DesktopSettings> onSettingsUpdated;
   final VoidCallback onClose;
@@ -74,6 +85,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   static const _updatesSection = 6;
   static const _budgetSection = 7;
   static const _stopHookSection = 8;
+  static const _connectionsSection = 10;
 
   static const _sections = [
     (
@@ -127,8 +139,14 @@ class _FlintSettingsState extends State<FlintSettings> {
       icon: FlintGlyph.quote,
       keywords: 'prompt snippet template 片段 提示词 变量 分类 模板 导入 导出 json',
     ),
+    (
+      label: '连接与远端服务',
+      icon: FlintGlyph.link,
+      keywords: 'remote daemon ssh tcp unix socket 连接管理 本机 端口 转发 套接字 连通性',
+    ),
   ];
 
+  late final _profiles = widget.profiles ?? DaemonProfileStore.memory();
   final _scope = FocusScopeNode();
   final _searchCtrl = TextEditingController();
   final _searchFocus = FocusNode();
@@ -249,6 +267,7 @@ class _FlintSettingsState extends State<FlintSettings> {
     if (widget.showUpdates && widget.updates != null) {
       _section = _updatesSection;
     }
+    if (widget.showConnections) _section = _connectionsSection;
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _modelId.addListener(_discardStaleQuote);
@@ -323,6 +342,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   @override
   void dispose() {
     unawaited(_closeMcpPipe());
+    if (widget.profiles == null) _profiles.dispose();
     _scope.dispose();
     _searchCtrl.dispose();
     _searchFocus.dispose();
@@ -1105,6 +1125,10 @@ class _FlintSettingsState extends State<FlintSettings> {
                               ),
                               9 => PromptSnippetSettings(
                                 store: widget.snippetStore,
+                              ),
+                              _connectionsSection => RemoteDaemonPanel(
+                                store: _profiles,
+                                transport: widget.transport,
                               ),
                               _ => _buildGeneralSection(p),
                             },
@@ -2657,10 +2681,16 @@ class _FlintSettingsState extends State<FlintSettings> {
       _banner = null;
     });
     await _closeMcpPipe();
+    if (!mounted) return;
     try {
       final pipe = await DesktopReviewSession.open(
         command: widget.reviewCommand,
+        openPipe: widget.openPipe,
       );
+      if (!mounted) {
+        await pipe.close();
+        return;
+      }
       _mcpReviewPipe = pipe;
       final reply = await pipe.send(
         DesktopCommandRegisterMcp(
@@ -2686,6 +2716,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         return;
       }
       await _closeMcpPipe();
+      if (!mounted) return;
       setState(() {
         _busy = false;
         _addingMcp = false;
@@ -3079,7 +3110,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildGeneralSection(FlintPalette p) {
-    const fixedShortcuts = [...navigationKeys, ...chatKeys, ...editorKeys];
+    final fixedShortcuts = [...navigationKeys, ...chatKeys, ...editorKeys];
     final divider = Padding(
       padding: const EdgeInsets.symmetric(horizontal: 14),
       child: ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
