@@ -1,4 +1,4 @@
-//! Local daemon client with read-only diagnostics and usage reports.
+//! Local daemon client with offline diagnostics, storage maintenance and usage reports.
 use flint_daemon::{LocalHistoryClient, LocalHistoryEndpoint, LocalIpcError};
 use flint_protocol::{
     AgentMode, BackendControl, DesktopCommand as Command, DesktopReply as Reply, HistoryPage,
@@ -25,6 +25,7 @@ mod plugins;
 mod project;
 mod review;
 mod sessions;
+mod storage;
 #[cfg(test)]
 mod tests;
 
@@ -131,6 +132,9 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
   flint usage [--days N] [--json]             本地用量、消息和已知费用汇总
   flint stats [--days N] [--json]             本地用量、消息和已知费用汇总
   flint doctor [--json] [--strict]            离线检查本机环境、插件和 CLI 引擎路径，--strict 将警告也视为失败
+  flint storage check [--json]               只读检查本地数据库、外键和 Blob 引用
+  flint storage gc [--apply] [--grace-minutes N] [--json]
+                                            默认只预演。仅 --apply 回收孤儿 Blob 并收敛 WAL
   flint completions bash|zsh|fish|powershell 输出对应 Shell 的补全脚本
   flint events SESSION [--after N] [--follow]
                                             读取一页事件或持续订阅
@@ -154,6 +158,7 @@ git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认�
 worktrees 和 memory 也接受已登记的根目录，省略时按工作树 ID 或从当前目录向上查找工作区。
 memory 不输出正文。命令行参数可能留在 Shell 历史和进程列表中，请勿写入敏感信息。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
+storage gc 默认保留最近 10 分钟写入的 Blob。执行 --apply 前建议先退出桌面端并停止服务。
 退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
 
 enum Action<'a> {
@@ -163,6 +168,7 @@ enum Action<'a> {
     Workspaces,
     Project(project::Options<'a>),
     Plugins(plugins::Options<'a>),
+    Storage(storage::Options),
     AddWorkspace(&'a str),
     Sessions(Option<u32>, bool),
     List(sessions::Filters<u32>),
@@ -262,6 +268,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["git" | "mcp", ..] => return review::parse(args),
         ["worktrees" | "memory", ..] => return project::parse(args).map(Action::Project),
         ["plugins", rest @ ..] => return plugins::parse(rest).map(Action::Plugins),
+        ["storage", rest @ ..] => return storage::parse(rest).map(Action::Storage),
         _ => {}
     }
     if !matches!(
@@ -831,6 +838,7 @@ fn run_with_err(
             }
         }
         Action::Plugins(options) => plugins::run(options, endpoint, out)?,
+        Action::Storage(options) => storage::run(options, endpoint.store_directory(), out)?,
         Action::Project(options) => {
             let mut client = connect(endpoint)?;
             project::run(|request| client.command(request), options, out, err)?;
@@ -1193,6 +1201,9 @@ fn dispatch(
     }
     let Some(action) = parse(args) else {
         let hint = match args {
+            ["storage", ..] => {
+                "请使用 storage check [--json] 或 storage gc [--apply] [--grace-minutes N] [--json]，N 为正整数。"
+            }
             ["sessions", "fork", ..] => {
                 "请用完整会话 ID，--turn 从 1 开始，--title 需为非空标题，最多 128 字节。"
             }
@@ -1230,6 +1241,7 @@ fn dispatch(
         Action::Usage(_)
         | Action::Stats { .. }
         | Action::Doctor { .. }
+        | Action::Storage(_)
         | Action::Plugins(_)
         | Action::Export(_)
         | Action::List(_)
@@ -1261,6 +1273,16 @@ pub fn run_cli(
     err: &mut dyn Write,
 ) -> ExitCode {
     dispatch(args, out, err, |action, out, err| {
+        if endpoint.is_none()
+            && let Action::Storage(options) = action
+        {
+            storage::run(
+                options,
+                LocalHistoryEndpoint::default_store_directory().as_deref(),
+                out,
+            )?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let default = if endpoint.is_none() {
             LocalHistoryEndpoint::default_desktop().ok()
         } else {

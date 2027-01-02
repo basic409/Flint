@@ -117,6 +117,10 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
             "sessions export --format",
             "--workspace --limit --archived --json",
             "--json --strict",
+            "check gc",
+            "storage check",
+            "storage gc",
+            "--apply --grace-minutes --json",
             "--include-tools --include-thinking",
             "ask plan sandbox-auto full-auto",
             "bash zsh fish powershell",
@@ -240,6 +244,11 @@ check() {
     [[ "${(j: :)results}" == "$expected" ]] || exit 1
 }
 check '--strict' doctor --json
+check 'check gc' storage
+check '--json' storage check
+check '--apply --grace-minutes --json' storage gc
+check '' storage gc --grace-minutes
+check '--apply' storage gc --grace-minutes 30 --json
 check 'list create preflight merge prune' worktrees
 check '--workspace --json' worktrees list
 check '--turn --title --json' sessions fork chat-1
@@ -292,6 +301,10 @@ function check
     return 0
 end
 check 'flint doctor --json --' --strict --json
+check 'flint storage g' gc check
+check 'flint storage check --' --json --apply
+check 'flint storage gc --' --grace-minutes --strict
+check 'flint storage gc --grace-minutes 30 --' --apply --grace-minutes
 check 'flint sessions fork chat-1 --' --turn --apply
 check 'flint worktrees create --' --base --apply
 check 'flint worktrees merge 1:chat-2:t --' --strategy --title
@@ -378,6 +391,11 @@ check '' plugins init sample --workspace ''
 [[ "$opts" == '+o default -o dirnames' ]] || exit 1
 check '--json --strict' doctor ''
 check '--strict' doctor --json ''
+check 'check gc' storage ''
+check '--json' storage check ''
+check '--apply --grace-minutes --json' storage gc ''
+check '' storage gc --grace-minutes ''
+check '--json' storage gc --grace-minutes 30 --apply ''
 check '--json' doctor --strict ''
 check '' doctor --strict --json ''
 check 'stop' daemon s
@@ -453,6 +471,10 @@ foreach ($sample in @(
     @('flint doctor --js', '--json'),
     @('flint doctor --json --', '--strict'),
     @('flint doctor --strict --', '--json'),
+    @('flint storage g', 'gc'),
+    @('flint storage check --', '--json'),
+    @('flint storage gc --', '--apply --grace-minutes --json'),
+    @('flint storage gc --grace-minutes 30 --', '--apply --json'),
     @('flint mcp register tool /bin/tool --arg --mode --ar', '--arg'),
     @('flint git commit chat-1 t --message "test message" --', '--approve --deny'),
     @('flint daemon stop --f', '--force'),

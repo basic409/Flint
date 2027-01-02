@@ -1,9 +1,12 @@
 //! Guard the existing prefix before permission evaluation. Missing directories
 //! become visible only after the snapshot and the durable effect intent.
 use super::*;
-use std::fmt::Write as _;
+use std::borrow::Cow;
 
 const MAX_REPLACEMENTS: usize = 4096;
+const MAX_HINT_LINE_BYTES: usize = 16 * 1024;
+// Leave room for NativeToolError's prefix within a 360-byte diagnostic.
+const MAX_MISMATCH_BYTES: usize = 320;
 
 pub(super) struct EditTarget {
     pub(super) path: PathBuf,
@@ -320,8 +323,20 @@ impl NativeTools {
         }
         let original = std::str::from_utf8(&baseline.bytes)
             .map_err(|_| NativeToolError::InvalidInput("replace_in_file target is not UTF-8"))?;
-        let count = original.matches(old_text).count();
         context.check_active()?;
+        let mut count = 0_usize;
+        for _ in original.matches(old_text) {
+            count += 1;
+            if count.is_multiple_of(4096) {
+                context.check_active()?;
+            }
+        }
+        context.check_active()?;
+        if count == 0 {
+            return Err(NativeToolError::PatchMismatch(
+                self.missing_text(context, &edit.path, original, old_text, expected)?,
+            ));
+        }
         if count != expected {
             return Err(NativeToolError::PatchMismatch(mismatch(
                 context, original, old_text, expected, count,
@@ -384,6 +399,289 @@ fn hunk_sizes(before: &str, after: &str) -> (usize, usize) {
     (changed(right), changed(left))
 }
 
+impl NativeTools {
+    fn missing_text(
+        &self,
+        context: &NativeToolContext<'_>,
+        path: &Path,
+        text: &str,
+        old: &str,
+        expected: usize,
+    ) -> Result<String, NativeToolError> {
+        let mut lines = 0_usize;
+        for _ in text.lines() {
+            if lines.is_multiple_of(1024) {
+                context.check_active()?;
+            }
+            lines += 1;
+        }
+        let mut message =
+            format!("old_text not found (0 matches, expected {expected}, file has {lines} lines).");
+        context.check_active()?;
+        if old.contains('\n')
+            && (old.contains("\r\n") || text.contains("\r\n"))
+            && normalize_crlf(context, text)?.contains(normalize_crlf(context, old)?.as_ref())
+        {
+            context.check_active()?;
+            message.push_str(" Check CRLF/LF line endings. The text matches after normalization.");
+            return Ok(message);
+        }
+        context.check_active()?;
+        // Matching precedes write authorization. Only preview the guarded
+        // baseline if an independent workspace read needs no approval.
+        let operation = PermissionOperation::new(
+            OperationClass::ReadOnly,
+            vec![path.to_owned()],
+            false,
+            context.bind(NativeToolKind::ReadLines, b"replace_in_file preview"),
+        );
+        if evaluate_permission(&self.permission_context(context), &operation).action
+            != PermissionAction::Allow
+        {
+            return Ok(message);
+        }
+        if let Some(hit) = locate_text(context, text, old)? {
+            let reason = if hit.trimmed {
+                "Matches ignoring indentation/whitespace"
+            } else {
+                "Closest anchor suggests a match"
+            };
+            message.push_str(&format!(" {reason} starting at line {}.", hit.start));
+            append_preview(context, &mut message, text, old, hit)?;
+        }
+        context.check_active()?;
+        Ok(message)
+    }
+}
+
+// Only used for diagnostics. Borrow unchanged input and check cancellation
+// even when there are millions of CRLF pairs to normalize.
+fn normalize_crlf<'a>(
+    context: &NativeToolContext<'_>,
+    text: &'a str,
+) -> Result<Cow<'a, str>, NativeToolError> {
+    let Some((first, rest)) = text.split_once("\r\n") else {
+        return Ok(Cow::Borrowed(text));
+    };
+    let mut normalized = String::with_capacity(text.len());
+    normalized.push_str(first);
+    for (index, part) in rest.split("\r\n").enumerate() {
+        if index.is_multiple_of(4096) {
+            context.check_active()?;
+        }
+        normalized.push('\n');
+        normalized.push_str(part);
+    }
+    Ok(Cow::Owned(normalized))
+}
+
+struct TextHint {
+    start: usize,
+    center: usize,
+    trimmed: bool,
+}
+
+fn locate_text(
+    context: &NativeToolContext<'_>,
+    text: &str,
+    old: &str,
+) -> Result<Option<TextHint>, NativeToolError> {
+    // Bound auxiliary storage even for millions of very short lines. Longer
+    // requests can still yield an anchor, never a partial whitespace match.
+    const MAX_PATTERN_LINES: usize = 4096;
+    let mut pattern = Vec::new();
+    for (index, line) in old.lines().take(MAX_PATTERN_LINES + 1).enumerate() {
+        if index.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        pattern.push(line.trim());
+    }
+    if pattern.iter().all(|line| line.is_empty()) {
+        return Ok(None);
+    }
+    // Prefer long, distinct lines over repeated boilerplate or bare braces.
+    let mut anchors: Vec<usize> = Vec::with_capacity(4);
+    for (i, &line) in pattern.iter().enumerate() {
+        if i.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        if !line.contains(char::is_alphanumeric) || anchors.iter().any(|&j| pattern[j] == line) {
+            continue;
+        }
+        let rank = anchors.partition_point(|&j| pattern[j].len() >= line.len());
+        anchors.insert(rank, i);
+        anchors.truncate(3);
+    }
+
+    // KMP over trimmed lines avoids rescanning overlapping blocks, e.g.
+    // thousands of identical lines followed by one changed line.
+    let mut prefix = vec![0; pattern.len()];
+    let advance = |mut matched: usize, line: &str, prefix: &[usize]| {
+        while matched > 0 && pattern[matched] != line {
+            matched = prefix[matched - 1];
+        }
+        matched + usize::from(pattern[matched] == line)
+    };
+    for i in 1..pattern.len() {
+        if i % 256 == 0 {
+            context.check_active()?;
+        }
+        prefix[i] = advance(prefix[i - 1], pattern[i], &prefix);
+    }
+
+    let mut matched = 0;
+    let mut best = None;
+    let mut previous = None;
+    let mut lines = text.lines().map(str::trim).peekable();
+    let mut number = 0_usize;
+    while let Some(line) = lines.next() {
+        if number.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        number += 1;
+        if pattern.len() <= MAX_PATTERN_LINES {
+            matched = advance(matched, line, &prefix);
+            if matched == pattern.len() {
+                let start = number + 1 - matched;
+                return Ok(Some(TextHint {
+                    start,
+                    center: start,
+                    trimmed: true,
+                }));
+            }
+        }
+        if line.is_empty() {
+            previous = Some(line);
+            continue;
+        }
+        for &i in &anchors {
+            let Some(similarity) = anchor_similarity(pattern[i], line) else {
+                continue;
+            };
+            let before = i > 0 && previous == Some(pattern[i - 1]);
+            let after = lines
+                .peek()
+                .is_some_and(|next| Some(next) == pattern.get(i + 1));
+            let score = (
+                similarity,
+                pattern[i].len(),
+                u8::from(before) + u8::from(after),
+            );
+            if best.as_ref().is_none_or(|(last, _)| score > *last) {
+                best = Some((
+                    score,
+                    TextHint {
+                        start: number.saturating_sub(i).max(1),
+                        center: number,
+                        trimmed: false,
+                    },
+                ));
+            }
+        }
+        previous = Some(line);
+    }
+    Ok(best.map(|(_, hit)| hit))
+}
+
+// Common ends also locate single-line edits without an edit-distance matrix.
+fn anchor_similarity(anchor: &str, line: &str) -> Option<usize> {
+    if anchor == line {
+        return Some(100);
+    }
+    let len = anchor.len().max(line.len());
+    if len > MAX_HINT_LINE_BYTES || anchor.len().min(line.len()) * 2 < len {
+        return None;
+    }
+    let prefix = anchor
+        .bytes()
+        .zip(line.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let suffix = anchor
+        .bytes()
+        .rev()
+        .zip(line.bytes().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let common = (prefix + suffix).min(anchor.len().min(line.len()));
+    (common >= 4 && common * 2 >= len).then(|| 100 * common / len)
+}
+
+fn append_preview(
+    context: &NativeToolContext<'_>,
+    message: &mut String,
+    text: &str,
+    old: &str,
+    hit: TextHint,
+) -> Result<(), NativeToolError> {
+    let budget = MAX_MISMATCH_BYTES.saturating_sub(message.len()) / 3;
+    let mut expected = old.lines().peekable();
+    let mut lines = text.lines().enumerate();
+    let mut previous = None;
+    while let Some((index, line)) = lines.next() {
+        if index.is_multiple_of(256) {
+            context.check_active()?;
+        }
+        // For a trimmed block, show the first actual whitespace difference,
+        // even if it lies well after the start of the block.
+        if index + 1 < hit.center
+            || (hit.trimmed && expected.next() == Some(line) && expected.peek().is_some())
+        {
+            previous = Some((index, line));
+            continue;
+        }
+        for (i, raw) in [previous, Some((index, line)), lines.next()]
+            .into_iter()
+            .flatten()
+        {
+            context.check_active()?;
+            let label = format!("\n{}: ", i + 1);
+            let limit = budget.saturating_sub(label.len());
+            if limit < '…'.len_utf8() {
+                break;
+            }
+            let mut safe = preview_line(raw);
+            if safe.len() > limit {
+                safe.truncate(safe.floor_char_boundary(limit - '…'.len_utf8()));
+                safe.push('…');
+            }
+            message.push_str(&label);
+            message.push_str(&safe.replace(
+                |c: char| (c.is_control() && c != '\t') || matches!(c, '\u{2028}' | '\u{2029}'),
+                " ",
+            ));
+        }
+        break;
+    }
+    Ok(())
+}
+
+fn preview_line(line: &str) -> String {
+    // Redact before clipping so a sensitive marker beyond the cut still
+    // hides the whole line. Never allocate a preview for a huge line.
+    let line = if line.len() > MAX_HINT_LINE_BYTES {
+        "[oversized line omitted]"
+    } else {
+        line
+    };
+    let safe = crate::stop_hook::redact_line(line);
+    let lower = safe.to_ascii_lowercase();
+    if [
+        concat!("to", "ken"),
+        concat!("pass", "wd"),
+        concat!("private", " key"),
+        concat!("api", " key"),
+        concat!("access", "key"),
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        "[redacted sensitive output]".to_owned()
+    } else {
+        safe
+    }
+}
+
 fn mismatch(
     context: &NativeToolContext<'_>,
     text: &str,
@@ -391,47 +689,43 @@ fn mismatch(
     expected: usize,
     count: usize,
 ) -> Result<String, NativeToolError> {
-    if count == 0 {
-        let lines = text.lines().count();
-        let hint = if (old.contains("\r\n") || text.contains("\r\n"))
-            && text
-                .replace("\r\n", "\n")
-                .contains(&old.replace("\r\n", "\n"))
-        {
-            " Check CRLF/LF line endings. The text matches after normalization."
-        } else {
-            ""
-        };
-        return Ok(format!(
-            "old_text not found (0 matches, expected {expected}, file has {lines} lines).{hint}"
-        ));
-    }
     let mut message = format!("expected {expected} replacements, found {count} matches on lines ");
+    if count > MAX_REPLACEMENTS && !text.contains('\n') {
+        // The exact count already gives us the only run on a single line.
+        context.check_active()?;
+        return Ok(format!("{message}1 (x{count})"));
+    }
     let (mut previous, mut line) = (0, 1_usize);
-    // Dense inputs can have millions of matches. Keep exact positions with
-    // multiplicities and inclusive ranges instead of allocating per match.
+    // Compress dense runs, but stop listing sparse positions once the next
+    // whole entry won't fit. The match count above is always exact.
     let mut run = None;
     let mut emit = |(first, last, copies): (usize, usize, usize)| {
-        if !message.ends_with(' ') {
-            message.push_str(", ");
-        }
-        if copies > 1 {
-            write!(message, "{first} (x{copies})")
+        let entry = if copies > 1 {
+            format!("{first} (x{copies})")
         } else if first != last {
-            write!(message, "{first}-{last}")
+            format!("{first}-{last}")
         } else {
-            write!(message, "{first}")
+            first.to_string()
+        };
+        let separator = if message.ends_with(' ') { "" } else { ", " };
+        if message.len() + separator.len() + entry.len() + ", …".len() > MAX_MISMATCH_BYTES {
+            message.push_str(", …");
+            return false;
         }
-        .expect("writing to a String cannot fail");
+        message.push_str(separator);
+        message.push_str(&entry);
+        true
     };
     for (index, (start, _)) in text.match_indices(old).enumerate() {
         if index.is_multiple_of(4096) {
             context.check_active()?;
         }
-        line += text[previous..start]
-            .bytes()
-            .filter(|b| *b == b'\n')
-            .count();
+        for chunk in text.as_bytes()[previous..start].chunks(64 * 1024) {
+            if chunk.len() == 64 * 1024 {
+                context.check_active()?;
+            }
+            line += chunk.iter().filter(|&&b| b == b'\n').count();
+        }
         previous = start;
         if let Some((first, last, copies)) = run {
             if count > MAX_REPLACEMENTS {
@@ -444,13 +738,17 @@ fn mismatch(
                     continue;
                 }
             }
-            emit((first, last, copies));
+            if !emit((first, last, copies)) {
+                run = None;
+                break;
+            }
         }
         run = Some((line, line, 1));
     }
     if let Some(last) = run {
         emit(last);
     }
+    context.check_active()?;
     Ok(message)
 }
 
