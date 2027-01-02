@@ -66,6 +66,233 @@ fn select(id: &str) -> Command {
     }
 }
 
+// Exercise discovery in a child process without exposing any installed CLIs.
+fn isolated_probe(tmp: &Path, bin: &Path) -> Test {
+    assert!(
+        Process::new(env::current_exe()?)
+            .args([
+                "--exact",
+                thread::current().name().ok_or("test name")?,
+                "--nocapture"
+            ])
+            .env("FLINT_ENGINE_FIXTURE", tmp)
+            .env("PATH", bin)
+            .env("APPDATA", tmp.join("roaming"))
+            .env("LOCALAPPDATA", tmp.join("local"))
+            .env("USERPROFILE", tmp.join("home"))
+            .status()?
+            .success()
+    );
+    assert!(tmp.join("tested").is_file());
+    Ok(())
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn save(path: &Path, kind: Kind) -> Command {
+        Command::SaveCliEngineProfile {
+            profile: CliEngineProfile {
+                id: "codex".into(),
+                name: "Codex".into(),
+                kind,
+                program: path.to_string_lossy().into_owned(),
+                args: vec![],
+                detected_version: Some("1.2.3".into()),
+                verified_digest_short: None,
+                enabled: true,
+            },
+        }
+    }
+
+    fn check_codex(client: &mut LocalHistoryClient, expected: Option<&Path>) -> Test {
+        let Reply::DetectedCliEngines { engines } = client.command(&Command::ProbeCliEngines {})?
+        else {
+            panic!("probe")
+        };
+        let codex = engines
+            .iter()
+            .find(|e| e.kind == Kind::Codex)
+            .ok_or("Codex")?;
+        assert_eq!(
+            codex.available,
+            expected.is_some(),
+            "{:?}",
+            codex.program_path
+        );
+        assert_eq!(codex.version_hint.as_deref(), expected.map(|_| "1.2.3"));
+        let expected = expected.map(Path::canonicalize).transpose()?;
+        let detected = codex.program_path.as_deref().map(Path::new);
+        assert_eq!(detected, expected.as_deref().map(dunce::simplified));
+        if let Some(path) = detected {
+            let Reply::Settings { settings } = client.command(&save(path, Kind::Codex))? else {
+                panic!("save")
+            };
+            let profile = settings.cli_engines.first().ok_or("saved CLI")?;
+            assert_eq!(Some(&profile.program), codex.program_path.as_ref());
+            let digest = blake3::hash(&fs::read(path)?).to_hex();
+            assert_eq!(
+                profile.verified_digest_short.as_deref(),
+                Some(&digest[..12])
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn npm_native_engines() -> Test {
+        let Some(tmp) = env::var_os("FLINT_ENGINE_FIXTURE") else {
+            let tmp = tempfile::tempdir()?;
+            let outside = tmp.path().join("outside");
+            fs::create_dir(&outside)?;
+            ENGINE_FIXTURE.install(&outside.join("codex.exe"))?;
+            let source = tmp.path().join("slow.rs");
+            fs::write(
+                &source,
+                r#"fn main() {
+                    assert!(std::env::args().skip(1).eq(["--version"]));
+                    std::thread::sleep(std::time::Duration::from_millis(1100));
+                    println!("fixture 1.2.3");
+                }"#,
+            )?;
+            Fixture::compile(source.to_str().ok_or("fixture path")?)
+                .install(&tmp.path().join("slow.exe"))?;
+            // A junction needs no create-symbolic-link privilege. Only fixed
+            // fixture names are passed to mklink, never a discovered program.
+            let output = Process::new("cmd")
+                .current_dir(tmp.path())
+                .args(["/D", "/C", "mklink", "/J", "linked", "outside"])
+                .output()?;
+            assert!(output.status.success(), "create fixture junction");
+            return isolated_probe(tmp.path(), &tmp.path().join("project"));
+        };
+        let tmp = PathBuf::from(tmp);
+        let image = tmp.join("outside/codex.exe");
+        let install = |dir: &Path| -> std::io::Result<PathBuf> {
+            fs::create_dir_all(dir)?;
+            let file = dir.join("codex.exe");
+            fs::copy(&image, &file)?;
+            Ok(file)
+        };
+        let project = tmp.join("project");
+        let untrusted = install(&project)?;
+        let npm = tmp.join("roaming/npm");
+        let scope = npm.join("node_modules/@openai");
+        let package = scope.join("codex");
+        fs::create_dir_all(&package)?;
+        fs::rename(tmp.join("linked"), package.join("linked"))?;
+        let server = LocalHistoryServer::desktop(&tmp.join("store"))?;
+        let mut client = LocalHistoryClient::connect(server.endpoint())?;
+        client.command(&Command::AddWorkspace {
+            root_path: project.to_string_lossy().into_owned(),
+        })?;
+        for path in [untrusted, package.join("linked/codex.exe")] {
+            assert!(path.is_file());
+            assert!(client.command(&save(&path, Kind::Codex)).is_err());
+        }
+        for script in ["codex.cmd", "codex.bat", "codex.exe"] {
+            let path = npm.join(script);
+            fs::write(&path, "@echo fixture 9.9.9")?;
+            assert!(client.command(&save(&path, Kind::Codex)).is_err());
+        }
+        for interpreter in ["cmd.exe", "node.exe", "powershell.exe"] {
+            let path = npm.join(interpreter);
+            fs::copy(&image, &path)?;
+            assert!(client.command(&save(&path, Kind::Custom)).is_err());
+        }
+        let link = package.join("codex.exe");
+        match std::os::windows::fs::symlink_file(&image, &link) {
+            Ok(()) => assert!(client.command(&save(&link, Kind::Codex)).is_err()),
+            Err(e) if e.raw_os_error() == Some(1314) => {} // Missing symlink privilege.
+            Err(e) => return Err(e.into()),
+        }
+        let (arch, platform, other) = match env::consts::ARCH {
+            "aarch64" => ("aarch64", "win32-arm64", "win32-x64"),
+            "x86" => ("i686", "win32-ia32", "win32-arm64"),
+            _ => ("x86_64", "win32-x64", "win32-arm64"),
+        };
+        install(&scope.join(format!("codex-{other}/bin")))?;
+        install(&package.join("a/b/c/d/e"))?; // Six levels below the scope.
+        check_codex(&mut client, None)?;
+        fs::remove_file(npm.join("codex.exe"))?;
+
+        // The native platform package wins over an unqualified fallback.
+        let fallback = install(&package.join("bin"))?;
+        let vendor = format!("vendor/{arch}-pc-windows-msvc/codex");
+        for dir in [
+            package.join(&vendor),
+            scope.join(format!("codex-{platform}")).join(&vendor),
+            package.join(format!("node_modules/@openai/codex-{platform}/bin")),
+        ] {
+            let exe = install(&dir)?;
+            check_codex(&mut client, Some(&exe))?;
+            fs::remove_file(exe)?;
+        }
+        check_codex(&mut client, Some(&fallback))?;
+        for bin in [
+            "roaming/npm",
+            "local/Programs/codex",
+            "home/.local/bin",
+            "home/.cargo/bin",
+            "home/scoop/shims",
+            "home/scoop/apps/codex/current",
+        ] {
+            let direct = install(&tmp.join(bin))?;
+            check_codex(&mut client, Some(&direct))?;
+            fs::remove_file(direct)?;
+        }
+        fs::remove_file(fallback)?;
+
+        for (scope, package, stem) in [
+            ("@anthropic-ai", "claude-code", "claude"),
+            ("@google", "gemini-cli", "gemini"),
+        ] {
+            let bin = npm
+                .join("node_modules")
+                .join(scope)
+                .join(package)
+                .join("bin");
+            fs::create_dir_all(&bin)?;
+            fs::copy(&image, bin.join(format!("{stem}.exe")))?;
+        }
+        let Reply::DetectedCliEngines { engines } = client.command(&Command::ProbeCliEngines {})?
+        else {
+            panic!("probe")
+        };
+        for name in ["Claude Code", "Gemini CLI"] {
+            assert!(engines.iter().any(|e| e.name == name
+                && e.available
+                && e.version_hint.as_deref() == Some("1.2.3")));
+        }
+
+        // Four hits used to give Codex just 750 ms. Simulate a cold launch
+        // while the last provider stalls for 45 seconds on --version.
+        let slow = package.join(&vendor).join("codex.exe");
+        fs::copy(tmp.join("slow.exe"), &slow)?;
+        let stalled = npm.join("antigravity.exe");
+        fs::copy(&image, &stalled)?;
+        check_codex(&mut client, Some(&slow))?;
+        fs::remove_file(slow)?;
+        fs::remove_file(stalled)?;
+
+        // Even the first child's bin is beyond the shared directory budget
+        // when the breadth-first scan has 256 siblings to visit.
+        let wide = package.join("wide");
+        fs::create_dir(&wide)?;
+        for i in 0..256 {
+            fs::create_dir(wide.join(i.to_string()))?;
+        }
+        install(&wide.join("0/bin"))?;
+        check_codex(&mut client, None)?;
+        drop(client);
+        server.shutdown()?;
+        fs::write(tmp.join("tested"), "")?;
+        Ok(())
+    }
+}
+
 #[test]
 fn subscription_engines() -> Test {
     // Isolate PATH in a separate test process. Never probe the host PATH.
@@ -105,20 +332,7 @@ fn subscription_engines() -> Test {
             assert!(dir.join("ready").exists());
             fs::File::open(dir.join("child"))?.try_lock()?;
         }
-        assert!(
-            Process::new(env::current_exe()?)
-                .args([
-                    "--exact",
-                    thread::current().name().ok_or("test name")?,
-                    "--nocapture"
-                ])
-                .env("FLINT_ENGINE_FIXTURE", tmp.path())
-                .env("PATH", &bin)
-                .status()?
-                .success()
-        );
-        assert!(tmp.path().join("tested").is_file());
-        return Ok(());
+        return isolated_probe(tmp.path(), &bin);
     }
     let tmp = std::path::PathBuf::from(env::var_os("FLINT_ENGINE_FIXTURE").ok_or("fixture")?);
     let store = tmp.join("store");
