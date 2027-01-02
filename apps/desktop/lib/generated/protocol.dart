@@ -27,6 +27,9 @@ int _u8(Object? value) =>
 int _u32(Object? value) =>
     value is int && 0 <= value && value <= 0xffffffff ? value : _invalid('u32');
 
+// Bounded durations fit a native int. Full-range counters use WireU64.
+int _u64(Object? value) => value is int && 0 <= value ? value : _invalid('u64');
+
 int _i32(Object? value) =>
     value is int && -0x80000000 <= value && value <= 0x7fffffff
     ? value
@@ -1546,6 +1549,99 @@ final class DetectedCliEngine {
   };
 }
 
+final class McpToolInfo {
+  final String name;
+  final String description;
+  final bool readOnlyHint;
+  final bool enabled;
+  const McpToolInfo({
+    required this.name,
+    this.description = '',
+    this.readOnlyHint = false,
+    required this.enabled,
+  });
+  factory McpToolInfo.fromJson(Object? value) {
+    final json = _object(value);
+    return McpToolInfo(
+      name: _string(json['name']),
+      description: json.containsKey('description')
+          ? _string(json['description'])
+          : '',
+      readOnlyHint: json.containsKey('read_only_hint')
+          ? _boolean(json['read_only_hint'])
+          : false,
+      enabled: _boolean(json['enabled']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'name': _string(name),
+    'description': _string(description),
+    'read_only_hint': _boolean(readOnlyHint),
+    'enabled': _boolean(enabled),
+  };
+}
+
+enum McpServerStatus {
+  online('Online'),
+  offline('Offline'),
+  configError('ConfigError'),
+  pendingApproval('PendingApproval');
+
+  const McpServerStatus(this._wire);
+  final String _wire;
+  factory McpServerStatus.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('McpServerStatus'),
+  );
+  String toJson() => _wire;
+}
+
+final class McpServerHealth {
+  final String id;
+  final McpServerStatus status;
+  final int? latencyMs;
+  final int toolCount;
+  final List<McpToolInfo> tools;
+  final List<String> disabledTools;
+  final String? lastError;
+  const McpServerHealth({
+    required this.id,
+    required this.status,
+    this.latencyMs,
+    this.toolCount = 0,
+    this.tools = const [],
+    this.disabledTools = const [],
+    this.lastError,
+  });
+  factory McpServerHealth.fromJson(Object? value) {
+    final json = _object(value);
+    return McpServerHealth(
+      id: _string(json['id']),
+      status: McpServerStatus.fromJson(json['status']),
+      latencyMs: _optional(json['latency_ms'], _u64),
+      toolCount: json.containsKey('tool_count') ? _u32(json['tool_count']) : 0,
+      tools: json.containsKey('tools')
+          ? _list(json['tools'], McpToolInfo.fromJson)
+          : const [],
+      disabledTools: json.containsKey('disabled_tools')
+          ? _list(json['disabled_tools'], _string)
+          : const [],
+      lastError: _optional(json['last_error'], _string),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'id': _string(id),
+    'status': status.toJson(),
+    'latency_ms': _optional(latencyMs, _u64),
+    'tool_count': _u32(toolCount),
+    'tools': tools.map((v) => v.toJson()).toList(growable: false),
+    'disabled_tools': disabledTools
+        .map((v) => _string(v))
+        .toList(growable: false),
+    'last_error': _optional(lastError, _string),
+  };
+}
+
 final class CompressionConfig {
   final bool autoEnabled;
   final int? thresholdTokens;
@@ -1735,6 +1831,74 @@ final class DesktopSettings {
   };
 }
 
+sealed class WorkspaceRuntimeEnv {
+  const WorkspaceRuntimeEnv();
+  Map<String, Object?> toJson();
+  factory WorkspaceRuntimeEnv.fromJson(Object? value) =>
+      switch (_object(value)['type']) {
+        'Native' => WorkspaceRuntimeEnvNative._decode(value),
+        'Wsl2' => WorkspaceRuntimeEnvWsl2._decode(value),
+        'Docker' => WorkspaceRuntimeEnvDocker._decode(value),
+        _ => _invalid('WorkspaceRuntimeEnv tag'),
+      };
+}
+
+final class WorkspaceRuntimeEnvNative extends WorkspaceRuntimeEnv {
+  const WorkspaceRuntimeEnvNative();
+  factory WorkspaceRuntimeEnvNative._decode(Object? value) {
+    _object(value, const {'type'});
+    return WorkspaceRuntimeEnvNative();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'Native'};
+}
+
+final class WorkspaceRuntimeEnvWsl2 extends WorkspaceRuntimeEnv {
+  final String distro;
+  const WorkspaceRuntimeEnvWsl2({required this.distro});
+  factory WorkspaceRuntimeEnvWsl2._decode(Object? value) {
+    final json = _object(value, const {'type', 'distro'});
+    return WorkspaceRuntimeEnvWsl2(distro: _string(json['distro']));
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'Wsl2', 'distro': _string(distro)};
+}
+
+final class WorkspaceRuntimeEnvDocker extends WorkspaceRuntimeEnv {
+  final String image;
+  final bool networkDisabled;
+  final bool readOnlyRootfs;
+  const WorkspaceRuntimeEnvDocker({
+    required this.image,
+    required this.networkDisabled,
+    required this.readOnlyRootfs,
+  });
+  factory WorkspaceRuntimeEnvDocker._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'image',
+      'network_disabled',
+      'read_only_rootfs',
+    });
+    return WorkspaceRuntimeEnvDocker(
+      image: _string(json['image']),
+      networkDisabled: json.containsKey('network_disabled')
+          ? _boolean(json['network_disabled'])
+          : true,
+      readOnlyRootfs: json.containsKey('read_only_rootfs')
+          ? _boolean(json['read_only_rootfs'])
+          : false,
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'Docker',
+    'image': _string(image),
+    'network_disabled': _boolean(networkDisabled),
+    'read_only_rootfs': _boolean(readOnlyRootfs),
+  };
+}
+
 enum ExportFormat {
   markdown('Markdown'),
   json('Json');
@@ -1780,6 +1944,8 @@ sealed class DesktopCommand {
     'SaveStopHook' => DesktopCommandSaveStopHook._decode(value),
     'ClearStopHook' => DesktopCommandClearStopHook._decode(value),
     'McpServers' => DesktopCommandMcpServers._decode(value),
+    'InspectMcpServer' => DesktopCommandInspectMcpServer._decode(value),
+    'SetMcpToolPolicy' => DesktopCommandSetMcpToolPolicy._decode(value),
     'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
     'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
     'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
@@ -1813,6 +1979,12 @@ sealed class DesktopCommand {
     'ResolveGit' => DesktopCommandResolveGit._decode(value),
     'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
     'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
+    'GetWorkspaceRuntimeEnv' => DesktopCommandGetWorkspaceRuntimeEnv._decode(
+      value,
+    ),
+    'SetWorkspaceRuntimeEnv' => DesktopCommandSetWorkspaceRuntimeEnv._decode(
+      value,
+    ),
     'SaveProvider' => DesktopCommandSaveProvider._decode(value),
     'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
     'TestProvider' => DesktopCommandTestProvider._decode(value),
@@ -1951,6 +2123,44 @@ final class DesktopCommandMcpServers extends DesktopCommand {
   }
   @override
   Map<String, Object?> toJson() => {'type': 'McpServers'};
+}
+
+final class DesktopCommandInspectMcpServer extends DesktopCommand {
+  final String id;
+  const DesktopCommandInspectMcpServer({required this.id});
+  factory DesktopCommandInspectMcpServer._decode(Object? value) {
+    final json = _object(value, const {'type', 'id'});
+    return DesktopCommandInspectMcpServer(id: _string(json['id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'InspectMcpServer',
+    'id': _string(id),
+  };
+}
+
+final class DesktopCommandSetMcpToolPolicy extends DesktopCommand {
+  final String serverId;
+  final List<String> disabledTools;
+  const DesktopCommandSetMcpToolPolicy({
+    required this.serverId,
+    required this.disabledTools,
+  });
+  factory DesktopCommandSetMcpToolPolicy._decode(Object? value) {
+    final json = _object(value, const {'type', 'server_id', 'disabled_tools'});
+    return DesktopCommandSetMcpToolPolicy(
+      serverId: _string(json['server_id']),
+      disabledTools: _list(json['disabled_tools'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetMcpToolPolicy',
+    'server_id': _string(serverId),
+    'disabled_tools': disabledTools
+        .map((v) => _string(v))
+        .toList(growable: false),
+  };
 }
 
 final class DesktopCommandRegisterMcp extends DesktopCommand {
@@ -2615,6 +2825,44 @@ final class DesktopCommandWorkspaceStatus extends DesktopCommand {
   Map<String, Object?> toJson() => {
     'type': 'WorkspaceStatus',
     'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandGetWorkspaceRuntimeEnv extends DesktopCommand {
+  final int workspaceId;
+  const DesktopCommandGetWorkspaceRuntimeEnv({required this.workspaceId});
+  factory DesktopCommandGetWorkspaceRuntimeEnv._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandGetWorkspaceRuntimeEnv(
+      workspaceId: _u32(json['workspace_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'GetWorkspaceRuntimeEnv',
+    'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandSetWorkspaceRuntimeEnv extends DesktopCommand {
+  final int workspaceId;
+  final WorkspaceRuntimeEnv env;
+  const DesktopCommandSetWorkspaceRuntimeEnv({
+    required this.workspaceId,
+    required this.env,
+  });
+  factory DesktopCommandSetWorkspaceRuntimeEnv._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'env'});
+    return DesktopCommandSetWorkspaceRuntimeEnv(
+      workspaceId: _u32(json['workspace_id']),
+      env: WorkspaceRuntimeEnv.fromJson(json['env']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetWorkspaceRuntimeEnv',
+    'workspace_id': _u32(workspaceId),
+    'env': env.toJson(),
   };
 }
 
@@ -3836,6 +4084,7 @@ sealed class DesktopReply {
         'StopHook' => DesktopReplyStopHook._decode(value),
         'UpdateState' => DesktopReplyUpdateState._decode(value),
         'McpServers' => DesktopReplyMcpServers._decode(value),
+        'McpServerHealth' => DesktopReplyMcpServerHealth._decode(value),
         'McpApproval' => DesktopReplyMcpApproval._decode(value),
         'PromptTemplates' => DesktopReplyPromptTemplates._decode(value),
         'GitApproval' => DesktopReplyGitApproval._decode(value),
@@ -3851,6 +4100,7 @@ sealed class DesktopReply {
         'Sessions' => DesktopReplySessions._decode(value),
         'WorkspaceAdded' => DesktopReplyWorkspaceAdded._decode(value),
         'WorkspaceStatus' => DesktopReplyWorkspaceStatus._decode(value),
+        'WorkspaceRuntimeEnv' => DesktopReplyWorkspaceRuntimeEnv._decode(value),
         'Created' => DesktopReplyCreated._decode(value),
         'Settings' => DesktopReplySettings._decode(value),
         'ProviderStatus' => DesktopReplyProviderStatus._decode(value),
@@ -3992,6 +4242,22 @@ final class DesktopReplyMcpServers extends DesktopReply {
   Map<String, Object?> toJson() => {
     'type': 'McpServers',
     'servers': servers.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyMcpServerHealth extends DesktopReply {
+  final McpServerHealth health;
+  const DesktopReplyMcpServerHealth({required this.health});
+  factory DesktopReplyMcpServerHealth._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyMcpServerHealth(
+      health: McpServerHealth.fromJson(json['health']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'McpServerHealth',
+    'health': health.toJson(),
   };
 }
 
@@ -4372,6 +4638,28 @@ final class DesktopReplyWorkspaceStatus extends DesktopReply {
     'type': 'WorkspaceStatus',
     'branch': _optional(branch, _string),
     'direct': _optional(direct, _boolean),
+  };
+}
+
+final class DesktopReplyWorkspaceRuntimeEnv extends DesktopReply {
+  final int workspaceId;
+  final WorkspaceRuntimeEnv env;
+  const DesktopReplyWorkspaceRuntimeEnv({
+    required this.workspaceId,
+    required this.env,
+  });
+  factory DesktopReplyWorkspaceRuntimeEnv._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorkspaceRuntimeEnv(
+      workspaceId: _u32(json['workspace_id']),
+      env: WorkspaceRuntimeEnv.fromJson(json['env']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorkspaceRuntimeEnv',
+    'workspace_id': _u32(workspaceId),
+    'env': env.toJson(),
   };
 }
 

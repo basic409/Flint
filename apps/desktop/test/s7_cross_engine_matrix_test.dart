@@ -189,6 +189,49 @@ void main() {
     });
   }
 
+  testWidgets('紧凑窗口可依次打开各设置页，切换后仍显示跨引擎路由', (tester) async {
+    final commands = <DesktopCommand>[];
+    await pump(
+      tester,
+      FlintSettings(
+        settings: catalog(
+          const RoleRouting(plannerCli: 'first', executor: api),
+        ),
+        dark: false,
+        onToggleTheme: () {},
+        onClose: () {},
+        onSettingsUpdated: (_) {},
+        onCommand: (command) async {
+          commands.add(command);
+          return switch (command) {
+            DesktopCommandMcpServers() => const DesktopReplyMcpServers(
+              servers: [],
+            ),
+            _ => const DesktopReplyAccepted(),
+          };
+        },
+      ),
+    );
+    await tester.binding.setSurfaceSize(const Size(960, 540));
+    await tester.pumpAndSettle();
+    for (final (label, content) in [
+      ('编排与路由', '规划：Codex → 执行：One'),
+      ('MCP 服务', '尚未登记任何 MCP 服务'),
+      ('工作区运行环境', '尚未选择工作区'),
+      ('本地 CLI 引擎', '探测本机 CLI'),
+      ('预算与上下文', '费用上限与上下文提醒'),
+      ('项目验证', '任务结束前验证'),
+      ('编排与路由', '规划：Codex → 执行：One'),
+    ]) {
+      await tap(tester, find.text(label));
+      expect(tester.takeException(), isNull, reason: label);
+      expect(find.text(content), findsOneWidget, reason: label);
+    }
+    expect(commands.whereType<DesktopCommandMcpServers>(), hasLength(1));
+    expect(commands.whereType<DesktopCommandGetBudgetSummary>(), hasLength(1));
+    expect(commands.whereType<DesktopCommandSetRouting>(), isEmpty);
+  });
+
   testWidgets('三个角色可在两组引擎间切换并独立保存，兼容旧配置', (tester) async {
     var current = catalog(
       RoleRouting.fromJson({

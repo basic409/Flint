@@ -3,7 +3,7 @@ use flint_daemon::{LocalHistoryClient, LocalHistoryServer, LocalIpcError};
 use flint_protocol::{
     BackendError, ByokFormat, DesktopCommand as Command, DesktopReply as Reply, EventPage,
     HistoryPage, HistoryQuery, ModelConfig, ModelRef, ModelRole, Payload, ProviderConfig,
-    RoleRouting, SessionCursor, Subscribe, TaskState, WireU64,
+    RoleRouting, SessionCursor, Subscribe, TaskState, WireU64, WorkspaceRuntimeEnv,
 };
 use std::{io::Write, net::TcpListener, thread, time::Duration};
 
@@ -1406,5 +1406,130 @@ fn desktop_fetch_models_parses_remote_catalog_without_leaking_key() -> Test {
     }
     peer.join().expect("fetch");
     server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn workspace_runtime_environment_round_trips_rejects_invalid_values_and_restarts() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    std::fs::create_dir(&root)?;
+    let store = temp.path().join("store");
+    let environment = WorkspaceRuntimeEnv::Docker {
+        image: "ubuntu:24.04".into(),
+        network_disabled: true,
+        read_only_rootfs: true,
+    };
+
+    let mut workspace_id = 0;
+    for first_start in [true, false] {
+        let server = LocalHistoryServer::desktop(&store)?;
+        let mut client = LocalHistoryClient::connect(server.endpoint())?;
+        if first_start {
+            let Reply::WorkspaceAdded { workspace } = client.command(&Command::AddWorkspace {
+                root_path: root.to_string_lossy().into_owned(),
+            })?
+            else {
+                panic!("workspace")
+            };
+            workspace_id = workspace.workspace_id;
+        }
+        let Reply::WorkspaceRuntimeEnv { env, .. } =
+            client.command(&Command::GetWorkspaceRuntimeEnv { workspace_id })?
+        else {
+            panic!("runtime environment")
+        };
+        if first_start {
+            assert_eq!(env, WorkspaceRuntimeEnv::Native);
+            assert!(matches!(
+                client.command(&Command::GetWorkspaceRuntimeEnv {
+                    workspace_id: u32::MAX
+                }),
+                Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+            ));
+            let wsl = WorkspaceRuntimeEnv::Wsl2 {
+                distro: "Ubuntu".into(),
+            };
+            #[cfg(windows)]
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv { workspace_id, env: wsl.clone() })?,
+                Reply::WorkspaceRuntimeEnv { workspace_id: id, env } if id == workspace_id && env == wsl
+            ));
+            #[cfg(not(windows))]
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv {
+                    workspace_id,
+                    env: wsl
+                }),
+                Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+            ));
+            let Reply::WorkspaceRuntimeEnv { env, .. } =
+                client.command(&Command::SetWorkspaceRuntimeEnv {
+                    workspace_id,
+                    env: environment.clone(),
+                })?
+            else {
+                panic!("saved runtime environment")
+            };
+            assert_eq!(env, environment);
+            // A named entry is enough to exercise the guard without Docker.
+            std::fs::write(root.join("docker.sock"), [])?;
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv {
+                    workspace_id,
+                    env: WorkspaceRuntimeEnv::Docker {
+                        image: "debian".into(),
+                        network_disabled: false,
+                        read_only_rootfs: false,
+                    },
+                }),
+                Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+            ));
+            std::fs::remove_file(root.join("docker.sock"))?;
+            let other = temp.path().join("other,project");
+            std::fs::create_dir(&other)?;
+            let Reply::WorkspaceAdded { workspace } = client.command(&Command::AddWorkspace {
+                root_path: other.to_string_lossy().into_owned(),
+            })?
+            else {
+                panic!("second workspace")
+            };
+            assert!(matches!(
+                client.command(&Command::SetWorkspaceRuntimeEnv {
+                    workspace_id: workspace.workspace_id,
+                    env: environment.clone(),
+                }),
+                Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+            ));
+            assert!(matches!(
+                client.command(&Command::GetWorkspaceRuntimeEnv {
+                    workspace_id: workspace.workspace_id
+                })?,
+                Reply::WorkspaceRuntimeEnv {
+                    env: WorkspaceRuntimeEnv::Native,
+                    ..
+                }
+            ));
+            for env in [
+                WorkspaceRuntimeEnv::Wsl2 {
+                    distro: "Ubuntu/name".into(),
+                },
+                WorkspaceRuntimeEnv::Docker {
+                    image: "--privileged".into(),
+                    network_disabled: true,
+                    read_only_rootfs: false,
+                },
+            ] {
+                assert!(matches!(
+                    client.command(&Command::SetWorkspaceRuntimeEnv { workspace_id, env }),
+                    Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+                ));
+            }
+        } else {
+            assert_eq!(env, environment);
+        }
+        drop(client);
+        server.shutdown()?;
+    }
     Ok(())
 }

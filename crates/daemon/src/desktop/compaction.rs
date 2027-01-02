@@ -85,11 +85,15 @@ impl Desktop {
         } else {
             ModelRole::Executor
         };
-        let mut routes = routes(&self.owner, id, role, AgentMode::Ask)?;
+        let mut routes = routes(&self.owner, &self.mcp_permits, id, role, AgentMode::Ask)?;
         if matches!(routes.primary, Route::Local { .. }) {
             return Err(rejected("手动压缩请先选择 API 摘要模型"));
         }
-        routes.mcp.keys = mcp::keys(db)?;
+        // Without an automatic or dedicated summarizer, routes only loaded
+        // the current executor's key. Manual summaries need every provider.
+        if routing.summarizer.is_none() && routes.summarizer.is_none() {
+            routes.mcp.keys = mcp::keys(db)?;
+        }
         let store = self.owner.store.clone();
         let cancel = CancellationToken::new();
         let stop = cancel.clone();

@@ -374,6 +374,29 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopReply>(json!({"type":"Settings","settings":settings}))?;
     let server = json!({"id":"calc","workspace_id":1,"program":"/trusted/calculator","arguments":["--stdio"],"read_only":false});
     cases.valid::<DesktopCommand>(json!({"type":"McpServers"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"InspectMcpServer","id":"calc"}))?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"SetMcpToolPolicy","server_id":"calc","disabled_tools":["reset"]}),
+    )?;
+    cases.invalid::<DesktopCommand>(json!({"type":"SetMcpToolPolicy","server_id":"calc"}));
+    cases.invalid::<DesktopCommand>(
+        json!({"type":"InspectMcpServer","id":"calc","endpoint":"other"}),
+    );
+    cases.valid::<DesktopReply>(json!({"type":"McpServerHealth","health":{
+        "id":"calc","status":"Online","latency_ms":12,"tool_count":2,"disabled_tools":["reset"],
+        "tools":[{"name":"sum","description":"求和","read_only_hint":true,"enabled":true},
+                 {"name":"reset","enabled":false}]
+    }}))?;
+    for status in ["Offline", "ConfigError", "PendingApproval"] {
+        cases.valid::<DesktopReply>(json!({"type":"McpServerHealth","health":{
+            "id":"calc","status":status,"last_error":"暂时不可用"
+        }}))?;
+    }
+    for latency in [json!(-1), json!(1.5), json!("12")] {
+        cases.invalid::<DesktopReply>(json!({"type":"McpServerHealth","health":{
+            "id":"calc","status":"Online","latency_ms":latency
+        }}));
+    }
     cases.valid::<DesktopCommand>(json!({"type":"RegisterMcp","server":server}))?;
     cases
         .valid::<DesktopCommand>(json!({"type":"ResolveMcp","request_id":"r","approved":false}))?;
@@ -440,6 +463,37 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     for id in [json!("local"), Value::Null] {
         cases.valid::<DesktopCommand>(
             json!({"type":"SelectSessionCliEngine","session_id":"chat-1","profile_id":id}),
+        )?;
+    }
+    cases.valid::<DesktopCommand>(json!({"type":"GetWorkspaceRuntimeEnv","workspace_id":7}))?;
+    cases.invalid::<DesktopCommand>(json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7}));
+    cases.invalid::<WorkspaceRuntimeEnv>(json!({"type":"Native","image":"ubuntu"}));
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","read_only_rootfs":null}),
+    );
+    cases.invalid::<DesktopCommand>(json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7,
+               "env":{"type":"Docker","image":"ubuntu","network_disabled":0}}));
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","network_disabled":null}),
+    );
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","privileged":true}),
+    );
+    cases.invalid::<WorkspaceRuntimeEnv>(json!({"type":"Wsl2","distro":"Ubuntu","args":[]}));
+    for env in [
+        json!({"type":"Native"}),
+        json!({"type":"Wsl2","distro":"Ubuntu-24.04"}),
+        json!({"type":"Docker","image":"ubuntu"}),
+        json!({"type":"Docker","image":"ubuntu","network_disabled":false}),
+        json!({"type":"Docker","image":"ubuntu","read_only_rootfs":true}),
+        json!({"type":"Docker","image":"ubuntu:24.04","network_disabled":true,"read_only_rootfs":true}),
+    ] {
+        cases.valid::<WorkspaceRuntimeEnv>(env.clone())?;
+        cases.valid::<DesktopCommand>(
+            json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7,"env":env}),
+        )?;
+        cases.valid::<DesktopReply>(
+            json!({"type":"WorkspaceRuntimeEnv","workspace_id":7,"env":env}),
         )?;
     }
     cases.valid::<DesktopCommand>(json!({"type":"SelectCli","session_id":"chat-1"}))?;

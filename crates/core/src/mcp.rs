@@ -11,7 +11,7 @@ use flint_cli_host::StdioPeer;
 use flint_protocol::McpServer;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     path::Path,
@@ -80,8 +80,9 @@ impl Image {
 
 pub struct Tool {
     pub name: String,
+    pub read_only_hint: bool,
+    pub description: String,
     read_only: bool,
-    description: String,
     schema: Value,
 }
 
@@ -188,7 +189,11 @@ pub struct Client {
 }
 
 pub fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 20 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    McpServer::valid_id(id)
+}
+
+pub fn tool_wire_name(server: &str, name: &str) -> Option<String> {
+    McpServer::valid_tool_name(server, name).then(|| format!("mcp__{server}__{name}"))
 }
 
 impl Client {
@@ -232,12 +237,24 @@ impl Client {
             let mut page = client.rpc("tools/list", params, deadline, cancelled)?;
             let tools = page["tools"].as_array_mut().ok_or_else(invalid)?;
             for tool in tools {
+                if cancelled() || Instant::now() >= deadline {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
                 let raw = tool.to_string();
                 total += raw.len();
-                if total > 65536 || client.tools.len() >= 32 || !safe(&raw) {
+                // Check the decoded display strings as well as their JSON encoding.
+                if total > 65536
+                    || client.tools.len() >= 32
+                    || !safe(&raw)
+                    || tool["name"].as_str().is_some_and(|name| !safe(name))
+                    || tool["description"].as_str().is_some_and(|text| !safe(text))
+                {
                     return Err(invalid());
                 }
                 client.insert(tool)?;
+            }
+            if cancelled() || Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
             }
             match &page["nextCursor"] {
                 Value::Null => return Ok(client),
@@ -256,25 +273,19 @@ impl Client {
 
     fn insert(&mut self, tool: &mut Value) -> io::Result<()> {
         let name = tool["name"].as_str().ok_or_else(invalid)?.to_owned();
-        let wire = format!("mcp__{}__{name}", self.server.id);
-        if name.is_empty()
-            || wire.len() > 64
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
-            || self.tools.contains_key(&wire)
-            || tool["inputSchema"]["type"] != "object"
-        {
+        let wire = tool_wire_name(&self.server.id, &name).ok_or_else(invalid)?;
+        if self.tools.contains_key(&wire) || tool["inputSchema"]["type"] != "object" {
             return Err(invalid());
         }
-        let description = tool["description"].as_str().unwrap_or("Local MCP tool");
+        let description = tool["description"].as_str().unwrap_or_default();
         if description.len() > 2048 {
             return Err(invalid());
         }
         let hints = &tool["annotations"];
         // Server hints can narrow a human grant, never issue one.
+        let read_only_hint = hints["readOnlyHint"] == true;
         let read_only = self.server.read_only
-            && hints["readOnlyHint"] == true
+            && read_only_hint
             && hints["destructiveHint"] == false
             && hints["openWorldHint"] == false;
         let description = description.to_owned();
@@ -282,6 +293,7 @@ impl Client {
             wire,
             Tool {
                 name,
+                read_only_hint,
                 read_only,
                 description,
                 schema: tool["inputSchema"].take(),
@@ -291,10 +303,30 @@ impl Client {
     }
 
     pub fn define(&self, conversation: &mut ToolConversation) {
+        self.define_enabled(conversation, &BTreeSet::new());
+    }
+
+    pub fn define_enabled(&self, conversation: &mut ToolConversation, disabled: &BTreeSet<String>) {
         for (wire, tool) in &self.tools {
-            conversation.define(wire, &tool.description, tool.schema.clone());
+            if disabled.contains(&tool.name) {
+                conversation.undefine(wire);
+            } else if !conversation.is_defined(wire) {
+                // Definitions are immutable for this client. Only the policy can
+                // change between requests in the same conversation.
+                let description = if tool.description.is_empty() {
+                    "Local MCP tool"
+                } else {
+                    &tool.description
+                };
+                conversation.define(wire, description, tool.schema.clone());
+            }
         }
     }
+
+    pub fn tools(&self) -> impl Iterator<Item = &Tool> {
+        self.tools.values()
+    }
+
     pub fn tool(&self, wire: &str) -> Option<&Tool> {
         self.tools.get(wire)
     }
@@ -517,6 +549,38 @@ mod tests {
     }
 
     #[test]
+    fn local_executor_refreshes_offered_and_callable_tools_together() -> io::Result<()> {
+        let mut client = Client {
+            peer: Peer::Closed,
+            serial: 0,
+            server: local("http://127.0.0.1:80/sse"),
+            digest: [0; 32],
+            tools: BTreeMap::new(),
+        };
+        for name in ["sum", "reset"] {
+            client.insert(&mut json!({"name":name,"inputSchema":{"type":"object"}}))?;
+        }
+        let mut conversation = ToolConversation::new(crate::ProviderFormat::OpenAiCompatible);
+        for enabled in [true, false, true] {
+            let mut disabled = BTreeSet::new();
+            if !enabled {
+                disabled.insert("reset".to_owned());
+            }
+            client.define_enabled(&mut conversation, &disabled);
+            let context = conversation.local_context(vec![]).expect("CLI prompt");
+            let tools = context["tools"].as_array().expect("tool list");
+            for (wire, offered) in [("mcp__local__sum", true), ("mcp__local__reset", enabled)] {
+                assert_eq!(tools.iter().any(|tool| tool["name"] == wire), offered);
+                assert_eq!(
+                    conversation.local_call("step", wire, json!({})).is_ok(),
+                    offered
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn read_only_needs_both_a_grant_and_all_three_hints() -> io::Result<()> {
         for (granted, read, destructive, open) in [
             (true, true, false, false),
@@ -552,6 +616,7 @@ mod tests {
     fn read_only_requires_declared_scalar_names_and_types() {
         let mut tool = Tool {
             name: "sum".into(),
+            read_only_hint: true,
             description: String::new(),
             read_only: true,
             schema: json!({"type":"object","required":["n"],"properties":{

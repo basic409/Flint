@@ -3,7 +3,7 @@ use super::*;
 use flint_protocol::{BudgetConfig, CliEngineKind, CliEngineProfile};
 use std::time::Instant;
 
-fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
+pub(super) fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
     fs::create_dir(bin)?;
     let file = bin.join(format!("local{}", std::env::consts::EXE_SUFFIX));
     assert!(
@@ -32,7 +32,7 @@ fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
     Ok(())
 }
 
-fn matrix(planner: &str, executor: &str) -> Command {
+pub(super) fn matrix(planner: &str, executor: &str) -> Command {
     Command::SetRouting {
         routing: RoleRouting {
             planner: (planner == "api").then(|| reference("p", "local")),
@@ -71,7 +71,7 @@ fn session_spend(client: &mut LocalHistoryClient, id: &str) -> Result<u64, Local
     Ok(summary.session_usd_micros.0)
 }
 
-fn approve(
+pub(super) fn approve(
     client: &mut LocalHistoryClient,
     cursor: &mut SessionCursor,
     turn: &str,
@@ -120,7 +120,11 @@ fn cli_ticket(
     id.ok_or("approval".into())
 }
 
-fn answer(client: &mut LocalHistoryClient, cursor: &mut SessionCursor, expected: &str) -> Test {
+pub(super) fn answer(
+    client: &mut LocalHistoryClient,
+    cursor: &mut SessionCursor,
+    expected: &str,
+) -> Test {
     let mut text = String::new();
     workflow(client, cursor, |e| {
         match &e {

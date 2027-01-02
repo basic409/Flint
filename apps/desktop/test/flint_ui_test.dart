@@ -2906,14 +2906,23 @@ void main() {
       final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
       expect(widthCmd.leftWidth, greaterThan(248));
 
-      // Keep both settings entries visible with compact rows as the list grows.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
       final tabs = find.byType(FlintPillTabs).first;
       final labels = tester.widget<FlintPillTabs>(tabs).labels;
-      expect(labels, containsAll(['本地 CLI 引擎', '预算与上下文']));
+      expect(
+        labels,
+        containsAll([
+          '编排与路由',
+          'MCP 服务',
+          '工作区运行环境',
+          '本地 CLI 引擎',
+          '预算与上下文',
+          '项目验证',
+        ]),
+      );
       // Allow 32 px per row, 4 px between rows and 3 px padding at each end.
       expect(
         tester.getSize(tabs).height,
