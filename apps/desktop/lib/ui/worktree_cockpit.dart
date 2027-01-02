@@ -204,6 +204,7 @@ typedef _PruneRow = ({
 });
 
 class _WorktreeCockpitState extends State<WorktreeCockpit> {
+  static const _searchThreshold = 4;
   final _resultHeading = GlobalKey();
   final _search = TextEditingController();
   final _searchFocus = FocusNode();
@@ -333,7 +334,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
       return (page.worktrees, page.nextAfter);
     });
     _target = target;
-    if (_trees.length < 4) _search.clear();
+    if (mounted && _trees.length < _searchThreshold) _search.clear();
   }
 
   Future<void> _create() async {
@@ -718,19 +719,8 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
               else
                 Text('可清理 $eligible · 已跳过 ${preview.length - eligible}'),
               const SizedBox(height: 12),
-              if (preview == null && _trees.length >= 4) ...[
-                InspectorFrame(
-                  child: FlintField(
-                    controller: _search,
-                    focusNode: _searchFocus,
-                    prefix: FlintGlyph.search,
-                    hint: '搜索任务或分支',
-                    clearable: true,
-                    onRail: true,
-                    toolbar: true,
-                    fontSize: 13,
-                  ),
-                ),
+              if (preview == null && _trees.length >= _searchThreshold) ...[
+                _searchField(),
                 const SizedBox(height: 10),
               ],
             ],
@@ -750,6 +740,31 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
               child: approval == null ? _list(idle) : _review(approval, idle),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  Widget _searchField() {
+    // Dense inputs lay out the prefix and hint against the content height.
+    // Fill the toolbar symmetrically, including before the clear button appears.
+    const size = 13.0;
+    final scaled = MediaQuery.textScalerOf(context).scale(size);
+    final lineHeight = (scaled * 1.5).round();
+    final space = FlintButtonSize.toolbar.height - lineHeight;
+    return InspectorFrame(
+      child: FlintField(
+        controller: _search,
+        focusNode: _searchFocus,
+        prefix: FlintGlyph.search,
+        hint: '搜索任务或分支',
+        clearable: true,
+        onRail: true,
+        toolbar: true,
+        fontSize: size,
+        padding: EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: space > 0 ? space / 2 : 0,
         ),
       ),
     );

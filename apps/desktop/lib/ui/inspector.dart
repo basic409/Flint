@@ -232,9 +232,11 @@ class _FlintInspectorState extends State<FlintInspector> {
                         ),
                         1 => InspectorControls(
                           child: _ChangesTab(
+                            key: ObjectKey(session),
                             session: session,
                             focusPath: widget.focusChangePath,
                             onRequestFileChange: widget.onRequestFileChange,
+                            onQuoteDiff: widget.onQuoteDiff,
                           ),
                         ),
                         2 => _ApprovalsTab(session: session),
@@ -328,13 +330,16 @@ class _PlanTab extends StatelessWidget {
 
 class _ChangesTab extends StatefulWidget {
   const _ChangesTab({
+    super.key,
     required this.session,
     this.focusPath,
     this.onRequestFileChange,
+    this.onQuoteDiff,
   });
   final SessionController session;
   final String? focusPath;
   final ValueChanged<String>? onRequestFileChange;
+  final ValueChanged<String>? onQuoteDiff;
 
   @override
   State<_ChangesTab> createState() => _ChangesTabState();
@@ -349,9 +354,9 @@ class _ChangesTabState extends State<_ChangesTab> {
   int _loadedVersion = -1;
 
   final Set<String> _expanded = {};
-  final Map<String, String> _externalDiffs = {};
-  final Map<String, int?> _externalOffsets = {};
+  final _externalDiffs = <String, ({String text, int? next})>{};
   final Set<String> _loadingDiffs = {};
+  final Set<String> _failedDiffs = {};
   final Map<String, List<WorktreeFileCheck>> _checks = {};
   final Set<String> _checking = {};
   String? _checkNotice;
@@ -368,12 +373,7 @@ class _ChangesTabState extends State<_ChangesTab> {
   @override
   void didUpdateWidget(_ChangesTab oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (oldWidget.session != widget.session) {
-      oldWidget.session.reviewRevision.removeListener(_onRevision);
-      widget.session.reviewRevision.addListener(_onRevision);
-      _resetAndRefresh();
-    } else if (oldWidget.focusPath != widget.focusPath &&
-        widget.focusPath != null) {
+    if (oldWidget.focusPath != widget.focusPath && widget.focusPath != null) {
       _autoExpandFocused(_files);
       unawaited(_refresh());
     }
@@ -409,18 +409,6 @@ class _ChangesTabState extends State<_ChangesTab> {
     }
   }
 
-  void _resetAndRefresh() {
-    _files = const [];
-    _worktrees = const {};
-    _nextBefore = null;
-    _expanded.clear();
-    _externalDiffs.clear();
-    _externalOffsets.clear();
-    _checks.clear();
-    _checkNotice = null;
-    unawaited(_refresh());
-  }
-
   @override
   void dispose() {
     widget.session.reviewRevision.removeListener(_onRevision);
@@ -438,7 +426,7 @@ class _ChangesTabState extends State<_ChangesTab> {
       final reply = await widget.session.loadChanges(
         before: more ? _nextBefore : null,
       );
-      if (!mounted) return;
+      if (!mounted || widget.session.changesVersion != version) return;
       final treeMap = <String, TurnWorktree>{
         if (more) ..._worktrees,
         for (final t in reply.worktrees ?? const <TurnWorktree>[]) t.turnId: t,
@@ -455,24 +443,32 @@ class _ChangesTabState extends State<_ChangesTab> {
     } on Object {
       if (mounted) setState(() => _error = '读取变更列表失败');
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted) {
+        setState(() => _loading = false);
+        // A revision arriving during a page read couldn't acquire the lock.
+        if (widget.session.changesVersion != version) unawaited(_refresh());
+      }
     }
   }
 
   Future<void> _loadExternalDiff(FileChange file) async {
     final key = '${file.turnId}:${file.diff.callId}';
+    final previous = _externalDiffs[key];
     if (_loadingDiffs.contains(key)) return;
+    if (previous != null && previous.next == null) return;
     setState(() => _loadingDiffs.add(key));
     try {
-      final offset = _externalOffsets[key] ?? 0;
-      final page = await widget.session.readDiff(file, offset);
+      final page = await widget.session.readDiff(file, previous?.next ?? 0);
       if (!mounted) return;
       setState(() {
-        _externalDiffs[key] = '${_externalDiffs[key] ?? ''}${page.text}';
-        _externalOffsets[key] = page.nextOffset;
+        _externalDiffs[key] = (
+          text: '${previous?.text ?? ''}${page.text}',
+          next: page.nextOffset,
+        );
+        _failedDiffs.remove(key);
       });
     } on Object {
-      // Keep current content
+      if (mounted) setState(() => _failedDiffs.add(key));
     } finally {
       if (mounted) setState(() => _loadingDiffs.remove(key));
     }
@@ -779,15 +775,13 @@ class _ChangesTabState extends State<_ChangesTab> {
       HistoryBodyExternal() => null,
     };
     final external = _externalDiffs[key];
-    final body = inline ?? external;
+    final body = inline ?? external?.text;
     final delta = countDiffDelta(file.diff, loadedBody: body);
     final hasMore =
-        file.diff.body is HistoryBodyExternal &&
-        (_externalOffsets.containsKey(key)
-            ? _externalOffsets[key] != null
-            : true);
+        inline == null && (external == null || external.next != null);
 
     return InspectorFrame(
+      key: ValueKey(key),
       cardColor: p.surface,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -887,28 +881,29 @@ class _ChangesTabState extends State<_ChangesTab> {
           FlintAccordion(
             expanded: expanded,
             child: Padding(
-              padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+              // Match Git's 14 px insets (12 list + 1 card border + 1 gap).
+              padding: const EdgeInsets.fromLTRB(1, 0, 1, 1),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 spacing: 6,
                 children: [
-                  FlintDiffView(
-                    text:
-                        body ??
-                        (file.diff.body is HistoryBodyExternal
-                            ? (file.diff.body as HistoryBodyExternal)
-                                  .blob
-                                  .preview
-                                  .value
-                            : ''),
-                    maxHeight: 320,
-                  ),
+                  if (body != null)
+                    FlintGitDiff(
+                      path: file.path,
+                      text: body,
+                      onQuote: widget.onQuoteDiff,
+                      partial: hasMore,
+                    ),
                   if (hasMore)
                     Align(
                       alignment: Alignment.centerRight,
                       child: FlintButton(
                         size: FlintButtonSize.toolbar,
-                        label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
+                        label: _loadingDiffs.contains(key)
+                            ? '读取中…'
+                            : _failedDiffs.contains(key)
+                            ? '读取失败，重试'
+                            : '继续读取',
                         tonal: true,
                         onPressed: _loadingDiffs.contains(key)
                             ? null

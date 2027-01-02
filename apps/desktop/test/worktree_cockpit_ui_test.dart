@@ -388,6 +388,90 @@ DesktopReplyWorktreeMergePreflight _cleanReview() =>
 
 void main() {
   testWidgets(
+    'search stays centered before and after typing at larger scales',
+    (tester) async {
+      final dispatcher = tester.platformDispatcher;
+      addTearDown(dispatcher.clearTextScaleFactorTestValue);
+      await _mount(tester, (_) async => _list([_clean, _orphan, ..._extra]));
+      final field = find.byType(TextField);
+      final icon = find.byWidgetPredicate(
+        (w) => w is FlintIcon && w.glyph == FlintGlyph.search,
+      );
+      for (final scale in [1.0, 1.25, 1.5]) {
+        dispatcher.textScaleFactorTestValue = scale;
+        await tester.pumpAndSettle();
+        final center = tester.getCenter(field).dy;
+        for (final query in ['', '文档']) {
+          await tester.enterText(field, query);
+          await tester.pumpAndSettle();
+          for (final target in [
+            icon,
+            find.byType(EditableText),
+            if (query.isEmpty) find.text('搜索任务或分支') else find.byTooltip('清空搜索'),
+          ]) {
+            expect(tester.getCenter(target).dy, closeTo(center, 0.75));
+          }
+        }
+      }
+    },
+  );
+
+  testWidgets(
+    'refresh locks across pages and resets hidden or retired filters',
+    (tester) async {
+      final pending = Completer<DesktopReply>();
+      final rows = [_clean, _orphan, ..._extra];
+      final reads = <String?>[];
+      Future<DesktopReply> read(DesktopCommand command) async {
+        final request = command as DesktopCommandListWorkspaceWorktrees;
+        reads.add(request.after);
+        return switch (reads.length) {
+          1 => _list(rows.take(2).toList(), after: 'next'),
+          2 => _list([], after: 'missing'),
+          3 => _list(_extra),
+          4 => _list([], after: 'tail'),
+          5 => pending.future,
+          _ => _list(rows, workspaceId: request.workspaceId),
+        };
+      }
+
+      await _mount(tester, read);
+      await tester.pumpAndSettle();
+      final field = find.byType(TextField);
+      await tester.enterText(field, 'queue');
+      await tester.pumpAndSettle();
+      expect(find.text('队列压测'), findsOneWidget);
+      expect(reads, [null, 'next', 'missing']);
+      final refresh = find.byWidgetPredicate(
+        (w) => w is FlintButton && w.tooltip == '刷新工作树',
+      );
+      final press = tester.widget<FlintButton>(refresh).onPressed!;
+      press();
+      press();
+      await tester.pump();
+      press();
+      await tester.pump();
+      expect(reads, [null, 'next', 'missing', null, 'tail']);
+      expect(tester.widget<FlintButton>(refresh).onPressed, isNull);
+      expect(field, findsNothing);
+      pending.complete(_list([]));
+      await tester.pumpAndSettle();
+      expect(find.text('当前工作区暂无受管工作树'), findsOneWidget);
+      await tester.tap(refresh);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      await tester.enterText(field, 'xyz');
+      await tester.pumpAndSettle();
+      expect(find.text('没有匹配的任务或分支'), findsOneWidget);
+      await _mount(tester, read, workspaceId: 9);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+      expect(find.text(_clean.title!), findsOneWidget);
+      expect(reads, hasLength(7));
+    },
+  );
+
+  testWidgets(
     'four trees filter locally without narrowing the cleanup review',
     (tester) async {
       final inventory = _Inventory();
@@ -511,11 +595,18 @@ void main() {
       for (final element in find.byType(TextButton).evaluate()) {
         final style = TextButtonTheme.of(element).style!;
         expect(style.splashFactory, NoSplash.splashFactory);
+        final button = element.widget as TextButton;
         for (final state in [
           WidgetState.hovered,
           WidgetState.focused,
           WidgetState.pressed,
+          WidgetState.disabled,
         ]) {
+          expect(
+            button.style!.mouseCursor!.resolve({state}),
+            anyOf(SystemMouseCursors.basic, SystemMouseCursors.click),
+          );
+          expect(style.shadowColor!.resolve({state}), Colors.transparent);
           expect(style.overlayColor!.resolve({state}), Colors.transparent);
           expect(style.surfaceTintColor!.resolve({state}), Colors.transparent);
           expect(style.elevation!.resolve({state}), 0);
@@ -571,6 +662,14 @@ void main() {
       await _tap(tester, 'task/14cfbb');
       expect(copied, _clean.branch);
       expect(find.text('已复制'), findsOneWidget);
+      final feedback = find.ancestor(
+        of: find.text('已复制'),
+        matching: find.byType(AnimatedSwitcher),
+      );
+      expect(
+        tester.widget<AnimatedSwitcher>(feedback.first).duration,
+        const Duration(milliseconds: 160),
+      );
       await tester.pump(const Duration(milliseconds: 1500));
       await tester.pumpAndSettle();
       expect(find.text('已复制'), findsNothing);
