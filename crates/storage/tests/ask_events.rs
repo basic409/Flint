@@ -2,6 +2,9 @@ use flint_protocol::{Confidence, ModelRole, Payload, TaskState, Usage, WireU64};
 use flint_storage::{AskOutcome, AskState, History, UsageScope, UsageWrite};
 use rusqlite::Connection;
 
+#[path = "ask_events/fork.rs"]
+mod fork;
+
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 fn initial(id: &str) -> Usage {

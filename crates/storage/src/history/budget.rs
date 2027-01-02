@@ -3,6 +3,12 @@ use flint_protocol::{BudgetSummary, Confidence, CostSnapshot, WireU64};
 use rusqlite::{Transaction, params};
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    // Inherited Ask and summary rows need local FK owners, but represent no new spend.
+    if !tx.column_exists(None, "usage_snapshots", "inherited")? {
+        tx.execute_batch(
+            "ALTER TABLE usage_snapshots ADD COLUMN inherited INTEGER NOT NULL DEFAULT 0 CHECK(inherited IN (0,1))",
+        )?;
+    }
     if !tx.column_exists(None, "usage_snapshots", "recorded_at_ms")? {
         // Legacy turns have one admission timestamp. Unattributed imports
         // remain in session totals, without assigning them to the upgrade day.

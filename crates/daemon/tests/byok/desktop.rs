@@ -9,6 +9,8 @@ use std::{io::Write, net::TcpListener, thread, time::Duration};
 
 #[path = "desktop/budget.rs"]
 mod budget;
+#[path = "desktop/follow_up.rs"]
+mod follow_up;
 #[path = "desktop/harness.rs"]
 mod harness;
 #[path = "desktop/images.rs"]
