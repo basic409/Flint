@@ -225,6 +225,67 @@ Future<void> _tap(WidgetTester t, Finder target) async {
   await t.pumpAndSettle();
 }
 
+// Inspect the interpolated decoration, not the target color in ButtonStyle.
+BoxDecoration _surface(WidgetTester t, Finder target) {
+  final decorated = find.descendant(
+    of: target,
+    matching: find.byWidgetPredicate(
+      (w) => w is DecoratedBox && w.decoration is BoxDecoration,
+    ),
+  );
+  return t.widget<DecoratedBox>(decorated.first).decoration as BoxDecoration;
+}
+
+Future<void> _checkHover(
+  WidgetTester t,
+  Finder target,
+  Map<Finder, Color> fills,
+) async {
+  final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+  await mouse.addPointer(location: const Offset(1, 1));
+  final initial = {for (final f in fills.keys) f: _surface(t, f).color!};
+  for (final f in fills.keys) {
+    final layer = find.descendant(
+      of: f,
+      matching: find.byType(AnimatedContainer),
+    );
+    final animation = t.widget<AnimatedContainer>(layer.first);
+    expect(animation.duration, const Duration(milliseconds: 140));
+    expect(animation.curve, FlintMotion.easeOut);
+    expect(initial[f], isNot(fills[f]));
+  }
+  for (final entering in [true, false]) {
+    await mouse.moveTo(entering ? t.getCenter(target) : const Offset(1, 1));
+    await t.pump();
+    for (final f in fills.keys) {
+      expect(_surface(t, f).color, entering ? initial[f] : fills[f]);
+    }
+    await t.pump(const Duration(milliseconds: 70));
+    for (final f in fills.keys) {
+      final color = _surface(t, f).color!;
+      expect(color, isNot(anyOf(initial[f], fills[f])));
+      expect(color.r, color.g);
+      expect(color.g, color.b);
+    }
+    _flat(t);
+    await t.pump(const Duration(milliseconds: 70));
+    for (final f in fills.keys) {
+      expect(_surface(t, f).color, entering ? fills[f] : initial[f]);
+    }
+  }
+  await mouse.removePointer();
+}
+
+double _turns(WidgetTester t) => t
+    .widget<RotationTransition>(
+      find.descendant(
+        of: _key('goal-expand'),
+        matching: find.byType(RotationTransition),
+      ),
+    )
+    .turns
+    .value;
+
 void _centered(WidgetTester t, String key, String value) {
   final field = _key(key);
   expect(t.widget(field), isA<FlintField>());
@@ -263,8 +324,8 @@ void main() {
         lessThan(t.getTopLeft(find.text(_titles[7]!)).dy),
       );
       expect(find.text('第 8 轮 · 2 个文件'), findsOneWidget);
-      final checkpoint = t.widget<Container>(_key('checkpoint-guard'));
-      final box = checkpoint.decoration! as BoxDecoration;
+      final checkpoint = _key('checkpoint-guard');
+      final box = _surface(t, checkpoint);
       expect(box.borderRadius, BorderRadius.circular(10));
       expect((box.border! as Border).top.width, 1);
       final row = _key('snapshot-guard');
@@ -293,16 +354,22 @@ void main() {
         button.style!.animationDuration,
         const Duration(milliseconds: 140),
       );
-      final material = find.descendant(
-        of: row,
-        matching: find.byType(Material),
-      );
-      final initial = t.widget<Material>(material).color!;
-      await _hover(t, row);
-      final hovered = t.widget<Material>(material).color!;
-      expect(hovered, isNot(initial));
-      expect(hovered.r, hovered.g);
-      expect(hovered.g, hovered.b);
+      final p = FlintPalette.of(t.element(row));
+      final cardHover = Color.lerp(p.bg, p.popoverHover, .5)!;
+      await _checkHover(t, find.text(_titles[8]!), {checkpoint: cardHover});
+      await _checkHover(t, row, {checkpoint: cardHover, row: p.hover});
+      await _tap(t, row);
+      final preview = FlintPalette.of(t.element(find.text('+previous')));
+      for (final color in [
+        preview.diffAddFg,
+        preview.diffAddBg,
+        preview.diffDelFg,
+        preview.diffDelBg,
+        preview.diffHunkBg,
+      ]) {
+        expect(color.r, color.g);
+        expect(color.g, color.b);
+      }
     });
 
     testWidgets('目标折叠与立即勾选，保存失败恢复原进度 · ${tone.name}', (t) async {
@@ -318,12 +385,25 @@ void main() {
         t.widget<AnimatedSize>(size.first).duration,
         const Duration(milliseconds: 160),
       );
+      expect(t.widget<AnimatedSize>(size.first).curve, FlintMotion.easeOut);
+      final arrow = t.widget<AnimatedRotation>(
+        find.descendant(of: expand, matching: find.byType(AnimatedRotation)),
+      );
+      expect(arrow.duration, FlintMotion.close);
+      expect(arrow.curve, FlintMotion.easeOut);
+      expect(_turns(t), .25);
+      await _checkHover(t, expand, {
+        expand: FlintPalette.of(t.element(expand)).hover,
+      });
       final full = t.getSize(card).height;
       await t.tap(expand);
       await t.pump();
       await t.pump(const Duration(milliseconds: 80));
       final middle = t.getSize(card).height;
+      expect(_turns(t), allOf(greaterThan(0), lessThan(.25)));
+      expect(find.byType(Checkbox), findsNWidgets(4));
       await t.pumpAndSettle();
+      expect(_turns(t), 0);
       expect(middle, lessThan(full));
       expect(middle, greaterThan(t.getSize(card).height));
       expect(t.getSize(card).height, lessThanOrEqualTo(48));
@@ -331,7 +411,17 @@ void main() {
       expect(find.text('2/4'), findsOneWidget);
       expect(t.getSize(_key('goal-progress')).height, 2);
       expect(find.byType(Checkbox), findsNothing);
-      await _tap(t, expand);
+      await t.tap(expand);
+      await t.pump();
+      await t.pump(const Duration(milliseconds: 80));
+      expect(_turns(t), allOf(greaterThan(0), lessThan(.25)));
+      expect(
+        t.getSize(card).height,
+        allOf(greaterThan(middle), lessThan(full)),
+      );
+      await t.pumpAndSettle();
+      expect(_turns(t), .25);
+      expect(t.getSize(card).height, full);
       await _hover(t, _key('goal-check-c'));
       await t.tap(_key('goal-check-c'));
       await t.pump();
@@ -387,6 +477,31 @@ void main() {
     _flat(t);
   });
 
+  testWidgets('收起途中反向展开，清单与箭头从当前帧继续', (t) async {
+    await _mount(t, SingleChildScrollView(child: _Studio().card));
+    final header = _key('goal-expand');
+    final card = find.byType(GoalCard);
+    final full = t.getSize(card);
+    await t.tap(header);
+    await t.pump();
+    await t.pump(const Duration(milliseconds: 40));
+    final height = t.getSize(card).height;
+    final angle = _turns(t);
+    expect(height, lessThan(full.height));
+    await t.tap(header);
+    await t.pump();
+    expect(t.getSize(card).height, closeTo(height, .01));
+    expect(_turns(t), closeTo(angle, .001));
+    await t.pump(const Duration(milliseconds: 40));
+    expect(t.getSize(card).height, greaterThan(height));
+    expect(_turns(t), greaterThan(angle));
+    await t.pumpAndSettle();
+    expect(t.getSize(card), full);
+    expect(_turns(t), .25);
+    expect(find.byType(Checkbox), findsNWidgets(4));
+    _flat(t);
+  });
+
   testWidgets('减少动态效果立即折叠，窄卡可展开', (t) async {
     final studio = _Studio();
     await _mount(
@@ -398,8 +513,28 @@ void main() {
     await t.tap(_key('goal-expand'));
     await t.pump();
     expect(t.getSize(find.byType(GoalCard)).height, lessThanOrEqualTo(48));
-    await _tap(t, _key('goal-expand'));
+    expect(_turns(t), 0);
+    await t.tap(_key('goal-expand'));
+    await t.pump();
+    expect(_turns(t), .25);
     expect(find.byType(Checkbox), findsNWidgets(4));
+    _flat(t);
+  });
+
+  testWidgets('减少动态效果时，检查点和文件行在同一帧更新底色', (t) async {
+    await _mount(t, _Studio().panel, reduceMotion: true);
+    final row = _key('snapshot-guard');
+    final p = FlintPalette.of(t.element(row));
+    final mouse = await t.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: const Offset(1, 1));
+    await mouse.moveTo(t.getCenter(row));
+    await t.pump();
+    expect(_surface(t, row).color, p.hover);
+    expect(
+      _surface(t, _key('checkpoint-guard')).color,
+      Color.lerp(p.bg, p.popoverHover, .5),
+    );
+    await mouse.removePointer();
     _flat(t);
   });
 

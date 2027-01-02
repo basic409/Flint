@@ -36,6 +36,7 @@ class GoalCard extends StatefulWidget {
 class _GoalCardState extends State<GoalCard> {
   SessionGoal? _goal;
   bool _expanded = true;
+  bool _collapsing = false;
   bool _busy = false;
   bool _loaded = false;
   bool _damaged = false;
@@ -122,7 +123,21 @@ class _GoalCardState extends State<GoalCard> {
 
   @override
   Widget build(BuildContext context) {
-    if (widget.editing) return _content(context);
+    if (widget.editing) {
+      // The inline editor shares the workbench's field surfaces and keyboard
+      // focus rings. Match the neutral palette's red channel at paint time.
+      const red = <double>[1, 0, 0, 0, 0];
+      const alpha = <double>[0, 0, 0, 1, 0];
+      return ColorFiltered(
+        colorFilter: const ColorFilter.matrix([
+          ...red,
+          ...red,
+          ...red,
+          ...alpha,
+        ]),
+        child: _content(context),
+      );
+    }
     return Theme(
       data: orchestrationTheme(context, true),
       child: Builder(builder: _content),
@@ -236,35 +251,33 @@ class _GoalCardState extends State<GoalCard> {
                 ),
                 _body(
                   context,
-                  !_expanded
-                      ? const SizedBox(width: double.infinity)
-                      : Padding(
-                          padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Text(
-                                goal.objective,
-                                style: FlintText.style(
-                                  size: 15,
-                                  height: 1.45,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
-                                ),
-                              ),
-                              if (goal.criteria.isNotEmpty) ...[
-                                const SizedBox(height: 12),
-                                DecoratedBox(
-                                  decoration: BoxDecoration(color: p.divider),
-                                  child: const SizedBox(height: 1),
-                                ),
-                                const SizedBox(height: 8),
-                                for (final item in goal.criteria)
-                                  _criterion(p, item, () => toggle(item)),
-                              ],
-                            ],
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(6, 4, 6, 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Text(
+                          goal.objective,
+                          style: FlintText.style(
+                            size: 15,
+                            height: 1.45,
+                            weight: FontWeight.w600,
+                            color: p.fg,
                           ),
                         ),
+                        if (goal.criteria.isNotEmpty) ...[
+                          const SizedBox(height: 12),
+                          DecoratedBox(
+                            decoration: BoxDecoration(color: p.divider),
+                            child: const SizedBox(height: 1),
+                          ),
+                          const SizedBox(height: 8),
+                          for (final item in goal.criteria)
+                            _criterion(p, item, () => toggle(item)),
+                        ],
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -274,12 +287,30 @@ class _GoalCardState extends State<GoalCard> {
   }
 
   Widget _body(BuildContext context, Widget child) {
-    if (MediaQuery.disableAnimationsOf(context)) return child;
-    return AnimatedSize(
-      duration: FlintMotion.close,
-      curve: Curves.easeOutCubic,
-      alignment: Alignment.topCenter,
-      child: child,
+    if (MediaQuery.disableAnimationsOf(context)) {
+      return _expanded ? child : const SizedBox.shrink();
+    }
+    // Keep the checklist painted behind the shrinking clip until the last
+    // frame. Dropping it on tap would animate an empty rectangle.
+    return ClipRect(
+      child: AnimatedSize(
+        duration: FlintMotion.close,
+        curve: FlintMotion.easeOut,
+        alignment: Alignment.topCenter,
+        onEnd: () {
+          if (_collapsing) setState(() => _collapsing = false);
+        },
+        child: _expanded || _collapsing
+            ? ExcludeFocus(
+                excluding: !_expanded,
+                child: Align(
+                  alignment: Alignment.topCenter,
+                  heightFactor: _expanded ? 1 : 0,
+                  child: child,
+                ),
+              )
+            : const SizedBox.shrink(),
+      ),
     );
   }
 
@@ -293,7 +324,10 @@ class _GoalCardState extends State<GoalCard> {
       expanded: _expanded,
       child: TextButton(
         key: const ValueKey('goal-expand'),
-        onPressed: () => setState(() => _expanded = !_expanded),
+        onPressed: () => setState(() {
+          _expanded = !_expanded;
+          _collapsing = !_expanded && !MediaQuery.disableAnimationsOf(context);
+        }),
         style: TextButton.styleFrom(
           minimumSize: const Size(0, 32),
           padding: const EdgeInsets.symmetric(horizontal: 6),
@@ -301,17 +335,37 @@ class _GoalCardState extends State<GoalCard> {
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
           foregroundColor: p.fg,
           elevation: 0,
+          overlayColor: Colors.transparent,
           splashFactory: NoSplash.splashFactory,
           animationDuration: FlintMotion.resolve(context, FlintMotion.hover),
+          backgroundBuilder: (context, states, child) => AnimatedContainer(
+            duration: FlintMotion.resolve(context, FlintMotion.hover),
+            curve: FlintMotion.easeOut,
+            decoration: BoxDecoration(
+              borderRadius: BorderRadius.circular(6),
+              color: states.contains(WidgetState.pressed)
+                  ? p.pressed
+                  : states.contains(WidgetState.hovered) ||
+                        states.contains(WidgetState.focused)
+                  ? p.hover
+                  : p.bg,
+            ),
+            child: child,
+          ),
         ),
         child: LayoutBuilder(
           builder: (context, box) => Row(
             spacing: 6,
             children: [
-              FlintIcon(
-                _expanded ? FlintGlyph.chevronDown : FlintGlyph.chevronRight,
-                size: 14,
-                color: p.muted,
+              AnimatedRotation(
+                turns: _expanded ? .25 : 0,
+                duration: FlintMotion.resolve(context, FlintMotion.close),
+                curve: FlintMotion.easeOut,
+                child: FlintIcon(
+                  FlintGlyph.chevronRight,
+                  size: 14,
+                  color: p.muted,
+                ),
               ),
               Expanded(
                 child: Text(

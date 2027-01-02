@@ -315,15 +315,8 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
   @override
   Widget build(BuildContext context) {
     if (!widget.visible) return const SizedBox.shrink();
-    final theme = orchestrationTheme(context, true);
-    final p = theme.extension<FlintPalette>()!;
     return Theme(
-      data: theme.copyWith(
-        extensions: [
-          ...theme.extensions.values.where((ext) => ext is! FlintPalette),
-          p.copyWith(diffHunkBg: p.surface),
-        ],
-      ),
+      data: orchestrationTheme(context, true),
       child: ValueListenableBuilder(
         valueListenable: widget.session.generating,
         builder: (context, _, _) => LayoutBuilder(
@@ -441,7 +434,7 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
                 ),
               ],
             ),
-            Expanded(flex: 3, child: _diff(muted)),
+            Expanded(flex: 3, child: _diff(context, muted)),
             FlintButton(
               key: const ValueKey('snapshot-restore'),
               label: _restoring || _loading
@@ -469,15 +462,8 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
     final number = group.number;
     final title = group.title;
     final muted = FlintText.style(size: 11.5, color: p.muted, height: 1.4);
-    return Container(
+    return _CheckpointCard(
       key: ValueKey('checkpoint-${first.snapshotId}'),
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(5),
-      decoration: BoxDecoration(
-        border: p.hairline,
-        borderRadius: BorderRadius.circular(10),
-        color: p.bg,
-      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -601,15 +587,27 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
             shape: WidgetStatePropertyAll(
               RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
             ),
-            backgroundColor: WidgetStateProperty.resolveWith((states) {
-              if (states.contains(WidgetState.pressed)) return p.pressed;
-              if (active) return p.active;
-              if (states.contains(WidgetState.hovered) ||
-                  states.contains(WidgetState.focused)) {
-                return p.hover;
-              }
-              return p.bg;
-            }),
+            backgroundBuilder: (context, states, child) {
+              final highlight =
+                  !states.contains(WidgetState.disabled) &&
+                  (states.contains(WidgetState.hovered) ||
+                      states.contains(WidgetState.focused));
+              return AnimatedContainer(
+                duration: FlintMotion.resolve(context, FlintMotion.hover),
+                curve: FlintMotion.easeOut,
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(6),
+                  color: states.contains(WidgetState.pressed)
+                      ? p.pressed
+                      : active
+                      ? p.active
+                      : highlight
+                      ? p.hover
+                      : p.hover.withValues(alpha: 0),
+                ),
+                child: child,
+              );
+            },
           ),
           child: Row(
             spacing: 8,
@@ -624,7 +622,7 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
     );
   }
 
-  Widget _diff(TextStyle style) {
+  Widget _diff(BuildContext context, TextStyle style) {
     final preview = _preview;
     if (preview == null || !preview.hasConflictsOrDrifted) {
       return Center(
@@ -635,11 +633,65 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
         ),
       );
     }
-    return FlintDiffView(
-      key: ValueKey(preview.snapshotId),
-      text: preview.unifiedDiff,
-      includeHeaders: true,
-      maxHeight: double.infinity,
+    // Keep the +/- markers and line numbers. Only the totals use color.
+    final theme = Theme.of(context);
+    final p = FlintPalette.of(context);
+    return Theme(
+      data: theme.copyWith(
+        extensions: [
+          ...theme.extensions.values.where((ext) => ext is! FlintPalette),
+          p.copyWith(
+            diffHunkBg: p.surface,
+            diffAddBg: p.hover,
+            diffAddFg: p.fg,
+            diffDelBg: p.surface,
+            diffDelFg: p.muted,
+          ),
+        ],
+      ),
+      child: FlintDiffView(
+        key: ValueKey(preview.snapshotId),
+        text: preview.unifiedDiff,
+        includeHeaders: true,
+        maxHeight: double.infinity,
+      ),
+    );
+  }
+}
+
+class _CheckpointCard extends StatefulWidget {
+  const _CheckpointCard({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  State<_CheckpointCard> createState() => _CheckpointCardState();
+}
+
+class _CheckpointCardState extends State<_CheckpointCard> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: FlintMotion.resolve(context, FlintMotion.hover),
+          curve: FlintMotion.easeOut,
+          padding: const EdgeInsets.all(5),
+          decoration: BoxDecoration(
+            border: p.hairline,
+            borderRadius: BorderRadius.circular(10),
+            // Leave a second step of contrast for the file under the pointer.
+            color: _hovered ? Color.lerp(p.bg, p.popoverHover, .5) : p.bg,
+          ),
+          child: widget.child,
+        ),
+      ),
     );
   }
 }
