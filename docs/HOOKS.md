@@ -39,6 +39,43 @@ Set `command` to one absolute, local executable path. Windows requires an `.exe`
 
 For existing configurations, add `trustedFiles` to the private file before enabling hooks. Include the executable (up to 128 MiB) and each file argument (up to 4 MiB) under its exact absolute path. For example, with a Python interpreter as `command`, use `"args": ["-I", "-S", "<absolute-script-path>"]` and register both files. Pass paths as separate arguments. Relative paths, separators in other arguments and bare file names beside the executable are rejected. Changes to an interpreter or script require a new review and digest.
 
+## Package a plugin
+
+Create `.flint/plugins/format/plugin.json` in a workspace or `plugins/format/plugin.json` in the private Flint store. The directory name identifies the plugin. A workspace copy shadows the entire global copy, even when disabled. Existing workspace directories with only `hooks.json` still work as hook-only plugins.
+
+```json
+{
+  "name": "Format helpers",
+  "description": "Review formatting before a write",
+  "version": "1.0.0",
+  "author": "Example team",
+  "homepage": "https://example.org/format",
+  "repository": "https://example.org/format/source",
+  "disabled": true
+}
+```
+
+All fields are optional. The display name defaults to the directory name and `disabled` defaults to false. Metadata strings never select paths. Invalid manifests are skipped. Keep each JSON file within 64 KiB.
+
+| File beside the manifest | Effect |
+| --- | --- |
+| `rules/*.md` | Adds top-level Markdown rules to workspace model context. |
+| `skills/<skill>/SKILL.md` | Adds the skill instructions to the same context. |
+| `hooks.json` | Requires independent approval as described below. |
+| `mcp_config.json` | Presence only. Flint never imports or starts servers from this file. Register and approve servers separately in Flint. |
+
+Review plugin Markdown before using a workspace. Enabled documents may be sent to the configured model. Flint labels each document with its plugin-relative key, such as `plugins/format/skills/check/SKILL.md`. It skips unsafe links, non-UTF-8 text and documents rejected by the outbound filter. Use at most 128 entries per directory. Each scan considers up to 512 rule and skill candidates. Context uses at most 128 documents and 64 KiB in total, in plugin directory order, rules before skills. Documents grant no tool permissions or exemptions from approvals and pre-write snapshots.
+
+### Save a personal choice
+
+Merge this entry into `config.json` in the **private Flint store**. Set `enabled` to false to turn the plugin off. The explicit choice overrides the manifest for this directory name across workspaces and survives updates and reinstalls.
+
+```json
+{"plugins":{"format":{"enabled":true}}}
+```
+
+Hosts can call `flint_core::plugins::discover(store, workspace)` for the inventory and `flint_core::plugins::set_enabled(store, "format", true)` to save a choice. The setter preserves other settings and never edits a bundle. Disabled plugins remain visible. Their instructions and commands are excluded from new turns. A missing or invalid grant cannot be repaired by enabling a plugin.
+
 ## Authorize a workspace or plugin
 
 A repository cannot authorize itself. Review the full configuration and all code it invokes. Add `trustedWorkspaces` alongside `trustedFiles` in the private file. Match the canonical project path exactly. For each approved file, enter the lowercase BLAKE3 digest of its exact bytes, for example from `b3sum .flint/hooks.json`. Review again after a change. Keep executables, scripts and dependencies in a trusted installation outside editable projects. Flint checks the entry points and explicit file arguments. It cannot track arbitrary imports or files loaded by the program.
@@ -54,14 +91,17 @@ A repository cannot authorize itself. Review the full configuration and all code
       "path": "<canonical-project-path>",
       "configs": {
         ".flint/hooks.json": "<reviewed-blake3>",
-        ".flint/plugins/format/hooks.json": "<reviewed-plugin-blake3>"
+        ".flint/plugins/format/hooks.json": "<reviewed-plugin-blake3>",
+        "plugins/lint/hooks.json": "<reviewed-global-plugin-blake3>"
       }
     }
   ]
 }
 ```
 
-Flint freezes the commands at the start of a turn. For each event it runs global hooks, then `.flint/hooks.json`, then approved `.flint/plugins/<name>/hooks.json` files in lexical order. Same-name hooks do not replace one another. Limits are 64 KiB per configuration, 32 approved local configurations and 64 active handlers. Project configurations with missing or outdated grants are skipped. Before each launch Flint rechecks the private and applicable project configurations, executable and file arguments. A mismatch or missing file grant fails that handler without starting a process.
+Flint freezes commands at the start of a turn. Each event runs private hooks, then `.flint/hooks.json`, then approved workspace and global plugins in lexical grant-key order. A global plugin uses `plugins/<name>/hooks.json` in each approved workspace's grant. A workspace plugin uses `.flint/plugins/<name>/hooks.json`. Grants never transfer between the two. Plugin hook names are qualified as `directory:hook`.
+
+Limits are 64 KiB per configuration, 32 grant entries and 64 active handlers. Missing or stale grants are skipped. Before each launch Flint rechecks the private and applicable configurations, plugin selection and enabled state, executable and file arguments. A failed check stops the handler before it starts.
 
 Only plugin commands receive `PLUGIN_ROOT` (the approved plugin directory) and `PLUGIN_DATA` (a per-project, per-plugin directory under `hook-data` in the private store). Treat plugin files as untrusted input. Flint checks directories for links and rejects linked configuration files and executables. It clears inherited variables, retaining only `SystemRoot` on Windows. Commands run with the user's operating-system privileges. Process supervision does not isolate filesystem or network access. Never use a hook to execute repository scripts or perform edits outside the tool flow.
 

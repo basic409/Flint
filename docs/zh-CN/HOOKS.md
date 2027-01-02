@@ -39,6 +39,43 @@
 
 如果已有配置，启用钩子前请在私有配置中补充 `trustedFiles`。用完全一致的绝对路径登记可执行文件（上限 128 MiB）和每个文件参数（单个上限 4 MiB）。例如，将 Python 解释器设为 `command`，使用 `"args": ["-I", "-S", "<absolute-script-path>"]`，并分别登记解释器和脚本。文件路径须单独作为一个参数。Flint 拒绝相对路径、带路径分隔符的其他参数和可执行文件旁的裸文件名。解释器或脚本变化后需重新审核并更新摘要。
 
+## 打包插件
+
+在工作区创建 `.flint/plugins/format/plugin.json`，或在 Flint 私有数据目录创建 `plugins/format/plugin.json`。目录名是插件标识。工作区插件会整体覆盖同名全局插件，即使工作区副本已禁用。原先只有 `hooks.json` 的工作区插件仍可作为纯钩子插件使用。
+
+```json
+{
+  "name": "格式助手",
+  "description": "写入前检查格式",
+  "version": "1.0.0",
+  "author": "示例团队",
+  "homepage": "https://example.org/format",
+  "repository": "https://example.org/format/source",
+  "disabled": true
+}
+```
+
+所有字段均可省略。显示名默认为目录名，`disabled` 默认为 false。清单中的文本不参与路径解析。无效清单会被跳过。每份 JSON 文件请控制在 64 KiB 以内。
+
+| 相对于清单的文件位置 | 作用 |
+| --- | --- |
+| `rules/*.md` | 将该目录下的 Markdown 规则加入工作区模型上下文。 |
+| `skills/<skill>/SKILL.md` | 将技能说明加入同一上下文。 |
+| `hooks.json` | 需要按下文单独授权。 |
+| `mcp_config.json` | 仅记录文件是否存在。Flint 不从此处导入或启动服务器，请在 Flint 中单独注册和授权。 |
+
+使用工作区前请审阅插件中的 Markdown。启用后的文档可能发送给所选模型。Flint 用 `plugins/format/skills/check/SKILL.md` 这样的相对路径标明来源，跳过不安全的链接、非 UTF-8 文本和未通过出站过滤的文档。每个目录最多放 128 项，每次扫描最多检查 512 个规则和技能候选项。上下文按插件目录名排序，每个插件先规则后技能，最多 128 份文档，合计不超过 64 KiB。文档不授予工具权限，也无法豁免审批或写前快照。
+
+### 保存个人开关
+
+将下面的条目合并到 **Flint 私有数据目录** 下的 `config.json`。将 `enabled` 设为 false 即可停用。显式开关优先于插件清单，对各工作区的同名目录生效，更新和重装后仍然保留。
+
+```json
+{"plugins":{"format":{"enabled":true}}}
+```
+
+宿主可调用 `flint_core::plugins::discover(store, workspace)` 列出插件，调用 `flint_core::plugins::set_enabled(store, "format", true)` 保存选择。写入会保留其他设置，不修改插件包。停用后仍能看到插件，新一轮对话不再加载其说明和命令。启用插件不会补发缺失或失效的授权。
+
 ## 授信工作区或插件
 
 仓库无法自行授信。请审阅完整配置及其调用的代码。在私有配置中加入与 `trustedFiles` 同级的 `trustedWorkspaces`。项目路径与规范化后的目录必须完全一致。为每份获准的文件填入原始字节的 BLAKE3 小写摘要，例如可用 `b3sum .flint/hooks.json` 计算。文件变化后需重新审核。请将可执行文件、脚本和依赖放在可编辑项目以外的受信安装目录。Flint 校验入口程序和显式文件参数，无法追踪程序自行导入的模块或读取的其他文件。
@@ -54,14 +91,17 @@
       "path": "<canonical-project-path>",
       "configs": {
         ".flint/hooks.json": "<reviewed-blake3>",
-        ".flint/plugins/format/hooks.json": "<reviewed-plugin-blake3>"
+        ".flint/plugins/format/hooks.json": "<reviewed-plugin-blake3>",
+        "plugins/lint/hooks.json": "<reviewed-global-plugin-blake3>"
       }
     }
   ]
 }
 ```
 
-Flint 在每轮开始时固定命令。每个事件先执行全局钩子，再执行 `.flint/hooks.json`，最后按路径字典序执行已批准的 `.flint/plugins/<name>/hooks.json`。同名钩子依次运行，互不替换。每份配置上限 64 KiB，最多读取 32 份已批准的本地配置，最多启用 64 个处理器。缺少授权或摘要不符的项目配置不会加载。每次启动前，Flint 会复核私有配置、相关项目配置、可执行文件和文件参数。摘要不符或缺少文件授权时，该处理器按失败处理，进程不会启动。
+Flint 在每轮开始时固定命令。每个事件先执行私有钩子，再执行 `.flint/hooks.json`，最后按授权键的字典序执行已批准的工作区和全局插件钩子。在每个获准的工作区中，全局插件的授权键为 `plugins/<name>/hooks.json`，工作区插件为 `.flint/plugins/<name>/hooks.json`，两者不能共用授权。插件钩子名以 `directory:hook` 区分。
+
+每份配置上限 64 KiB，最多读取 32 条授权，最多启用 64 个处理器。缺少授权或摘要不符的配置会被跳过。每次启动前，Flint 会复核私有配置、相关配置、插件来源与启停状态、可执行文件和文件参数。检查失败时，该处理器按失败处理，进程不会启动。
 
 只有插件命令会收到 `PLUGIN_ROOT`（获准的插件目录）和 `PLUGIN_DATA`（私有数据目录下 `hook-data` 中按项目和插件隔离的目录）。应将插件中的文件视为不可信输入。Flint 检查路径中的链接，拒绝带链接的配置文件和可执行文件。启动前清空继承的环境变量，Windows 仅保留 `SystemRoot`。命令拥有当前用户的操作系统权限。进程管理不隔离文件系统或网络访问。禁止通过钩子运行仓库脚本或绕开工具流程修改文件。
 

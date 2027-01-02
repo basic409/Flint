@@ -69,11 +69,15 @@ impl Handler {
         if let Some(config) = &self.local {
             config.recheck()?;
         }
-        let _dirs = if let Some((plugin, data)) = &self.plugin {
-            let plugin_guard = lock_directories(plugin)?;
+        let _dirs = if let Some(plugin) = &self.plugin {
+            let plugin_guard = lock_directories(&plugin.root)?;
+            plugin.recheck(root)?;
+            let data = &plugin.data;
             let base_guard = create_data_directory(data.parent().ok_or_else(invalid)?)?;
             let data_guard = create_data_directory(data)?;
-            command.env("PLUGIN_ROOT", plugin).env("PLUGIN_DATA", data);
+            command
+                .env("PLUGIN_ROOT", &plugin.root)
+                .env("PLUGIN_DATA", data);
             Some((plugin_guard, base_guard, data_guard))
         } else {
             None
