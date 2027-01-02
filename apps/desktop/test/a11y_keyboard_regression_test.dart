@@ -8,6 +8,7 @@ import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/main.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/display_prefs.dart';
+import 'package:flint/ui/markdown.dart';
 import 'package:flint/ui/search_palette.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
@@ -71,14 +72,24 @@ void _checkPalette(Brightness brightness, FlintPalette p) {
     _contrast('fg on $name', p.fg, color, 7);
     _contrast('muted on $name', p.muted, color, 4.5);
   }
-  expect(p.diffAddFg.g, greaterThan(math.max(p.diffAddFg.r, p.diffAddFg.b)));
-  expect(p.diffDelFg.r, greaterThan(math.max(p.diffDelFg.g, p.diffDelFg.b)));
+  for (final green in [p.diffAddFg, p.diffAddBg]) {
+    expect(
+      green.g,
+      greaterThan(math.max(green.r, green.b)),
+      reason: 'addition',
+    );
+  }
+  for (final red in [p.diffDelFg, p.diffDelBg]) {
+    expect(red.r, greaterThan(math.max(red.g, red.b)), reason: 'deletion');
+  }
   _contrast('diff addition', p.diffAddFg, p.diffAddBg, 4.5);
   _contrast('diff deletion', p.diffDelFg, p.diffDelBg, 4.5);
 }
 
 void _checkSources() {
-  final shadow = RegExp(r'\bBoxShadow\s*[(.]|\bboxShadow\s*:(?!\s*null\b)');
+  final shadow = RegExp(
+    r'\bBoxShadow\b|\b(?:boxShadow|shadows)\s*:(?!\s*null\b)',
+  );
   final cursor = RegExp(r'\b(?:SystemMouseCursors|MouseCursor)\s*\.\s*(\w+)');
   final files = [
     File('lib/main.dart'),
@@ -88,21 +99,30 @@ void _checkSources() {
         .where((file) => file.path.endsWith('.dart')),
   ];
   expect(files.length, greaterThan(1));
+  final usedCursors = <String>{};
   for (final file in files) {
     final source = file.readAsStringSync();
     expect(shadow.firstMatch(source)?.group(0), isNull, reason: file.path);
     for (final match in cursor.allMatches(source)) {
       expect(match[1], isIn(_cursors.keys), reason: file.path);
+      usedCursors.add(match[1]!);
     }
   }
+  expect(usedCursors, isNotEmpty);
 }
 
 void _checkRendering(WidgetTester tester) {
-  final objects = tester.allRenderObjects;
+  final objects = tester.allRenderObjects.toList();
   final boxes = objects.whereType<RenderDecoratedBox>();
   final regions = objects.whereType<MouseTrackerAnnotation>();
   expect(boxes, isNotEmpty);
   expect(regions, isNotEmpty);
+  for (final model in objects.whereType<RenderPhysicalModel>()) {
+    expect(model.elevation, 0, reason: '$model');
+  }
+  for (final shape in objects.whereType<RenderPhysicalShape>()) {
+    expect(shape.elevation, 0, reason: '$shape');
+  }
   for (final box in boxes) {
     final shadows = switch (box.decoration) {
       BoxDecoration(:final boxShadow) => boxShadow,
@@ -116,6 +136,13 @@ void _checkRendering(WidgetTester tester) {
   }
 }
 
+Color _background(WidgetTester tester, Finder text) {
+  final box = tester
+      .element(text)
+      .findAncestorRenderObjectOfType<RenderDecoratedBox>()!;
+  return (box.decoration as BoxDecoration).color!;
+}
+
 final _composer = find.byType(FlintComposer);
 final _palette = find.byType(FlintSearchPalette);
 final _help = find.byType(FlintShortcutsOverlay);
@@ -126,6 +153,11 @@ EditableText _focusedEditor(WidgetTester tester, Finder owner) {
   final field = find.descendant(of: owner, matching: find.byType(EditableText));
   final editor = tester.widget<EditableText>(field);
   expect(primaryFocus, same(editor.focusNode), reason: '$owner');
+  expect(
+    tester.getSemantics(field),
+    isSemantics(isTextField: true, isFocused: true, isFocusable: true),
+    reason: '$owner',
+  );
   return editor;
 }
 
@@ -163,12 +195,13 @@ void _button(
       ? find.ancestor(of: find.text(label), matching: find.byType(TextButton))
       : find.descendant(of: within, matching: find.byType(TextButton));
   final node = tester.getSemantics(button);
-  expect(node.label.trim(), contains(label));
+  expect(node.label.trim(), startsWith(label));
   expect(
     node,
     isSemantics(
       isButton: true,
       isEnabled: enabled,
+      isFocusable: enabled,
       hasTapAction: enabled,
       isFocused: focused,
     ),
@@ -186,8 +219,8 @@ Future<void> _desktop(WidgetTester tester) async {
   });
 }
 
-// The production entry point is Flint(desktop: true). An in-memory profile
-// with an unsupported transport keeps the app offline on every host.
+// Flint's Windows transport rejects Unix sockets. Its Unix transport
+// rejects a path with no private parent before attempting to connect.
 Future<void> _mountApp(WidgetTester tester) async {
   await _desktop(tester);
   final profiles = DaemonProfileStore.memory();
@@ -263,14 +296,24 @@ Future<void> _mountConversation(
       .widget<FlintComposer>(_composer)
       .session!
       .synchronize(
-        const HistoryPage(
+        HistoryPage(
           sessionId: 'read',
           turns: [
             HistoryTurn(
               number: 1,
               userText: '问题',
               assistantText: '回答正文',
-              artifacts: [],
+              artifacts: [
+                HistoryArtifact(
+                  callId: 'sample',
+                  kind: ArtifactKind.diff,
+                  body: HistoryBodyInline(
+                    text: InlineText(
+                      '--- a/sample\n+++ b/sample\n@@ -1,1 +1,2 @@\n-old\n+one\n+two',
+                    ),
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -315,7 +358,7 @@ void main() {
         for (final (key, label) in [
           ('global-search-toggle', '全局搜索与快捷命令'),
           ('top-shortcuts-toggle', '快捷键速查'),
-          ('inspector-toggle', '检查器'),
+          ('inspector-toggle', '打开检查器'),
         ]) {
           _button(tester, label, within: find.byKey(ValueKey(key)));
         }
@@ -329,6 +372,60 @@ void main() {
         await _key(tester, LogicalKeyboardKey.escape);
         expect(_settings, findsNothing);
         _focusedEditor(tester, _composer);
+      },
+      variant: windows,
+    );
+
+    testWidgets(
+      '$brightness review card and expanded diff use readable additions and deletions',
+      (tester) async {
+        await _mountConversation(tester, brightness);
+        final summary = find.descendant(
+          of: find.byType(FlintTranscript),
+          matching: find.text('+2 -1'),
+        );
+        final span = tester.renderObject<RenderParagraph>(summary).text;
+        final surface = _background(tester, summary);
+        for (final (label, color) in [
+          ('+2', palette.diffAddFg),
+          ('-1', palette.diffDelFg),
+        ]) {
+          final offset = span.toPlainText().indexOf(label);
+          final count = span.getSpanForPosition(TextPosition(offset: offset))!;
+          expect(count.toPlainText(), label);
+          expect(count.style?.color, color);
+          _contrast(label, color, surface, 4.5);
+        }
+        final expand = find.byTooltip('展开行内差异');
+        _button(tester, '展开行内差异', within: expand);
+        await tester.tap(expand);
+        await tester.pumpAndSettle();
+        _checkRendering(tester);
+        expect(find.byType(FlintDiffView), findsOneWidget);
+        for (final (line, fg, bg, minimum) in [
+          ('已更改 1 个文件', palette.fg, palette.surface, 7.0),
+          ('@@ -1,1 +1,2 @@', palette.muted, palette.diffHunkBg, 4.5),
+          ('+one', palette.diffAddFg, palette.diffAddBg, 4.5),
+          ('-old', palette.diffDelFg, palette.diffDelBg, 4.5),
+        ]) {
+          final row = find.descendant(
+            of: find.byType(FlintTranscript),
+            matching: find.text(line),
+          );
+          final richText = find.descendant(
+            of: row,
+            matching: find.byType(RichText),
+          );
+          final ink = tester
+              .renderObject<RenderParagraph>(richText)
+              .text
+              .style!
+              .color!;
+          final paper = _background(tester, row);
+          expect(ink, fg, reason: line);
+          expect(paper, bg, reason: line);
+          _contrast(line, ink, paper, minimum);
+        }
       },
       variant: windows,
     );
@@ -354,6 +451,7 @@ void main() {
         }
         await _key(tester, LogicalKeyboardKey.tab);
         expect(editor.focusNode.hasFocus, isFalse);
+        _button(tester, '配置模型', focused: true);
         await _ctrl(tester, LogicalKeyboardKey.keyN);
         expect(find.byType(FlintTranscript), findsNothing);
         expect(tester.widget<FlintComposer>(_composer).session, isNull);
@@ -369,7 +467,10 @@ void main() {
     'Flint desktop: Ctrl+N, search toggle, Escape and zoom keep the editor usable',
     (tester) async {
       await _mountApp(tester);
+      await _ctrl(tester, LogicalKeyboardKey.keyK);
+      _focusedEditor(tester, _palette);
       await _ctrl(tester, LogicalKeyboardKey.keyN);
+      expect(_palette, findsNothing);
       final editor = _focusedEditor(tester, _composer);
       tester.testTextInput.enterText('保留草稿');
       await tester.pumpAndSettle();
@@ -387,6 +488,10 @@ void main() {
             focused: true,
           );
           await _shiftTab(tester);
+          expect(primaryFocus, same(search.focusNode));
+          await _shiftTab(tester);
+          _button(tester, '仅收藏', focused: true);
+          await _key(tester, LogicalKeyboardKey.tab);
           expect(primaryFocus, same(search.focusNode));
           await _ctrl(tester, LogicalKeyboardKey.keyK);
         } else {
@@ -426,6 +531,9 @@ void main() {
       await _ctrl(tester, LogicalKeyboardKey.slash);
       expect(_help, findsOneWidget);
       _checkRendering(tester);
+      final panel = Focus.of(tester.element(_help));
+      expect(primaryFocus, same(panel));
+      expect(tester.getSemantics(find.text('导航')), isSemantics(isHeader: true));
       await _key(tester, LogicalKeyboardKey.tab);
       _button(
         tester,
@@ -436,6 +544,11 @@ void main() {
       final first = primaryFocus;
       await _key(tester, LogicalKeyboardKey.tab);
       _button(tester, '自定义快捷键', focused: true);
+      final last = primaryFocus;
+      await _key(tester, LogicalKeyboardKey.tab);
+      expect(primaryFocus, same(panel));
+      await _shiftTab(tester);
+      expect(primaryFocus, same(last));
       await _shiftTab(tester);
       expect(primaryFocus, same(first));
       await _key(tester, LogicalKeyboardKey.escape);
