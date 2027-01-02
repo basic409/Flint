@@ -9,7 +9,7 @@ pub use history::{
     HistoryError, NativeEffect, PendingChange, PermissionRequestRecord, PermissionRequestState,
     PermissionRevocation, RedoFile, RedoImage, SnapshotFile, SnapshotRecord, StopHookCheckRecord,
     StopHookCheckState, StopHookRunRecord, StopHookRunState, SummaryBatch, Turn,
-    UnconfirmedNativeEffect, UndoFile, UsageRecord, UsageScope, UsageTotals, UsageWrite,
-    WriteBatch,
+    UnconfirmedNativeEffect, UndoFile, UsageRecord, UsageScope, UsageStatistics, UsageTotals,
+    UsageWrite, WriteBatch,
 };
 pub use history::{CliAdapter, CodePlan, CodeStep, TurnImage, WorktreeRecord, mcp_binding};

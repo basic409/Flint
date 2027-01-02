@@ -87,12 +87,46 @@ fn shorten(value: &mut String) {
     }
 }
 
+// Mask the whole field, including paths with spaces or shell quoting.
+// Relative file names and ordinary prose containing a slash remain useful.
+fn local_path(text: &str) -> bool {
+    [
+        "/home/",
+        "/users/",
+        "/private/",
+        "/tmp/",
+        "/var/",
+        "/root/",
+        "/mnt/",
+        "/volumes/",
+    ]
+    .iter()
+    .any(|root| text.contains(root))
+        || text.contains(r"\\")
+        || text.contains("file:/")
+        || text.contains("~/")
+        || text.contains(r"~\")
+        || text
+            .as_bytes()
+            .windows(3)
+            .any(|p| p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'/' | b'\\'))
+        || text.match_indices(['/', '\\']).any(|(i, _)| {
+            let before = &text[..i];
+            (before.is_empty()
+                || before.ends_with(|c: char| !c.is_ascii_alphanumeric() && !".-_".contains(c)))
+                && text[i + 1..].starts_with(|c: char| !c.is_whitespace())
+        })
+}
+
 fn export_marker(text: &str) -> bool {
     // Short prefixes can occur inside ordinary words. Require a word boundary.
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .any(|word| {
             word == concat!("bea", "rer")
                 || word.starts_with(concat!("ak", "ia"))
+                || word.starts_with(concat!("s", "k_"))
+                || word.starts_with(concat!("h", "f_"))
+                || word.starts_with(concat!("np", "m_"))
                 || word.starts_with(concat!("as", "ia", "_"))
                 || (word.starts_with(concat!("as", "ia")) && word.len() >= 20)
         })
@@ -110,6 +144,13 @@ fn export_marker(text: &str) -> bool {
             concat!("gh", "u_"),
             concat!("gh", "o_"),
             concat!("gh", "r_"),
+            concat!("api", "_token"),
+            concat!("api", "-token"),
+            concat!("api", "token"),
+            concat!("access", "-token"),
+            concat!("refresh", "-token"),
+            concat!("ppl", "x-"),
+            concat!("xa", "i-"),
             concat!("to", "ken\""),
             concat!("to", "ken'"),
             concat!("priv", "ate ", "key"),
@@ -118,23 +159,57 @@ fn export_marker(text: &str) -> bool {
         .any(|part| text.contains(part))
 }
 
+// Currency is user-supplied metadata. Only expose conventional three-letter
+// codes, and never treat an unrecognized label as a missing or zero amount.
+pub(super) fn redact_charges(charges: &mut flint_protocol::UsageAmounts) {
+    for charge in &mut charges.subtotals {
+        if charge.currency.len() != 3 || !charge.currency.bytes().all(|b| b.is_ascii_alphabetic()) {
+            charge.currency = REDACTED.into();
+        }
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        if !digits(&charge.amount)
+            && !charge
+                .amount
+                .split_once('.')
+                .is_some_and(|(w, f)| digits(w) && digits(f))
+        {
+            charge.amount = REDACTED.into();
+        }
+    }
+}
+
+pub(super) fn redact_totals(totals: &mut flint_protocol::SessionUsageTotals) {
+    redact_charges(&mut totals.original);
+    redact_charges(&mut totals.display);
+}
+
 // Apply the same masking to export fields without flattening Markdown or code.
 pub(super) fn redact_export(value: &mut Value) {
     match value {
         Value::String(text) => {
-            // Keep the CLI marker consistent for fields already masked by the daemon.
+            // A masked line can introduce a value on the next line.
             if text.contains("[redacted sensitive output]") {
-                *text = text.replace("[redacted sensitive output]", REDACTED);
+                *text = REDACTED.into();
+                return;
             }
             // Check both sides of normalization: a newline can separate words,
             // while an embedded control can split a marker. Never join turns.
             let lower = text.to_ascii_lowercase();
-            let control = |c: char| c.is_control() || formatting(c);
-            let marked = |value: &str| sensitive_lower(value) || export_marker(value);
-            if marked(&lower) || (lower.contains(control) && marked(&lower.replace(control, ""))) {
+            let control = |c: char| {
+                c.is_control()
+                    || formatting(c)
+                    || matches!(c, '\u{200b}'..='\u{200d}' | '\u{2060}' | '\u{feff}')
+            };
+            let marked =
+                |value: &str| sensitive_lower(value) || export_marker(value) || local_path(value);
+            let spacing = |c: char| c.is_whitespace() || control(c);
+            if marked(&lower)
+                || (lower.contains(control) && marked(&lower.replace(control, "")))
+                || (lower.contains(spacing) && sensitive_lower(&lower.replace(spacing, "")))
+            {
                 *text = REDACTED.into();
             } else {
-                text.retain(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !formatting(c));
+                text.retain(|c| !control(c) || matches!(c, '\n' | '\t'));
                 shorten(text);
             }
         }

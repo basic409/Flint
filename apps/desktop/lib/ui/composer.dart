@@ -10,6 +10,7 @@ import '../session_controller.dart';
 import '../usage_summary.dart';
 import 'budget_banner.dart';
 import 'primitives.dart';
+import 'prompt_snippets.dart';
 import 'tokens.dart';
 
 const int kMaxVisionImagesPerTurn = 4;
@@ -123,6 +124,8 @@ class FlintComposer extends StatefulWidget {
     this.approvalMode = AgentMode.sandboxAuto,
     this.onSelectApprovalMode,
     this.promptTemplates = const [],
+    this.snippetStore = const PromptSnippetStore(),
+    this.activeFile,
   });
 
   final TextEditingController controller;
@@ -164,6 +167,8 @@ class FlintComposer extends StatefulWidget {
   final AgentMode approvalMode;
   final ValueChanged<AgentMode>? onSelectApprovalMode;
   final List<PromptTemplate> promptTemplates;
+  final PromptSnippetStore snippetStore;
+  final String? activeFile;
 
   @override
   State<FlintComposer> createState() => _FlintComposerState();
@@ -186,6 +191,7 @@ class _PasteAction extends Action<PasteTextIntent> {
 class _FlintComposerState extends State<FlintComposer> {
   bool _focused = false;
   bool _pasting = false;
+  bool _pickingSnippet = false;
   int _slashIndex = 0;
   bool _slashDismissed = false;
   String _lastText = '';
@@ -337,6 +343,49 @@ class _FlintComposerState extends State<FlintComposer> {
     final session = widget.session!;
     widget.controller.clear();
     unawaited(session.compactContext());
+    widget.focusNode.requestFocus();
+  }
+
+  Future<void> _insertSnippet() async {
+    final controller = widget.controller;
+    final before = controller.value;
+    if (isComposingText(before)) return;
+    final session = widget.session;
+    final range = before.selection.isValid
+        ? before.selection
+        : TextSelection.collapsed(offset: before.text.length);
+    if (_pickingSnippet) return;
+    _pickingSnippet = true;
+    final String? text;
+    try {
+      text = await pickPromptSnippet(
+        context,
+        store: widget.snippetStore,
+        selection: range.textInside(before.text),
+        file: widget.activeFile,
+      );
+    } finally {
+      _pickingSnippet = false;
+    }
+    if (!mounted ||
+        widget.controller != controller ||
+        widget.session != session ||
+        controller.text != before.text ||
+        isComposingText(controller.value)) {
+      return;
+    }
+    if (text != null && text.isNotEmpty) {
+      // Preserve EditableText's undo history and replace even a reversed selection
+      // in one update, without a transient empty value or clipboard write.
+      controller.value = before
+          .replaced(range, text)
+          .copyWith(
+            selection: TextSelection.collapsed(
+              offset: range.start + text.length,
+            ),
+            composing: TextRange.empty,
+          );
+    }
     widget.focusNode.requestFocus();
   }
 
@@ -827,52 +876,70 @@ class _FlintComposerState extends State<FlintComposer> {
                                           : widget.onOpenSettings,
                                     )
                                   else
-                                    ConstrainedBox(
-                                      // Keep both model controls with the attachment button
-                                      // on a 332 px row when both side panes are visible.
-                                      constraints: BoxConstraints(
-                                        maxWidth: showExecutor ? 160 : 184,
-                                      ),
-                                      child: FlintPopoverMenu(
-                                        key: const ValueKey('composer-model'),
-                                        label: modelLabel,
-                                        sectionLabels: {
-                                          if (models.isNotEmpty) 1: '单独模型',
-                                          if (widget.canUseCli &&
-                                              models.isNotEmpty)
-                                            options.length - 1: '其他',
-                                        },
-                                        subtitles: {
-                                          if (hasPlannerOption)
-                                            0: activePlanner == null
-                                                ? '前往设置选择规划模型'
-                                                : '${activePlanner.displayName} → $executorLabel',
-                                        },
-                                        disabledTooltip: _lockReason('切换模型'),
-                                        showLockBadge: _running,
-                                        icon: widget.orchestrating
-                                            ? FlintGlyph.spark
-                                            : widget.useCli
-                                            ? FlintGlyph.terminal
-                                            : null,
-                                        options: options,
-                                        index: selectedIdx,
-                                        above: true,
-                                        compact: true,
-                                        footer: (
-                                          label: '管理模型与厂商…',
-                                          icon: FlintGlyph.settings,
-                                          action: widget.onOpenSettings,
-                                        ),
-                                        onSelected: _locked
-                                            ? null
-                                            : (i) {
-                                                if (i >= 0 &&
-                                                    i < actions.length) {
-                                                  actions[i]();
-                                                }
-                                              },
-                                      ),
+                                    LayoutBuilder(
+                                      builder: (context, bounds) {
+                                        // Allow for the executor badge and the usage meter
+                                        // before wrapping onto a second toolbar row.
+                                        final cap = switch ((
+                                          showExecutor,
+                                          showEffort,
+                                        )) {
+                                          (true, _) => 136.0,
+                                          (false, true)
+                                              when bounds.maxWidth < 610 =>
+                                            146.0,
+                                          _ => 184.0,
+                                        };
+                                        return ConstrainedBox(
+                                          constraints: BoxConstraints(
+                                            maxWidth: cap,
+                                          ),
+                                          child: FlintPopoverMenu(
+                                            key: const ValueKey(
+                                              'composer-model',
+                                            ),
+                                            label: modelLabel,
+                                            sectionLabels: {
+                                              if (models.isNotEmpty) 1: '单独模型',
+                                              if (widget.canUseCli &&
+                                                  models.isNotEmpty)
+                                                options.length - 1: '其他',
+                                            },
+                                            subtitles: {
+                                              if (hasPlannerOption)
+                                                0: activePlanner == null
+                                                    ? '前往设置选择规划模型'
+                                                    : '${activePlanner.displayName} → $executorLabel',
+                                            },
+                                            disabledTooltip: _lockReason(
+                                              '切换模型',
+                                            ),
+                                            showLockBadge: _running,
+                                            icon: widget.orchestrating
+                                                ? FlintGlyph.spark
+                                                : widget.useCli
+                                                ? FlintGlyph.terminal
+                                                : null,
+                                            options: options,
+                                            index: selectedIdx,
+                                            above: true,
+                                            compact: true,
+                                            footer: (
+                                              label: '管理模型与厂商…',
+                                              icon: FlintGlyph.settings,
+                                              action: widget.onOpenSettings,
+                                            ),
+                                            onSelected: _locked
+                                                ? null
+                                                : (i) {
+                                                    if (i >= 0 &&
+                                                        i < actions.length) {
+                                                      actions[i]();
+                                                    }
+                                                  },
+                                          ),
+                                        );
+                                      },
                                     ),
                                   if (showExecutor)
                                     ConstrainedBox(
@@ -948,6 +1015,13 @@ class _FlintComposerState extends State<FlintComposer> {
                                                   ),
                                       ),
                                     ),
+                                  FlintButton(
+                                    key: const ValueKey('composer-snippets'),
+                                    size: FlintButtonSize.toolbar,
+                                    icon: FlintGlyph.quote,
+                                    tooltip: '插入提示模板',
+                                    onPressed: _insertSnippet,
+                                  ),
                                   usage,
                                 ],
                               ),

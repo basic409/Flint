@@ -14,8 +14,8 @@ process-wrap = { version = "11.1.0", default-features = false, features = ["std"
 windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.32.0", default-features = false, features = ["fs", "term"] }
-process-wrap = { version = "11.1.0", default-features = false, features = ["std", "process-group", "kill-on-drop"] }
+nix = { version = "0.32.0", default-features = false, features = ["fs", "term", "signal"] }
+process-wrap = { version = "11.1.0", default-features = false, features = ["std", "process-group"] }
 
 [lints]
 workspace = true

@@ -8,6 +8,8 @@ import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/git_panel.dart';
 import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/primitives.dart';
+import 'package:flint/ui/prompt_snippets.dart';
+import 'package:flint/ui/session_export.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
@@ -16,6 +18,11 @@ import 'package:flint/usage_summary.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+class _TestStore extends PromptSnippetStore {
+  @override
+  Future<PromptSnippets> load() async => PromptSnippets.defaults;
+}
 
 const _modelName = '本地工作区的超长模型名称 long-model-name-for-layout-2027';
 const _branch = 'feature/very-long-branch-name-for-layout-coverage';
@@ -79,6 +86,36 @@ Future<DesktopReply> _command(DesktopCommand command) async =>
         remotes: [GitRemote(name: 'origin', url: 'local')],
       ),
       DesktopCommandChanges() => const DesktopReplyChanges(files: []),
+      DesktopCommandGetStopHook() => const DesktopReplyStopHook(
+        verifierRegistered: false,
+      ),
+      DesktopCommandDetectStopHookPresets() =>
+        const DesktopReplyStopHookPresets(
+          presets: [
+            StopHookPresetInfo(
+              id: 'rust-test',
+              stack: 'rust',
+              labelZh: 'Rust 测试',
+              labelEn: 'Rust tests',
+              descriptionZh: '运行测试',
+              descriptionEn: 'Run tests',
+              program: 'cargo',
+              args: ['test'],
+              timeoutSecs: 300,
+              relativeWorkdir: '.',
+            ),
+          ],
+        ),
+      DesktopCommandGetPriceCatalog() => const DesktopReplyPriceCatalog(
+        entries: [
+          PriceCatalogEntry(
+            provider: 'local',
+            modelId: 'model',
+            inputPrice: '0.1',
+            catalogVersion: 'text-usd-2026-12',
+          ),
+        ],
+      ),
       DesktopCommandMcpServers() => const DesktopReplyMcpServers(servers: []),
       DesktopCommandReadTerminal() => DesktopReplyTerminalPage(
         text: '',
@@ -122,6 +159,7 @@ Future<void> _mount(
         dark: brightness == Brightness.dark,
         onToggleTheme: () {},
         command: _command,
+        snippetStore: _TestStore(),
         feedFactory: (meta) {
           final feed = SessionFeed(
             '',
@@ -160,7 +198,13 @@ void _checkSurfaces(WidgetTester tester) {
     expect(size.height, anyOf(28.0, 32.0, 36.0, 38.0), reason: name);
     if (button.label == null) {
       expect(size.width, size.height, reason: name);
+      if (button.key != const ValueKey('composer-send')) {
+        expect(size.height, anyOf(28.0, 32.0), reason: name);
+      }
     } else {
+      if (size.height >= 36) {
+        expect(size.width, inInclusiveRange(72, 320), reason: name);
+      }
       expect(size.width / size.height, lessThanOrEqualTo(9), reason: name);
       if (button.expand) {
         expect(size.height, button.primary ? 38 : 36, reason: name);
@@ -175,6 +219,10 @@ void _checkSurfaces(WidgetTester tester) {
     if (decoration is BoxDecoration) {
       expect(decoration.boxShadow, anyOf(isNull, isEmpty));
       expect(decoration.gradient, isNull);
+      if (decoration.color case final color?) {
+        expect(color.r, color.g);
+        expect(color.g, color.b);
+      }
     } else if (decoration is ShapeDecoration) {
       expect(decoration.shadows, anyOf(isNull, isEmpty));
       expect(decoration.gradient, isNull);
@@ -223,6 +271,7 @@ void main() {
                     FlintButton(size: size, label: size.name, onPressed: () {}),
                   const FlintButton(
                     icon: FlintGlyph.copy,
+                    tooltip: '复制',
                     height: 22,
                     onPressed: null,
                   ),
@@ -291,7 +340,7 @@ void main() {
         final left = find.byWidgetPredicate(
           (w) => w is FlintButton && w.icon == FlintGlyph.sidebarLeft,
         );
-        _checkRow(tester, [left, search]);
+        _checkRow(tester, [left, search, _key('top-shortcuts-toggle')]);
         _checkRow(tester, [
           _key('top-theme-toggle'),
           _key('top-settings-toggle'),
@@ -304,7 +353,7 @@ void main() {
         );
         expect(
           tester.getSize(find.byTooltip('添加项目工作区')),
-          const Size.square(36),
+          const Size.square(32),
         );
         expect(tester.getSize(_key('composer-send')), const Size.square(36));
         final model = _key('composer-model');
@@ -322,6 +371,7 @@ void main() {
           model,
           find.byType(EffortPicker),
           _key('approval-mode-picker'),
+          _key('composer-snippets'),
           find.byTooltip('本轮用量与费用'),
         ]);
         final usage = find.byTooltip('本轮用量与费用');
@@ -329,6 +379,49 @@ void main() {
           tester.getCenter(_key('composer-send')).dy,
           closeTo(tester.getCenter(usage).dy, 0.5),
         );
+        await _tap(tester, _key('composer-snippets'));
+        expect(tester.getSize(_button('代码审查')).height, 36);
+        expect(tester.getSize(_key('snippet-category')).height, 32);
+        await tester.enterText(find.byType(TextField).last, '代码');
+        await tester.pumpAndSettle();
+        expect(tester.getSize(find.byTooltip('清空搜索')), const Size.square(28));
+        _checkSurfaces(tester);
+        await _tap(tester, find.byTooltip('清空搜索'));
+        expect(
+          tester.getSize(find.byTooltip('关闭插入提示模板')),
+          const Size.square(32),
+        );
+        _checkSurfaces(tester);
+        await _tap(tester, find.byTooltip('关闭插入提示模板'));
+        await _tap(tester, _key('top-shortcuts-toggle'));
+        expect(tester.getSize(_button('自定义快捷键')).height, 36);
+        expect(
+          tester.getSize(find.byTooltip('关闭快捷键速查')),
+          const Size.square(32),
+        );
+        _checkSurfaces(tester);
+        await _tap(tester, find.byTooltip('关闭快捷键速查'));
+        unawaited(
+          showSessionExportDialog(
+            context: tester.element(find.byType(FlintShell)),
+            sessionId: 'a',
+            pickDirectory: () async => null,
+            command: (_) async => const DesktopReplyExported(
+              through: 1,
+              content: '{"session_id":"a","title":"对话","turns":[{"turn_no":1,"user":"问题","assistant":"回答","tools":[]}]}',
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        _checkRow(
+          tester,
+          [_button('保存到文件夹'), _button('复制到剪贴板')],
+          height: 36,
+          gap: 8,
+        );
+        expect(tester.getSize(find.byTooltip('关闭导出窗口')), const Size.square(32));
+        _checkSurfaces(tester);
+        await _tap(tester, find.byTooltip('关闭导出窗口'));
         await _tap(tester, search);
         expect(tester.getSize(_key('search-palette-input')).height, 32);
         _checkSurfaces(tester);
@@ -423,9 +516,15 @@ void main() {
           PayloadApprovalRequested(
             requestId: 'req',
             callId: 'one',
-            operation: 'read',
+            operation: 'run_workspace_command',
             target: 'local',
-            arguments: [],
+            arguments: [
+              '/tools/cargo',
+              'test',
+              'timeout_ms=30000',
+              'max_output_bytes=4096',
+              'program=cargo',
+            ],
             impact: '查看内容',
             risk: '需要确认',
           ),
@@ -446,7 +545,8 @@ void main() {
         expect(find.byType(FlintApprovalCard), findsNWidgets(2));
         for (final parent in [FlintTranscript, FlintInspector]) {
           final deny = _inside(parent, _button('拒绝'));
-          final allow = _inside(parent, _button('仅允许一次'));
+          expect(_inside(parent, find.text('参数列表')), findsOneWidget);
+          final allow = _inside(parent, _button('允许本次'));
           _checkRow(tester, [deny, allow], height: 36, gap: 8);
           expect(tester.getSize(deny).width, greaterThanOrEqualTo(72));
           expect(tester.widget<FlintButton>(allow).primary, isTrue);
@@ -496,6 +596,52 @@ void main() {
         await form('添加厂商', '保存厂商');
         await section('模型与费率');
         await form('添加模型', '保存模型');
+        await _tap(tester, _button('添加模型'));
+        final toggleRow = find
+            .ancestor(of: find.text('自定义单价与倍率'), matching: find.byType(Row))
+            .first;
+        final toggle = find.descendant(
+          of: toggleRow,
+          matching: find.byType(FlintSwitch),
+        );
+        await tester.ensureVisible(toggle);
+        await _tap(tester, toggle);
+        final modelId = find.byWidgetPredicate(
+          (w) =>
+              w is FlintField && (w.hint?.contains('deepseek-chat') ?? false),
+        );
+        await tester.enterText(
+          find.descendant(of: modelId, matching: find.byType(TextField)),
+          'model',
+        );
+        await tester.pumpAndSettle();
+        expect(tester.getSize(_button('填入参考价')).height, 32);
+        _checkSurfaces(tester);
+        await section('项目验证');
+        expect(tester.getSize(_button('检测项目验证预设')).height, 36);
+        await _tap(tester, _button('检测项目验证预设'));
+        expect(tester.getSize(_button('Rust · cargo test')).height, 32);
+        await _tap(tester, _button('Rust · cargo test'));
+        await tester.ensureVisible(_button('保存验证预设'));
+        expect(tester.getSize(_button('保存验证预设')).height, 36);
+        _checkSurfaces(tester);
+        await section('常用提示模板');
+        _checkRow(
+          tester,
+          [_button('新增模板'), _button('导入 JSON'), _button('导出 JSON')],
+          height: 36,
+          gap: 8,
+        );
+        _checkRow(
+          tester,
+          [_button('编辑').first, _button('删除').first],
+          height: 36,
+          gap: 8,
+        );
+        await _tap(tester, _button('新增模板'));
+        _checkRow(tester, [_button('取消'), _button('保存模板')], height: 36, gap: 8);
+        _checkSurfaces(tester);
+        await _tap(tester, _button('取消'));
         await section('编排与路由');
         expect(find.text('默认执行模型'), findsOneWidget);
         await section('MCP 服务');

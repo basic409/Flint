@@ -31,6 +31,7 @@ pub(crate) fn redact_git_subject(text: &str) -> String {
 mod images;
 mod mcp;
 mod preferences;
+mod presets;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
@@ -435,7 +436,7 @@ fn configure_model(settings: &mut DesktopSettings, model: ModelConfig) -> Result
     Ok(())
 }
 
-fn pricing(model: &ModelConfig) -> Result<Option<AskPricing>> {
+fn pricing(provider: &ProviderConfig, model: &ModelConfig) -> Result<Option<AskPricing>> {
     let custom = model.custom_pricing.unwrap_or_else(|| {
         model.multiplier != "1"
             || model.input_price.is_some()
@@ -460,7 +461,9 @@ fn pricing(model: &ModelConfig) -> Result<Option<AskPricing>> {
             PricePriority::UserOverride,
             model.multiplier.clone(),
         )
-    } else if let Some(prices) = PriceBook::reference(&model.model_id) {
+    } else if let Some(prices) =
+        PriceBook::reference_for_provider(&provider.id, &provider.name, &model.model_id)
+    {
         (prices, PricePriority::Community, "1".into())
     } else {
         return Ok(None);
@@ -557,7 +560,7 @@ fn routes(
             max_tokens: output_limit(context_limit, budget)?,
             timeout: Duration::from_secs(600),
             context_limit,
-            pricing: pricing(model)?,
+            pricing: pricing(provider, model)?,
         })
     };
     let primary = build(choice, role)?;
@@ -1074,11 +1077,38 @@ impl Desktop {
         connection: std::sync::Weak<()>,
         cancelled: impl Fn() -> bool,
     ) -> Result<DesktopReply> {
-        self.expire_git()?;
-        self.expire_mcp()?;
-        self.uploads.expire();
+        // The CLI probes ServerInfo before exporting or reading usage. None of
+        // those requests should persist revocations or remove staged uploads.
+        if !matches!(
+            command,
+            DesktopCommand::ServerInfo {}
+                | DesktopCommand::ReadUsageTotals { .. }
+                | DesktopCommand::ExportSession { .. }
+                | DesktopCommand::ContinueExport { .. }
+        ) {
+            self.expire_git()?;
+            self.expire_mcp()?;
+            self.uploads.expire();
+        }
         let db = &self.owner.history;
         match command {
+            DesktopCommand::GetPriceCatalog {} => Ok(presets::price_catalog()),
+            DesktopCommand::DetectStopHookPresets { workspace_id } => {
+                Ok(DesktopReply::StopHookPresets {
+                    presets: self.detect_stop_hooks(workspace_id)?,
+                })
+            }
+            DesktopCommand::GetStopHook { workspace_id } => self.stop_hook_status(workspace_id),
+            DesktopCommand::SaveStopHook {
+                workspace_id,
+                preset_id,
+                timeout_secs,
+            } => self.save_stop_hook(workspace_id, &preset_id, timeout_secs),
+            DesktopCommand::ClearStopHook { workspace_id } => {
+                db.set_stop_hook_preset(workspace_id, None)
+                    .map_err(unavailable)?;
+                self.stop_hook_status(workspace_id)
+            }
             #[cfg(windows)]
             DesktopCommand::CheckUpdate {} => self.updater.check(),
             #[cfg(windows)]
@@ -1513,14 +1543,14 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::ExportSession { session_id, format } => {
-                self.export_session(session_id, format, None, cancelled)
+                self.export_session(session_id, format, None, false, cancelled)
             }
             DesktopCommand::ContinueExport {
                 session_id,
                 format,
                 after,
                 through,
-            } => self.export_session(session_id, format, Some((after, through)), cancelled),
+            } => self.export_session(session_id, format, Some((after, through)), false, cancelled),
             DesktopCommand::Sessions { before, archived } => {
                 let (sessions, next_before) = db
                     .chat_sessions_in(before, archived.unwrap_or(false))
@@ -1812,6 +1842,58 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn reporting_does_not_revoke_disconnected_approvals() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        desktop.owner.history.create_chat_in(None)?;
+        let connection = std::sync::Arc::new(());
+        let server = flint_protocol::McpServer {
+            id: "local".into(),
+            workspace_id: None,
+            program: String::new(),
+            arguments: vec![],
+            endpoint: Some("http://[::1]:80/sse".into()),
+            read_only: true,
+        };
+        let DesktopReply::McpApproval { request_id, .. } = desktop
+            .propose_mcp(server, std::sync::Arc::downgrade(&connection), &|| false)
+            .expect("pending approval")
+        else {
+            panic!("expected approval")
+        };
+        drop(connection);
+        for command in [
+            DesktopCommand::ServerInfo {},
+            DesktopCommand::ReadUsageTotals {
+                session_id: "chat-1".into(),
+            },
+            DesktopCommand::ExportSession {
+                session_id: "chat-1".into(),
+                format: flint_protocol::ExportFormat::Json,
+            },
+        ] {
+            desktop.execute(command, || false).expect("read-only query");
+            assert!(
+                desktop
+                    .owner
+                    .history
+                    .permission_revocation(&request_id)?
+                    .is_none()
+            );
+        }
+        desktop.expire_mcp().expect("regular maintenance");
+        assert!(
+            desktop
+                .owner
+                .history
+                .permission_revocation(&request_id)?
+                .is_some()
+        );
+        desktop.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn read_terminal_drains_every_retained_line_and_flushes_the_final_publication()

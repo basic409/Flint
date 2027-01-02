@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/gestures.dart' show GestureBinding;
 import 'package:flutter/physics.dart' show SpringSimulation;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -79,6 +80,7 @@ extension ModelRefExt on ModelRef {
 
 enum FlintGlyph {
   logo,
+  keyboard,
   folder,
   branch,
   sidebarLeft,
@@ -225,6 +227,14 @@ class _FlintIconPainter extends CustomPainter {
           ..close();
         canvas.drawPath(mark, fill);
         canvas.drawCircle(Offset(fx(85.5), fy(84.5)), 12.0 * k, fill);
+      case FlintGlyph.keyboard:
+        canvas.drawRRect(box(1, 3, 15, 13, 2), stroke);
+        for (final y in [6.0, 8.0]) {
+          for (final x in [3.5, 6.5, 9.5, 12.5]) {
+            canvas.drawCircle(pt(x, y), 0.7 * s, fill);
+          }
+        }
+        canvas.drawLine(sp(5, 10), sp(11, 10), stroke);
       case FlintGlyph.folder:
         canvas.drawPath(
           Path()
@@ -657,7 +667,105 @@ class _FlintIconPainter extends CustomPainter {
 
 String runningHint(String action) => '本轮正在执行，停止或等待本轮完成后可$action';
 
-/// Borderless, single-click tactile desktop button. Zero sticky mouse focus.
+// Flutter's traditional highlight mode includes mouse clicks on desktop.
+// Observe navigation before traversal and clear it even on a click elsewhere.
+class _NavigationMode extends ValueNotifier<bool> {
+  _NavigationMode() : super(false);
+
+  KeyEventResult _key(KeyEvent event) {
+    if (event is! KeyUpEvent &&
+        !event.synthesized &&
+        (const [
+              LogicalKeyboardKey.tab,
+              LogicalKeyboardKey.arrowUp,
+              LogicalKeyboardKey.arrowDown,
+              LogicalKeyboardKey.arrowLeft,
+              LogicalKeyboardKey.arrowRight,
+              LogicalKeyboardKey.contextMenu,
+            ].contains(event.logicalKey) ||
+            (event.logicalKey == LogicalKeyboardKey.f10 &&
+                HardwareKeyboard.instance.isShiftPressed))) {
+      value = true;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  void _pointer(PointerEvent event) {
+    if (event is PointerDownEvent) value = false;
+  }
+
+  @override
+  void addListener(VoidCallback listener) {
+    if (!hasListeners) {
+      FocusManager.instance.addEarlyKeyEventHandler(_key);
+      GestureBinding.instance.pointerRouter.addGlobalRoute(_pointer);
+    }
+    super.addListener(listener);
+  }
+
+  @override
+  void removeListener(VoidCallback listener) {
+    super.removeListener(listener);
+    if (!hasListeners) {
+      FocusManager.instance.removeEarlyKeyEventHandler(_key);
+      GestureBinding.instance.pointerRouter.removeGlobalRoute(_pointer);
+      value = false;
+    }
+  }
+}
+
+/// Paint over the control without changing its size or adding a tab stop.
+class FlintFocusRing extends StatelessWidget {
+  const FlintFocusRing({
+    super.key,
+    required this.child,
+    this.radius = 8,
+    this.circular = false,
+    this.inverse = false,
+    this.focusNode,
+  });
+
+  static final _navigation = _NavigationMode();
+  final Widget child;
+  final double radius;
+  final bool circular;
+  final bool inverse;
+  final FocusNode? focusNode;
+
+  @override
+  Widget build(BuildContext context) {
+    final ring = ListenableBuilder(
+      // Keep this subscription stable even when a lone field rebuilds.
+      // Removing the last listener resets the shared input modality.
+      listenable: _navigation,
+      child: child,
+      builder: (context, child) {
+        final p = FlintPalette.of(context);
+        Widget decorate(bool focused) => DecoratedBox(
+          position: DecorationPosition.foreground,
+          decoration: BoxDecoration(
+            shape: circular ? BoxShape.circle : BoxShape.rectangle,
+            borderRadius: circular ? null : BorderRadius.circular(radius),
+            border: _navigation.value && focused
+                ? Border.all(color: inverse ? p.bg : p.fg)
+                : null,
+          ),
+          child: child,
+        );
+        final node = focusNode;
+        if (node == null) return decorate(Focus.of(context).hasFocus);
+        return ListenableBuilder(
+          listenable: node,
+          builder: (_, _) => decorate(node.hasPrimaryFocus),
+        );
+      },
+    );
+    if (focusNode != null) return ring;
+    return Focus(canRequestFocus: false, includeSemantics: false, child: ring);
+  }
+}
+
+/// Single-click tactile desktop button with keyboard-only focus feedback.
 class FlintButton extends StatefulWidget {
   const FlintButton({
     super.key,
@@ -674,14 +782,17 @@ class FlintButton extends StatefulWidget {
     this.selected = false,
     this.danger = false,
     this.circular = false,
-    this.size = FlintButtonSize.standard,
+    FlintButtonSize? size,
     this._height,
     this.padding,
     this._fontSize,
     this._iconSize,
     this.expand = false,
     this.alignment = Alignment.center,
-  });
+  }) : size =
+           size ??
+           (label == null ? FlintButtonSize.toolbar : FlintButtonSize.standard),
+       assert(label != null || (tooltip != null && tooltip != ''));
 
   final VoidCallback? onPressed;
   final String? label;
@@ -701,24 +812,19 @@ class FlintButton extends StatefulWidget {
   final double? _fontSize;
   final double? _iconSize;
 
-  // Keep explicit dimensions for existing callers and special primary actions.
+  // Snap legacy height hints onto the same scale as named sizes.
   FlintButtonSize get _dimensions {
-    final h = _height;
     if (expand) return FlintButtonSize.standard;
+    final h = _height;
     if (h == null) return size;
     if (h < FlintButtonSize.toolbar.height) return FlintButtonSize.compact;
     if (h < FlintButtonSize.standard.height) return FlintButtonSize.toolbar;
     return FlintButtonSize.standard;
   }
 
-  double get height => math.max(
-    _height ?? _dimensions.height,
-    expand
-        ? (primary
-              ? FlintButtonSize.expandedPrimaryHeight
-              : FlintButtonSize.standard.height)
-        : FlintButtonSize.compact.height,
-  );
+  double get height => expand && primary
+      ? FlintButtonSize.expandedPrimaryHeight
+      : _dimensions.height;
   double get fontSize => _fontSize ?? _dimensions.fontSize;
   double get iconSize => _iconSize ?? _dimensions.iconSize;
   final EdgeInsetsGeometry? padding;
@@ -953,7 +1059,10 @@ class _FlintButtonState extends State<FlintButton>
             : EdgeInsets.symmetric(horizontal: widget._dimensions.inset));
 
     final child = iconOnly
-        ? _animatedGlyph(locked ? FlintGlyph.lock : widget.icon!)
+        ? Semantics(
+            label: widget.tooltip,
+            child: _animatedGlyph(locked ? FlintGlyph.lock : widget.icon!),
+          )
         : Row(
             mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
             mainAxisAlignment: widget.alignment == Alignment.centerLeft
@@ -1021,14 +1130,6 @@ class _FlintButtonState extends State<FlintButton>
       child: child,
     );
 
-    if (widget.expand && !iconOnly) {
-      // Loosen a stretching Column before applying the action width cap.
-      button = Align(
-        widthFactor: 1,
-        alignment: widget.alignment,
-        child: button,
-      );
-    }
     final hint = reason ?? widget.tooltip;
     if (hint != null) {
       button = Tooltip(
@@ -1038,6 +1139,20 @@ class _FlintButtonState extends State<FlintButton>
       );
     }
 
+    button = FlintFocusRing(
+      focusNode: widget.focusNode,
+      circular: widget.circular,
+      inverse: widget.primary && !widget.danger,
+      child: button,
+    );
+    if (widget.expand && !iconOnly) {
+      // Loosen a stretching Column before applying the action width cap.
+      button = Align(
+        widthFactor: 1,
+        alignment: widget.alignment,
+        child: button,
+      );
+    }
     return AnimatedBuilder(
       animation: _scale,
       child: button,
@@ -1630,7 +1745,14 @@ class _FlintPillTabsState extends State<FlintPillTabs>
                     SizedBox(
                       width: width(i),
                       height: widget.itemHeight,
-                      child: _buildTabItem(p, i),
+                      child: FlintFocusRing(
+                        radius: widget.vertical ? 9 : 7,
+                        child: ValueListenableBuilder(
+                          valueListenable: FlintFocusRing._navigation,
+                          builder: (_, keyboard, _) =>
+                              _buildTabItem(p, i, keyboard),
+                        ),
+                      ),
                     ),
                   ],
                 ],
@@ -1642,13 +1764,13 @@ class _FlintPillTabsState extends State<FlintPillTabs>
     );
   }
 
-  Widget _buildTabItem(FlintPalette p, int i) {
+  Widget _buildTabItem(FlintPalette p, int i, bool keyboard) {
     final selected = i == widget.index;
     Color foreground(Set<WidgetState> states) {
       if (states.contains(WidgetState.pressed)) return p.fg;
       if (selected) return p.accent;
       return states.contains(WidgetState.hovered) ||
-              states.contains(WidgetState.focused)
+              (keyboard && states.contains(WidgetState.focused))
           ? p.fg
           : p.muted;
     }
@@ -1668,8 +1790,7 @@ class _FlintPillTabsState extends State<FlintPillTabs>
             if (states.contains(WidgetState.pressed)) return p.pressed;
             if (!selected &&
                 (states.contains(WidgetState.hovered) ||
-                    (isKeyboardFocus &&
-                        states.contains(WidgetState.focused)))) {
+                    (keyboard && states.contains(WidgetState.focused)))) {
               return p.hover;
             }
             // Keep the shared moving surface visible through the label.
@@ -1765,7 +1886,7 @@ class _FlintSwitchState extends State<FlintSwitch>
         : widget.value
         ? p.onAccent
         : p.bg;
-    return Semantics(
+    final toggle = Semantics(
       toggled: widget.value,
       child: SizedBox(
         width: 44,
@@ -1815,6 +1936,7 @@ class _FlintSwitchState extends State<FlintSwitch>
         ),
       ),
     );
+    return FlintFocusRing(radius: 10, inverse: true, child: toggle);
   }
 }
 
@@ -1864,7 +1986,7 @@ class FlintField extends StatelessWidget {
     final listenable = clearable
         ? Listenable.merge([focusNode, controller])
         : focusNode;
-    return ListenableBuilder(
+    final field = ListenableBuilder(
       listenable: listenable,
       builder: (context, _) {
         final showClear = clearable && enabled && controller.text.isNotEmpty;
@@ -1927,30 +2049,14 @@ class FlintField extends StatelessWidget {
               suffixIcon: showClear
                   ? Padding(
                       padding: const EdgeInsets.only(right: 4),
-                      child: Tooltip(
-                        message: '清空搜索',
-                        waitDuration: const Duration(milliseconds: 500),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onTap: () {
-                              controller.clear();
-                              focusNode.requestFocus();
-                            },
-                            child: SizedBox(
-                              width: FlintButtonSize.compact.height,
-                              height: FlintButtonSize.compact.height,
-                              child: Center(
-                                child: FlintIcon(
-                                  FlintGlyph.close,
-                                  size: 14,
-                                  color: p.muted,
-                                ),
-                              ),
-                            ),
-                          ),
-                        ),
+                      child: FlintButton(
+                        tooltip: '清空搜索',
+                        icon: FlintGlyph.close,
+                        size: FlintButtonSize.compact,
+                        onPressed: () {
+                          controller.clear();
+                          focusNode.requestFocus();
+                        },
                       ),
                     )
                   : null,
@@ -1968,6 +2074,7 @@ class FlintField extends StatelessWidget {
         );
       },
     );
+    return FlintFocusRing(radius: radius, focusNode: focusNode, child: field);
   }
 }
 
@@ -2612,7 +2719,9 @@ Future<bool> showFlintConfirmDialog({
     barrierDismissible: true,
     barrierLabel: cancelLabel,
     barrierColor: Colors.black.withValues(alpha: dark ? 0.52 : 0.26),
-    transitionDuration: const Duration(milliseconds: 150),
+    transitionDuration: MediaQuery.disableAnimationsOf(context)
+        ? Duration.zero
+        : const Duration(milliseconds: 150),
     pageBuilder: (dialogContext, _, _) {
       final p = FlintPalette.of(dialogContext);
       return Center(
@@ -2696,3 +2805,87 @@ Future<bool> showFlintConfirmDialog({
   );
   return result == true;
 }
+
+/// A bounded, keyboard-dismissible desktop panel. The body owns its scroll view.
+Future<T?> showFlintPanel<T>(
+  BuildContext context, {
+  required String title,
+  required Widget body,
+  SingleActivator? toggle,
+}) => showGeneralDialog<T>(
+  context: context,
+  barrierLabel: '关闭$title',
+  barrierDismissible: true,
+  barrierColor: Colors.black.withValues(alpha: 0.32),
+  transitionDuration: FlintMotion.resolve(context, FlintMotion.fast),
+  pageBuilder: (context, _, _) {
+    final p = FlintPalette.of(context);
+    void close() => Navigator.of(context).pop();
+    return Focus(
+      autofocus: true,
+      onKeyEvent: (_, event) {
+        if (event is! KeyDownEvent || event.synthesized) {
+          return KeyEventResult.ignored;
+        }
+        if (editorIsComposing) return KeyEventResult.skipRemainingHandlers;
+        final hw = HardwareKeyboard.instance;
+        if (const SingleActivator(LogicalKeyboardKey.escape)
+                .accepts(event, hw) ||
+            toggle?.accepts(event, hw) == true) {
+          close();
+          return KeyEventResult.handled;
+        }
+        return KeyEventResult.ignored;
+      },
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Material(
+            color: p.popover,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: p.divider),
+            ),
+            child: SizedBox(
+              width: 560,
+              child: Padding(
+                padding: const EdgeInsets.all(20),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  spacing: 16,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Semantics(
+                            header: true,
+                            child: Text(
+                              title,
+                              style: FlintText.style(
+                                size: 17,
+                                color: p.fg,
+                                weight: FontWeight.w600,
+                              ),
+                            ),
+                          ),
+                        ),
+                        FlintButton(
+                          size: FlintButtonSize.toolbar,
+                          icon: FlintGlyph.close,
+                          tooltip: '关闭$title',
+                          onPressed: close,
+                        ),
+                      ],
+                    ),
+                    Flexible(child: body),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  },
+);

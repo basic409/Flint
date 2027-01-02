@@ -2,7 +2,7 @@
 //! descendant is accounted for before it runs.
 use super::process::{ProcessHost, copy_chunks};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-use process_wrap::std::{ChildWrapper, CommandWrap, CreationFlags, JobObject, KillOnDrop};
+use process_wrap::std::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
 use std::{
     env,
     io::{self, Write},
@@ -28,11 +28,6 @@ impl ProcessHost for ConPty {
         let mut cmd = self_command()?;
         cmd.arg(verb);
         Ok(console(cmd, io::stdout())?.exit_code)
-    }
-
-    fn release(job: Box<dyn ChildWrapper>, _: bool) {
-        // Close the final job handle even on wait/kill errors.
-        drop(job);
     }
 }
 

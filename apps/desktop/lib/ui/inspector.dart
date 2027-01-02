@@ -876,12 +876,16 @@ class _ApprovalsTab extends StatelessWidget {
       listenable: session.reviewRevision,
       builder: (context, _) {
         final req = session.approval;
-        final lastDecision = session.head?.lastDecision;
+        final lastDecision = session.head?.lastDecision?.replaceFirst(
+          'run_workspace_command · ',
+          '工作区命令 · ',
+        );
         if (req == null) {
           return _EmptyInspectorState(
             icon: FlintGlyph.shield,
             title: '当前无待办审批',
-            subtitle: lastDecision ?? '删除、越界读取、命令执行等高风险操作会先在此阻断并等待单次授权。',
+            subtitle:
+                lastDecision ?? '需要确认的命令会在这里列出程序、参数、工作目录和风险。每次授权只对当前请求有效。',
           );
         }
         return ListView(
@@ -1435,13 +1439,17 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
     final s = widget.session;
     final turn = widget.preview.turn;
     final art = widget.preview.artifact;
+    var text = widget.preview.text;
     if (s != null &&
         turn != null &&
         art != null &&
         art.body is HistoryBodyExternal) {
-      return s.loadedArtifactText(turn, art) ?? widget.preview.text;
+      text = s.loadedArtifactText(turn, art) ?? text;
     }
-    return widget.preview.text;
+    if (widget.preview.isCommand) {
+      return WorkspaceCommandOutput.parse(text)?.details ?? text;
+    }
+    return text;
   }
 
   Future<void> _copy() async {
