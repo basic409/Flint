@@ -59,75 +59,81 @@ final _hunkHeaderPattern = RegExp(
   return null;
 }
 
-// The streaming buffer freezes at line boundaries to bound parsing work.
-// A single table or fence still needs one layout, scroll position and copy
-// target. Source offsets distinguish those cuts from paragraph breaks.
-Iterable<ContentBlock> _readingBlocks(String text) sync* {
-  final source = text.replaceAll('\r\n', '\n');
-  final blocks = parseContentBlocks(source);
-  for (var i = 0; i < blocks.length; i++) {
-    final first = blocks[i];
-    var last = first;
-    while (last.text.length >= IncrementalBlockBuffer.maxActiveChars &&
-        i + 1 < blocks.length) {
-      final next = blocks[i + 1];
-      if (next.kind != first.kind) break;
-      if (first.kind == BlockKind.code) {
-        if (next.languageStart != first.languageStart) break;
-      } else if (next.sourceStart != last.sourceStart + last.text.length + 1 ||
-          !last.text.trimRight().endsWith('|') ||
-          !next.text.trimLeft().startsWith('|')) {
-        break;
-      }
-      last = blocks[++i];
-    }
-    yield identical(first, last)
-        ? first
-        : ContentBlock(
-            kind: first.kind,
-            language: first.language,
-            text: source.substring(
-              first.sourceStart,
-              last.sourceStart + last.text.length,
-            ),
-          );
-  }
-}
-
-/// Crisp monochrome Markdown renderer with bordered fenced code blocks,
-/// line numbers, tables, lists, quotes, selection-safe inline code pills,
-/// and animated copy buttons.
-class FlintMarkdown extends StatelessWidget {
+/// Monochrome Markdown with selectable paragraphs and scrollable tables and
+/// fences. The surrounding SelectionArea owns selection across blocks.
+class FlintMarkdown extends StatefulWidget {
   const FlintMarkdown({super.key, required this.text, this.compact = false});
 
   final String text;
   final bool compact;
 
   @override
+  State<FlintMarkdown> createState() => _FlintMarkdownState();
+}
+
+class _FlintMarkdownState extends State<FlintMarkdown> {
+  final _buffer = IncrementalBlockBuffer.forReading();
+  final _completed = <Widget>[];
+  List<(ContentBlock, Widget)> _tail = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    _append(widget.text);
+  }
+
+  @override
+  void didUpdateWidget(FlintMarkdown oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.compact != widget.compact ||
+        !widget.text.startsWith(oldWidget.text)) {
+      _buffer.clear();
+      _completed.clear();
+      _tail = const [];
+      _append(widget.text);
+    } else if (widget.text.length > oldWidget.text.length) {
+      _append(widget.text.substring(oldWidget.text.length));
+    }
+  }
+
+  void _append(String delta) {
+    _buffer.push(delta);
+    // Reuse widget instances so appending a token doesn't rerun highlighting,
+    // inline parsing or intrinsic column sizing for completed blocks.
+    var index = 0;
+    Widget render(ContentBlock block) {
+      final old = _tail.elementAtOrNull(index++);
+      if (old != null && old.$1 == block) return old.$2;
+      return _render(block);
+    }
+
+    _completed.addAll(_buffer.takeFrozen().map(render));
+    _tail = [for (final block in _buffer.previewTail()) (block, render(block))];
+  }
+
+  Widget _render(ContentBlock block) => block.kind == BlockKind.code
+      ? _CodeBlock(
+          language: block.language,
+          code: block.text,
+          compact: widget.compact,
+        )
+      : _RichParagraphs(text: block.text, compact: widget.compact);
+
+  @override
   Widget build(BuildContext context) {
-    final blocks = _readingBlocks(text).toList();
-    if (blocks.isEmpty) {
+    if (_completed.isEmpty && _tail.isEmpty) {
       return Text(
-        text,
-        style:
-            (compact ? FlintText.body.copyWith(fontSize: 13) : FlintText.body)
-                .apply(fontSizeFactor: FlintDisplay.scaleOf(context)),
+        widget.text,
+        style: FlintText.body.copyWith(
+          color: _readingPalette(context).fg,
+          fontSize: (widget.compact ? 13 : 15) * FlintDisplay.scaleOf(context),
+        ),
       );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: compact ? 6 : 14,
-      children: [
-        for (final block in blocks)
-          if (block.kind == BlockKind.code)
-            _CodeBlock(
-              language: block.language,
-              code: block.text,
-              compact: compact,
-            )
-          else
-            _RichParagraphs(text: block.text, compact: compact),
-      ],
+      spacing: widget.compact ? 6 : 14,
+      children: [..._completed, for (final (_, child) in _tail) child],
     );
   }
 }
@@ -142,8 +148,11 @@ FlintPalette _readingPalette(BuildContext context) {
     sidebar: gray(p.sidebar),
     surface: gray(p.surface),
     hover: gray(p.hover),
+    active: gray(p.active),
+    accentSurface: gray(p.accentSurface),
     fg: gray(p.fg),
     muted: gray(p.muted),
+    divider: gray(p.divider),
   );
 }
 
@@ -213,10 +222,8 @@ class _CodeBlock extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = _readingPalette(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
-    final cleanCode = code.endsWith('\n')
-        ? code.substring(0, code.length - 1)
-        : code;
-    final lineCount = '\n'.allMatches(cleanCode).length + 1;
+    // The block parser already consumes the newline before the closing fence.
+    final lineCount = code.isEmpty ? 0 : '\n'.allMatches(code).length + 1;
     final fontSize = (compact ? 12.0 : 13.5) * FlintDisplay.scaleOf(context);
     final numberStyle = FlintText.code.copyWith(
       fontSize: fontSize,
@@ -240,43 +247,47 @@ class _CodeBlock extends StatelessWidget {
       Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          DecoratedBox(
-            decoration: BoxDecoration(
-              color: p.surface,
-              border: Border(bottom: BorderSide(color: p.divider)),
-            ),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 5, 6, 5),
-              child: Row(
-                spacing: 10,
-                children: [
-                  Expanded(
-                    child: Row(
-                      spacing: 10,
-                      children: [
-                        Flexible(
-                          child: Text(
-                            language.trim().isEmpty ? 'code' : language.trim(),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: FlintText.style(
-                              size: 12,
-                              weight: FontWeight.w600,
-                              color: p.fg,
-                              monospace: true,
+          SelectionContainer.disabled(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border(bottom: BorderSide(color: p.divider)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 5, 6, 5),
+                child: Row(
+                  spacing: 10,
+                  children: [
+                    Expanded(
+                      child: Row(
+                        spacing: 10,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              language.trim().isEmpty
+                                  ? 'code'
+                                  : language.trim(),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12,
+                                weight: FontWeight.w600,
+                                color: p.fg,
+                                monospace: true,
+                              ),
                             ),
                           ),
-                        ),
-                        Text(
-                          '$lineCount 行',
-                          maxLines: 1,
-                          style: FlintText.style(size: 11.5, color: p.muted),
-                        ),
-                      ],
+                          Text(
+                            '$lineCount 行',
+                            maxLines: 1,
+                            style: FlintText.style(size: 11.5, color: p.muted),
+                          ),
+                        ],
+                      ),
                     ),
-                  ),
-                  _CopyChip(text: cleanCode, palette: p),
-                ],
+                    _CopyChip(text: code, palette: p),
+                  ],
+                ),
               ),
             ),
           ),
@@ -306,7 +317,7 @@ class _CodeBlock extends StatelessWidget {
                   padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
                   child: Text.rich(
                     buildHighlightedCodeSpan(
-                      cleanCode,
+                      code,
                       language: language,
                       dark: dark,
                       palette: p,
@@ -315,6 +326,7 @@ class _CodeBlock extends StatelessWidget {
                     ),
                     softWrap: false,
                     strutStyle: strut,
+                    selectionColor: p.accentSurface,
                   ),
                 ),
               ),
@@ -323,11 +335,7 @@ class _CodeBlock extends StatelessWidget {
         ],
       ),
     );
-    return FlintMessageTarget(
-      text: cleanCode,
-      language: language,
-      child: content,
-    );
+    return FlintMessageTarget(text: code, language: language, child: content);
   }
 }
 
@@ -380,45 +388,43 @@ class _CopyChipState extends State<_CopyChip> {
       context,
       const Duration(milliseconds: 160),
     );
-    return SelectionContainer.disabled(
-      child: Semantics(
-        button: true,
-        liveRegion: _copied,
-        child: MouseRegion(
-          cursor: SystemMouseCursors.click,
-          onEnter: (_) => setState(() => _hovered = true),
-          onExit: (_) => setState(() => _hovered = false),
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: _copy,
-            child: AnimatedContainer(
+    return Semantics(
+      button: true,
+      liveRegion: _copied,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _copy,
+          child: AnimatedContainer(
+            duration: duration,
+            height: FlintButtonSize.compact.height,
+            // Reserve the longer label's width so the header stays still.
+            width: 38 + MediaQuery.textScalerOf(context).scale(12) * 3,
+            decoration: BoxDecoration(
+              color: _hovered ? p.hover : p.hover.withValues(alpha: 0),
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: AnimatedSwitcher(
               duration: duration,
-              height: FlintButtonSize.compact.height,
-              // Reserve the longer label's width so the header stays still.
-              width: 38 + MediaQuery.textScalerOf(context).scale(12) * 3,
-              decoration: BoxDecoration(
-                color: _hovered ? p.hover : p.hover.withValues(alpha: 0),
-                borderRadius: BorderRadius.circular(7),
-              ),
-              child: AnimatedSwitcher(
-                duration: duration,
-                child: Row(
-                  key: ValueKey(_copied),
-                  mainAxisSize: MainAxisSize.min,
-                  spacing: 5,
-                  children: [
-                    FlintIcon(
-                      _copied ? FlintGlyph.check : FlintGlyph.copy,
-                      size: 13,
-                      color: color,
-                    ),
-                    Text(
-                      _copied ? '已复制' : '复制',
-                      maxLines: 1,
-                      style: FlintText.style(size: 12, color: color),
-                    ),
-                  ],
-                ),
+              child: Row(
+                key: ValueKey(_copied),
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  FlintIcon(
+                    _copied ? FlintGlyph.check : FlintGlyph.copy,
+                    size: 13,
+                    color: color,
+                  ),
+                  Text(
+                    _copied ? '已复制' : '复制',
+                    maxLines: 1,
+                    style: FlintText.style(size: 12, color: color),
+                  ),
+                ],
               ),
             ),
           ),
@@ -435,7 +441,7 @@ class _RichParagraphs extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
+    final p = _readingPalette(context);
     final scale = FlintDisplay.scaleOf(context);
     final base =
         (compact
@@ -502,10 +508,7 @@ class _RichParagraphs extends StatelessWidget {
         i++;
         continue;
       }
-      if (i + 1 < lines.length &&
-          _isTableRow(trimmed) &&
-          _isTableSep(lines[i + 1].trim())) {
-        final header = _splitRow(trimmed);
+      if (_tableHeader(lines, i) case (final header, final alignments)) {
         i += 2;
         final rows = <List<String>>[];
         while (i < lines.length && _isTableRow(lines[i].trim())) {
@@ -515,7 +518,12 @@ class _RichParagraphs extends StatelessWidget {
         widgets.add(
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 6),
-            child: _MarkdownTable(header: header, rows: rows, base: base),
+            child: _MarkdownTable(
+              header: header,
+              rows: rows,
+              alignments: alignments,
+              base: base,
+            ),
           ),
         );
         continue;
@@ -583,9 +591,7 @@ class _RichParagraphs extends StatelessWidget {
             _parseHeading(t) != null ||
             t.startsWith('>') ||
             _parseList(cur) != null ||
-            (i + 1 < lines.length &&
-                _isTableRow(t) &&
-                _isTableSep(lines[i + 1].trim()))) {
+            _tableHeader(lines, i) != null) {
           break;
         }
         para.add(cur);
@@ -612,11 +618,13 @@ class _MarkdownTable extends StatelessWidget {
   const _MarkdownTable({
     required this.header,
     required this.rows,
+    required this.alignments,
     required this.base,
   });
 
   final List<String> header;
   final List<List<String>> rows;
+  final List<TextAlign> alignments;
   final TextStyle base;
 
   @override
@@ -643,6 +651,7 @@ class _MarkdownTable extends StatelessWidget {
               c < cells.length ? cells[c] : '',
               isHeader ? heading : cell,
               p,
+              textAlign: alignments[c],
             ),
           ),
       ],
@@ -684,11 +693,34 @@ Widget _inlineText(
   BuildContext context,
   String text,
   TextStyle base,
-  FlintPalette p,
-) {
+  FlintPalette p, {
+  TextAlign? textAlign,
+}) {
   return Text.rich(
     TextSpan(style: base, children: _parseInline(context, text, base, p)),
+    textAlign: textAlign,
+    selectionColor: p.accentSurface,
   );
+}
+
+// A delimiter closes only a run of the same length. Table splitting and
+// inline layout must skip exactly the same characters, including inner ticks.
+(int, int) _codeDelimiter(String text, int start) {
+  int runEnd(int i) {
+    while (i < text.length && text.codeUnitAt(i) == 96) {
+      i++;
+    }
+    return i;
+  }
+
+  final width = runEnd(start) - start;
+  var next = text.indexOf('`', start + width);
+  while (next != -1) {
+    final end = runEnd(next);
+    if (end - next == width) return (width, next);
+    next = text.indexOf('`', end);
+  }
+  return (width, -1);
 }
 
 List<InlineSpan> _parseInline(
@@ -710,15 +742,15 @@ List<InlineSpan> _parseInline(
   while (i < text.length) {
     final ch = text.codeUnitAt(i);
     if (ch == 96) {
-      final end = text.indexOf('`', i + 1);
-      if (end > i + 1) {
+      final (width, end) = _codeDelimiter(text, i);
+      if (end != -1) {
         flush();
         final dark = Theme.of(context).brightness == Brightness.dark;
         // Narrow no-break spaces keep left/right padding symmetric even before
         // CJK punctuation or line wraps, while keeping selection seamless.
         spans.add(
           TextSpan(
-            text: '\u202F${text.substring(i + 1, end)}\u202F',
+            text: '\u202F${text.substring(i + width, end)}\u202F',
             style: base.copyWith(
               fontFamily: FlintText.mono,
               fontFamilyFallback: FlintText.monoFallback,
@@ -728,9 +760,12 @@ List<InlineSpan> _parseInline(
             ),
           ),
         );
-        i = end + 1;
-        continue;
+        i = end + width;
+      } else {
+        plain.write(text.substring(i, i + width));
+        i += width;
       }
+      continue;
     }
     if (ch == 42 && i + 1 < text.length && text.codeUnitAt(i + 1) == 42) {
       final end = text.indexOf('**', i + 2);
@@ -841,17 +876,32 @@ List<InlineSpan> _parseInline(
 }
 
 bool _isTableRow(String line) =>
-    line.startsWith('|') && line.endsWith('|') && line.length > 2;
+    line.startsWith('|') && line.endsWith('|') && line.length >= 2;
 
-bool _isTableSep(String line) {
-  if (!_isTableRow(line)) return false;
-  final cells = _splitRow(line);
-  return cells.isNotEmpty &&
-      cells.every(
-        (c) =>
-            c.contains('-') &&
-            c.replaceAll(':', '').replaceAll('-', '').trim().isEmpty,
-      );
+final _columnSeparator = RegExp(r'^:?-+:?$');
+
+(List<String>, List<TextAlign>)? _tableHeader(List<String> lines, int index) {
+  if (index + 1 >= lines.length || !_isTableRow(lines[index].trim())) {
+    return null;
+  }
+  final separator = lines[index + 1].trim();
+  if (!_isTableRow(separator)) return null;
+  final cells = _splitRow(separator);
+  if (!cells.every(_columnSeparator.hasMatch)) return null;
+  final header = _splitRow(lines[index].trim());
+  if (cells.length != header.length) return null;
+  return (
+    header,
+    [
+      for (final cell in cells)
+        switch ((cell.startsWith(':'), cell.endsWith(':'))) {
+          (true, true) => TextAlign.center,
+          (false, true) => TextAlign.right,
+          (true, false) => TextAlign.left,
+          _ => TextAlign.start,
+        },
+    ],
+  );
 }
 
 List<String> _splitRow(String line) {
@@ -860,8 +910,8 @@ List<String> _splitRow(String line) {
   // Skip escaped separators and pipes inside paired inline code markers.
   for (var i = 1; i < line.length; i++) {
     if (line[i] == '`') {
-      final end = line.indexOf('`', i + 1);
-      if (end != -1) i = end;
+      final (width, end) = _codeDelimiter(line, i);
+      i = (end == -1 ? i : end) + width - 1;
     } else if (line[i] == '\\' && i + 1 < line.length - 1) {
       i++;
     } else if (line[i] == '|') {

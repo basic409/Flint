@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:flint/ui/markdown.dart';
@@ -70,6 +71,15 @@ void _expectNeutral(Color color) {
   expect(color.g, color.b);
 }
 
+void _expectNeutralSpans(TextSpan span) {
+  if (span.style?.color case final color?) _expectNeutral(color);
+  if (span.style?.backgroundColor case final color?) _expectNeutral(color);
+  for (final child
+      in span.children?.whereType<TextSpan>() ?? const <TextSpan>[]) {
+    _expectNeutralSpans(child);
+  }
+}
+
 void _mockClipboard(WidgetTester tester, ValueChanged<String> onCopy) {
   final messenger = tester.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
@@ -84,6 +94,192 @@ void _mockClipboard(WidgetTester tester, ValueChanged<String> onCopy) {
 }
 
 void main() {
+  for (final width in [360.0, 520.0]) {
+    testWidgets('eight wide columns retain alignment and scroll at $width', (
+      tester,
+    ) async {
+      final values = [
+        for (var i = 0; i < 8; i++)
+          i.isEven
+              ? 'field_${i}_${'x' * 320}'
+              : 'https://example.test/$i/${'z' * 320}',
+      ];
+      await _mount(tester, '''
+| A | B | C | D | E | F | G | H |
+| :--- | :---: | ---: | --- | --- | --- | --- | --- |
+| ${values.join(' | ')} |
+| a \\| b | `a | b` || tail | | | | last |''', width: width);
+      final table = find.byType(Table);
+      final position = Scrollable.of(tester.element(table)).position;
+      expect(position.maxScrollExtent, greaterThan(width));
+      final cells = tester.widget<Table>(table).children;
+      for (final (column, alignment) in [
+        TextAlign.left,
+        TextAlign.center,
+        TextAlign.right,
+      ].indexed) {
+        for (final row in cells) {
+          final cell = row.children[column] as Padding;
+          expect((cell.child as Text).textAlign, alignment);
+        }
+      }
+      expect(find.text('a | b'), findsOneWidget);
+      expect(find.textContaining('a | b'), findsNWidgets(2));
+      for (final (index, value) in values.indexed) {
+        final cell = find.text(value);
+        expect(tester.getSize(cell).width, lessThanOrEqualTo(286));
+        expect(
+          tester.getTopLeft(cell).dx,
+          tester.getTopLeft(find.text('ABCDEFGH'[index])).dx,
+        );
+      }
+      expect(
+        tester.getTopLeft(find.text('tail')).dx,
+        tester.getTopLeft(find.text('D')).dx,
+      );
+      await tester.dragFrom(
+        tester.getCenter(find.text('A')),
+        const Offset(-220, 0),
+      );
+      await tester.pumpAndSettle();
+      expect(position.pixels, greaterThan(0));
+      await tester.ensureVisible(find.text('last'));
+      expect(find.text('last').hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('empty fences and blank lines retain independent copy targets', (
+    tester,
+  ) async {
+    final copies = <String>[];
+    _mockClipboard(tester, copies.add);
+    await _mount(tester, '```dart\n```\n\n```\n\nx\n\n```', width: 360);
+    expect(find.text('复制'), findsNWidgets(2));
+    expect(find.text('0 行'), findsOneWidget);
+    expect(find.text('3 行'), findsOneWidget);
+    await tester.tap(find.text('复制').first);
+    await tester.tap(find.text('复制').last);
+    await tester.pumpAndSettle();
+    expect(copies, ['', '\nx\n']);
+    expect(find.text('已复制'), findsNWidgets(2));
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('long lines scroll and copy timers reset independently', (
+    tester,
+  ) async {
+    final copies = <String>[];
+    _mockClipboard(tester, copies.add);
+    final long = 'x' * 700;
+    await _mount(tester, '```dart\n$long\n```\n```sh\npwd\n```', width: 360);
+    final position = Scrollable.of(tester.element(find.text(long))).position;
+    expect(position.maxScrollExtent, greaterThan(360));
+    await tester.dragFrom(
+      tester.getCenter(find.byType(RawScrollbar).first),
+      const Offset(-200, 0),
+    );
+    await tester.pumpAndSettle();
+    expect(position.pixels, greaterThan(0));
+    await tester.tap(find.text('复制').first);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 650));
+    await tester.tap(find.text('复制').last);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('已复制'), findsNWidgets(2));
+    await tester.pump(const Duration(milliseconds: 400));
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(find.text('已复制'), findsOneWidget);
+    expect(copies, [long, 'pwd']);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(seconds: 2));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('a late clipboard completion cannot update a disposed chip', (
+    tester,
+  ) async {
+    final result = Completer<void>();
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') await result.future;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await _mount(tester, '```\none\n```');
+    await tester.tap(find.text('复制'));
+    await tester.pumpWidget(const SizedBox());
+    result.complete();
+    await tester.pump();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'selection crosses paragraphs and code without copying controls',
+    (tester) async {
+      var selected = '';
+      await _mount(
+        tester,
+        'before\n\n```dart\nfoo();\n```\n\nafter',
+        onSelection: (text) => selected = text,
+      );
+      final mouse = await tester.startGesture(
+        tester.getRect(find.text('before')).centerLeft,
+        kind: PointerDeviceKind.mouse,
+      );
+      await mouse.moveTo(tester.getRect(find.text('after')).centerRight);
+      await tester.pump();
+      await mouse.up();
+      await tester.pump();
+      expect(selected.replaceAll(RegExp(r'\s+'), ''), 'beforefoo();after');
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('stream updates reuse completed tables and highlighted code', (
+    tester,
+  ) async {
+    final text = ValueNotifier(_table);
+    addTearDown(text.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SelectionArea(
+            child: ValueListenableBuilder<String>(
+              valueListenable: text,
+              builder: (_, value, _) => FlintMarkdown(text: value),
+            ),
+          ),
+        ),
+      ),
+    );
+    final table = tester.widget<Table>(find.byType(Table));
+    final position = Scrollable.of(tester.element(find.byType(Table))).position;
+    position.jumpTo(64);
+    text.value += '\n\n```dart\nfinal x = 1;\n```';
+    await tester.pump();
+    final code = tester.widget<Text>(find.text('final x = 1;'));
+    text.value += '\n\nx';
+    for (var i = 0; i < 20; i++) {
+      text.value += 'y';
+      await tester.pump();
+      expect(tester.widget<Table>(find.byType(Table)), same(table));
+      expect(position.pixels, 64);
+      expect(tester.widget<Text>(find.text('final x = 1;')), same(code));
+    }
+    expect(find.text('x${'y' * 20}'), findsOneWidget);
+    text.value = 'replacement';
+    await tester.pump();
+    expect(find.byType(Table), findsNothing);
+    expect(find.text('replacement'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   for (final width in [520.0, 720.0]) {
     testWidgets('six columns scroll without squeezing cells at $width', (
       tester,
@@ -160,6 +356,33 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets(
+    'backtick runs and adjacent empty cells preserve column indices',
+    (tester) async {
+      await _mount(tester, r'''| left | middle | right |
+| --- | --- | --- |
+| ``a ` | b`` || end |
+| `open | b | final |
+
+| column |
+| --- |
+||
+| next |''');
+      expect(find.textContaining('a ` | b'), findsOneWidget);
+      expect(
+        tester.getTopLeft(find.text('end')).dx,
+        tester.getTopLeft(find.text('right')).dx,
+      );
+      expect(find.text('final'), findsOneWidget);
+      expect(
+        tester.widget<Table>(find.byType(Table).last).children,
+        hasLength(3),
+      );
+      expect(find.text('next'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
   testWidgets('a mouse selection spans neighboring cells', (tester) async {
     var selection = '';
     await _mount(tester, _table, onSelection: (value) => selection = value);
@@ -199,6 +422,53 @@ void main() {
   );
 
   for (final brightness in Brightness.values) {
+    testWidgets(
+      'foreground, selection and hover remain neutral in $brightness',
+      (tester) async {
+        await _mount(
+          tester,
+          '正文 `value`\n\n> 引用\n\n$_table\n\n```dart\nfinal count = 42;\n```',
+          brightness: brightness,
+        );
+        final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+        await mouse.addPointer();
+        addTearDown(mouse.removePointer);
+        await mouse.moveTo(tester.getCenter(find.text('复制')));
+        await tester.pumpAndSettle();
+        _expectFlat(tester);
+        final descendants = find.descendant(
+          of: _inMarkdown,
+          matching: find.byWidgetPredicate((_) => true),
+        );
+        for (final widget in tester.widgetList(descendants)) {
+          if (widget is Text) {
+            if (widget.style?.color case final color?) _expectNeutral(color);
+            if (widget.textSpan case final TextSpan span) {
+              _expectNeutralSpans(span);
+            }
+          }
+          if (widget is RichText && widget.selectionRegistrar != null) {
+            _expectNeutral(widget.selectionColor!);
+          }
+          if (widget is FlintIcon) _expectNeutral(widget.color!);
+          if (widget is DecoratedBox && widget.decoration is BoxDecoration) {
+            final box = widget.decoration as BoxDecoration;
+            if (box.color case final color?) _expectNeutral(color);
+            if (box.border case final Border border) {
+              for (final side in [
+                border.top,
+                border.left,
+                border.right,
+                border.bottom,
+              ]) {
+                _expectNeutral(side.color);
+              }
+            }
+          }
+        }
+      },
+    );
+
     testWidgets(
       'neutral code and fixed gutter stay clear of the thumb in $brightness',
       (tester) async {
