@@ -862,7 +862,6 @@ class _FlintSettingsState extends State<FlintSettings> {
             prefix: FlintGlyph.search,
             clearable: true,
             onRail: true,
-            fontSize: 13,
           ),
           Expanded(
             child: ValueListenableBuilder<TextEditingValue>(
@@ -964,7 +963,10 @@ class _FlintSettingsState extends State<FlintSettings> {
 
   @override
   Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
+    final theme = Theme.of(context).brightness == Brightness.dark
+        ? _darkSettings
+        : _lightSettings;
+    final p = theme.extension<FlintPalette>()!;
     final entry = _pages[_page];
     final tabs = _page != _general && entry.sections.length > 1;
     final pane = FocusScope(
@@ -1081,7 +1083,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       ),
     );
     return Theme(
-      data: _settingsTheme(context),
+      data: theme,
       child: FlintControlTheme(
         radius: 10,
         duration: FlintMotion.resolve(context, FlintMotion.fast),
@@ -3074,7 +3076,6 @@ class _FlintSettingsState extends State<FlintSettings> {
               focusNode: _shortcutFoci[action.action]!,
               hint: action.fallback,
               onRail: true,
-              fontSize: 13,
             ),
           ),
         ),
@@ -3614,36 +3615,32 @@ class _ToggleRow extends StatelessWidget {
   }
 }
 
-ThemeData _settingsTheme(BuildContext context) {
-  const clear = WidgetStatePropertyAll(Colors.transparent);
-  const flat = ButtonStyle(
-    elevation: WidgetStatePropertyAll(0.0),
-    overlayColor: clear,
-    shadowColor: clear,
-    surfaceTintColor: clear,
-    splashFactory: NoSplash.splashFactory,
-  );
-  final theme = Theme.of(context);
-  return theme.copyWith(
-    colorScheme: theme.colorScheme.copyWith(
-      surfaceTint: Colors.transparent,
-      shadow: Colors.transparent,
-    ),
-    splashFactory: NoSplash.splashFactory,
-    splashColor: Colors.transparent,
-    hoverColor: Colors.transparent,
-    focusColor: Colors.transparent,
-    highlightColor: Colors.transparent,
-    shadowColor: Colors.transparent,
-    textButtonTheme: const TextButtonThemeData(style: flat),
-    iconButtonTheme: const IconButtonThemeData(style: flat),
-    switchTheme: theme.switchTheme.copyWith(
-      overlayColor: clear,
-      splashRadius: 0,
-    ),
-    inputDecorationTheme: theme.inputDecorationTheme.copyWith(
-      hoverColor: Colors.transparent,
-      focusColor: Colors.transparent,
+final _lightSettings = _settingsTheme(Brightness.light, FlintPalette.light);
+final _darkSettings = _settingsTheme(Brightness.dark, FlintPalette.dark);
+
+// Keep the shared Material defaults and semantic colors. Only settings chrome
+// drops the blue tint from the desktop palette.
+ThemeData _settingsTheme(Brightness brightness, FlintPalette p) {
+  Color gray(Color color) => color.withValues(green: color.r, blue: color.r);
+  return buildFlintTheme(
+    brightness,
+    palette: p.copyWith(
+      bg: gray(p.bg),
+      sidebar: gray(p.sidebar),
+      surface: gray(p.surface),
+      elevated: gray(p.elevated),
+      popover: gray(p.popover),
+      popoverHover: gray(p.popoverHover),
+      popoverActive: gray(p.popoverActive),
+      hover: gray(p.hover),
+      active: gray(p.active),
+      pressed: gray(p.pressed),
+      fg: gray(p.fg),
+      muted: gray(p.muted),
+      divider: gray(p.divider),
+      accent: gray(p.accent),
+      onAccent: gray(p.onAccent),
+      accentSurface: gray(p.accentSurface),
     ),
   );
 }

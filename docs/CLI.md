@@ -56,6 +56,7 @@ Two read-only checks also provide top-level JSON summaries. An unavailable summa
 | `flint sessions search QUERY [--tag TAG] [--workspace ID\|PATH] [--archived] [--limit N] [--json]` | Search titles and messages with FTS5. Each row shows the session ID, workspace ID, UTC update time, tags, title and matching excerpt. |
 | `flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]` | Read or edit the tags of an active or archived session by full ID. Use `--clear` alone to remove all tags. |
 | `flint sessions show ID [--json]` | Show the most recent 20 turns and changed files. An exact ID wins. A prefix must be unique across active and archived sessions. Ambiguous prefixes list candidate IDs on stderr and return 2. |
+| `flint sessions fork ID [--turn N] [--title TITLE] [--json]` | Fork through a completed turn using the full session ID. The default is the latest completed turn. |
 | `flint new [WORKSPACE_ID]` | Create a session (omit workspace for a chat-only session) |
 | `flint rename <SESSION> <TITLE>` | Rename a session |
 | `flint archive <SESSION> [--undo]` | Archive or restore a session |
@@ -66,6 +67,10 @@ Two read-only checks also provide top-level JSON summaries. An unavailable summa
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted transcript after the task finishes (default format is Markdown) |
 
 Use a matching local daemon for session commands. The daemon checks titles, messages, changed paths and tags for configured keys. If it cannot verify the keys, it hides affected fields in list and detail views. The CLI masks recognizable credentials and private paths and removes highlighting controls from search excerpts. Review the output before sharing.
+
+Run `flint sessions fork chat-1 --turn 3 --title "Alternative" --json` to create an independent session through turn 3. The daemon selects the boundary atomically. Turn numbers start at 1. With no `--turn`, a streaming reply is skipped and the latest completed turn is used. If no turn has completed or the requested turn is unfinished or beyond the history, the command exits 1 without creating a session. An invalid number such as `0` exits 2.
+
+The table and JSON report `session_id`, `parent_session_id`, `forked_from_turn` and the sanitized `title`. The title defaults to the parent’s. An explicit title must be nonempty, with no control characters and at most 128 UTF-8 bytes. The fork inherits no running task, approval or checkout.
 
 #### Search and tag sessions
 
@@ -98,12 +103,14 @@ For example, run `flint sessions export chat-1 --format json --output conversati
 
 ### Worktrees and project memory
 
-Add `--json` for one JSON object on stdout on success. For all `memory` commands, `worktrees list` and `worktrees prune`, `--workspace` accepts a numeric ID from `flint workspaces` or a relative or absolute path to the registered root. Use `--workspace .` at the project root. Only omitting the flag searches upwards for the nearest registered workspace. A missing or unmatched path returns 4.
+These commands print a table by default, except `memory remove`, which prints a confirmation. Add `--json` for one JSON object on stdout on success. For all `memory` commands, `worktrees list`, `worktrees create` and `worktrees prune`, `--workspace` accepts a numeric ID from `flint workspaces` or a relative or absolute path to the registered root. Use `--workspace .` at the project root. Only omitting the flag searches upwards for the nearest registered workspace. A missing or unmatched path returns 4.
 
 | Command | Result |
 | --- | --- |
 | `flint worktrees list [--workspace ID\|PATH] [--json]` | Each managed checkout in `worktrees[]` has `worktree_id`, `branch`, `active` and `merge_check` against the local default branch. The `stats` object contains `head`, `dirty_files`, `insertions`, `deletions`, `ahead` and `behind`. If counts are unavailable, `stats` is `null`. |
+| `flint worktrees create [--workspace ID\|PATH] [--base BRANCH] [--title TITLE] [--json]` | Create a session with an isolated checkout. Choose a local branch with `--base` or omit it to use the local default branch. Returns `session_id`, `workspace_id`, short branch name `branch` and `base_commit`. |
 | `flint worktrees preflight <WORKTREE_ID> [--json]` | Read-only merge forecast with `target_branch`, `target_head`, `merge_check` and exact relative paths in `conflicts`. |
+| `flint worktrees merge <WORKTREE_ID> [--workspace ID\|PATH] [--strategy merge\|squash] [--apply] [--json]` | Preview a merge into the local default branch. Only `--apply` approves a merge. The default strategy is `merge`. |
 | `flint worktrees prune [--workspace ID\|PATH] [--apply] [--json]` | Preview all `candidates` and their protection status. Only `--apply` requests removal. The `pruned` array lists confirmed removals by branch. |
 | `flint memory list [--workspace ID\|PATH] [--json]` | Include disabled notes. Each `memories[]` entry contains only `id`, redacted `title`, `pinned` and `enabled`. The table clips titles after 48 Unicode characters. JSON keeps the complete sanitized title. Note bodies are always omitted. An empty list returns 0 with just the table header or an empty array in `memories`. |
 | `flint memory add <TITLE> --content <TEXT> [--pinned] [--disabled] [--workspace ID\|PATH] [--json]` | Create an enabled, unpinned note by default. JSON contains `workspace_id` and a single `memory` with the same fields as a list entry. |
@@ -115,9 +122,24 @@ For example, run `flint memory add "Tests" --content "Run cargo test before merg
 
 Memory commands omit bodies from results and errors. Note IDs are decimal integers from 1 to 4294967295 without a sign or leading zeros. Invalid arguments return 2. A missing note or workspace returns 4, including when a note is deleted during a flag update. A rejected save (for example, sensitive text or a full workspace) returns 1. If the daemon masks the note, Flint refuses to overwrite it to change a flag. Errors go to stderr and leave stdout empty.
 
-Copy a `worktree_id` from the list, for example `flint worktrees preflight 1:chat-2:edit --json`. It identifies the workspace, session and turn, so the command works from any directory. A deleted chat or a masked turn ID yields `null` in the list. Both commands show up to 48 characters of the target branch in the table. Their JSON includes the full sanitized `target_branch` and full `target_head` commit ID.
+Copy a `worktree_id` from the list, for example `flint worktrees preflight 1:chat-2:edit --json`. It identifies the workspace, session and turn, so the command works from any directory. A checkout awaiting its first turn, a deleted chat or a masked turn ID yields `null` in the list. Both commands show up to 48 characters of the target branch in the table. Their JSON includes the full sanitized `target_branch` and full `target_head` commit ID.
 
 The forecast includes staged, unstaged and non-ignored untracked files in the task checkout and compares them with the committed local target. It excludes edits in the primary checkout. Line counts (`+N -M`) start at the merge base. Ahead and behind count only commits. A completed forecast exits 0 even with conflicts. Scripts should check `merge_check` for `Clean`, `Conflicts` or `Unavailable`. A clean forecast does not authorize a merge.
+
+Start with `flint worktrees create --workspace . --base topic --title "Fix tests"`. Use the returned `session_id` immediately with `flint send`. The daemon provisions the checkout first. If the subsequent rename or branch lookup fails, use the reported session ID to inspect the result before retrying. After the task finishes, copy the `worktree_id` from `flint worktrees list`. An explicit `--workspace` on `merge` must match the embedded workspace. The starting branch does not change the merge target.
+
+```sh
+flint worktrees merge 1:chat-2:edit --json
+flint git commit chat-2 edit --message "Fix tests" --approve
+flint worktrees merge 1:chat-2:edit --strategy squash --json
+flint worktrees merge 1:chat-2:edit --strategy squash --apply --json
+```
+
+Without `--apply`, `merge` only runs the read-only forecast and creates no approval. JSON adds `dry_run`, `strategy`, `file_count`, `stats` and `head` to the preflight fields. The source commit is `stats.head`. The new target commit is `head`, which is `null` during preview. Commit pending task edits first and keep the primary checkout clean.
+
+**`--apply` grants one approval without another prompt.** Flint runs a fresh forecast, pins both heads, discloses the proposal on stderr and resolves it once on the same connection. If the target branch or a path would be masked or shortened in the proposal, Flint stops before requesting approval. The daemon checks and locks both refs before updating the target. The `merge` strategy creates a two-parent commit. The `squash` strategy creates one single-parent commit. Both retain the task branch and checkout.
+
+With `--apply`, conflicts, a dirty task or primary checkout, a refusal or stale refs return 1. A lost connection returns 3. On these failures stdout stays empty, even with `--json`. If the result is unconfirmed, check the target branch before retrying.
 
 Run `flint worktrees prune --workspace 1` for a read-only preview (`dry_run: true`). **`--apply` authorizes removal without a prompt, including in scripts.** Flint repeats the preview, discloses each `Eligible` checkout on stderr and approves it individually on the same daemon connection. The daemon rechecks eligibility and keeps branches and commits. Flint skips `Active`, `Dirty`, `Incomplete`, `Locked` and `Unverified` checkouts.
 
@@ -219,7 +241,7 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 | `flint git discard <SESSION> <TURN_ID> --confirm [--approve \| --deny]` | Discard an unmerged worktree |
 | `flint git push <WORKSPACE_ID> <REMOTE> <SRC> <DST> [--approve \| --deny]` | Push a branch to a remote |
 
-> Writes under `flint git` and MCP registration show targets and impact on `stderr`. Without `--approve` the request is denied. For discard, `--confirm` alone is insufficient. The separate `worktrees prune` command uses `--apply`.
+> Writes under `flint git` and MCP registration show targets and impact on `stderr`. Without `--approve` the request is denied. For discard, `--confirm` alone is insufficient. The separate `worktrees merge` and `worktrees prune` commands use `--apply`.
 
 ### MCP, templates and shortcuts
 

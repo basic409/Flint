@@ -79,7 +79,13 @@ impl PinnedCli {
         let path = directory.join(file);
         let check = CheckCommand::new(id, path.to_str().ok_or("invalid CLI path")?, args);
         if matches!(kind, CliAdapter::CodexLocal { .. }) {
-            PinnedVerifier::bind_bounded(root, &check, stop, deadline, 512 * 1024 * 1024)
+            PinnedVerifier::bind_bounded(
+                root,
+                &check,
+                || stop.is_cancelled(),
+                deadline,
+                512 * 1024 * 1024,
+            )
         } else {
             PinnedVerifier::bind(root, &check, stop, deadline)
         }
@@ -89,7 +95,7 @@ impl PinnedCli {
         root: &Path,
         path: &Path,
         args: Vec<String>,
-        stop: &NativeToolCancellationToken,
+        cancelled: impl Fn() -> bool,
         deadline: Instant,
     ) -> Result<PinnedVerifier, &'static str> {
         #[cfg(unix)]
@@ -105,7 +111,7 @@ impl PinnedCli {
             }
         }
         let check = CheckCommand::new("cli_engine", path.to_str().ok_or("invalid CLI path")?, args);
-        PinnedVerifier::bind_bounded(root, &check, stop, deadline, 512 * 1024 * 1024)
+        PinnedVerifier::bind_bounded(root, &check, cancelled, deadline, 512 * 1024 * 1024)
     }
 
     pub fn inspect_profile(
@@ -113,14 +119,7 @@ impl PinnedCli {
         path: &Path,
         deadline: Instant,
     ) -> Result<[u8; 32], &'static str> {
-        Ok(Self::profile_image(
-            root,
-            path,
-            vec![],
-            &NativeToolCancellationToken::default(),
-            deadline,
-        )?
-        .digest())
+        Ok(Self::profile_image(root, path, vec![], || false, deadline)?.digest())
     }
 
     /// Only the fixed version verb of known native programs may run here.
@@ -145,13 +144,8 @@ impl PinnedCli {
             return Err(invalid);
         }
         let _locks = lock_launch_paths(root, path).map_err(|_| invalid)?;
-        let image = Self::profile_image(
-            root,
-            path,
-            vec!["--version".into()],
-            &NativeToolCancellationToken::default(),
-            deadline,
-        )?;
+        let image =
+            Self::profile_image(root, path, vec!["--version".into()], &cancelled, deadline)?;
         if !image
             .binding
             .revalidate(root, &image.directory, &image.command)
@@ -198,16 +192,23 @@ impl PinnedCli {
         let text = super::super::redact_line(str::from_utf8(&text).ok()?);
         text.split_whitespace()
             .map(|s| s.trim_start_matches('v'))
-            .find(|s| {
-                s.len() <= 32
-                    && s.contains('.')
-                    && s.split('.').all(|part| {
-                        !part.is_empty()
-                            && part.len() <= 6
-                            && part.bytes().all(|b| b.is_ascii_digit())
-                    })
-            })
+            .find(|s| Self::valid_version_hint(s))
             .map(str::to_owned)
+    }
+
+    /// Keep probe output and saved profiles on the same bounded grammar.
+    /// Codex prereleases append a channel and build number, e.g. 1.2.3-alpha.4.
+    pub fn valid_version_hint(value: &str) -> bool {
+        let number =
+            |part: &str| (1..=6).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_digit());
+        let version = match value.split_once('-') {
+            Some((base, suffix)) => match suffix.split_once('.') {
+                Some(("alpha" | "beta" | "rc", build)) if number(build) => base,
+                _ => return false,
+            },
+            None => value,
+        };
+        value.len() <= 32 && version.contains('.') && version.split('.').all(number)
     }
 
     pub fn pin_profile(
@@ -222,7 +223,7 @@ impl PinnedCli {
             root,
             Path::new(&profile.program),
             profile.args.clone(),
-            stop,
+            || stop.is_cancelled(),
             deadline,
         )?;
         let mut program = Self::checked(image, digest, prompt, None)?;

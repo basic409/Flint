@@ -113,7 +113,8 @@ abstract final class FlintMotion {
       MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
 
   static const Duration instant = Duration.zero;
-  static const Duration press = Duration(milliseconds: 100);
+  static const Duration hover = Duration(milliseconds: 140);
+  static const Duration press = Duration(milliseconds: 120);
   static const Duration fast = Duration(milliseconds: 120);
   static const Duration normal = Duration(milliseconds: 190);
   static const Duration close = Duration(milliseconds: 160);
@@ -371,9 +372,10 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
       t < 0.5 ? this : (other ?? this);
 }
 
-ThemeData buildFlintTheme(Brightness brightness) {
-  final isDark = brightness == Brightness.dark;
-  final p = isDark ? FlintPalette.dark : FlintPalette.light;
+ThemeData buildFlintTheme(Brightness brightness, {FlintPalette? palette}) {
+  final p =
+      palette ??
+      (brightness == Brightness.dark ? FlintPalette.dark : FlintPalette.light);
   final scheme =
       ColorScheme.fromSeed(
         seedColor: p.fg,
@@ -381,6 +383,8 @@ ThemeData buildFlintTheme(Brightness brightness) {
         dynamicSchemeVariant: DynamicSchemeVariant.monochrome,
       ).copyWith(
         surface: p.surface,
+        shadow: Colors.transparent,
+        surfaceTint: Colors.transparent,
         surfaceContainer: p.sidebar,
         onSurface: p.fg,
         onSurfaceVariant: p.muted,
@@ -394,6 +398,29 @@ ThemeData buildFlintTheme(Brightness brightness) {
         errorContainer: p.dangerBg,
         onErrorContainer: p.dangerFg,
       );
+  const clear = WidgetStatePropertyAll(Colors.transparent);
+  const flatButton = ButtonStyle(
+    animationDuration: FlintMotion.hover,
+    overlayColor: clear,
+    surfaceTintColor: clear,
+    shadowColor: clear,
+    elevation: WidgetStatePropertyAll(0),
+  );
+  const input = InputDecorationThemeData(
+    filled: false,
+    hoverColor: Colors.transparent,
+    fillColor: Colors.transparent,
+    focusColor: Colors.transparent,
+    border: InputBorder.none,
+    focusedBorder: InputBorder.none,
+    enabledBorder: InputBorder.none,
+    disabledBorder: InputBorder.none,
+  );
+  const menu = MenuStyle(
+    elevation: WidgetStatePropertyAll(0),
+    surfaceTintColor: clear,
+    shadowColor: clear,
+  );
   final base = ThemeData(
     colorScheme: scheme,
     scaffoldBackgroundColor: p.bg,
@@ -406,8 +433,33 @@ ThemeData buildFlintTheme(Brightness brightness) {
     shadowColor: Colors.transparent,
     visualDensity: VisualDensity.standard,
     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-    textButtonTheme: const TextButtonThemeData(
-      style: ButtonStyle(animationDuration: FlintMotion.press),
+    splashColor: Colors.transparent,
+    inputDecorationTheme: input,
+    iconButtonTheme: const IconButtonThemeData(style: flatButton),
+    textButtonTheme: const TextButtonThemeData(style: flatButton),
+    elevatedButtonTheme: const ElevatedButtonThemeData(style: flatButton),
+    outlinedButtonTheme: const OutlinedButtonThemeData(style: flatButton),
+    filledButtonTheme: const FilledButtonThemeData(style: flatButton),
+    switchTheme: const SwitchThemeData(overlayColor: clear),
+    popupMenuTheme: PopupMenuThemeData(
+      elevation: 0,
+      color: p.popover,
+      shape: p.popoverShape(10),
+      surfaceTintColor: Colors.transparent,
+      shadowColor: Colors.transparent,
+    ),
+    dialogTheme: DialogThemeData(
+      elevation: 0,
+      backgroundColor: p.popover,
+      shape: p.popoverShape(12),
+      surfaceTintColor: Colors.transparent,
+      shadowColor: Colors.transparent,
+    ),
+    menuTheme: const MenuThemeData(style: menu),
+    menuButtonTheme: const MenuButtonThemeData(style: flatButton),
+    dropdownMenuTheme: const DropdownMenuThemeData(
+      inputDecorationTheme: input,
+      menuStyle: menu,
     ),
     tooltipTheme: TooltipThemeData(
       waitDuration: const Duration(milliseconds: 480),

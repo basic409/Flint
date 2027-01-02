@@ -35,6 +35,7 @@ class FlintInspector extends StatefulWidget {
     this.onBranchChanged,
     this.onOpenWorktreeSession,
     this.onRequestFileChange,
+    this.onQuoteDiff,
     this.openedFiles = const [],
     this.activeFileIndex = 0,
     this.onSelectFile,
@@ -58,6 +59,7 @@ class FlintInspector extends StatefulWidget {
   final VoidCallback? onBranchChanged;
   final WorktreeSessionOpener? onOpenWorktreeSession;
   final ValueChanged<String>? onRequestFileChange;
+  final ValueChanged<String>? onQuoteDiff;
   final List<InspectorFilePreview> openedFiles;
   final int activeFileIndex;
   final ValueChanged<int>? onSelectFile;
@@ -203,6 +205,7 @@ class _FlintInspectorState extends State<FlintInspector> {
                     command: widget.command,
                     openPipe: widget.openPipe,
                     onBranchChanged: widget.onBranchChanged,
+                    onQuoteDiff: widget.onQuoteDiff,
                   )
                 : safeTab == worktreeTab
                 ? _worktrees()

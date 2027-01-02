@@ -12,9 +12,11 @@ import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
 import 'context_menu.dart';
 import 'display_prefs.dart';
+import 'image_lightbox.dart';
 import 'line_delta.dart';
 import 'markdown.dart';
 import 'primitives.dart';
+import 'sent_images.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 
@@ -118,7 +120,7 @@ class TranscriptPosition {
   bool _unread = false;
 }
 
-/// Chronological, left-aligned prompts, assistant replies and tool activity.
+/// Chronological transcript with right-aligned prompts and a per-turn timeline.
 class FlintTranscript extends StatefulWidget {
   const FlintTranscript({
     super.key,
@@ -133,6 +135,7 @@ class FlintTranscript extends StatefulWidget {
     this.onOpenChanges,
     this.onOpenFilePreview,
     this.onQuoteSelection,
+    this.onFork,
     this.onRetry,
     this.onReload,
   });
@@ -148,6 +151,7 @@ class FlintTranscript extends StatefulWidget {
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
   final ValueChanged<String>? onQuoteSelection;
+  final ValueChanged<int>? onFork;
   final ValueChanged<String>? onRetry;
   final VoidCallback? onReload;
 
@@ -701,6 +705,9 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                                         onOpenFilePreview:
                                             widget.onOpenFilePreview,
                                         onQuote: widget.onQuoteSelection,
+                                        onFork: widget.onFork == null
+                                            ? null
+                                            : () => widget.onFork!(turn.number),
                                         onRetry:
                                             isHead && widget.onRetry != null
                                             ? () =>
@@ -1126,6 +1133,7 @@ class _TurnSection extends StatelessWidget {
     this.onOpenFilePreview,
     this.onRetry,
     this.onQuote,
+    this.onFork,
   });
 
   final DesktopSettings? settings;
@@ -1138,6 +1146,7 @@ class _TurnSection extends StatelessWidget {
   final VoidCallback? onOpenChanges;
   final ValueChanged<InspectorFilePreview>? onOpenFilePreview;
   final VoidCallback? onRetry;
+  final VoidCallback? onFork;
   final ValueChanged<String>? onQuote;
 
   @override
@@ -1149,7 +1158,14 @@ class _TurnSection extends StatelessWidget {
       children: [
         if (turn.userText.isNotEmpty)
           _UserPrompt(
-            text: turn.userText,
+            turn: turn,
+            images: SentImages.of(session),
+            onFork:
+                (turn.askState == AskState.answered ||
+                    (turn.askState == null && turn.assistantText.isNotEmpty) ||
+                    (live?.state == TaskState.completed && live?.error == null))
+                ? onFork
+                : null,
             onQuote: onQuote,
             // Errors already have an inline retry next to the explanation.
             onRetry:
@@ -1190,17 +1206,36 @@ class _TurnSection extends StatelessWidget {
 }
 
 class _UserPrompt extends StatefulWidget {
-  const _UserPrompt({required this.text, this.onQuote, this.onRetry});
+  const _UserPrompt({
+    required this.turn,
+    required this.images,
+    this.onFork,
+    this.onQuote,
+    this.onRetry,
+  });
 
+  final VoidCallback? onFork;
   final ValueChanged<String>? onQuote;
   final VoidCallback? onRetry;
-  final String text;
+  final HistoryTurn turn;
+  final SentImages images;
+  String get text => turn.userText;
 
   @override
   State<_UserPrompt> createState() => _UserPromptState();
 }
 
 class _UserPromptState extends State<_UserPrompt> {
+  final _copyFocus = FocusNode();
+
+  @override
+  void dispose() {
+    _copyFocus.dispose();
+    super.dispose();
+  }
+
+  bool _hovered = false;
+  bool _focused = false;
   bool _expanded = false;
   bool _copied = false;
 
@@ -1224,6 +1259,32 @@ class _UserPromptState extends State<_UserPrompt> {
     if (mounted) setState(() => _copied = false);
   }
 
+  Widget _withImages(BuildContext context, Widget? child) {
+    final images = widget.images.forTurn(widget.turn);
+    if (images.isEmpty) return child!;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      spacing: 10,
+      children: [
+        SelectionContainer.disabled(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final (index, image) in images.indexed)
+                ImageThumbChip(
+                  key: ValueKey('sent-img-thumb-${image.id}'),
+                  image: image,
+                  onPreview: () => showImageLightbox(context, images, index),
+                ),
+            ],
+          ),
+        ),
+        child!,
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
@@ -1235,83 +1296,136 @@ class _UserPromptState extends State<_UserPrompt> {
         fontSizeFactor: FlintDisplay.scaleOf(context),
       ),
     );
-    final content = DecoratedBox(
+    final bubble = DecoratedBox(
+      key: ValueKey('user-bubble-${widget.turn.number}'),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(10),
       ),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 10, 12),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          spacing: 12,
-          children: [
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: !collapsible
-                    ? text
-                    : Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        spacing: 6,
-                        children: [
-                          AnimatedSize(
-                            duration: FlintMotion.resolve(
-                              context,
-                              FlintMotion.accordionOpen,
-                            ),
-                            reverseDuration: FlintMotion.resolve(
-                              context,
-                              FlintMotion.accordionClose,
-                            ),
-                            curve: FlintMotion.easeOut,
-                            alignment: Alignment.topLeft,
-                            child: text,
-                          ),
-                          SelectionContainer.disabled(
-                            child: _QuietLink(
-                              label: _expanded ? '收起' : '展开全文',
-                              onTap: () =>
-                                  setState(() => _expanded = !_expanded),
-                            ),
-                          ),
-                        ],
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+        child: ListenableBuilder(
+          listenable: widget.images,
+          builder: _withImages,
+          child: !collapsible
+              ? text
+              : Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  spacing: 6,
+                  children: [
+                    AnimatedSize(
+                      duration: FlintMotion.resolve(
+                        context,
+                        FlintMotion.accordionOpen,
                       ),
-              ),
-            ),
-            SelectionContainer.disabled(
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                spacing: 2,
-                children: [
-                  FlintButton(
-                    size: FlintButtonSize.compact,
-                    icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
-                    tooltip: _copied ? '已复制' : '复制提示词',
-                    onPressed: _copy,
-                  ),
-                  if (widget.onQuote case final quote?)
-                    FlintButton(
-                      size: FlintButtonSize.compact,
-                      icon: FlintGlyph.quote,
-                      tooltip: '引用提示词',
-                      onPressed: () => quote(widget.text),
+                      reverseDuration: FlintMotion.resolve(
+                        context,
+                        FlintMotion.accordionClose,
+                      ),
+                      curve: FlintMotion.easeOut,
+                      alignment: Alignment.topLeft,
+                      child: text,
                     ),
-                  if (widget.onRetry case final retry?)
-                    FlintButton(
-                      size: FlintButtonSize.compact,
-                      icon: FlintGlyph.refresh,
-                      tooltip: '重试本轮',
-                      onPressed: retry,
+                    SelectionContainer.disabled(
+                      child: _QuietLink(
+                        label: _expanded ? '收起' : '展开全文',
+                        onTap: () => setState(() => _expanded = !_expanded),
+                      ),
                     ),
-                ],
-              ),
-            ),
-          ],
+                  ],
+                ),
         ),
       ),
     );
-    return FlintMessageTarget(text: widget.text, child: content);
+    // Reserve the same width before hover so long prompts never reflow.
+    // A keyboard stop reveals the same actions when tabbing through a turn.
+    final count =
+        1 +
+        (widget.onQuote != null ? 1 : 0) +
+        (widget.onRetry != null ? 1 : 0) +
+        (widget.onFork != null ? 1 : 0);
+    final actions = Focus(
+      skipTraversal: _hovered || _focused || _copied,
+      onFocusChange: (value) {
+        setState(() => _focused = value);
+        // Forward the first Tab into the newly mounted action row.
+        if (value && !_hovered && !_copied) _copyFocus.requestFocus();
+      },
+      child: SizedBox(
+        width:
+            count * (FlintButtonSize.compact.height + 2) -
+            2 +
+            (widget.onFork == null ? 0 : 44),
+        height: FlintButtonSize.compact.height,
+        child: AnimatedSwitcher(
+          duration: FlintMotion.resolve(context, FlintMotion.hover),
+          child: !_hovered && !_focused && !_copied
+              ? Semantics(
+                  label: '第 ${widget.turn.number} 轮消息操作',
+                  child: const SizedBox.expand(),
+                )
+              : SelectionContainer.disabled(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    spacing: 2,
+                    children: [
+                      FlintButton(
+                        size: FlintButtonSize.compact,
+                        icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
+                        focusNode: _copyFocus,
+                        tooltip: _copied ? '已复制' : '复制提示词',
+                        onPressed: _copy,
+                      ),
+                      if (widget.onQuote case final quote?)
+                        FlintButton(
+                          size: FlintButtonSize.compact,
+                          icon: FlintGlyph.quote,
+                          tooltip: '引用提示词',
+                          onPressed: () => quote(widget.text),
+                        ),
+                      if (widget.onRetry case final retry?)
+                        FlintButton(
+                          size: FlintButtonSize.compact,
+                          icon: FlintGlyph.refresh,
+                          tooltip: '重试本轮',
+                          onPressed: retry,
+                        ),
+                      if (widget.onFork case final fork?)
+                        SizedBox(
+                          width: 72,
+                          child: FlintButton(
+                            label: '分叉',
+                            padding: const EdgeInsets.symmetric(horizontal: 6),
+                            key: ValueKey('fork-turn-${widget.turn.number}'),
+                            size: FlintButtonSize.compact,
+                            icon: FlintGlyph.branch,
+                            tooltip: '从第 ${widget.turn.number} 轮分叉',
+                            onPressed: fork,
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+        ),
+      ),
+    );
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.end,
+        spacing: 8,
+        children: [
+          actions,
+          Flexible(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 620),
+              child: FlintMessageTarget(text: widget.text, child: bubble),
+            ),
+          ),
+        ],
+      ),
+    );
   }
 }
 
@@ -1745,10 +1859,18 @@ class _ActivitySummary extends StatelessWidget {
               foregroundColor: WidgetStateProperty.resolveWith(
                 (states) => expanded || states.isNotEmpty ? p.fg : p.muted,
               ),
-              overlayColor: WidgetStateProperty.resolveWith(
-                (states) =>
-                    states.contains(WidgetState.pressed) ? p.pressed : p.hover,
+              animationDuration: FlintMotion.resolve(
+                context,
+                FlintMotion.hover,
               ),
+              backgroundColor: WidgetStateProperty.resolveWith((states) {
+                if (states.contains(WidgetState.pressed)) return p.pressed;
+                if (states.contains(WidgetState.hovered) ||
+                    states.contains(WidgetState.focused)) {
+                  return p.hover;
+                }
+                return expanded ? p.sidebar : p.surface;
+              }),
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -1892,10 +2014,30 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
 
   String _headerTitle() {
     var thinkCount = 0;
-    var toolCalls = 0;
-    for (final s in widget.stages) {
-      if (s.kind == WorkflowStageKind.thinking) thinkCount++;
-      if (s.kind == WorkflowStageKind.tools) toolCalls += s.callIds.length;
+    final reads = <String>{};
+    final edits = <String>{};
+    var commands = 0;
+    var total = 0;
+    final live = widget.live;
+    for (final stage in widget.stages) {
+      if (stage.kind == WorkflowStageKind.thinking) thinkCount++;
+      for (final id in stage.callIds) {
+        total++;
+        if (live.toolCompletion(id)?.success != true) continue;
+        final path = widget.changes.byCall[id]?.path ?? live.toolDetail(id);
+        switch (_classifyTool(live.toolDisplayName(id), path: path)) {
+          case _ToolCategory.read:
+            reads.add(path ?? id);
+          case _ToolCategory.edit ||
+              _ToolCategory.create ||
+              _ToolCategory.delete:
+            edits.add(path ?? id);
+          case _ToolCategory.command:
+            commands++;
+          default:
+            break;
+        }
+      }
     }
     final multi = _hasMultipleActors;
     final activeActor = _actorLabel(
@@ -1914,8 +2056,11 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
           '正在执行…',
       if (multi && !widget.running)
         if (_pairLabel() case final pair?) '双模型协作 · $pair' else '多角色协作',
-      if (thinkCount > 0) '$thinkCount 次思考',
-      if (toolCalls > 0) '$toolCalls 项工具活动',
+      if (thinkCount > 0) widget.running ? '$thinkCount 次思考' : '已思考',
+      if (reads.isNotEmpty) '读取 ${reads.length} 个文件',
+      if (edits.isNotEmpty) '编辑 ${edits.length} 个文件',
+      if (commands > 0) '运行 $commands 条命令',
+      if (total > 0) '$total 项工具活动',
     ];
     return parts.isEmpty ? '工作流详情' : parts.join(' · ');
   }
@@ -1932,7 +2077,7 @@ class _WorkflowGroupCardState extends State<_WorkflowGroupCard> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           _ActivitySummary(
-            title: _headerTitle(),
+            title: '执行步骤 · ${_headerTitle()}',
             expanded: _expanded,
             running: widget.running && widget.durationLabel == null,
             onToggle: () => setState(() => _userExpanded = !_expanded),
@@ -2933,7 +3078,7 @@ class _HistoryArtifactsGroupState extends State<_HistoryArtifactsGroup> {
     final items = widget.items;
     if (items.isEmpty) return const SizedBox.shrink();
 
-    final summary = '已记录 ${items.length} 项工具活动';
+    final summary = '执行步骤 · 已记录 ${items.length} 项工具活动';
 
     return DecoratedBox(
       decoration: BoxDecoration(
@@ -5614,9 +5759,13 @@ String? _screenshotPath(String output) {
 
 // Count the latest recorded edits, never the tool transcript in addition
 // to its corresponding diff. A hydrated turn also tells us it was undone.
-LineDelta? recentSessionDelta(SessionController session) {
+LineDelta? recentSessionDelta(SessionController session, {int? limit = 20}) {
   Iterable<LineDelta?> deltas() sync* {
-    for (var i = 0; i < math.min(session.length, 20); i++) {
+    for (
+      var i = 0;
+      i < math.min(session.length, limit ?? session.length);
+      i++
+    ) {
       final turn = session[i];
       final files = session.liveChangesFor(turn);
       final diffs = files.isNotEmpty

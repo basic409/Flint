@@ -372,14 +372,27 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
         button: true,
         child: Tooltip(
           message: '${row.relativePath}\n${_time(row)} · $status',
-          child: Material(
-            color: active ? p.active : p.bg,
+          child: ClipRRect(
             borderRadius: BorderRadius.circular(8),
-            child: InkWell(
+            child: TextButton(
               key: ValueKey('snapshot-${row.snapshotId}'),
-              onTap: _restoring ? null : () => unawaited(_select(row)),
-              borderRadius: BorderRadius.circular(8),
-              hoverColor: p.hover,
+              onPressed: _restoring ? null : () => unawaited(_select(row)),
+              style: ButtonStyle(
+                padding: const WidgetStatePropertyAll(EdgeInsets.zero),
+                shape: WidgetStatePropertyAll(
+                  RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                ),
+                backgroundColor: WidgetStateProperty.resolveWith((states) {
+                  if (states.contains(WidgetState.pressed)) return p.pressed;
+                  if (states.contains(WidgetState.hovered) ||
+                      states.contains(WidgetState.focused)) {
+                    return p.hover;
+                  }
+                  return active ? p.active : p.bg;
+                }),
+              ),
               child: Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,

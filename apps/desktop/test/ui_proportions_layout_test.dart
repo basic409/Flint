@@ -329,12 +329,23 @@ void main() {
       expect(decoration.border, FlintPalette.dark.hairline);
       expect(decoration.borderRadius, BorderRadius.circular(14));
       expect(bounds.width, 780);
-      expect(tester.getTopLeft(find.text(prompt)).dx, bounds.left + 16);
+      final bubble = tester.getRect(_key('user-bubble-1'));
+      expect(bubble.right, bounds.right);
+      expect(bubble.width, tester.getSize(find.text(prompt)).width + 28);
       expect(
         tester.getTopLeft(find.text('已完成', findRichText: true)).dx,
         bounds.left,
       );
-      expect(tester.getRect(find.byTooltip('重试本轮')).right, bounds.right - 10);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(bubble.center);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(_key('user-bubble-1')), bubble);
+      expect(
+        tester.getRect(find.byTooltip('重试本轮')).right,
+        lessThan(bubble.left),
+      );
       expect(find.byTooltip('复制提示词'), findsOneWidget);
       await _tap(tester, find.byTooltip('引用提示词'));
       expect(composer().attachedQuotes.single.text, prompt);
@@ -433,7 +444,13 @@ void main() {
         final left = find.byWidgetPredicate(
           (w) => w is FlintButton && w.icon == FlintGlyph.sidebarLeft,
         );
-        _checkRow(tester, [left, search, _key('top-shortcuts-toggle')]);
+        expect(tester.getSize(_key('workspace-top-bar')).height, 44);
+        expect(tester.getCenter(left).dy, tester.getCenter(search).dy);
+        expect(
+          tester.getCenter(search).dx,
+          greaterThan(tester.getCenter(_key('workspace-top-bar')).dx),
+        );
+        _checkRow(tester, [search, _key('top-shortcuts-toggle'), inspector]);
         expect(_key('top-theme-toggle'), findsNothing);
         expect(_key('top-settings-toggle'), findsNothing);
         expect(find.text('设置'), findsOneWidget);
@@ -670,6 +687,25 @@ void main() {
           _checkSurfaces(tester);
         }
 
+        void checkFields() {
+          final fields = _inside(FlintSettings, find.byType(FlintField));
+          expect(fields, findsAtLeastNWidgets(2));
+          for (final field in tester.widgetList<FlintField>(fields)) {
+            final frame = find.byWidget(field);
+            final dimensions = tester.getSize(frame);
+            final text = find.descendant(
+              of: frame,
+              matching: find.byType(EditableText),
+            );
+            expect(
+              tester.getCenter(text).dy,
+              closeTo(tester.getCenter(frame).dy, 1.5),
+            );
+            expect(dimensions.height, 36);
+            expect(dimensions.width, greaterThanOrEqualTo(96));
+          }
+        }
+
         Future<void> form(String open, String submit) async {
           final add = _button(open);
           expect(tester.getSize(add).height, 32);
@@ -678,14 +714,7 @@ void main() {
           await tester.ensureVisible(save);
           await tester.pumpAndSettle();
           _checkRow(tester, [_button('取消'), save], height: 36, gap: 8);
-          for (final field in _inside(
-            FlintSettings,
-            find.byType(FlintField),
-          ).evaluate()) {
-            final dimensions = (field.renderObject! as RenderBox).size;
-            expect(dimensions.height, 36);
-            expect(dimensions.width, greaterThanOrEqualTo(96));
-          }
+          checkFields();
           _checkSurfaces(tester);
           await _tap(tester, _button('取消'));
         }
@@ -712,6 +741,12 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(_button('填入参考价'), findsNothing);
+        _checkSurfaces(tester);
+        await section('本地 CLI 引擎');
+        await _tap(tester, _button('添加自定义 CLI'));
+        await tester.ensureVisible(_button('保存引擎'));
+        await tester.pumpAndSettle();
+        checkFields();
         _checkSurfaces(tester);
         await section('工作区');
         await section('项目验证');
@@ -755,6 +790,11 @@ void main() {
         await _tap(tester, find.byTooltip('关闭模板'));
         await form('添加服务', '发起审批登记');
         await section('通用');
+        expect(
+          _inside(FlintSettings, find.byType(FlintField)),
+          findsNWidgets(6),
+        );
+        checkFields();
         _checkRow(
           tester,
           [_button('恢复默认'), _button('保存快捷键')],
