@@ -36,6 +36,8 @@ flint usage --days 7 --json
 
 `doctor` and aggregate usage reports read local history without starting the daemon or migrating the database. If the daemon is stopped, the connectivity check fails, but you can still get aggregate usage reports.
 
+For scripts, read `checks` in `flint doctor --json` even on exit code `1`. Each entry has a `name`, `status` (`ok`, `warn` or `error`), `detail` and sometimes a `suggestion`. A daemon warning can mean a CLI version mismatch. A catalog warning can mean there are no configured providers or models. The counts do not test their endpoints.
+
 ### Workspaces and sessions
 
 | Command | Description |
@@ -57,6 +59,8 @@ Both commands require a running local daemon and an idle session. Neither contac
 
 With `sessions export`, use `--output FILE` to save the transcript. The CLI writes a temporary file in the destination directory so the final path shows only the complete file. Replacing an existing regular file requires `--force`. Use a local path. Windows UNC paths are rejected. The older `export` command overwrites existing files and includes tool summaries by default.
 
+For example, run `flint sessions export chat-1 --format json --output conversation.json` in a writable private folder. If the destination exists, choose a new name. Even with `--force`, a directory or symbolic link is rejected. The [desktop dialog](USER_GUIDE.md#export-a-session) offers Markdown and plain text.
+
 ### Sending, streaming and metering
 
 | Command | Description |
@@ -77,7 +81,7 @@ Select the execution route and permission policy separately.
 
 | Mode | Effect |
 | --- | --- |
-| `ask` | Read-only questions |
+| `ask` | Blocks built-in edits. A [workspace command](SECURITY.md#workspace-commands) can still run with your one-time approval. |
 | `plan` | Require approval of the proposed file scope before editing |
 | `sandbox-auto` | Default workspace policy when unset. Ordinary edits require snapshots and sensitive actions prompt for review. |
 | `full-auto` | Allow eligible operations, including deletion, without repeated prompts. `--full-auto` is shorthand. |
@@ -93,6 +97,8 @@ By default, `flint usage` and `flint stats` cover all history, including empty s
 Each nonempty user or assistant message counts once. Each request contributes only its latest usage snapshot. If any request lacks a token count, the JSON total for that category is `null`.
 
 `costs.known` groups charges by original currency and separates reported costs from estimates. Amounts are decimal strings, including `"0"` for a group with no charge. The CLI masks currency labels unless they consist of three ASCII letters. Requests without an amount count separately in `costs.unknown_pricing_requests`.
+
+Keep `--days` and `--json` on aggregate reports. For a single session use `flint usage chat-1` with no reporting flags. To compare totals with the desktop, check the [daily budget window](PROTOCOLS.md#budget-reminders).
 
 ### Approvals, diffs and rollback
 
@@ -139,4 +145,4 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 | `0` | Success (synchronous `send` completed, or `--detach` accepted) |
 | `1` | A warning or error from `doctor`, or a runtime error such as an unreachable daemon, empty or oversized input, a rejected request or active tasks blocking shutdown |
 | `2` | Invalid arguments or flag combination |
-| `3` | Synchronous `send` ended in `Failed`, `Cancelled`, or `BudgetExceeded` |
+| `3` | Synchronous `send` failed, was cancelled or exceeded its turn budget |

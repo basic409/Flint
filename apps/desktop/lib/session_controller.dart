@@ -2019,6 +2019,90 @@ final class SessionController extends ChangeNotifier {
     return result;
   }
 
+  Future<DesktopReplySessionSnapshots> loadSnapshots() async {
+    if (!desktopReady) throw const PipeDisconnected();
+    final connection = _connection;
+    final sessionId = feed.cursor.sessionId;
+    final reply = await command!(
+      DesktopCommandListSessionSnapshots(sessionId: sessionId),
+    );
+    if (!desktopReady || connection != _connection) {
+      throw const PipeDisconnected();
+    }
+    final ids = <String>{};
+    if (reply is! DesktopReplySessionSnapshots ||
+        reply.snapshots.length > 1024 ||
+        reply.snapshots.any(
+          (row) =>
+              row.sessionId != sessionId ||
+              row.snapshotId.isEmpty ||
+              !ids.add(row.snapshotId) ||
+              row.relativePath.isEmpty ||
+              row.relativePath.startsWith('/') ||
+              row.relativePath.contains(r'\') ||
+              row.relativePath.contains(':') ||
+              row.relativePath.split('/').contains('..'),
+        )) {
+      throw const FormatException('Invalid session snapshots');
+    }
+    return reply;
+  }
+
+  Future<SnapshotDiffPreview> previewSnapshot(SnapshotEntry row) async {
+    if (!desktopReady || row.sessionId != feed.cursor.sessionId) {
+      throw const PipeDisconnected();
+    }
+    final connection = _connection;
+    final reply = await command!(
+      DesktopCommandPreviewSnapshotDiff(
+        sessionId: row.sessionId,
+        snapshotId: row.snapshotId,
+      ),
+    );
+    if (!desktopReady || connection != _connection) {
+      throw const PipeDisconnected();
+    }
+    if (reply is! DesktopReplySnapshotDiff ||
+        reply.preview.snapshotId != row.snapshotId ||
+        reply.preview.relativePath != row.relativePath) {
+      throw const FormatException('Unexpected snapshot preview');
+    }
+    return reply.preview;
+  }
+
+  Future<String?> restoreSnapshot(SnapshotEntry row, int version) async {
+    if (!canUndo ||
+        compacting ||
+        pendingCount != 0 ||
+        version != _changesVersion ||
+        row.sessionId != feed.cursor.sessionId) {
+      throw const PipeDisconnected();
+    }
+    final connection = _connection;
+    _undoing = true;
+    reviewRevision.value++;
+    try {
+      final reply = await command!(
+        DesktopCommandRestoreSnapshot(
+          sessionId: row.sessionId,
+          snapshotId: row.snapshotId,
+        ),
+      );
+      if (!desktopReady || connection != _connection) {
+        throw const PipeDisconnected();
+      }
+      if (reply is! DesktopReplySnapshotRestored) throw const FormatException();
+      return reply.backupSnapshotId;
+    } finally {
+      _undoing = false;
+      if (!_closed) {
+        _changesVersion++;
+        reviewRevision.value++;
+        unawaited(refreshLiveChanges());
+      }
+    }
+  }
+
   Future<DesktopReplyChanges> loadChanges({int? before}) async {
     if (!changesReady) throw const PipeDisconnected();
     final reply = await command!(

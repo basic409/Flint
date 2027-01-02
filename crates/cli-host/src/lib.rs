@@ -18,6 +18,8 @@ pub use sandbox::{SandboxConfig, SandboxMode, SandboxPlan};
 
 #[cfg(unix)]
 mod posix;
+#[cfg(unix)]
+pub mod unix_fs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use posix::keyring_io;
 #[cfg(windows)]

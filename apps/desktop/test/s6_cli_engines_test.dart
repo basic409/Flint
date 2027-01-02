@@ -230,6 +230,8 @@ void main() {
       ),
     );
     await tap(tester, find.text('选择引擎'));
+    expect(find.text('配置 API 模型'), findsNothing);
+    expect(find.text('管理模型与厂商…'), findsOneWidget);
     await tap(tester, find.text('Codex'));
     await tester.enterText(find.byType(TextField).last, '检查');
     await tester.pumpAndSettle();

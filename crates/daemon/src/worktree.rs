@@ -298,6 +298,10 @@ impl Worktree {
     }
 }
 
+pub(crate) fn desktop_checkout(store: &Path, session: &str, turn: &str) -> PathBuf {
+    desktop_pool(store).join(format!("flint-{}", desktop_name(store, session, turn)))
+}
+
 fn desktop_pool(store: &Path) -> PathBuf {
     store.with_file_name("FlintWorktrees")
 }

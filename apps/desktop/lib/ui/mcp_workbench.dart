@@ -195,6 +195,7 @@ class _McpWorkbenchState extends State<_McpWorkbench>
                 Text('$ms 毫秒', style: muted),
               FlintButton(
                 label: _testing ? '测试中…' : '测试连接',
+                size: FlintButtonSize.toolbar,
                 tonal: true,
                 fontSize: 13,
                 onPressed: _busy ? null : _inspect,
@@ -202,6 +203,7 @@ class _McpWorkbenchState extends State<_McpWorkbench>
               if (online && tools.isNotEmpty)
                 FlintButton(
                   label: '工具列表',
+                  size: FlintButtonSize.toolbar,
                   trailingIcon: _expanded
                       ? FlintGlyph.chevronDown
                       : FlintGlyph.chevronRight,

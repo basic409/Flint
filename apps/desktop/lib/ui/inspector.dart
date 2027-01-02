@@ -10,6 +10,7 @@ import '../session_controller.dart';
 import 'git_panel.dart';
 import 'markdown.dart';
 import 'primitives.dart';
+import 'snapshot_panel.dart';
 import 'syntax.dart';
 import 'tokens.dart';
 import 'transcript.dart';
@@ -62,6 +63,7 @@ class FlintInspector extends StatefulWidget {
   State<FlintInspector> createState() => _FlintInspectorState();
 }
 
+const snapshotTab = 6;
 const List<({String label, String description, FlintGlyph icon})>
 kInspectorPanels = [
   (label: '计划', description: '任务步骤与进度', icon: FlintGlyph.plan),
@@ -70,11 +72,11 @@ kInspectorPanels = [
   (label: '终端', description: '受控命令输出', icon: FlintGlyph.terminal),
   (label: 'Git', description: '分支与远端推送', icon: FlintGlyph.branch),
   (label: '文件', description: '代码侧栏预览', icon: FlintGlyph.fileCode),
+  (label: '快照', description: '变更时间线与回滚', icon: FlintGlyph.archive),
 ];
 
 class _FlintInspectorState extends State<FlintInspector> {
   double _tabDir = 1.0;
-  int _lastPending = 0;
 
   @override
   void didUpdateWidget(FlintInspector oldWidget) {
@@ -101,7 +103,7 @@ class _FlintInspectorState extends State<FlintInspector> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 10, 10),
+            padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
             child: Row(
               spacing: 8,
               children: [
@@ -114,64 +116,47 @@ class _FlintInspectorState extends State<FlintInspector> {
                   compact: true,
                   onSelected: widget.onTabChanged,
                 ),
-                if (session == null)
-                  Text(
-                    '检查器',
-                    style: FlintText.style(
-                      size: 12,
-                      weight: FontWeight.w500,
-                      color: p.muted,
-                    ),
-                  )
-                else
-                  ListenableBuilder(
-                    listenable: session.reviewRevision,
-                    builder: (context, _) {
-                      final count = session.pendingCount;
-                      if (count > 0) _lastPending = count;
-                      if (count == 0) {
-                        return Text(
-                          '检查器',
-                          style: FlintText.style(
-                            size: 12,
-                            weight: FontWeight.w500,
-                            color: p.muted,
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: session == null
+                        ? Text(
+                            '检查器',
+                            style: FlintText.style(
+                              size: 12,
+                              weight: FontWeight.w500,
+                              color: p.muted,
+                            ),
+                          )
+                        : ListenableBuilder(
+                            listenable: session.reviewRevision,
+                            builder: (context, _) {
+                              final count = session.pendingCount;
+
+                              if (count == 0) {
+                                return Text(
+                                  '检查器',
+                                  style: FlintText.style(
+                                    size: 12,
+                                    weight: FontWeight.w500,
+                                    color: p.muted,
+                                  ),
+                                );
+                              }
+                              return FlintButton(
+                                size: FlintButtonSize.toolbar,
+                                label: '$count 待审批',
+                                danger: true,
+                                onPressed: () => widget.onTabChanged(2),
+                              );
+                            },
                           ),
-                        );
-                      }
-                      return GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => widget.onTabChanged(2),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.dangerBg,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              '${count > 0 ? count : _lastPending} 待审批',
-                              style: FlintText.style(
-                                size: 11.5,
-                                weight: FontWeight.w500,
-                                color: p.dangerFg,
-                              ),
-                            ),
-                          ),
-                        ),
-                      );
-                    },
                   ),
-                const Spacer(),
+                ),
                 FlintButton(
+                  size: FlintButtonSize.toolbar,
                   icon: FlintGlyph.close,
                   tooltip: '关闭检查器 (${widget.toggleShortcut})',
-                  height: 30,
-                  iconSize: 15,
                   onPressed: widget.onClose,
                 ),
               ],
@@ -218,6 +203,11 @@ class _FlintInspectorState extends State<FlintInspector> {
                           onRequestFileChange: widget.onRequestFileChange,
                         ),
                         2 => _ApprovalsTab(session: session),
+                        snapshotTab => SnapshotPanel(
+                          session: session,
+                          workspaceRunning: widget.workspaceRunning,
+                          visible: widget.visible,
+                        ),
                         _ => _TerminalTab(
                           session: session,
                           visible: widget.visible,
@@ -456,7 +446,7 @@ class _ChangesTabState extends State<_ChangesTab> {
       return _EmptyInspectorState(
         icon: FlintGlyph.diff,
         title: _error!,
-        subtitle: '确认 Daemon 在线后可重新加载。',
+        subtitle: '连接恢复后可重新加载。',
         actionLabel: '重试',
         onAction: () => unawaited(_refresh()),
       );
@@ -523,14 +513,14 @@ class _ChangesTabState extends State<_ChangesTab> {
         if (_nextBefore != null)
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: FlintButton(
-              label: _loading ? '加载中…' : '加载更早变更',
-              tonal: true,
-              height: 32,
-              fontSize: 13,
-              onPressed: _loading
-                  ? null
-                  : () => unawaited(_refresh(more: true)),
+            child: Center(
+              child: FlintButton(
+                label: _loading ? '加载中…' : '加载更早变更',
+                tonal: true,
+                onPressed: _loading
+                    ? null
+                    : () => unawaited(_refresh(more: true)),
+              ),
             ),
           ),
       ],
@@ -555,7 +545,9 @@ class _ChangesTabState extends State<_ChangesTab> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         spacing: 8,
         children: [
-          Row(
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            runSpacing: 6,
             spacing: 6,
             children: [
               Text(
@@ -589,17 +581,15 @@ class _ChangesTabState extends State<_ChangesTab> {
                     ),
                   ),
                 ),
-              const Spacer(),
               if (!first.undone)
                 FlintButton(
+                  size: FlintButtonSize.toolbar,
                   key: ValueKey('undo-turn-${first.turnId}'),
                   label: '撤销本轮',
                   disabledTooltip: widget.session.generating.value != null
                       ? runningHint('撤销本轮')
                       : '请等待更改同步完成',
                   tonal: true,
-                  height: 30,
-                  fontSize: 12.5,
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
                           widget.session.undoTurn(
@@ -611,14 +601,13 @@ class _ChangesTabState extends State<_ChangesTab> {
                 )
               else if (first.canRedo == true)
                 FlintButton(
+                  size: FlintButtonSize.toolbar,
                   key: ValueKey('redo-turn-${first.turnId}'),
                   label: '恢复本轮',
                   disabledTooltip: widget.session.generating.value != null
                       ? runningHint('恢复本轮')
                       : '请等待更改同步完成',
                   tonal: true,
-                  height: 30,
-                  fontSize: 12.5,
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
                           widget.session.redoTurn(
@@ -662,24 +651,22 @@ class _ChangesTabState extends State<_ChangesTab> {
                           ),
                         ),
                         FlintButton(
+                          size: FlintButtonSize.compact,
                           icon: FlintGlyph.copy,
                           tooltip: '复制工作树路径',
-                          height: 28,
-                          iconSize: 14,
                           onPressed: () => unawaited(
                             Clipboard.setData(ClipboardData(text: tree.path)),
                           ),
                         ),
                         if (tree.verified == true && !first.undone)
                           FlintButton(
+                            size: FlintButtonSize.compact,
                             label: _checking.contains(turnId) ? '核对中…' : '核对',
                             disabledTooltip:
                                 widget.session.generating.value != null
                                 ? runningHint('核对工作树')
                                 : '请等待更改同步完成',
                             tonal: true,
-                            height: 28,
-                            fontSize: 12,
                             onPressed:
                                 widget.session.canUndo &&
                                     !_checking.contains(turnId)
@@ -834,11 +821,10 @@ class _ChangesTabState extends State<_ChangesTab> {
                       ),
                     if (widget.onRequestFileChange != null)
                       FlintButton(
+                        size: FlintButtonSize.compact,
                         key: ValueKey('change-ask-${file.path}'),
                         icon: FlintGlyph.quote,
                         tooltip: '针对此文件提要求',
-                        height: 26,
-                        iconSize: 13,
                         onPressed: () => widget.onRequestFileChange!(file.path),
                       ),
                   ],
@@ -869,10 +855,9 @@ class _ChangesTabState extends State<_ChangesTab> {
                     Align(
                       alignment: Alignment.centerRight,
                       child: FlintButton(
+                        size: FlintButtonSize.toolbar,
                         label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
                         tonal: true,
-                        height: 30,
-                        fontSize: 12.5,
                         onPressed: _loadingDiffs.contains(key)
                             ? null
                             : () => unawaited(_loadExternalDiff(file)),
@@ -1174,10 +1159,11 @@ class _TerminalLogState extends State<_TerminalLog> {
               hint: '搜索终端日志',
               clearable: true,
               onRail: true,
-              fontSize: 12.5,
-              padding: const EdgeInsets.symmetric(vertical: 7),
+              toolbar: true,
+              fontSize: 13,
             ),
             Row(
+              spacing: 8,
               children: [
                 Expanded(
                   child: Text(
@@ -1186,11 +1172,9 @@ class _TerminalLogState extends State<_TerminalLog> {
                   ),
                 ),
                 FlintButton(
+                  size: FlintButtonSize.toolbar,
                   label: _copying ? '复制中…' : _notice ?? '复制全部',
                   icon: _notice == '已复制' ? FlintGlyph.check : FlintGlyph.copy,
-                  height: 28,
-                  fontSize: 12,
-                  iconSize: 13,
                   onPressed: _copying || widget.lines.isEmpty ? null : _copyAll,
                 ),
               ],
@@ -1210,7 +1194,7 @@ class _TerminalLogState extends State<_TerminalLog> {
                       vertical: 6,
                     ),
                     child: Text(
-                      '输出超过 5MB 有界环形缓冲，早期内容已截断。',
+                      '输出已超过 5 MB，较早的日志已截断。',
                       style: FlintText.style(size: 12, color: p.muted),
                     ),
                   ),
@@ -1227,7 +1211,7 @@ class _TerminalLogState extends State<_TerminalLog> {
                     ? const _EmptyInspectorState(
                         icon: FlintGlyph.terminal,
                         title: '暂无终端输出',
-                        subtitle: '执行经批准的验证命令或只读 CLI 时，只读流式日志将显示在这里。',
+                        subtitle: '运行经批准的验证命令或只读命令时，输出会实时显示在这里。',
                       )
                     : matches.isEmpty
                     ? Center(
@@ -1315,8 +1299,6 @@ class _EmptyInspectorState extends StatelessWidget {
                 child: FlintButton(
                   label: actionLabel,
                   tonal: true,
-                  height: 32,
-                  fontSize: 13,
                   onPressed: onAction,
                 ),
               ),
@@ -1361,7 +1343,7 @@ class _FilesTab extends StatelessWidget {
       children: [
         if (files.length > 1)
           SizedBox(
-            height: 36,
+            height: FlintButtonSize.toolbar.height,
             child: ListView.separated(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 14),
@@ -1377,23 +1359,37 @@ class _FilesTab extends StatelessWidget {
                   ),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       MouseRegion(
                         cursor: SystemMouseCursors.click,
                         child: GestureDetector(
                           behavior: HitTestBehavior.opaque,
                           onTap: () => onSelect?.call(i),
-                          child: Padding(
-                            padding: const EdgeInsets.fromLTRB(9, 6, 4, 6),
-                            child: Text(
-                              f.title,
-                              style: FlintText.style(
-                                size: 12,
-                                weight: selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
-                                color: selected ? p.fg : p.muted,
-                                monospace: true,
+                          child: ConstrainedBox(
+                            constraints: const BoxConstraints(maxWidth: 172),
+                            child: Center(
+                              child: Tooltip(
+                                message: f.title,
+                                child: Padding(
+                                  padding: const EdgeInsets.only(
+                                    left: 10,
+                                    right: 6,
+                                  ),
+                                  child: Text(
+                                    f.title,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: FlintText.style(
+                                      size: 12,
+                                      weight: selected
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: selected ? p.fg : p.muted,
+                                      monospace: true,
+                                    ),
+                                  ),
+                                ),
                               ),
                             ),
                           ),
@@ -1401,10 +1397,9 @@ class _FilesTab extends StatelessWidget {
                       ),
                       if (onClose != null)
                         FlintButton(
+                          size: FlintButtonSize.toolbar,
                           icon: FlintGlyph.close,
                           tooltip: '关闭文件标签',
-                          height: 24,
-                          iconSize: 11,
                           onPressed: () => onClose!(i),
                         ),
                     ],
@@ -1570,17 +1565,15 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                     cleanPath.isNotEmpty &&
                     widget.onRequestFileChange != null)
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.quote,
                     tooltip: '针对此文件提要求',
-                    height: 30,
-                    iconSize: 14,
                     onPressed: () => widget.onRequestFileChange!(cleanPath),
                   ),
                 FlintButton(
+                  size: FlintButtonSize.toolbar,
                   icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
                   tooltip: _copied ? '已复制' : '复制全文',
-                  height: 30,
-                  iconSize: 14,
                   onPressed: _copy,
                 ),
               ],
@@ -1628,10 +1621,9 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                     const Spacer(),
                   if (!complete && !full)
                     FlintButton(
+                      size: FlintButtonSize.toolbar,
                       label: _loadingMore ? '读取中…' : '继续读取更多内容',
                       tonal: true,
-                      height: 30,
-                      fontSize: 12.5,
                       onPressed: _loadingMore ? null : _loadMore,
                     ),
                 ],

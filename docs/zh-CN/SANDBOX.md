@@ -23,18 +23,18 @@ Unix 上，组长正常退出、任务取消、超时和释放任务时都按相
 等接口托管。调用方须审批程序及其参数，并确保工作区直到进程启动都未被替换。
 现有 Stop Hook 审批规则和默认启动方式保持不变。
 
-Linux 仅运行 `/usr/bin/bwrap --version` 探测版本。探测成功不能保证内核允许创建命名空间
+Linux 仅在固定的系统位置运行 `bwrap --version` 探测版本。探测成功不能保证内核允许创建命名空间
 或挂载。Windows 和 macOS 报告 Bubblewrap 不可用。请求 `Bubblewrap` 时，若工具不可用，
 默认返回错误。只有显式设置 `allow_fallback_to_direct = true` 才允许回退，启动前可通过
 `plan.fell_back()` 确认。回退到直接执行时，即使 `allow_network = false`，程序仍保留
 当前用户的网络权限。沙箱设置或程序执行失败后不会自动改为直接执行。
 
-- 只读挂载 `/usr`、`/bin`、`/lib` 和存在时的 `/lib64`。单独挂载 `/proc`、`/dev`，
-  并为 `/tmp` 创建临时文件系统。
+- 只读挂载系统目录 `usr`、`bin`、`lib` 和存在时的 `lib64`。单独挂载 `proc`、`dev`，
+  并为 `tmp` 创建临时文件系统。
 - 工作区是唯一可读写的宿主绑定目录，也是初始工作目录。工作区和程序须使用绝对路径。
   规划器拒绝根目录、控制字符、空路径段、`.` 和 `..`。工作区不能与系统挂载冲突。
   在 Linux 上，即使显式回退，`command()` 仍要求工作区是已存在的目录，且路径已规范化。
   使用 Bubblewrap 时，程序必须在沙箱内可见。
 - 隔离 PID、IPC 和 UTS 命名空间，创建新会话（`--new-session`），并要求父进程退出时
   终止（`--die-with-parent`）。默认用 `--unshare-net` 隔离网络。
-  设置 `allow_network = true` 后，共享宿主网络并只读挂载 `/etc/resolv.conf`。
+  设置 `allow_network = true` 后，共享宿主网络并只读挂载宿主的 `resolv.conf`。

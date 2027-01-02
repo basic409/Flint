@@ -19,6 +19,10 @@ impl Jobs {
         self.running.contains_key(session)
     }
 
+    pub(super) fn sessions(&self) -> impl Iterator<Item = &String> {
+        self.running.keys()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.running.len()
     }

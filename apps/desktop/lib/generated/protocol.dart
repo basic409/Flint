@@ -2014,6 +2014,9 @@ sealed class DesktopCommand {
     'ReadUsage' => DesktopCommandReadUsage._decode(value),
     'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
     'Changes' => DesktopCommandChanges._decode(value),
+    'ListSessionSnapshots' => DesktopCommandListSessionSnapshots._decode(value),
+    'PreviewSnapshotDiff' => DesktopCommandPreviewSnapshotDiff._decode(value),
+    'RestoreSnapshot' => DesktopCommandRestoreSnapshot._decode(value),
     'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
     'Undo' => DesktopCommandUndo._decode(value),
     'Redo' => DesktopCommandRedo._decode(value),
@@ -3331,6 +3334,66 @@ final class DesktopCommandChanges extends DesktopCommand {
   };
 }
 
+final class DesktopCommandListSessionSnapshots extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandListSessionSnapshots({required this.sessionId});
+  factory DesktopCommandListSessionSnapshots._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandListSessionSnapshots(
+      sessionId: _string(json['session_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListSessionSnapshots',
+    'session_id': _string(sessionId),
+  };
+}
+
+final class DesktopCommandPreviewSnapshotDiff extends DesktopCommand {
+  final String sessionId;
+  final String snapshotId;
+  const DesktopCommandPreviewSnapshotDiff({
+    required this.sessionId,
+    required this.snapshotId,
+  });
+  factory DesktopCommandPreviewSnapshotDiff._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'snapshot_id'});
+    return DesktopCommandPreviewSnapshotDiff(
+      sessionId: _string(json['session_id']),
+      snapshotId: _string(json['snapshot_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'PreviewSnapshotDiff',
+    'session_id': _string(sessionId),
+    'snapshot_id': _string(snapshotId),
+  };
+}
+
+final class DesktopCommandRestoreSnapshot extends DesktopCommand {
+  final String sessionId;
+  final String snapshotId;
+  const DesktopCommandRestoreSnapshot({
+    required this.sessionId,
+    required this.snapshotId,
+  });
+  factory DesktopCommandRestoreSnapshot._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'snapshot_id'});
+    return DesktopCommandRestoreSnapshot(
+      sessionId: _string(json['session_id']),
+      snapshotId: _string(json['snapshot_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'RestoreSnapshot',
+    'session_id': _string(sessionId),
+    'snapshot_id': _string(snapshotId),
+  };
+}
+
 final class DesktopCommandCheckWorktree extends DesktopCommand {
   final String sessionId;
   final String turnId;
@@ -3911,6 +3974,78 @@ final class FileChange {
   };
 }
 
+final class SnapshotEntry {
+  final String snapshotId;
+  final String sessionId;
+  final String turnId;
+  final String relativePath;
+  final WireU64 createdAtMs;
+  final bool existedBefore;
+  final WireU64 sizeBytes;
+  const SnapshotEntry({
+    required this.snapshotId,
+    required this.sessionId,
+    required this.turnId,
+    required this.relativePath,
+    required this.createdAtMs,
+    required this.existedBefore,
+    required this.sizeBytes,
+  });
+  factory SnapshotEntry.fromJson(Object? value) {
+    final json = _object(value);
+    return SnapshotEntry(
+      snapshotId: _string(json['snapshot_id']),
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      relativePath: _string(json['relative_path']),
+      createdAtMs: WireU64.fromJson(json['created_at_ms']),
+      existedBefore: _boolean(json['existed_before']),
+      sizeBytes: WireU64.fromJson(json['size_bytes']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'snapshot_id': _string(snapshotId),
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'relative_path': _string(relativePath),
+    'created_at_ms': createdAtMs.toJson(),
+    'existed_before': _boolean(existedBefore),
+    'size_bytes': sizeBytes.toJson(),
+  };
+}
+
+final class SnapshotDiffPreview {
+  final String snapshotId;
+  final String relativePath;
+  final String unifiedDiff;
+  final bool hasConflictsOrDrifted;
+  final bool currentExists;
+  const SnapshotDiffPreview({
+    required this.snapshotId,
+    required this.relativePath,
+    required this.unifiedDiff,
+    required this.hasConflictsOrDrifted,
+    required this.currentExists,
+  });
+  factory SnapshotDiffPreview.fromJson(Object? value) {
+    final json = _object(value);
+    return SnapshotDiffPreview(
+      snapshotId: _string(json['snapshot_id']),
+      relativePath: _string(json['relative_path']),
+      unifiedDiff: _string(json['unified_diff']),
+      hasConflictsOrDrifted: _boolean(json['has_conflicts_or_drifted']),
+      currentExists: _boolean(json['current_exists']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'snapshot_id': _string(snapshotId),
+    'relative_path': _string(relativePath),
+    'unified_diff': _string(unifiedDiff),
+    'has_conflicts_or_drifted': _boolean(hasConflictsOrDrifted),
+    'current_exists': _boolean(currentExists),
+  };
+}
+
 final class WorktreeFileCheck {
   final String path;
   final bool matches;
@@ -4112,6 +4247,9 @@ sealed class DesktopReply {
         'UsageTotals' => DesktopReplyUsageTotals._decode(value),
         'BudgetSummary' => DesktopReplyBudgetSummary._decode(value),
         'Changes' => DesktopReplyChanges._decode(value),
+        'SessionSnapshots' => DesktopReplySessionSnapshots._decode(value),
+        'SnapshotDiff' => DesktopReplySnapshotDiff._decode(value),
+        'SnapshotRestored' => DesktopReplySnapshotRestored._decode(value),
         'WorktreeCheck' => DesktopReplyWorktreeCheck._decode(value),
         'ContextCompaction' => DesktopReplyContextCompaction._decode(value),
         'Trimmed' => DesktopReplyTrimmed._decode(value),
@@ -4882,6 +5020,60 @@ final class DesktopReplyChanges extends DesktopReply {
     'files': files.map((v) => v.toJson()).toList(growable: false),
     'next_before': _optional(nextBefore, _u32),
     'worktrees': worktrees?.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplySessionSnapshots extends DesktopReply {
+  final List<SnapshotEntry> snapshots;
+  final bool truncated;
+  const DesktopReplySessionSnapshots({
+    required this.snapshots,
+    required this.truncated,
+  });
+  factory DesktopReplySessionSnapshots._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySessionSnapshots(
+      snapshots: _list(json['snapshots'], SnapshotEntry.fromJson),
+      truncated: _boolean(json['truncated']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SessionSnapshots',
+    'snapshots': snapshots.map((v) => v.toJson()).toList(growable: false),
+    'truncated': _boolean(truncated),
+  };
+}
+
+final class DesktopReplySnapshotDiff extends DesktopReply {
+  final SnapshotDiffPreview preview;
+  const DesktopReplySnapshotDiff({required this.preview});
+  factory DesktopReplySnapshotDiff._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySnapshotDiff(
+      preview: SnapshotDiffPreview.fromJson(json['preview']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SnapshotDiff',
+    'preview': preview.toJson(),
+  };
+}
+
+final class DesktopReplySnapshotRestored extends DesktopReply {
+  final String? backupSnapshotId;
+  const DesktopReplySnapshotRestored({this.backupSnapshotId});
+  factory DesktopReplySnapshotRestored._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySnapshotRestored(
+      backupSnapshotId: _optional(json['backup_snapshot_id'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SnapshotRestored',
+    'backup_snapshot_id': _optional(backupSnapshotId, _string),
   };
 }
 

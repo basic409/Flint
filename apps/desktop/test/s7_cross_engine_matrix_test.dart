@@ -229,6 +229,7 @@ void main() {
       ('本地 CLI 引擎', '探测本机 CLI'),
       ('预算与上下文', '费用上限与上下文提醒'),
       ('项目验证', '任务结束前验证'),
+      ('常用提示模板', '新增模板'),
       ('编排与路由', '规划：Codex → 执行：One'),
     ]) {
       await tap(tester, find.text(label));
@@ -327,9 +328,12 @@ void main() {
         tester.widget<FlintComposer>(find.byType(FlintComposer));
     await tap(tester, find.text('跨引擎会话'));
     expect(find.text('→ One'), findsOneWidget);
+    final addImage = find.byKey(const ValueKey('composer-add-image'));
+    expect(addImage, findsNothing);
     await tap(tester, find.text('编排 · Codex'));
     await tap(tester, find.text('Local · One'));
     expect(composer().orchestrating, isFalse);
+    expect(addImage, findsOneWidget);
     expect(
       calls.whereType<DesktopCommandSelectPlanner>().last.enabled,
       isFalse,

@@ -101,20 +101,21 @@ class _FlintMcpTemplatePickerState extends State<FlintMcpTemplatePicker> {
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 8,
+      spacing: 12,
       children: [
         Text(
           '模板仅预填草稿，仍需确认程序信息并逐次人工审阅。',
           style: FlintText.style(size: 13, color: p.fg),
         ),
         Wrap(
-          spacing: 4,
-          runSpacing: 4,
+          spacing: FlintButtonSize.toolbarGap,
+          runSpacing: FlintButtonSize.toolbarGap,
           children: [
             for (final category in categories)
               Semantics(
                 selected: _category == category,
                 child: FlintButton(
+                  size: FlintButtonSize.toolbar,
                   label: category,
                   selected: _category == category,
                   onPressed: () => setState(() => _category = category),
@@ -146,14 +147,14 @@ class _TemplatePreview extends StatelessWidget {
     final access = template.suggestedReadOnly ? '建议只读' : '不声明只读';
 
     return Container(
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(16),
       decoration: BoxDecoration(
         color: p.bg,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(FlintButtonSize.radius + 16),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 6,
+        spacing: 10,
         children: [
           Text(
             template.title,
