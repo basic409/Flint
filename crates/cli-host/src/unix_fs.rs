@@ -19,7 +19,7 @@ fn leaf(name: &OsStr) -> io::Result<&OsStr> {
     Ok(name)
 }
 
-fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
+pub fn directory(parent: &File, name: &OsStr) -> io::Result<File> {
     let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     Ok(openat(parent, leaf(name)?, flags, Mode::empty())?.into())
 }

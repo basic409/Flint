@@ -17,9 +17,17 @@ name: Performance gate
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_NET_OFFLINE: "true"
+  RUSTUP_AUTO_INSTALL: "0"
+
 jobs:
   perf:
-    name: Performance gate (${{ matrix.os }})
+    name: Performance gate (${{ matrix.os }}, x64)
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -30,22 +38,38 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
 
-      - name: Build locked release benchmarks
-        id: build
-        run: cargo build --release --locked -p seed_heavy_db -p pty_flood
+      - name: Restore offline performance dependencies
+        uses: actions/cache/restore@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          fail-on-cache-miss: true
+          key: perf-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+          path: |
+            ~/.rustup/toolchains/1.*-x86_64-*
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
 
-      - name: HeavyDB-v1 recent history
+      - name: Check native architecture and pinned toolchain
+        run: |
+          test "$RUNNER_ARCH" = X64
+          rustc --version
+          cargo --version
+
+      - name: Build locked release benchmarks offline
+        id: build
+        run: cargo build --release --locked --offline -p seed_heavy_db -p pty_flood
+
+      - name: HeavyDB-v1 startup, recent history, session paging and budget
         env:
           P99_US: ${{ inputs.p99_us }}
         run: |
           set -o pipefail
           args=()
           if [[ -n "$P99_US" ]]; then args+=(--p99-us "$P99_US"); fi
-          cargo run --release --locked --quiet -p seed_heavy_db -- check --markdown "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo run --release --locked --offline --quiet -p seed_heavy_db -- --check --markdown "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: PTY flood and retained tail
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -55,4 +79,4 @@ jobs:
           set -o pipefail
           args=()
           if [[ -n "$MIN_LINES_PER_SEC" ]]; then args+=(--min-lines-per-sec "$MIN_LINES_PER_SEC"); fi
-          cargo run --release --locked --quiet -p pty_flood -- check --markdown "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo run --release --locked --offline --quiet -p pty_flood -- check --markdown "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"

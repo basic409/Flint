@@ -5,7 +5,7 @@ use std::io::{self, Write};
 pub mod timing;
 
 pub const LINES: usize = 100_000;
-const BODY: &str = " Flint ANSI 0123456789abcdefghijklmnopqrstuvwxyz 中文日志 0123456789abcdefghijklmnopqrstuvwxyz";
+pub const BODY: &str = " Flint ANSI 0123456789abcdefghijklmnopqrstuvwxyz 中文日志 0123456789abcdefghijklmnopqrstuvwxyz";
 
 /// Report the midpoint after flushing the first half. Never wait for a reader.
 pub fn emit(halfway: impl FnOnce() -> io::Result<()>) -> io::Result<()> {

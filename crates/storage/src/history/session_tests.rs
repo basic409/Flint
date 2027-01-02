@@ -1,6 +1,280 @@
 use super::*;
 use crate::{Artifact, ArtifactKind, SnapshotFile, SnapshotRecord, StoredText};
 
+fn sample_goal() -> SessionGoalRecord {
+    SessionGoalRecord {
+        objective: "修复导出\n保留格式".into(),
+        criteria: vec![
+            GoalCriterion {
+                id: "csv".into(),
+                text: "保留表头".into(),
+                done: true,
+            },
+            GoalCriterion {
+                id: "utf8".into(),
+                text: "中文、引号和 \"换行\"\r\n可读".into(),
+                done: false,
+            },
+        ],
+        status: GoalStatus::Active,
+    }
+}
+
+#[test]
+fn session_goal_json_preserves_the_public_fields_and_status() -> Result<()> {
+    let mut goal = sample_goal();
+    let value = json!({
+        "objective": "修复导出\n保留格式",
+        "status": "active",
+        "criteria": [
+            {"id": "csv", "text": "保留表头", "done": true},
+            {"id": "utf8", "text": "中文、引号和 \"换行\"\r\n可读", "done": false}
+        ]
+    });
+    assert_eq!(Value::from(&goal), value);
+    assert_eq!(SessionGoalRecord::try_from(&value)?, goal);
+    assert_eq!(
+        GoalCriterion::try_from(&value["criteria"][0])?,
+        goal.criteria[0]
+    );
+    goal.status = GoalStatus::Completed;
+    goal.criteria.clear();
+    let value = Value::from(&goal);
+    assert_eq!(value["status"], "completed");
+    assert_eq!(value["criteria"], json!([]));
+    assert_eq!(SessionGoalRecord::try_from(&value)?, goal);
+    Ok(())
+}
+
+#[test]
+fn session_goal_migrates_existing_catalog_and_survives_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.db.execute_batch(
+        "CREATE TABLE desktop_sessions(
+            id INTEGER PRIMARY KEY, title TEXT NOT NULL, custom_title INTEGER NOT NULL,
+            pinned INTEGER NOT NULL, archived INTEGER NOT NULL, updated_at INTEGER NOT NULL
+         ) STRICT;
+         INSERT INTO desktop_sessions VALUES(7,'旧标题',1,1,0,42)",
+    )?;
+    assert_eq!(History::read_only(temp.path())?.session_goal(7)?, None);
+    db.init_desktop()?;
+    assert!(db.db.column_exists(None, "desktop_sessions", "goal_json")?);
+    assert_eq!(db.chat_title(7)?, "旧标题");
+    assert_eq!(db.session_goal(7)?, None);
+    let goal = sample_goal();
+    db.set_session_goal(7, Some(&goal))?;
+    db.rename_session(7, "新标题")?;
+    db.archive_session(7, true)?;
+    drop(db);
+
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.init_desktop()?;
+    assert_eq!(db.session_goal(7)?, Some(goal));
+    let archived = db.chat_sessions_in(None, true)?.0;
+    assert_eq!(archived[0].label, "新标题");
+    assert_eq!(archived[0].pinned, Some(true));
+    db.delete_session(7)?;
+    assert!(db.session_goal(7).is_err());
+    Ok(())
+}
+
+#[test]
+fn session_goal_updates_only_its_chat_and_advances_the_catalog_clock() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    db.create_chat()?;
+    let updated = || {
+        db.db.query_row(
+            "SELECT updated_at FROM desktop_sessions WHERE id=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    let mut goal = sample_goal();
+    assert_eq!(db.toggle_goal_criterion(1, "csv", false)?, None);
+    db.set_session_goal(1, Some(&goal))?;
+    assert_eq!(db.chat_sessions(None)?.0[0].session_id, "chat-1");
+    let first = updated()?;
+    assert_eq!(db.session_goal(2)?, None);
+    assert!(db.toggle_goal_criterion(1, "missing", true).is_err());
+    assert_eq!(db.session_goal(1)?.as_ref(), Some(&goal));
+    assert_eq!(updated()?, first);
+
+    goal.criteria[1].done = true;
+    assert_eq!(
+        db.toggle_goal_criterion(1, "utf8", true)?.as_ref(),
+        Some(&goal)
+    );
+    assert_eq!(updated()?, first + 1);
+    db.toggle_goal_criterion(1, "utf8", true)?;
+    assert_eq!(updated()?, first + 1);
+    goal.criteria[0].done = false;
+    db.toggle_goal_criterion(1, "csv", false)?;
+    assert_eq!(db.session_goal(1)?.as_ref(), Some(&goal));
+    goal.objective = "导出已验收".into();
+    goal.status = GoalStatus::Completed;
+    db.set_session_goal(1, Some(&goal))?;
+    drop(db);
+
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    assert_eq!(db.session_goal(1)?, Some(goal));
+    db.set_session_goal(1, None)?;
+    assert_eq!(db.session_goal(1)?, None);
+    assert_eq!(History::read_only(temp.path())?.session_goal(1)?, None);
+    Ok(())
+}
+
+#[test]
+fn session_goal_rejects_unknown_chat_for_all_operations() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    assert!(db.session_goal(1).is_err());
+    assert!(db.set_session_goal(1, Some(&sample_goal())).is_err());
+    assert!(db.set_session_goal(1, None).is_err());
+    assert!(db.toggle_goal_criterion(1, "csv", true).is_err());
+    assert!(!db.has_chat(1)?);
+    Ok(())
+}
+
+#[test]
+fn session_goal_validates_unicode_limits_and_keeps_the_previous_record() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    let goal = SessionGoalRecord {
+        objective: "🌿".repeat(512),
+        criteria: (0..20)
+            .map(|i| GoalCriterion {
+                id: format!("🌿{i:02}{}", "🌿".repeat(61)),
+                text: "🍀".repeat(256),
+                done: i % 2 == 0,
+            })
+            .collect(),
+        status: GoalStatus::Active,
+    };
+    db.set_session_goal(1, Some(&goal))?;
+    let anchor = History::format_goal_anchor(&goal);
+    assert_eq!(anchor.lines().count(), 21);
+    for (line, item) in anchor.lines().skip(1).zip(&goal.criteria) {
+        assert!(line.contains(&item.id));
+        assert!(line.ends_with(&item.text));
+    }
+
+    let reject = |invalid: &SessionGoalRecord| {
+        assert!(matches!(
+            db.set_session_goal(1, Some(invalid)),
+            Err(HistoryError::Invalid(_))
+        ));
+    };
+    for objective in ["", " \n ", "a\0b", "x\t", &"中".repeat(513)] {
+        let mut invalid = sample_goal();
+        invalid.objective = objective.into();
+        reject(&invalid);
+    }
+    for text in ["", " \r\n ", "bad\u{7f}", &"中".repeat(257)] {
+        let mut invalid = sample_goal();
+        invalid.criteria[0].text = text.into();
+        reject(&invalid);
+    }
+    for id in ["", " ", "a\nb", "bad\0", "utf8", &"中".repeat(65)] {
+        let mut invalid = sample_goal();
+        invalid.criteria[0].id = id.into();
+        reject(&invalid);
+    }
+    let mut too_many = goal.clone();
+    too_many.criteria.push(sample_goal().criteria.remove(0));
+    reject(&too_many);
+    assert_eq!(db.session_goal(1)?, Some(goal));
+    Ok(())
+}
+
+#[test]
+fn session_goal_concurrent_checks_preserve_both_changes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    let mut expected = sample_goal();
+    db.set_session_goal(1, Some(&expected))?;
+    let first = History::open(temp.path())?;
+    let second = History::open(temp.path())?;
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| -> Result<()> {
+        let start = &barrier;
+        let a = scope.spawn(move || {
+            start.wait();
+            first.toggle_goal_criterion(1, "csv", false)
+        });
+        let b = scope.spawn(move || {
+            start.wait();
+            second.toggle_goal_criterion(1, "utf8", true)
+        });
+        assert!(a.join().expect("first writer")?.is_some());
+        assert!(b.join().expect("second writer")?.is_some());
+        Ok(())
+    })?;
+    expected.criteria[0].done = false;
+    expected.criteria[1].done = true;
+    assert_eq!(db.session_goal(1)?, Some(expected));
+    Ok(())
+}
+
+#[test]
+fn session_goal_damaged_json_is_reported_and_can_be_cleared() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = History::open(temp.path())?;
+    db.init_desktop()?;
+    db.create_chat()?;
+    for invalid in [
+        "{",
+        "null",
+        r#"{"objective":"test","status":"active"}"#,
+        r#"{"objective":"test","status":"unknown","criteria":[]}"#,
+        r#"{"objective":"test","status":"active","criteria":[],"extra":true}"#,
+        r#"{"objective":"test","status":"active","criteria":[{"id":"csv","text":"a","done":true,"extra":1}]}"#,
+        r#"{"objective":" ","status":"active","criteria":[]}"#,
+        r#"{"objective":"test","status":"active","criteria":[{"id":"csv","text":"a","done":1}]}"#,
+        &" ".repeat(MAX_GOAL_BYTES + 1),
+    ] {
+        db.db.execute(
+            "UPDATE desktop_sessions SET goal_json=?1 WHERE id=1",
+            [invalid],
+        )?;
+        assert!(matches!(db.session_goal(1), Err(HistoryError::Invalid(_))));
+        assert!(matches!(
+            db.toggle_goal_criterion(1, "csv", true),
+            Err(HistoryError::Invalid(_))
+        ));
+        db.set_session_goal(1, None)?;
+        assert_eq!(db.session_goal(1)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn session_goal_anchor_has_stable_status_and_ordered_checkmarks() {
+    let mut goal = sample_goal();
+    let expected = "会话目标（进行中） 修复导出 保留格式\n- [x] csv 保留表头\n- [ ] utf8 中文、引号和 \"换行\" 可读";
+    assert_eq!(History::format_goal_anchor(&goal), expected);
+    goal.status = GoalStatus::Completed;
+    assert_eq!(
+        History::format_goal_anchor(&goal),
+        expected.replace("进行中", "已完成")
+    );
+    goal.criteria.clear();
+    assert_eq!(
+        History::format_goal_anchor(&goal),
+        "会话目标（已完成） 修复导出 保留格式"
+    );
+}
+
 #[test]
 fn desktop_indexes_survive_every_supported_upgrade_and_reopen() -> Result<()> {
     let upgrades = [
