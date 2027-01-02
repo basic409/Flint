@@ -15,16 +15,18 @@ mod provider;
 pub mod retry;
 mod runtime_env;
 mod sse;
-pub use conversation::{ModelCall, ToolConversation, ToolRound};
+pub use conversation::{
+    ContextWatermark, ModelCall, ToolConversation, ToolRound, stale_tool_summary,
+};
 mod stable_prefix;
 mod stop_hook;
 pub mod web_tools;
 pub mod worktree_cockpit;
 
 pub use accounting::{
-    AccountingError, ChargeGroups, CostAggregate, CostConversion, CostSubtotal, PriceSnapshot,
-    SnapshotWrite, TurnBudget, UsageLedger, aggregate_costs, cache_write_pays_off,
-    calculate_cost_snapshot,
+    AccountingError, BudgetWatermarks, ChargeGroups, CostAggregate, CostConversion, CostSubtotal,
+    PriceSnapshot, SnapshotWrite, SpendWatermark, TurnBudget, UsageLedger, aggregate_costs,
+    cache_write_pays_off, calculate_cost_snapshot,
 };
 pub use http::{
     ApiKey, ByokClient, ByokEventStream, CancellationToken, ChatMessage, ChatRequest, FetchedModel,

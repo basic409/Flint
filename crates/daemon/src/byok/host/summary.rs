@@ -1,8 +1,8 @@
 //! One bounded, tool-free summary request on the existing blocking chat worker.
 //! Only an accepted, complete summary replaces the previous source cursor.
 use super::*;
-use flint_core::{ByokError, ProviderEvent, ToolConversation, TurnBudget};
-use flint_protocol::{CompactionState, Payload, Usage};
+use flint_core::{BudgetWatermarks, ByokError, ProviderEvent, ToolConversation, TurnBudget};
+use flint_protocol::{BudgetConfig, CompactionState, InlineText, Payload, Usage};
 use flint_storage::{AskWriter, History, SummaryBatch};
 use std::time::Instant;
 
@@ -10,6 +10,8 @@ pub(super) struct Allowance {
     pub budget: TurnBudget,
     pub deadline: Instant,
     pub summary_bytes: usize,
+    session_warned: bool,
+    daily_warned: bool,
 }
 
 impl Allowance {
@@ -18,6 +20,80 @@ impl Allowance {
             budget: TurnBudget::new(50_000_000),
             deadline: Instant::now() + timeout,
             summary_bytes: 0,
+            session_warned: false,
+            daily_warned: false,
+        }
+    }
+
+    /// Advisory only. The desktop owns send confirmations. Never arm an
+    /// approval slot, consume the hard allowance or stop a tool/verification
+    /// batch because the advisory ledger or the notice is unavailable.
+    pub(super) fn warn_before_request(
+        &mut self,
+        store: &Path,
+        session: &str,
+        mut config: BudgetConfig,
+        writer: &mut AskWriter<'_>,
+        notify: &watch::Sender<Option<u64>>,
+    ) {
+        if self.session_warned {
+            config.session_budget_usd_micros = None;
+        }
+        if self.daily_warned {
+            config.daily_budget_usd_micros = None;
+        }
+        let Ok(levels) = BudgetWatermarks::read(store, session, config) else {
+            return;
+        };
+        for (id, label, level, warned) in [
+            (
+                "budget-session",
+                "本会话",
+                levels.session,
+                &mut self.session_warned,
+            ),
+            (
+                "budget-workspace-day",
+                "本工作区今日（UTC）",
+                levels.workspace_day,
+                &mut self.daily_warned,
+            ),
+        ] {
+            let Some(level) = level.filter(|s| s.reached) else {
+                continue;
+            };
+            let Some(known) = &level.known_usd else {
+                continue;
+            };
+            let detail = format!(
+                "{label}已知费用 {known} 美元，已达到 {} 美元的预算。",
+                level.limit_usd()
+            );
+            let partial = if level.has_unknown {
+                "部分请求费用未知。"
+            } else {
+                ""
+            };
+            let Ok(output) = InlineText::try_from(format!("{detail}{partial}当前任务将继续。"))
+            else {
+                continue;
+            };
+            if writer
+                .record_workflow(&Payload::ToolStarted {
+                    call_id: id.into(),
+                    tool: "预算提醒".into(),
+                    detail: Some(detail),
+                })
+                .is_ok()
+            {
+                *warned = true;
+                let _ = writer.record_workflow(&Payload::ToolCompleted {
+                    call_id: id.into(),
+                    success: true,
+                    output: Some(output),
+                });
+                notify.send_replace(None);
+            }
         }
     }
 }
@@ -181,13 +257,24 @@ impl Job<'_> {
             return Ok(());
         }
         allowance.summary_bytes = prepared.bytes();
+        let mut db = History::open(self.store)?;
+        if matches!(self.route, Route::Api(_))
+            && let Ok(settings) = db.desktop_settings()
+        {
+            allowance.warn_before_request(
+                self.store,
+                &self.task.session_id,
+                settings.budget,
+                writer,
+                self.notify,
+            );
+        }
         writer.record_step_usage(&meter.initial)?;
         writer.record_workflow(&Payload::ToolStarted {
             call_id: "context-summary".into(),
             tool: "summarize_context".into(),
             detail: None,
         })?;
-        let mut db = History::open(self.store)?;
         self.notify.send_replace(None);
         let mut cost = None;
         let result = match prepared {

@@ -3,6 +3,9 @@ use rust_decimal::Decimal;
 use std::{collections::BTreeMap, str::FromStr};
 use thiserror::Error;
 
+mod soft_budget;
+pub use soft_budget::{BudgetWatermarks, SpendWatermark};
+
 const TOKENS_PER_MILLION: u32 = 1_000_000;
 const MAX_EXACT_SCALE: u32 = 28;
 

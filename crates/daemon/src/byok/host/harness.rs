@@ -585,7 +585,7 @@ impl Turn<'_> {
         review: &mut Option<orchestration::Review>,
     ) -> Result<String> {
         let mut audit = History::open(self.store)?;
-        let compression = audit.desktop_settings()?.compression;
+        let settings = audit.desktop_settings()?;
         let deadline = self.allowance.deadline;
         let mut hooks = hooks::Lifecycle::freeze(self);
         let mut verification = verification::Verification::freeze(self, native, &audit, deadline)?;
@@ -669,12 +669,15 @@ impl Turn<'_> {
                 }
             }
             if let Some(child) = work {
-                child.step.transcript.compact_requested()?;
+                child
+                    .step
+                    .transcript
+                    .prepare_context(settings.compression, settings.budget)?;
                 if !child.step.read_only() {
                     peers.define(&mut child.step.transcript, &audit)?;
                 }
             } else {
-                conversation.compact_requested()?;
+                conversation.prepare_context(settings.compression, settings.budget)?;
                 if *self.config.role() == ModelRole::Executor {
                     peers.define(&mut conversation, &audit)?;
                 }
@@ -725,6 +728,15 @@ impl Turn<'_> {
             }
             if executor.is_some() {
                 remaining_bytes -= request_bytes;
+            }
+            if matches!(route, Route::Api(_)) {
+                self.allowance.warn_before_request(
+                    self.store,
+                    &self.task.session_id,
+                    settings.budget,
+                    &mut self.writer,
+                    self.notify,
+                );
             }
             let mut initial = meter.initial.clone();
             initial.request_id.clone_from(&chat.request_id);
@@ -812,6 +824,11 @@ impl Turn<'_> {
                 Some(child) => &mut child.step.transcript,
                 None => &mut conversation,
             };
+            transcript.observe_request(
+                last_usage.as_deref(),
+                meter.initial.context_limit,
+                request_bytes,
+            );
             if round.is_none() && matches!(finish_reason.as_deref(), Some("length" | "max_tokens"))
             {
                 if length_continuations < 2 {
@@ -849,32 +866,6 @@ impl Turn<'_> {
                     child.abort(self)?;
                 }
                 return Err(ByokError::BudgetExceeded.into());
-            }
-            // Only reclaim results the model has already seen. A new batch is
-            // appended below and must survive its first trip to the provider.
-            if compression.auto_enabled && compression.is_valid() {
-                let window = meter
-                    .initial
-                    .context_limit
-                    .map_or(128 * 1024, |n| n as usize);
-                if let Some(threshold) = compression.threshold(window) {
-                    let used = usage
-                        .and_then(|u| {
-                            u.context_used
-                                .or(u.input_tokens)
-                                .map(|n| n.saturating_add(u.output_tokens.unwrap_or(0)) as usize)
-                        })
-                        .unwrap_or_else(|| request_bytes.div_ceil(3));
-                    if used >= threshold {
-                        self.trim.request()?;
-                        transcript.compact_requested()?;
-                    }
-                } else {
-                    transcript.prepare_replay(
-                        usage.and_then(|u| u.cache_read_tokens),
-                        usage.and_then(|u| u.input_tokens),
-                    )?;
-                }
             }
             let mut expansion_left = transcript.expansion_limit();
             let excerpt_bytes =
@@ -1233,8 +1224,12 @@ impl Turn<'_> {
                     if success {
                         failed_operations.remove(&operation);
                         edited |= edit;
-                        if edit && let Some(child) = work {
-                            child.step.changed.insert(operation.1);
+                        if edit {
+                            conversation.note_edit(&operation.1);
+                            if let Some(child) = work {
+                                child.step.transcript.note_edit(&operation.1);
+                                child.step.changed.insert(operation.1);
+                            }
                         }
                     } else {
                         failed_operations.insert(operation);
@@ -1243,38 +1238,27 @@ impl Turn<'_> {
                 let warn = self.loop_guard.observe(key, &call.name, success, &output);
                 hooks.after_tool(self, call, success, &mut output);
                 let stored = self.writer.record_tool_result(&id, success, &output)?;
-                let mut model_output = if let StoredText::External {
-                    hash,
-                    bytes,
-                    preview,
-                } = stored
-                {
-                    let header = format!(
-                        "[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n"
-                    );
-                    let large = output.len() > output::FULL_RESULT_LIMIT;
-                    let brief = if large {
-                        format!("{header}{}", output::excerpt(&output, 768))
-                    } else {
-                        let preview = preview.as_str();
-                        format!("{header}{}", &preview[..preview.floor_char_boundary(1024)])
-                    };
-                    let expanded = if large {
-                        format!("{header}{}", output::excerpt(&output, excerpt_bytes))
-                    } else {
-                        output
-                    };
-                    if (executor.is_some() && work.is_none()) || expanded.len() > expansion_left {
-                        brief
-                    } else {
-                        expansion_left -= expanded.len();
-                        let from_end = batch_size - results.len() - 1;
-                        summaries.push((from_end, brief, self.trim.register()?));
-                        expanded
+                let (mut model_output, brief) = replay_output(
+                    call,
+                    output,
+                    stored,
+                    excerpt_bytes,
+                    &mut expansion_left,
+                    executor.is_some() && work.is_none(),
+                );
+                if let Some(mut brief) = brief {
+                    if warn {
+                        brief.push_str(loop_guard::CORRECTION);
                     }
-                } else {
-                    output
-                };
+                    let from_end = batch_size - results.len() - 1;
+                    let path = match call.name.as_str() {
+                        "read_file" | "read_lines" => {
+                            call.arguments["path"].as_str().map(str::to_owned)
+                        }
+                        _ => None,
+                    };
+                    summaries.push((from_end, brief, self.trim.register()?, path));
+                }
                 if warn {
                     model_output.push_str(loop_guard::CORRECTION);
                 }
@@ -1285,8 +1269,8 @@ impl Turn<'_> {
                 .as_mut()
                 .map_or(&mut conversation, |child| &mut child.step.transcript);
             transcript.append(round, results)?;
-            for (index, summary, requested) in summaries {
-                transcript.remember_summary(index, summary, requested)?;
+            for (index, summary, requested, path) in summaries {
+                transcript.remember_tool_summary(index, summary, requested, path.as_deref())?;
             }
         }
         if let Some(child) = work.take() {
@@ -1679,6 +1663,51 @@ impl Inbox {
     }
 }
 
+// History has already stored the original. Only these two replay forms can
+// enter the model transcript, and neither can replace the stored artifact.
+fn replay_output(
+    call: &ModelCall,
+    output: String,
+    stored: StoredText,
+    excerpt_bytes: usize,
+    expansion_left: &mut usize,
+    planner: bool,
+) -> (String, Option<String>) {
+    let digest = flint_core::stale_tool_summary(call, &output);
+    let StoredText::External {
+        hash,
+        bytes,
+        preview,
+    } = stored
+    else {
+        return (output, digest);
+    };
+    let header =
+        format!("[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n");
+    let large = output.len() > output::FULL_RESULT_LIMIT;
+    let brief = digest.unwrap_or_else(|| {
+        if large {
+            output::excerpt(&output, 768)
+        } else {
+            let preview = preview.as_str();
+            preview[..preview.floor_char_boundary(1024)].to_owned()
+        }
+    });
+    let brief = format!("{header}{brief}");
+    let expanded = if large {
+        format!("{header}{}", output::excerpt(&output, excerpt_bytes))
+    } else {
+        output
+    };
+    if planner || expanded.len() > *expansion_left {
+        (brief, None)
+    } else {
+        *expansion_left -= expanded.len();
+        let smaller = brief.len() < expanded.len();
+        (expanded, smaller.then_some(brief))
+    }
+}
+
 fn brief(text: &str) -> String {
     text[..text.floor_char_boundary(1536)].to_owned()
 }
@@ -1910,5 +1939,287 @@ fn dispatch(
             native.shell_location(ctx, &arg.operation)
         }
         _ => Err(invalid()),
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::super::{
+        AgentBackend, ApiKey, AskConfig, AskPricing, BackendControl, CostConversion, Engine,
+        ExecutionWorker, PriceBook, ProviderFormat, SessionBackend, TurnRoutes,
+    };
+    use super::*;
+    use flint_core::{EffectivePrice, PricePriority, PriceSnapshot};
+    use futures_util::StreamExt;
+    use std::fs;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    // Loopback only. Capture the actual provider-native request bodies.
+    async fn respond(
+        listener: &TcpListener,
+        calls: &[(&str, Value)],
+        metered: bool,
+    ) -> TestResult<Value> {
+        let (socket, _) = listener.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut length = None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await? == 0 || line.trim().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = Some(value.trim().parse::<usize>()?);
+            }
+        }
+        let mut body = vec![0; length.ok_or("missing body")?];
+        reader.read_exact(&mut body).await?;
+        let choice = if calls.is_empty() {
+            json!({"delta":{"content":"done"},"finish_reason":"stop"})
+        } else {
+            let tools: Vec<_> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, (name, args))| {
+                    json!({"index":i,"id":format!("call-{i}"),"type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}})
+                })
+                .collect();
+            json!({"delta":{"tool_calls":tools},"finish_reason":"tool_calls"})
+        };
+        let mut reply = format!("data: {}\n\n", json!({"choices":[choice]}));
+        if metered {
+            let usage = json!({"choices":[],"usage":{"prompt_tokens":8000,"completion_tokens":1,
+                "prompt_tokens_details":{"cached_tokens":0}}});
+            reply.push_str(&format!("data: {usage}\n\n"));
+        }
+        reply.push_str("data: [DONE]\n\n");
+        let header = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reply.len()
+        );
+        let socket = reader.get_mut();
+        socket.write_all(header.as_bytes()).await?;
+        socket.write_all(reply.as_bytes()).await?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
+    #[tokio::test]
+    async fn budget_warning_waits_for_approved_batch_and_keeps_snapshots_and_verification()
+    -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("workspace");
+        fs::create_dir(&root)?;
+        let root = fs::canonicalize(root)?;
+        let cold = format!("{}COLD_END", "旧".repeat(2000));
+        let active = format!("{}ACTIVE_END", "新".repeat(2000));
+        fs::write(root.join("old.txt"), &cold)?;
+        fs::write(root.join("active.txt"), &active)?;
+        fs::write(root.join("obsolete.txt"), "obsolete")?;
+        // A nested temp directory must never be treated as a writable
+        // non-repository. Exercise a genuine isolated desktop checkout.
+        for args in [
+            &["init", "-q", "-b", "fixture"][..],
+            &["add", "--", "active.txt", "old.txt", "obsolete.txt"],
+            &["commit", "--no-gpg-sign", "-qm", "fixture"],
+        ] {
+            let git = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@local.invalid",
+                ])
+                .args(args)
+                .output()?;
+            assert!(git.status.success(), "fixture Git failed");
+        }
+        let mut owner = ExecutionWorker::acquire(&dir.path().join("store"))?;
+        owner.history.init_desktop()?;
+        let workspace = owner
+            .history
+            .add_workspace("sample", root.to_str().ok_or("path")?)?;
+        let session = owner
+            .history
+            .create_chat_in(Some(workspace.workspace_id))?
+            .session_id;
+        let mut settings = owner.history.desktop_settings()?;
+        settings.budget.session_budget_usd_micros = Some(8001);
+        settings.budget.daily_budget_usd_micros = Some(8001);
+        owner.history.save_desktop_settings(&settings, None)?;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let book = PriceBook::new(vec![EffectivePrice {
+            provider: "local".into(),
+            model: "mock".into(),
+            priority: PricePriority::UserOverride,
+            effective_from_ms: 0,
+            effective_until_ms: None,
+            prices: PriceSnapshot {
+                source: "test".into(),
+                version: "1".into(),
+                currency: "USD".into(),
+                effective_from_ms: None,
+                input_tier: None,
+                input_price: Some("1".into()),
+                output_price: Some("1".into()),
+                cache_read_price: None,
+                cache_write_price: None,
+            },
+        }])?;
+        let primary = Route::Api(AskConfig {
+            endpoint: format!("http://{}/v1/chat/completions", listener.local_addr()?),
+            api_key: ApiKey::new(getrandom::u64().map_err(std::io::Error::other)?.to_string()),
+            provider: "local".into(),
+            model: "mock".into(),
+            role: ModelRole::Executor,
+            format: ProviderFormat::OpenAiCompatible,
+            system: None,
+            reasoning_effort: None,
+            max_tokens: 512,
+            timeout: Duration::from_secs(30),
+            context_limit: Some(10_000),
+            pricing: Some(AskPricing {
+                book,
+                conversion: CostConversion {
+                    display_currency: "USD".into(),
+                    exchange_rate: "1".into(),
+                    multiplier: "1".into(),
+                },
+            }),
+        });
+        let routes = TurnRoutes {
+            primary,
+            chat_id: crate::desktop::chat_number(&session),
+            mcp: Default::default(),
+            rules: vec![],
+            images: vec![],
+            summarizer: None,
+            executor: None,
+        };
+        let (capture, _terminal) = flint_cli_host::terminal();
+        let host = SessionBackend::open_chat(
+            &owner,
+            &session,
+            Engine::Byok(Box::new(routes)),
+            Some(root.clone()),
+            capture,
+        )
+        .await?;
+        let mut events = host
+            .start(StartTask {
+                session_id: session.clone(),
+                task_id: "edit".into(),
+                turn_id: "edit-turn".into(),
+                mode: AgentMode::SandboxAuto,
+                prompt: "edit".into(),
+            })
+            .await
+            .map_err(|err| format!("start: {err:?}"))?;
+        let provider = async {
+            respond(
+                &listener,
+                &[
+                    ("read_file", json!({"path":"active.txt"})),
+                    ("read_file", json!({"path":"old.txt"})),
+                ],
+                false,
+            )
+            .await?;
+            let expanded = respond(
+                &listener,
+                &[
+                    ("delete_file", json!({"path":"obsolete.txt"})),
+                    (
+                        "replace_in_file",
+                        json!({"path":"active.txt","old_text":"ACTIVE_END","new_text":"updated"}),
+                    ),
+                ],
+                true,
+            )
+            .await?;
+            assert!(expanded["messages"].to_string().contains("COLD_END"));
+            let replay = respond(
+                &listener,
+                &[("read_file", json!({"path":"active.txt","max_bytes":12}))],
+                false,
+            )
+            .await?;
+            let text = replay["messages"].to_string();
+            assert!(text.contains("ACTIVE_END") && text.contains("[read_file old.txt"));
+            assert!(!text.contains("COLD_END"));
+            respond(&listener, &[], false).await?;
+            TestResult::Ok(())
+        };
+        let consume = async {
+            let mut checkout = None;
+            let mut checkpoints = Vec::new();
+            let mut warnings = Vec::new();
+            let mut verified = false;
+            let mut approved = false;
+            while let Some(item) = events.next().await {
+                match item.map_err(|_| "event")?.payload {
+                    Payload::Error { code, message, .. } => {
+                        return Err(format!("{code}: {message} (approved={approved}, writes={}, warnings={warnings:?}, verifying={verified})", checkpoints.len()).into());
+                    }
+                    Payload::WorktreeUpdated { path, .. } => checkout = Some(PathBuf::from(path)),
+                    Payload::ApprovalRequested { request_id, .. } => {
+                        assert!(warnings.is_empty());
+                        host.control(BackendControl::Reply {
+                            task_id: "edit".into(),
+                            request_id,
+                            approved: true,
+                        })
+                        .await
+                        .map_err(|_| "approval")?;
+                        approved = true;
+                    }
+                    Payload::CheckpointSaved { checkpoint_id } => checkpoints.push(checkpoint_id),
+                    Payload::ToolStarted { call_id, .. } if call_id.starts_with("budget-") => {
+                        assert!(approved && checkpoints.len() == 2);
+                        let tree = checkout.as_ref().ok_or("missing checkout")?;
+                        assert!(fs::read_to_string(tree.join("active.txt"))?.ends_with("updated"));
+                        assert!(!tree.join("obsolete.txt").exists());
+                        warnings.push(call_id);
+                    }
+                    Payload::TaskStateChanged {
+                        state: TaskState::Verifying,
+                    } => verified = true,
+                    Payload::TaskStateChanged {
+                        state: TaskState::Completed,
+                    } => {
+                        assert!(verified);
+                        assert_eq!(warnings, ["budget-session", "budget-workspace-day"]);
+                        return TestResult::Ok(checkpoints);
+                    }
+                    _ => {}
+                }
+            }
+            Err("turn did not complete".into())
+        };
+        let (_, ids) = tokio::time::timeout(Duration::from_secs(35), async {
+            tokio::try_join!(provider, consume)
+        })
+        .await??;
+        host.shutdown().await?;
+        assert_eq!(fs::read_to_string(root.join("active.txt"))?, active);
+        let snapshot = owner.history.snapshot(&ids[1])?.ok_or("snapshot")?;
+        let flint_storage::StoredBytes::External { hash, bytes } = snapshot.files[0].content else {
+            return Err("missing pre-write content".into());
+        };
+        let blobs = owner.history.blobs();
+        assert_eq!(blobs.read_range(hash, 0, bytes)?, active.as_bytes());
+        assert_eq!(
+            blobs.read_range(blake3::hash(cold.as_bytes()), 0, cold.len() as u64)?,
+            cold.as_bytes()
+        );
+        Ok(())
     }
 }

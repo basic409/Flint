@@ -1,6 +1,8 @@
 //! Provider-native tool transcripts. Only complete, validated rounds are dispatched.
 use crate::{ByokError, PrefixEntry, PrefixFingerprint, ProviderFormat, StablePrefixInput};
 use serde_json::{Value, json};
+mod compaction;
+pub use compaction::{ContextWatermark, stale_tool_summary};
 mod structured;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{
@@ -33,6 +35,8 @@ pub struct ToolConversation {
     messages: Vec<Value>,
     bytes: usize,
     summaries: Vec<ResultSummary>,
+    last_request: Option<compaction::RequestSize>,
+    recent_edits: Vec<String>,
     warm_limit: usize,
     cold_limit: usize,
 }
@@ -42,6 +46,7 @@ struct ResultSummary {
     block: Option<usize>,
     replacement: String,
     requested: Arc<AtomicBool>,
+    read_path: Option<String>,
 }
 
 fn invalid() -> ByokError {
@@ -64,6 +69,8 @@ impl ToolConversation {
             definitions: BTreeMap::new(),
             messages: Vec::new(),
             summaries: Vec::new(),
+            last_request: None,
+            recent_edits: Vec::new(),
             bytes: 0,
             warm_limit: capacity.max(64 * 1024),
             cold_limit: capacity / 2,
@@ -194,6 +201,7 @@ impl ToolConversation {
         if self.bytes > self.warm_limit {
             self.messages.clear();
             self.summaries.clear();
+            self.last_request = None;
             self.bytes = 0;
         }
         if self.format == ProviderFormat::Gemini {
@@ -228,6 +236,16 @@ impl ToolConversation {
         from_end: usize,
         text: String,
         requested: Arc<AtomicBool>,
+    ) -> Result<(), ByokError> {
+        self.remember_tool_summary(from_end, text, requested, None)
+    }
+
+    pub fn remember_tool_summary(
+        &mut self,
+        from_end: usize,
+        text: String,
+        requested: Arc<AtomicBool>,
+        read_path: Option<&str>,
     ) -> Result<(), ByokError> {
         let offset = from_end.checked_add(1).ok_or_else(invalid)?;
         let (message, block) = match self.format {
@@ -280,6 +298,7 @@ impl ToolConversation {
             block,
             replacement,
             requested,
+            read_path: read_path.map(compaction::path_key),
         });
         Ok(())
     }
@@ -305,11 +324,33 @@ impl ToolConversation {
     }
 
     fn compact(&mut self, limit: usize) -> Result<(), ByokError> {
+        self.compact_before(limit, self.messages.len())
+    }
+
+    fn compact_before(&mut self, limit: usize, sent: usize) -> Result<(), ByokError> {
+        // Keep one most recent read per recently changed file. Older copies
+        // of the same file can still be reclaimed. Manual trim takes priority.
+        let protected: Vec<_> = self
+            .recent_edits
+            .iter()
+            .filter_map(|path| {
+                self.summaries
+                    .iter()
+                    .rev()
+                    .find(|s| s.read_path.as_ref() == Some(path))
+                    .map(|s| (s.message, s.block))
+            })
+            .collect();
         // Tickets are registered in call order. Replace only as many old
         // results as needed, leaving recent reads and call/result pairs intact.
         let mut index = 0;
         while index < self.summaries.len() {
-            if self.bytes <= limit && !self.summaries[index].requested.load(Ordering::Acquire) {
+            let entry = &self.summaries[index];
+            if (self.bytes <= limit
+                || entry.message >= sent
+                || protected.contains(&(entry.message, entry.block)))
+                && !entry.requested.load(Ordering::Acquire)
+            {
                 index += 1;
                 continue;
             }
