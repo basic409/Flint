@@ -20,25 +20,36 @@ MARKDOWN = {".md", ".markdown", ".mdown"}
 SKIP = {".git", ".dart_tool", ".venv", "__pycache__", "node_modules", ".flint"}
 OUTPUT = {"target", "dist", "TMP", "apps/desktop/build"}
 HOMES = ("README.md", "README.zh-CN.md")
-GUIDES = ("USER_GUIDE", "FAQ", "CLI", "PROTOCOLS", "SECURITY", "ARCHITECTURE")
+GUIDES = (
+    "USER_GUIDE", "FAQ", "CLI", "PROTOCOLS", "SECURITY", "ARCHITECTURE",
+    "CROSS_PLATFORM_BUILD", "MCP_TEMPLATES", "RELEASING", "SANDBOX",
+)
 
 # Scan raw text, including comments and code examples. Never print matching text.
 RULES = {
     "internal terminology": re.compile(
-        r"(?<![a-z0-9])l[123](?![a-z0-9])|(?<!\d)4\s*kib(?![a-z])|三\s*级\s*权\s*限", re.I
+        r"(?<![a-z0-9])l[ _-]?[123](?![a-z0-9])|(?<!\d)4\s*kib(?![a-z])"
+        r"|(?:三|3)\s*级\s*(?:权\s*限|审\s*批)|\b(?:risk|permission)[_-]?level[123]\b"
+        r"|(?<![a-z0-9])(?:askstate|taskstate|stepstate|workflowstagekind|sessionstatus|"
+        r"desktop(?:reply|command)\w*|sessioncontroller|wireu64|awaiting(?:plan)?approval|"
+        r"mcp_discovery_failed|workspace_verification_failed|budgetexceeded|failedcheck|"
+        r"awaitingreview)(?![a-z0-9])|(?-i:Instance of '[A-Z]\w*')", re.I
     ),
     "private account name": re.compile(r"(?<![a-z0-9])administrator(?![a-z0-9])|管理员", re.I),
     "private document name": re.compile(
         r"(?<![a-z0-9])(?:agents?|handoff|claude|codex|internal|private|"
-        r"roadmap|planning|plans?|tasks?|todo|swarm|wave[-_ ]?\d+)"
-        r"(?:[-_.][\w.-]+)?\.(?:md|markdown|mdown)(?![a-z0-9])"
+        r"roadmap|planning|plans?|tasks?|todo|swarm|backlog|sprint|wave[-_ ]?\d+)"
+        r"(?:[-_.][\w.-]+)?\.(?:md|markdown|mdown|txt)(?![a-z0-9])"
         r"|(?<![a-z0-9])(?:\.codex|\.agents|tmp|internal)(?:[\\/][\w.-]+)+"
         r"\.(?:md|markdown|mdown)(?![a-z0-9])", re.I
     ),
+    "internal iteration number": re.compile(r"(?<![a-z0-9])sprint[\s_#-]*\d+", re.I),
     "local absolute path": re.compile(
         r"(?<![a-z0-9])[a-z]:[\\/][^\s\x60]|file:[\\/]|\\\\[^\\\s]+\\"
+        r"|(?<![:/])//[^/\s]+/(?:[a-z]\$|users|profiles)/"
         r"|(?<![a-z0-9_:./-])/(?:home|users|root|tmp|var|private|mnt|volumes|"
-        r"opt|etc|usr|srv|media|work|workspaces?|projects?|data|path|repos?)(?:/|(?=[\s\x60]|$))", re.I
+        r"opt|etc|usr|srv|media|work|workspaces?|projects?|data|path|repos?|"
+        r"applications|library|code|builds|checkout)(?:/|(?=[\s\x60]|$))", re.I
     ),
     "possible credential": re.compile(
         r"(?<![a-zA-Z0-9])(?:sk-|rk-|gh[pousr]_|github_pat_|xox[baprs]-|AIza|AKIA|ASIA)[\w-]{10,}"
@@ -52,7 +63,7 @@ RULES = {
     ),
 }
 
-DIGEST = re.compile(r"(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])", re.I)
+DIGEST = re.compile(r"[0-9a-f]{64}", re.I)
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SHELL_BLOCK = re.compile(r"^(`{3,}|~{3,})(?:sh|bash|powershell)[ \t]*\n(.*?)^\1[ \t]*$", re.M | re.S)
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)[^\n]*?(?<!`)\1(?!`)")
@@ -63,6 +74,7 @@ BRACKET = re.compile(r"\\.|[\[\]]")
 LINK_END = re.compile(r"""(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)""")
 REFERENCE = re.compile(r"^ {0,3}\[([^\]\n]+)\]:[ \t]*(?:\n[ \t]*)?(<[^>\n]+>|\S+)", re.M)
 REFERENCE_USE = re.compile(r"(?<!\\)\[([^\[\]\n]+)\]\[([^\[\]\n]*)\]")
+SHORT_REFERENCE = re.compile(r"(?<![!\\\]])\[([^\[\]\n]+)\](?![:(\[])")
 HTML_LINK = re.compile(r"<(?:a\b[^>]*?\shref|img\b[^>]*?\ssrc)" + ATTRIBUTE, re.I)
 
 
@@ -134,35 +146,48 @@ def prose(text: str) -> str:
 def slug(title: str) -> str:
     """GitHub-style heading IDs, retaining Unicode letters, numbers and marks."""
     title = re.sub(r"\s+#+\s*$", "", title)
-    title = INLINE_CODE.sub(lambda m: html.escape(m[0]), title)
-    title = re.sub(r"!?\[([^]]*)\]\([^)]+\)", r"\1", title)
+    # Keep code text literal, including paired underscores and angle brackets.
+    code = []
+
+    def protect(match):
+        code.append(match[0].strip("\x60").strip())
+        return f"\0{len(code)-1}\0"
+
+    title = INLINE_CODE.sub(protect, title.replace("\0", ""))
+    title = re.sub(r"!?\[([^]]*)\](?:\((?:[^()]|\([^()]*\))*\)|\[[^]]*\])", r"\1", title)
     title = re.sub(r"<[^>]+>", "", title)
     title = re.sub(r"(?<!\w)_{1,2}(.+?)_{1,2}(?!\w)", r"\1", title)
-    title = html.unescape(title).strip().lower()
+    title = re.sub(r"\0(\d+)\0", lambda m: code[int(m[1])], html.unescape(title)).strip().lower()
     return "".join(
         c for c in title if c in " -_" or unicodedata.category(c)[0] in "LMN"
     ).replace(" ", "-")
 
 
-def headings(body: str) -> dict[str, int]:
-    """Map heading IDs to levels in document order, including duplicate titles."""
-    result = {}
+def heading_lines(body: str):
+    """Yield the first line, depth and title of ATX and Setext headings."""
     previous = ""
-    for line in body.splitlines():
+    for number, line in enumerate(body.splitlines(), 1):
         if match := HEADING.match(line):
-            level, title = len(match[1]), match[2]
+            yield number, len(match[1]), match[2]
         elif previous and re.fullmatch(r" {0,3}(?:=+|-+)\s*", line):
-            level = 1 if line.lstrip().startswith("=") else 2
-            title = previous
+            yield number - 1, 1 if line.lstrip().startswith("=") else 2, previous
         else:
             previous = line.strip()
             continue
         previous = ""
+
+
+def headings(body: str) -> dict[str, int]:
+    """Map heading IDs to levels in document order, including duplicate titles."""
+    result = {}
+    suffixes = {}
+    for _, level, title in heading_lines(body):
         base = key = slug(title)
-        n = 0
+        n = suffixes.get(base, 0)
         while key in result:
             n += 1
             key = f"{base}-{n}"
+        suffixes[base] = n
         result[key] = level
     return result
 
@@ -171,14 +196,16 @@ def explicit_ids(body: str) -> set[str]:
     return {html.unescape(value.strip("'\"")) for value in EXPLICIT.findall(INLINE_CODE.sub("", body))}
 
 
-def inline_links(body: str):
+def inline_links(body: str, *, include_images: bool = True):
     """Match nested labels and balanced parentheses without treating escaped labels as links."""
-    labels = 0
+    labels = []
     for match in BRACKET.finditer(body):
         if match[0] == "[":
-            labels += 1
+            labels.append(match.start())
         elif match[0] == "]" and labels:
-            labels -= 1
+            start = labels.pop()
+            if not include_images and start and body[start - 1] == "!":
+                continue
             if not body.startswith("(", match.end()):
                 continue
             start = match.end() + 1
@@ -221,15 +248,33 @@ def links(body: str, *, external: bool = False):
             yield body.count("\n", 0, offset) + 1, re.sub(r"\\([()])", r"\1", target)
 
 
-def missing_references(body: str):
-    def label(value: str) -> str:
-        return " ".join(value.casefold().split())
+def label(value: str) -> str:
+    return " ".join(value.casefold().split())
 
+
+def missing_references(body: str):
     body = INLINE_CODE.sub("", body)
     defined = {label(m[1]) for m in REFERENCE.finditer(body)}
     for match in REFERENCE_USE.finditer(body):
         if label(match[2] or match[1]) not in defined:
             yield body.count("\n", 0, match.start()) + 1
+
+
+def has_translation_link(source: str, body: str, counterpart: str) -> bool:
+    """An image or an unused reference definition cannot switch languages."""
+    body = INLINE_CODE.sub("", body)
+    targets = [raw for _, raw in inline_links(body, include_images=False)]
+    targets.extend(m[1].strip("'\"") for m in HTML_LINK.finditer(body)
+                   if m[0].lower().startswith("<a"))
+    refs = {label(m[1]): m[2].strip("<>") for m in REFERENCE.finditer(body)}
+    targets.extend(refs[label(m[1])] for m in SHORT_REFERENCE.finditer(body) if label(m[1]) in refs)
+    for match in REFERENCE_USE.finditer(body):
+        if match.start() and body[match.start() - 1] == "!":
+            continue
+        key = label(match[2] or match[1])
+        if key in refs:
+            targets.append(refs[key])
+    return any(destination(source, html.unescape(raw).strip())[0] == counterpart for raw in targets)
 
 
 def destination(source: str, target: str) -> tuple[str, str]:
@@ -312,10 +357,23 @@ def parity(pages, bodies, sections, local_links, pairs) -> list[str]:
         return [target for _, target in links(bodies[name], external=True)]
 
     def literals(name):
-        return Counter(m[0] for m in INLINE_CODE.finditer(bodies[name]))
+        # A flag moved to a different command section can leave the page-wide
+        # multiset unchanged. Allow translations to reorder text within a section.
+        body = bodies[name]
+        starts = {number for number, _, _ in heading_lines(body)}
+        section = 0
+        result = Counter()
+        for number, line in enumerate(body.splitlines(), 1):
+            if number in starts:
+                section += 1
+            result.update((section, m[0]) for m in INLINE_CODE.finditer(line))
+        return result
 
     for en, zh in pairs:
         label = f"{en} and {zh}"
+        for source, counterpart in ((en, zh), (zh, en)):
+            if not has_translation_link(source, bodies[source], counterpart):
+                errors.append(f"{source}: missing translation link to {counterpart}")
         if list(sections[en].values()) != list(sections[zh].values()):
             errors.append(f"{label}: different heading structure")
         if list(navigation(en, True)) != list(navigation(zh, False)):
@@ -324,7 +382,7 @@ def parity(pages, bodies, sections, local_links, pairs) -> list[str]:
             errors.append(f"{label}: different external destinations")
         if table_keys(bodies[en]) != table_keys(bodies[zh]):
             errors.append(f"{label}: different table rows, shortcuts or commands")
-        elif literals(en) != literals(zh):
+        elif list(sections[en].values()) == list(sections[zh].values()) and literals(en) != literals(zh):
             errors.append(f"{label}: different inline code")
         if SHELL_BLOCK.findall(pages[en]) != SHELL_BLOCK.findall(pages[zh]):
             errors.append(f"{label}: different command examples")
@@ -335,7 +393,8 @@ def content_errors(name: str, text: str):
     """Scan source and rendered escapes, including examples, without echoing matches."""
     previous = ""
     for number, line in enumerate(text.splitlines(), 1):
-        decoded = unicodedata.normalize("NFKC", unquote(html.unescape(line)))
+        decoded = unicodedata.normalize("NFKC", html.unescape(unquote(html.unescape(line))))
+        decoded = re.sub("[\u200b-\u200d\ufeff]", "", decoded)
         forms = (line, decoded) if decoded != line else (line,)
         # The upstream archive checksum is part of this vendored source citation.
         citation = (
@@ -351,22 +410,41 @@ def content_errors(name: str, text: str):
         previous = line
 
 
-def validate(paths: set[str], pages: dict[str, str]) -> tuple[list[str], int, int]:
-    docs = {p.removeprefix("docs/") for p in pages if p.startswith("docs/")}
-    en = {p for p in docs if not p.startswith("zh-CN/")}
-    zh = {p.removeprefix("zh-CN/") for p in docs if p.startswith("zh-CN/")}
+def guide_pairs(pages: dict[str, str]) -> tuple[list[tuple[str, str]], list[str]]:
+    """Accept either translation layout, but never silently choose between two copies."""
+    en = set()
+    zh = {}
     errors = []
+    for name in sorted(pages):
+        if not name.startswith("docs/"):
+            continue
+        base, ext = posixpath.splitext(name)
+        if name.startswith("docs/zh-CN/"):
+            original = "docs/" + name.removeprefix("docs/zh-CN/")
+        elif base.endswith(".zh-CN"):
+            original = base.removesuffix(".zh-CN") + ext
+        else:
+            en.add(name)
+            continue
+        if original in zh:
+            errors.append(f"{original}: duplicate translations")
+        zh[original] = name
     if not en or not zh:
         errors.append("Missing English or Chinese documentation")
-    for name in sorted(en ^ zh):
-        missing = "docs/zh-CN/" if name in en else "docs/"
-        errors.append(f"{missing}{name}: missing translation")
+    for name in sorted(en ^ zh.keys()):
+        missing = name.replace("docs/", "docs/zh-CN/", 1) if name in en else name
+        errors.append(f"{missing}: missing translation")
+    return [(name, zh[name]) for name in sorted(en & zh.keys())], errors
+
+
+def validate(paths: set[str], pages: dict[str, str]) -> tuple[list[str], int, int]:
+    pairs, errors = guide_pairs(pages)
+    pair_count = len(pairs)
 
     bodies = {name: prose(text) for name, text in pages.items()}
     sections = {name: headings(body) for name, body in bodies.items()}
     ids = {name: set(sections[name]) | explicit_ids(body) for name, body in bodies.items()}
     local_links = {name: list(links(body)) for name, body in bodies.items()}
-    pairs = [(f"docs/{p}", f"docs/zh-CN/{p}") for p in sorted(en & zh)]
     if all(home in pages for home in HOMES):
         pairs.append(HOMES)
     errors.extend(parity(pages, bodies, sections, local_links, pairs))
@@ -380,7 +458,7 @@ def validate(paths: set[str], pages: dict[str, str]) -> tuple[list[str], int, in
             count += 1
             if reason := link_error(name, target, paths, ids):
                 errors.append(f"{name}:{number}: {reason}")
-    return errors, len(en & zh), count
+    return errors, pair_count, count
 
 
 def check(root: Path) -> int:

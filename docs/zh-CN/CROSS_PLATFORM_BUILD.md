@@ -50,6 +50,27 @@ flutter test --no-pub --dart-define=FLINT_TEST_DAEMON=true test/unix_ipc_test.da
 
 这两个平台暂不提供托盘设置和 Windows 图片剪贴板功能。
 
+## 桌面包检查
+
+构建后回到仓库根目录。使用 Python 3.10 或更高版本，将 `0.1.0` 换成构建版本。[发版流程](RELEASING.md#核对发布文件)单独发布 Unix CLI 压缩包。
+
+在 x64 Linux 上，脚本默认读取 Flutter 发布目录。检查其他目录时传入 `--binary-dir`。
+
+```bash
+bash packaging/linux/build-appdir.sh --version 0.1.0 --dry-run
+bash packaging/linux/build-deb.sh --version 0.1.0 --dry-run
+```
+
+去掉 `--dry-run` 前请准备干净的输出目录。两种打包方式都会将应用程序、后台服务、库与资源一起保留。Debian 构建需要 `dpkg-deb`。AppDir 构建会生成包含启动器、桌面入口和图标的 `dist/Flint.AppDir`，使用 AppImage 工具前可运行 `dist/Flint.AppDir/AppRun` 检查。只提供 CLI 与后台服务的布局预检无法验证 Flutter 资源。
+
+在 macOS 上，创建磁盘映像前检查已构建的 `flint.app`。
+
+```bash
+bash packaging/macos/build-dmg.sh --version 0.1.0 --dry-run
+```
+
+版本检查失败时，核对发布版本的数字部分与 `CFBundleShortVersionString`，用匹配的 Flutter 构建版本名重新构建。检查 `Contents/MacOS` 中的 `flint` 与 `flint-daemon` 是否都可执行。实际创建映像时还会检查两个程序是否都支持 arm64。
+
 ## 本地 IPC
 
 桌面端和 CLI 共用 `~/.flint/history.sock`。完整路径编码后必须少于 100 个 UTF-8 字节。daemon 管理私有目录（`0700`）与套接字（`0600`）。遇到访问错误时，请核对所有者和权限后重试。仅当初次读取会话时端点缺失或拒绝连接，桌面端才会启动同目录的 daemon。遗留套接字由 daemon 自行检查和回收。

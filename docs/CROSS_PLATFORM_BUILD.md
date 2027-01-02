@@ -50,6 +50,27 @@ For a manual check, cancel the workspace picker, then open it again and select a
 
 The tray setting and Windows image clipboard integration are unavailable on these runners.
 
+## Desktop package checks
+
+After building, return to the repository root. Use Python 3.10 or later and replace `0.1.0` with the build version. The [release workflow](RELEASING.md#check-the-assets) publishes the Unix CLI archives separately.
+
+On x64 Linux, the scripts default to the Flutter release bundle. To check another bundle, pass `--binary-dir`.
+
+```bash
+bash packaging/linux/build-appdir.sh --version 0.1.0 --dry-run
+bash packaging/linux/build-deb.sh --version 0.1.0 --dry-run
+```
+
+Without `--dry-run`, use a clean output directory. Both packagers keep the runner, daemon, libraries and assets together. The Debian build requires `dpkg-deb`. The AppDir build produces `dist/Flint.AppDir` with a launcher, desktop entry and icon. Run `dist/Flint.AppDir/AppRun` to check it before using an AppImage tool. A layout check with only the CLI and daemon cannot validate Flutter assets.
+
+On macOS, check the built `flint.app` before creating a disk image.
+
+```bash
+bash packaging/macos/build-dmg.sh --version 0.1.0 --dry-run
+```
+
+If the version check fails, compare the numeric release version with `CFBundleShortVersionString` and rebuild with the matching Flutter build name. Check that both `flint` and `flint-daemon` are executable in `Contents/MacOS`. Creating the image also checks both binaries for arm64 support.
+
 ## Local IPC
 
 Both clients use `~/.flint/history.sock`. The complete path must be shorter than 100 UTF-8 bytes. The daemon owns the private directory (`0700`) and socket (`0600`). On access errors check ownership and modes before retrying. The desktop starts only the sibling daemon when the initial session query finds a missing or refused endpoint. Only the daemon may reclaim stale sockets.
