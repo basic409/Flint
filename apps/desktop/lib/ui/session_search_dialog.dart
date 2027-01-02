@@ -69,22 +69,25 @@ class FlintSessionSearchDialog extends StatelessWidget {
                             color: p.muted,
                           ),
                           Expanded(
-                            child: TextField(
-                              key: const ValueKey('search-palette-input'),
-                              controller: controller,
+                            child: FlintFocusRing(
                               focusNode: focus,
-                              style: FlintText.style(size: 15, color: p.fg),
-                              cursorColor: p.fg,
-                              decoration: InputDecoration(
-                                isDense: true,
-                                border: InputBorder.none,
-                                hintText: '搜索标题、正文、摘要或快捷命令…',
-                                hintStyle: FlintText.style(
-                                  size: 15,
-                                  color: p.muted,
-                                ),
-                                contentPadding: const EdgeInsets.symmetric(
-                                  vertical: 4,
+                              child: TextField(
+                                key: const ValueKey('search-palette-input'),
+                                controller: controller,
+                                focusNode: focus,
+                                style: FlintText.style(size: 15, color: p.fg),
+                                cursorColor: p.fg,
+                                decoration: InputDecoration(
+                                  isDense: true,
+                                  border: InputBorder.none,
+                                  hintText: '搜索标题、正文、摘要或快捷命令…',
+                                  hintStyle: FlintText.style(
+                                    size: 15,
+                                    color: p.muted,
+                                  ),
+                                  contentPadding: const EdgeInsets.symmetric(
+                                    vertical: 4,
+                                  ),
                                 ),
                               ),
                             ),
@@ -155,10 +158,6 @@ class FlintSessionSearchDialog extends StatelessWidget {
                       ),
                     ),
                     const SizedBox(height: 10),
-                    ColoredBox(
-                      color: p.divider,
-                      child: const SizedBox(height: 1),
-                    ),
                     Flexible(child: child),
                   ],
                 ),

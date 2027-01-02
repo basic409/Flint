@@ -6,6 +6,100 @@ use flint_storage::History;
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 #[test]
+fn literal_queries_redaction_and_tag_limits_survive_rejection_on_one_connection() -> Test {
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+    let store = root.path().join("store");
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let Reply::Created { session } = client.command(&Command::Create { workspace_id: None })?
+    else {
+        return Err("missing session".into());
+    };
+    let id = session.session_id;
+    {
+        let mut db = History::open(&store)?;
+        let batch = db.begin()?;
+        batch.add_turn(&id, 1, "hiddenmessage\n密码", "ordinary 中文 mixed")?;
+        batch.add_turn(&id, 2, "unrelated", "hiddenanswer 密\u{200b}码")?;
+        batch.commit()?;
+    }
+    let search = |q: &str, tag: Option<&str>, limit| Command::SearchSessions {
+        query: q.into(),
+        workspace_id: None,
+        tag: tag.map(str::to_owned),
+        pinned_only: false,
+        limit,
+    };
+    let set = |tags| Command::SetSessionTags {
+        session_id: id.clone(),
+        tags,
+    };
+    let list = Command::ListSessionTags { workspace_id: None };
+    let mut valid = vec![" Café　测试 ".into(), "CAFÉ 测试".into(), "🙂".repeat(24)];
+    valid.extend((1..=6).map(|i| format!("t{i}")));
+    client.command(&set(valid.clone()))?;
+    valid.push("extra".into());
+    for command in [
+        search(" ", None, 1),
+        search("*", None, 1),
+        search("🙂", None, 1),
+        search("a\0b", None, 1),
+        search(&"中".repeat(86), None, 1),
+        search(&"x".repeat(257), None, 1),
+        search("ordinary", None, 0),
+        search("ordinary", None, 101),
+        search("ordinary", Some(" \t "), 1),
+        set(valid),
+        set(vec!["🙂".repeat(25)]),
+        set(vec!["bad\u{1f}tag".into()]),
+        set(vec!["密码".into()]),
+        set(vec!["\u{200b}".into()]),
+        Command::SetSessionTags {
+            session_id: "chat-01".into(),
+            tags: vec![],
+        },
+    ] {
+        assert!(matches!(
+            client.command(&command),
+            Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+        ));
+    }
+    assert!(matches!(client.command(&list)?, Reply::SessionTags {tags}
+        if tags.len()==8 && tags.contains(&"Café 测试".into())));
+    for query in [
+        "hiddenmessage",
+        "hiddenanswer",
+        "NEAR(ordinary mixed)",
+        "ordinary AND 中文",
+        "ordinary\" OR \"mixed",
+        "NOT ordinary",
+        "body:ordinary",
+    ] {
+        assert!(matches!(client.command(&search(query, None, 10))?,
+            Reply::SessionSearchResults {results} if results.is_empty()));
+        assert!(matches!(client.command(&Command::SearchHistory {
+            query: query.into(), workspace_id: None, limit: 10,
+        })?, Reply::SearchResults {results} if results.is_empty()));
+    }
+    for query in ["(ordinary*)", "\"ordinary\"", "ordinary中文", "中文 mixed"] {
+        let Reply::SessionSearchResults { results } =
+            client.command(&search(query, Some("café  测试"), 100))?
+        else {
+            return Err("missing results".into());
+        };
+        assert_eq!(results.len(), 1);
+        assert!(!results[0].title.contains("hidden"));
+        assert!(!results[0].snippet.contains("hidden"));
+        assert_eq!(results[0].tags.len(), 8);
+    }
+    client.command(&set(vec![]))?;
+    assert!(matches!(client.command(&list)?, Reply::SessionTags {tags} if tags.is_empty()));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn searches_and_tags_survive_restart_and_follow_session_lifecycle() -> Test {
     let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
     let store = root.path().join("store");

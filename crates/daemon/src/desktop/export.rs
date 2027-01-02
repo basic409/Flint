@@ -1,6 +1,6 @@
 //! A single bounded turn per response. No routing metadata, raw events,
 //! workspace paths, snapshots or approval arguments enter the export.
-use super::{ApiKey, Desktop, DesktopReply, Result, key_for, rejected, unavailable};
+use super::{ApiKey, Desktop, DesktopReply, History, Result, key_for, rejected, unavailable};
 use flint_protocol::ExportFormat;
 use flint_storage::StoredText;
 use serde_json::json;
@@ -64,6 +64,33 @@ fn block(content: &mut String, text: &str) {
     content.push('\n');
 }
 
+// Search and export must apply the same configured-value check to full text.
+pub(super) fn redactor(db: &History) -> Result<impl Fn(&str) -> String + use<>> {
+    let settings = db.desktop_settings().map_err(unavailable)?;
+    let keys = settings
+        .providers
+        .iter()
+        .map(|p| key_for(db, p))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(move |text: &str| {
+        // Formatting characters removed by the CLI must not reconstruct
+        // a configured value that was split across lines or deltas.
+        let control = |c: char| {
+            c.is_control()
+                || matches!(c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+                | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        };
+        if !keys.is_empty() && text.contains(control) {
+            let stripped = text.replace(control, "");
+            if keys.iter().any(|key| key.occurs_in(&stripped)) {
+                return "[redacted sensitive output]".to_owned();
+            }
+        }
+        redact(text, &keys)
+    })
+}
+
 impl Desktop {
     pub(crate) fn export_session(
         &self,
@@ -87,29 +114,7 @@ impl Desktop {
             Some((n, end)) if n > 0 && n < through && end == through => n,
             _ => return Err(rejected("导出游标无效或会话已更新，请重新导出")),
         };
-        let settings = db.desktop_settings().map_err(unavailable)?;
-        let keys = settings
-            .providers
-            .iter()
-            .map(|p| key_for(db, p))
-            .collect::<Result<Vec<_>>>()?;
-        let clean = |text: &str| {
-            // Formatting characters removed by the CLI must not reconstruct
-            // a configured value that was split across lines or deltas.
-            let control = |c: char| {
-                c.is_control()
-                    || matches!(c,
-                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            };
-            if !keys.is_empty() && text.contains(control) {
-                let stripped = text.replace(control, "");
-                if keys.iter().any(|key| key.occurs_in(&stripped)) {
-                    return "[redacted sensitive output]".to_owned();
-                }
-            }
-            redact(text, &keys)
-        };
+        let clean = redactor(db)?;
         let mut content = String::new();
         if after == 0 {
             let title = clean(&db.chat_title(id).map_err(unavailable)?);

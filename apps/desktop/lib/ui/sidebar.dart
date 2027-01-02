@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import 'primitives.dart';
+import 'session_tags.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
@@ -176,6 +177,7 @@ class FlintSidebarState extends State<FlintSidebar>
 
   final _renameCtrl = TextEditingController();
   final _renameFocus = FocusNode();
+  String _committedQuery = '';
 
   late final AnimationController _pillY = AnimationController.unbounded(
     vsync: this,
@@ -194,6 +196,7 @@ class FlintSidebarState extends State<FlintSidebar>
   @override
   void initState() {
     super.initState();
+    _readCommittedQuery();
     widget.searchController.addListener(_onSearchChanged);
     _scheduleMeasure(animate: false);
   }
@@ -232,12 +235,18 @@ class FlintSidebarState extends State<FlintSidebar>
     if (oldWidget.searchController != widget.searchController) {
       oldWidget.searchController.removeListener(_onSearchChanged);
       widget.searchController.addListener(_onSearchChanged);
+      _committedQuery = '';
+      _readCommittedQuery();
+      _scheduleMeasure(animate: false);
     }
     final selectionChanged =
         oldWidget.selectedSessionId != widget.selectedSessionId;
     final orderChanged = _orderSignature(oldWidget) != _orderSignature(widget);
     final tagsChanged =
         oldWidget.selectedTag != widget.selectedTag ||
+        (widget.selectedTag != null &&
+            (oldWidget.sessions != widget.sessions ||
+                oldWidget.archivedSessions != widget.archivedSessions)) ||
         oldWidget.availableTags.isEmpty != widget.availableTags.isEmpty;
     if (tagsChanged) {
       if (!_isSelectedSessionVisible()) _hidePill();
@@ -267,7 +276,17 @@ class FlintSidebarState extends State<FlintSidebar>
     super.dispose();
   }
 
-  void _onSearchChanged() => _scheduleMeasure(animate: false);
+  void _readCommittedQuery() {
+    final value = widget.searchController.value;
+    if (!isComposingText(value)) {
+      _committedQuery = value.text.trim().toLowerCase();
+    }
+  }
+
+  void _onSearchChanged() {
+    _readCommittedQuery();
+    _scheduleMeasure(animate: false);
+  }
 
   void _startInlineRename(ChatSession session) {
     setState(() {
@@ -304,11 +323,11 @@ class FlintSidebarState extends State<FlintSidebar>
     String query,
   })
   get _catalog {
-    final query = widget.searchController.text.trim().toLowerCase();
+    final query = _committedQuery;
     bool matches(ChatSession s) =>
         (query.isEmpty || s.label.toLowerCase().contains(query)) &&
         (widget.selectedTag == null ||
-            (s.tags ?? const <String>[]).contains(widget.selectedTag));
+            matchingSessionTag(s.tags, widget.selectedTag) != null);
     final groups = <int?, List<ChatSession>>{
       for (final w in widget.workspaces) w.workspaceId: [],
       null: [],
@@ -375,29 +394,15 @@ class FlintSidebarState extends State<FlintSidebar>
   bool _isSelectedSessionVisible() {
     final id = widget.selectedSessionId;
     if (id == null) return false;
-    final query = widget.searchController.text.trim().toLowerCase();
-    bool matchesTag(ChatSession session) =>
-        widget.selectedTag == null ||
-        (session.tags ?? const <String>[]).contains(widget.selectedTag);
-    for (final s in widget.sessions) {
-      if (s.sessionId != id) continue;
-      if ((query.isNotEmpty && !s.label.toLowerCase().contains(query)) ||
-          !matchesTag(s)) {
-        return false;
-      }
-      return _expanded(s.workspaceId, query);
-    }
-    if (widget.archivedExpanded) {
-      for (final s in widget.archivedSessions) {
-        if (s.sessionId != id) continue;
-        if ((query.isNotEmpty && !s.label.toLowerCase().contains(query)) ||
-            !matchesTag(s)) {
-          return false;
-        }
-        return true;
-      }
-    }
-    return false;
+    final (:groups, :archived, :query) = _catalog;
+    return groups.entries.any(
+          (entry) =>
+              _expanded(entry.key, query) &&
+              entry.value.any((s) => s.sessionId == id),
+        ) ||
+        (widget.archivedExpanded &&
+            !widget.loadingArchived &&
+            archived.any((s) => s.sessionId == id));
   }
 
   void _hidePill() {
@@ -672,27 +677,20 @@ class FlintSidebarState extends State<FlintSidebar>
                 if (hint == null) return const SizedBox.shrink();
                 return Padding(
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                  child: DecoratedBox(
-                    position: DecorationPosition.foreground,
-                    decoration: BoxDecoration(
-                      borderRadius: BorderRadius.circular(10),
-                      border: Border.all(color: p.divider),
-                    ),
-                    child: FlintButton(
-                      icon: switch (updates.state?.phase) {
-                        UpdatePhase.ready => FlintGlyph.refresh,
-                        UpdatePhase.verifying => FlintGlyph.shield,
-                        _ => FlintGlyph.download,
-                      },
-                      label: hint,
-                      tooltip: '查看应用更新',
-                      tonal: true,
-                      expand: true,
-                      alignment: Alignment.centerLeft,
-                      height: 34,
-                      fontSize: 13,
-                      onPressed: widget.onOpenUpdates,
-                    ),
+                  child: FlintButton(
+                    icon: switch (updates.state?.phase) {
+                      UpdatePhase.ready => FlintGlyph.refresh,
+                      UpdatePhase.verifying => FlintGlyph.shield,
+                      _ => FlintGlyph.download,
+                    },
+                    label: hint,
+                    tooltip: '查看应用更新',
+                    tonal: true,
+                    expand: true,
+                    alignment: Alignment.centerLeft,
+                    height: 34,
+                    fontSize: 13,
+                    onPressed: widget.onOpenUpdates,
                   ),
                 );
               },
@@ -916,10 +914,7 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
     return Center(
       child: Material(
         color: p.popover,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(14),
-          side: BorderSide(color: p.divider),
-        ),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         child: SizedBox(
           width: 380,
           child: Padding(
@@ -1925,6 +1920,9 @@ class _SessionTileState extends State<_SessionTile> {
         ),
         child: Focus(
           onKeyEvent: (_, event) {
+            if (isComposingText(widget.renameController!.value)) {
+              return KeyEventResult.skipRemainingHandlers;
+            }
             if (event is KeyDownEvent &&
                 event.logicalKey == LogicalKeyboardKey.escape) {
               widget.onCancelRename?.call();
@@ -2143,7 +2141,6 @@ class _SessionTagLabel extends StatelessWidget {
         decoration: BoxDecoration(
           color: p.surface,
           borderRadius: BorderRadius.circular(5),
-          border: Border.all(color: p.divider),
         ),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),

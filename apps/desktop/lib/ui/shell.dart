@@ -20,6 +20,7 @@ import 'inspector.dart';
 import 'primitives.dart';
 import 'search_palette.dart';
 import 'session_export.dart';
+import 'session_tags.dart';
 import 'settings.dart';
 import 'sidebar.dart';
 import 'tokens.dart';
@@ -51,113 +52,6 @@ class FlintShell extends StatefulWidget {
 
   @override
   State<FlintShell> createState() => _FlintShellState();
-}
-
-class _SessionTagsDialog extends StatefulWidget {
-  const _SessionTagsDialog({required this.initial});
-
-  final List<String> initial;
-
-  @override
-  State<_SessionTagsDialog> createState() => _SessionTagsDialogState();
-}
-
-class _SessionTagsDialogState extends State<_SessionTagsDialog> {
-  late final List<String> _tags = [...widget.initial];
-  final _controller = TextEditingController();
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  String? _error;
-
-  bool _add(String raw) {
-    final tag = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
-    if (tag.isNotEmpty && !_tags.contains(tag)) {
-      if (tag.runes.length > 24 ||
-          _tags.length >= 8 ||
-          RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(tag)) {
-        setState(() => _error = '最多 8 个标签，每个限 24 个可见字符');
-        return false;
-      }
-      _tags.add(tag);
-    }
-    setState(() => _error = null);
-    _controller.clear();
-    return true;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    return AlertDialog(
-      elevation: 0,
-      scrollable: true,
-      backgroundColor: p.popover,
-      title: Text('会话标签', style: FlintText.style(size: 16, color: p.fg)),
-      content: SizedBox(
-        width: 360,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Wrap(
-              spacing: 6,
-              runSpacing: 6,
-              children: [
-                for (final tag in _tags)
-                  InputChip(
-                    label: Text(
-                      tag,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    onDeleted: () => setState(() => _tags.remove(tag)),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 10),
-            TextField(
-              controller: _controller,
-              autofocus: true,
-              onEditingComplete: () {},
-              style: FlintText.style(size: 14, color: p.fg),
-              decoration: InputDecoration(
-                errorText: _error,
-                hintText: '输入标签后按 Enter',
-                isDense: true,
-              ),
-              onSubmitted: _add,
-            ),
-            Text(
-              '${_tags.length}/8 个标签',
-              style: FlintText.style(size: 12, color: p.muted),
-            ),
-          ],
-        ),
-      ),
-      actions: [
-        FlintButton(
-          label: '取消',
-          height: 32,
-          onPressed: () => Navigator.pop(context),
-        ),
-        FlintButton(
-          label: '保存',
-          primary: true,
-          height: 36,
-          onPressed: () {
-            if (_add(_controller.text)) {
-              Navigator.pop(context, List<String>.of(_tags));
-            }
-          },
-        ),
-      ],
-    );
-  }
 }
 
 class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
@@ -1089,9 +983,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       }
       setState(() {
         _sessionTags = reply.tags;
-        if (!_sessionTags.contains(_selectedSessionTag)) {
-          _selectedSessionTag = null;
-        }
+        _selectedSessionTag = matchingSessionTag(
+          _sessionTags,
+          _selectedSessionTag,
+        );
       });
     } on Object {
       // Keep the sidebar usable with a daemon from before the tag API.
@@ -1101,7 +996,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   Future<void> _editSessionTags(ChatSession session) async {
     final tags = await showDialog<List<String>>(
       context: context,
-      builder: (_) => _SessionTagsDialog(initial: session.tags ?? const []),
+      builder: (_) => FlintSessionTagsDialog(initial: session.tags ?? const []),
     );
     if (!mounted || tags == null) return;
     try {

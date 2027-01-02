@@ -1,25 +1,32 @@
 import 'dart:async';
 
 import 'package:flint/generated/protocol.dart';
+import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/search_palette.dart';
+import 'package:flint/ui/session_tags.dart';
+import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-SessionSearchHit _hit(String id, {String title = '中文会话', String tag = '项目'}) =>
-    SessionSearchHit(
-      sessionId: id,
-      title: title,
-      snippet: '正文 \u0002关键词\u0003',
-      turnNo: 1,
-      matchOffset: 3,
-      updatedAt: WireU64('42'),
-      workspaceId: 7,
-      tags: [tag],
-      pinned: false,
-      archived: false,
-    );
+SessionSearchHit _hit(
+  String id, {
+  String title = '中文会话',
+  String tag = '项目',
+  bool archived = false,
+}) => SessionSearchHit(
+  sessionId: id,
+  title: title,
+  snippet: '正文 \u0002关键词\u0003',
+  turnNo: 1,
+  matchOffset: 3,
+  updatedAt: WireU64('42'),
+  workspaceId: 7,
+  tags: [tag],
+  pinned: false,
+  archived: archived,
+);
 
 Future<void> _mount(
   WidgetTester tester, {
@@ -49,6 +56,306 @@ Future<void> _mount(
 }
 
 void main() {
+  final input = find.byKey(const ValueKey('search-palette-input'));
+  const debounce = Duration(milliseconds: 180);
+
+  testWidgets(
+    'keyboard focus, selection semantics and archived state follow navigation',
+    (tester) async {
+      SessionSearchHit? selected;
+      await _mount(
+        tester,
+        onSelect: (hit) => selected = hit,
+        onSearch: (_, _, _, _) async => [
+          _hit('a', title: '当前会话'),
+          _hit('b', title: '旧会话', archived: true),
+        ],
+      );
+      await tester.enterText(input, '中文');
+      await tester.pump(debounce);
+      expect(find.text('已归档'), findsOneWidget);
+      final ring = find.ancestor(
+        of: input,
+        matching: find.byWidgetPredicate(
+          (w) =>
+              w is DecoratedBox &&
+              w.position == DecorationPosition.foreground &&
+              w.decoration is BoxDecoration &&
+              (w.decoration as BoxDecoration).border != null,
+        ),
+      );
+      expect(ring, findsNothing);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+      await tester.pump();
+      expect(ring, findsOneWidget);
+      expect(
+        find.ancestor(
+          of: find.text('旧会话'),
+          matching: find.byWidgetPredicate(
+            (w) =>
+                w is Semantics &&
+                w.properties.selected == true &&
+                w.properties.button == true,
+          ),
+        ),
+        findsOneWidget,
+      );
+      await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
+      expect(selected?.sessionId, 'b');
+    },
+  );
+
+  testWidgets('Tab stays inside search and Escape works from a filter', (
+    tester,
+  ) async {
+    var closed = false;
+    await _mount(tester, onClose: () => closed = true);
+    final focus = tester.widget<TextField>(input).focusNode!;
+    expect(focus.hasPrimaryFocus, isTrue);
+    for (var i = 0; i < 6; i++) {
+      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+      await tester.pump();
+    }
+    expect(focus.hasPrimaryFocus, isTrue);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.pump();
+    expect(focus.hasPrimaryFocus, isFalse);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    expect(closed, isTrue);
+  });
+
+  testWidgets(
+    'Latin composition cancels a pending request and discards its late rejection',
+    (tester) async {
+      final old = Completer<List<SessionSearchHit>>();
+      final queries = <String>[];
+      await _mount(
+        tester,
+        onSearch: (q, _, _, _) async {
+          queries.add(q);
+          if (queries.length == 1) return old.future;
+          return [_hit('new', title: '最新')];
+        },
+      );
+      await tester.enterText(input, 'old');
+      await tester.pump(debounce);
+      final controller = tester.widget<TextField>(input).controller!;
+      controller.value = const TextEditingValue(
+        text: 'zhong',
+        composing: TextRange(start: 0, end: 5),
+        selection: TextSelection.collapsed(offset: 5),
+      );
+      await tester.pump(debounce);
+      expect(queries, ['old']);
+      await tester.enterText(input, '中');
+      await tester.pump(debounce);
+      old.completeError(const BackendErrorRejected(reason: '过时错误'));
+      await tester.pump();
+      expect(find.text('过时错误'), findsNothing);
+      expect(find.text('最新'), findsOneWidget);
+      expect(queries, ['old', '中']);
+    },
+  );
+
+  testWidgets(
+    'a removed tag invalidates its pending request; a case-only change retains selection',
+    (tester) async {
+      final first = Completer<List<SessionSearchHit>>();
+      final scopes = <String?>[];
+      Future<List<SessionSearchHit>> search(
+        String q,
+        int? workspace,
+        String? tag,
+        bool pinned,
+      ) async {
+        scopes.add(tag);
+        if (tag != null) return first.future;
+        return [_hit('new', title: '全部匹配')];
+      }
+
+      await _mount(tester, tags: ['Dev'], onSearch: search);
+      await tester.tap(find.text('Dev'));
+      await tester.pump();
+      await tester.enterText(input, '中文');
+      await tester.pump(debounce);
+      await _mount(tester, tags: ['dev'], onSearch: search);
+      await tester.pump(debounce);
+      expect(scopes, ['Dev']);
+      await _mount(tester, tags: [], onSearch: search);
+      await tester.pump(debounce);
+      first.completeError(StateError('stale'));
+      await tester.pump();
+      expect(scopes, ['Dev', null]);
+      expect(find.text('全部匹配'), findsOneWidget);
+      expect(find.textContaining('搜索失败'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'current rejection clears on edit; disposed searches cannot update state',
+    (tester) async {
+      final pending = Completer<List<SessionSearchHit>>();
+      await _mount(
+        tester,
+        onSearch: (q, _, _, _) async {
+          if (q == '*') throw const BackendErrorRejected(reason: '无效搜索词');
+          return pending.future;
+        },
+      );
+      await tester.enterText(input, '*');
+      await tester.pump(debounce);
+      expect(find.text('无效搜索词'), findsOneWidget);
+      await tester.enterText(input, '有效');
+      await tester.pump(debounce);
+      expect(find.text('无效搜索词'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+      pending.complete([_hit('late')]);
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'tag editor preserves case, checks input before folding and counts Unicode scalars',
+    (tester) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.light),
+          home: const Scaffold(
+            body: FlintSessionTagsDialog(
+              initial: ['Café A', 'a', 'b', 'c', 'd', 'e', 'f'],
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = tester.widget<TextField>(find.byType(TextField));
+      final controller = field.controller!;
+      controller.value = const TextEditingValue(
+        text: 'pin',
+        composing: TextRange(start: 0, end: 3),
+        selection: TextSelection.collapsed(offset: 3),
+      );
+      field.onSubmitted!('pin');
+      await tester.pump();
+      expect(controller.text, 'pin');
+      Future<void> add(String text) async {
+        await tester.enterText(find.byType(TextField), text);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pumpAndSettle();
+      }
+
+      await add('  CAFÉ　 a ');
+      expect(find.text('7/8 个标签'), findsOneWidget);
+      expect(find.text('Café A'), findsOneWidget);
+      await add('bad\u200btag');
+      expect(find.textContaining('不可见格式字符'), findsOneWidget);
+      final limit = List.filled(24, '🙂').join();
+      await add('$limit🙂');
+      expect(find.textContaining('最多 8 个标签'), findsOneWidget);
+      await add(limit);
+      expect(find.text('8/8 个标签'), findsOneWidget);
+      await add('ninth');
+      expect(find.textContaining('最多 8 个标签'), findsOneWidget);
+      expect(
+        tester
+            .widgetList<InputChip>(find.byType(InputChip))
+            .every((chip) => chip.side == BorderSide.none),
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'sidebar navigation and archives use the same tag and committed IME filter',
+    (tester) async {
+      final search = TextEditingController();
+      final focus = FocusNode();
+      addTearDown(search.dispose);
+      addTearDown(focus.dispose);
+      ChatSession? selected;
+      ChatSession session(
+        String id,
+        String label,
+        String tag, {
+        bool archived = false,
+      }) => ChatSession(
+        sessionId: id,
+        label: label,
+        tags: [tag],
+        after: WireU64('0'),
+        archived: archived,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(Brightness.dark),
+          home: Scaffold(
+            body: SizedBox(
+              width: 250,
+              child: FlintSidebar(
+                workspaces: const [],
+                sessions: [
+                  session('a', '当前会话', 'dev'),
+                  session('b', '其他会话', 'other'),
+                ],
+                archivedSessions: [
+                  session('c', '历史会话', 'DEV', archived: true),
+                  session('d', '其他历史', 'other', archived: true),
+                ],
+                archivedExpanded: true,
+                onToggleArchived: () {},
+                selectedTag: 'Dev',
+                availableTags: const ['Dev', 'other'],
+                selectedSessionId: 'a',
+                pendingSessionIds: const {},
+                searchController: search,
+                searchFocus: focus,
+                hasMoreSessions: false,
+                loadingMore: false,
+                dark: true,
+                onNewSession: () {},
+                onSelectSession: (s) => selected = s,
+                onAddWorkspace: () {},
+                onLoadMore: () {},
+                onOpenSettings: () {},
+                onToggleTheme: () {},
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('当前会话'), findsOneWidget);
+      expect(find.text('历史会话'), findsOneWidget);
+      expect(find.textContaining('其他'), findsNothing);
+      expect(
+        find.ancestor(
+          of: find.text('Dev'),
+          matching: find.byType(FlintFocusRing),
+        ),
+        findsWidgets,
+      );
+      search.value = const TextEditingValue(
+        text: '历史',
+        composing: TextRange(start: 0, end: 2),
+        selection: TextSelection.collapsed(offset: 2),
+      );
+      await tester.pump();
+      expect(find.text('当前会话'), findsOneWidget);
+      final sidebar = tester.state<FlintSidebarState>(
+        find.byType(FlintSidebar),
+      );
+      expect(sidebar.selectAdjacent(forward: true), isTrue);
+      expect(selected?.sessionId, 'c');
+      search.clearComposing();
+      await tester.pumpAndSettle();
+      expect(find.text('当前会话'), findsNothing);
+      expect(find.text('历史会话'), findsOneWidget);
+      expect(find.text('其他历史'), findsNothing);
+    },
+  );
+
   testWidgets('renders the session search input', (tester) async {
     await _mount(tester);
     expect(find.byKey(const ValueKey('search-palette-input')), findsOneWidget);

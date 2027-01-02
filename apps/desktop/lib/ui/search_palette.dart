@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import 'primitives.dart';
 import 'session_search_dialog.dart';
+import 'session_tags.dart';
 import 'tokens.dart';
 
 final class QuickPaletteCommand {
@@ -59,6 +60,9 @@ class FlintSearchPalette extends StatefulWidget {
 class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   final _ctrl = TextEditingController();
   final _focus = FocusNode();
+  final _scope = FocusScopeNode(
+    traversalEdgeBehavior: TraversalEdgeBehavior.closedLoop,
+  );
 
   final _selectedKey = GlobalKey();
   String _query = '';
@@ -88,10 +92,12 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     _ctrl.removeListener(_onQueryChanged);
     _ctrl.dispose();
     _focus.dispose();
+    _scope.dispose();
     super.dispose();
   }
 
   List<QuickPaletteCommand> get _filteredCommands {
+    if (_composing) return const [];
     final q = _query.toLowerCase();
     if (q.isEmpty) return widget.commands;
     return [
@@ -107,8 +113,9 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   @override
   void didUpdateWidget(FlintSearchPalette oldWidget) {
     super.didUpdateWidget(oldWidget);
-    final lostTag = _tag != null && !widget.tags.contains(_tag);
-    if (lostTag) _tag = null;
+    final previous = _tag;
+    _tag = matchingSessionTag(widget.tags, previous);
+    final lostTag = previous != null && _tag == null;
     if (lostTag ||
         (_scopeCurrentWorkspace &&
             oldWidget.activeWorkspace?.workspaceId !=
@@ -221,6 +228,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       widget.onClose();
       return KeyEventResult.handled;
     }
+    if (!_focus.hasPrimaryFocus) return KeyEventResult.ignored;
     final count = _totalItems;
     if (key == LogicalKeyboardKey.arrowDown && count > 0) {
       _move(1);
@@ -245,8 +253,8 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
     final cmds = _filteredCommands;
     final hasQuery = _query.isNotEmpty && !_composing;
 
-    return Focus(
-      canRequestFocus: false,
+    return FocusScope(
+      node: _scope,
       onKeyEvent: _handleKey,
       child: FlintSessionSearchDialog(
         controller: _ctrl,
@@ -369,59 +377,69 @@ class _SearchHitTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => onHover(),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: FlintMotion.fast,
-          margin: const EdgeInsets.only(bottom: 4),
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-          decoration: BoxDecoration(
-            color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            spacing: 3,
-            children: [
-              Row(
-                spacing: 8,
-                children: [
-                  Expanded(
-                    child: Text(
-                      hit.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: FlintText.style(
-                        size: 13.5,
-                        weight: FontWeight.w600,
-                        color: p.fg,
+    return Semantics(
+      button: true,
+      selected: selected,
+      liveRegion: selected,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => onHover(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: FlintMotion.fast,
+            margin: const EdgeInsets.only(bottom: 4),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            decoration: BoxDecoration(
+              color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              spacing: 3,
+              children: [
+                Row(
+                  spacing: 8,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        hit.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 13.5,
+                          weight: FontWeight.w600,
+                          color: p.fg,
+                        ),
                       ),
                     ),
-                  ),
-                  Text(
-                    hit.turnNo == 0 ? '标题匹配' : '第 ${hit.turnNo} 轮',
-                    style: FlintText.style(size: 11, color: p.muted),
-                  ),
-                ],
-              ),
-              if (hit.snippet.isNotEmpty)
-                RichText(
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  text: TextSpan(
-                    style: FlintText.style(
-                      size: 12.5,
-                      color: p.muted,
-                      height: 1.45,
+                    if (hit.archived)
+                      Text(
+                        '已归档',
+                        style: FlintText.style(size: 11, color: p.muted),
+                      ),
+                    Text(
+                      hit.turnNo == 0 ? '标题匹配' : '第 ${hit.turnNo} 轮',
+                      style: FlintText.style(size: 11, color: p.muted),
                     ),
-                    children: _parseSnippetSpans(hit.snippet, p),
-                  ),
+                  ],
                 ),
-            ],
+                if (hit.snippet.isNotEmpty)
+                  RichText(
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    text: TextSpan(
+                      style: FlintText.style(
+                        size: 12.5,
+                        color: p.muted,
+                        height: 1.45,
+                      ),
+                      children: _parseSnippetSpans(hit.snippet, p),
+                    ),
+                  ),
+              ],
+            ),
           ),
         ),
       ),
@@ -478,45 +496,50 @@ class _CommandTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    return MouseRegion(
-      cursor: SystemMouseCursors.click,
-      onEnter: (_) => onHover(),
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: AnimatedContainer(
-          duration: FlintMotion.fast,
-          margin: const EdgeInsets.only(bottom: 4),
-          height: 36,
-          padding: const EdgeInsets.symmetric(horizontal: 10),
-          decoration: BoxDecoration(
-            color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Row(
-            spacing: 10,
-            children: [
-              FlintIcon(cmd.icon, size: 14, color: p.muted),
-              Expanded(
-                child: Text(
-                  cmd.label,
-                  style: FlintText.style(
-                    size: 13.5,
-                    weight: FontWeight.w500,
-                    color: p.fg,
+    return Semantics(
+      button: true,
+      selected: selected,
+      liveRegion: selected,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => onHover(),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: onTap,
+          child: AnimatedContainer(
+            duration: FlintMotion.fast,
+            margin: const EdgeInsets.only(bottom: 4),
+            height: 36,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            decoration: BoxDecoration(
+              color: selected ? p.popoverHover : p.hover.withValues(alpha: 0.0),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Row(
+              spacing: 10,
+              children: [
+                FlintIcon(cmd.icon, size: 14, color: p.muted),
+                Expanded(
+                  child: Text(
+                    cmd.label,
+                    style: FlintText.style(
+                      size: 13.5,
+                      weight: FontWeight.w500,
+                      color: p.fg,
+                    ),
                   ),
                 ),
-              ),
-              if (cmd.shortcut.isNotEmpty)
-                Text(
-                  cmd.shortcut,
-                  style: FlintText.style(
-                    size: 12,
-                    color: p.muted,
-                    monospace: true,
+                if (cmd.shortcut.isNotEmpty)
+                  Text(
+                    cmd.shortcut,
+                    style: FlintText.style(
+                      size: 12,
+                      color: p.muted,
+                      monospace: true,
+                    ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
