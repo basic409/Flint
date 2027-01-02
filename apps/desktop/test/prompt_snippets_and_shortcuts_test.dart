@@ -259,23 +259,40 @@ void main() {
       expect(find.textContaining('无法保存'), findsOneWidget);
       expect(host.store.library.encode(), json);
       await _tap(tester, _button('返回应用'));
-      await _tap(tester, _key('composer-snippets'));
-      await _tap(tester, _key('snippet-category'));
-      await _tap(tester, find.text('复核').hitTestable());
-      expect(_button('代码审查'), findsNothing);
-      expect(_button('更新后的片段'), findsOneWidget);
-      await tester.enterText(find.byType(TextField).last, '审查选区');
+      await tester.enterText(_composer, '/复核');
       await tester.pumpAndSettle();
-      expect(find.text('没有匹配的模板'), findsOneWidget);
-      await tester.enterText(find.byType(TextField).last, '复核');
+      expect(_key('slash-snippet-code-review'), findsNothing);
+      expect(_button('更新后的片段 · 复核'), findsOneWidget);
+      await tester.enterText(_composer, '/审查选区');
       await tester.pumpAndSettle();
-      expect(_button('更新后的片段'), findsOneWidget);
-      expect(_button('代码审查'), findsNothing);
+      expect(_button('更新后的片段 · 复核'), findsNothing);
+      await tester.enterText(_composer, '/语言');
+      await tester.pumpAndSettle();
+      expect(_button('更新后的片段 · 复核'), findsOneWidget);
+      expect(_key('slash-snippet-code-review'), findsNothing);
     },
   );
 
   testWidgets(
-    'picker replaces reversed selection, fills custom variables, preserves caret and undo',
+    'empty library guides users to settings without sending the query',
+    (tester) async {
+      final host = _Host();
+      host.store.library = PromptSnippets([]);
+      await host.mount(tester);
+      await tester.enterText(_composer, '/模板');
+      await tester.pumpAndSettle();
+      expect(find.text('请在设置的「常用提示模板」中添加模板。'), findsOneWidget);
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(_composer).controller!.text, '/模板');
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(find.text('请在设置的「常用提示模板」中添加模板。'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'slash replaces reversed selection, fills custom variables, preserves caret and undo',
     (tester) async {
       final host = _Host();
       host.store.library = PromptSnippets([
@@ -288,8 +305,21 @@ void main() {
       final ctrl = field.controller!;
       ctrl.selection = const TextSelection(baseOffset: 3, extentOffset: 1);
       await tester.pump(const Duration(milliseconds: 600));
-      await _tap(tester, _key('composer-snippets'));
-      await _tap(tester, _button('审查选区'));
+      final selected = ctrl.value;
+      const slash = TextEditingValue(
+        text: '甲/乙',
+        selection: TextSelection.collapsed(offset: 2),
+      );
+      tester.testTextInput.updateEditingValue(slash);
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+      await tester.pumpAndSettle();
+      expect(ctrl.value, selected);
+      tester.testTextInput.updateEditingValue(slash);
+      await tester.pumpAndSettle();
+      expect(_key('slash-newChat'), findsNothing);
+      await _tap(tester, _key('slash-snippet-review-selection'));
+      expect(_field('snippet-field-selection'), findsNothing);
       await tester.enterText(_field('snippet-field-file'), 'a.dart');
       await tester.enterText(_field('snippet-field-语言'), '中');
       await _tap(tester, _button('插入模板'));
@@ -302,10 +332,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 600));
       await _ctrl(tester, LogicalKeyboardKey.keyZ);
       expect(ctrl.text, '甲代码乙');
-      ctrl.selection = const TextSelection.collapsed(offset: 1);
-      await _tap(tester, _key('composer-snippets'));
-      await _tap(tester, _button('定位根因并补回归测试'));
-      expect(ctrl.text, '甲${PromptSnippets.defaults.items[1].body}代码乙');
+      ctrl.value = const TextEditingValue(
+        text: '甲 /调试代码乙',
+        selection: TextSelection.collapsed(offset: 5),
+      );
+      await tester.pumpAndSettle();
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(ctrl.text, '甲 ${PromptSnippets.defaults.items[1].body}代码乙');
     },
     variant: windows,
   );
@@ -315,16 +349,17 @@ void main() {
     (tester) async {
       final host = _Host();
       await host.mount(tester);
-      await tester.enterText(_composer, '原始内容');
+      await tester.enterText(_composer, '原始内容 /重构');
       final controller = tester.widget<TextField>(_composer).controller!;
-      await _tap(tester, _key('composer-snippets'));
-      await _tap(tester, _button('重构并保持接口兼容'));
+      await tester.pumpAndSettle();
+      await _tap(tester, _key('slash-snippet-refactor-compatible'));
       expect(_field('snippet-field-file'), findsOneWidget);
       await _tap(tester, _button('取消'));
-      expect(controller.text, '原始内容');
-      await _tap(tester, _key('composer-snippets'));
+      expect(controller.text, '原始内容 /重构');
+      await _tap(tester, _key('slash-snippet-refactor-compatible'));
+      await tester.enterText(_field('snippet-field-file'), 'a.dart');
       controller.text = '新的草稿';
-      await _tap(tester, _button('定位根因并补回归测试'));
+      await _tap(tester, _button('插入模板'));
       expect(controller.text, '新的草稿');
     },
   );

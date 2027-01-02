@@ -220,6 +220,17 @@ void _checkSurfaces(WidgetTester tester) {
   )) {
     final decoration = box.decoration;
     if (decoration is BoxDecoration) {
+      if (decoration.border case final Border border) {
+        for (final side in [
+          border.top,
+          border.right,
+          border.bottom,
+          border.left,
+        ]) {
+          expect(side.color.r, side.color.g);
+          expect(side.color.g, side.color.b);
+        }
+      }
       expect(decoration.boxShadow, anyOf(isNull, isEmpty));
       expect(decoration.gradient, isNull);
       if (decoration.color case final color?) {
@@ -459,30 +470,32 @@ void main() {
           _key('approval-mode-picker'),
         ]);
         final usage = find.byTooltip('本轮用量与费用');
-        _checkRow(tester, [
-          _key('composer-add-image'),
-          _key('composer-snippets'),
-          usage,
-        ]);
+        _checkRow(tester, [_key('composer-add-image'), usage]);
         expect(tester.getCenter(model).dy, tester.getCenter(usage).dy);
         expect(
           tester.getCenter(_key('composer-send')).dy,
           closeTo(tester.getCenter(usage).dy, 0.5),
         );
-        await _tap(tester, _key('composer-snippets'));
-        expect(tester.getSize(_button('代码审查')).height, 36);
-        expect(tester.getSize(_key('snippet-category')).height, 32);
-        await tester.enterText(find.byType(TextField).last, '代码');
+        expect(_key('composer-snippets'), findsNothing);
+        final input = find.descendant(
+          of: find.byType(FlintComposer),
+          matching: find.byType(TextField),
+        );
+        await tester.enterText(input, '/代码');
         await tester.pumpAndSettle();
-        expect(tester.getSize(find.byTooltip('清空搜索')), const Size.square(28));
+        final snippet = _key('slash-snippet-code-review');
+        expect(tester.getSize(snippet).height, 28);
+        expect(find.text('提示模板'), findsOneWidget);
         _checkSurfaces(tester);
-        await _tap(tester, find.byTooltip('清空搜索'));
+        await _tap(tester, snippet);
         expect(
-          tester.getSize(find.byTooltip('关闭插入提示模板')),
+          tester.getSize(find.byTooltip('关闭填写模板变量')),
           const Size.square(32),
         );
         _checkSurfaces(tester);
-        await _tap(tester, find.byTooltip('关闭插入提示模板'));
+        await _tap(tester, find.byTooltip('关闭填写模板变量'));
+        await tester.enterText(input, '');
+        await tester.pumpAndSettle();
         await _tap(tester, _key('top-shortcuts-toggle'));
         expect(tester.getSize(_button('自定义快捷键')).height, 36);
         expect(
@@ -539,11 +552,7 @@ void main() {
         );
         final executor = _key('orchestrator-executor-badge');
         _checkRow(tester, [model, executor]);
-        _checkRow(tester, [
-          _key('composer-add-image'),
-          _key('composer-snippets'),
-          usage,
-        ]);
+        _checkRow(tester, [_key('composer-add-image'), usage]);
         final rowOffset =
             tester.getCenter(usage).dy - tester.getCenter(model).dy;
         expect(rowOffset, closeTo(size.width == 960 ? 38 : 0, 0.5));

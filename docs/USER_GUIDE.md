@@ -56,6 +56,9 @@ Open the Inspector with `Ctrl+Alt+B`.
 
 ## Navigation and shortcuts
 
+- Start a draft with `/` to search commands, prompt templates and enabled local skills. Move with `↑` or `↓`, choose with `Tab` or `Enter`, and close with `Esc`. For `/compact`, `Tab` completes the command and `Enter` runs it.
+- Use `/goal` for the session checklist, `/new` for a new chat, `/mode` for collaboration and permissions, `/model` for the model, `/diff` for changes and `/skills` to manage skills. Choosing a skill inserts its invocation into the draft. Add your instructions before sending.
+- Type `/模板` to browse templates, or search your saved snippets by title, category or text. Select text in the composer and type `/` to fill `{{selection}}`. The active file supplies `{{file}}`. Flint asks for any missing values. Manage snippets in **设置 → 常用提示模板**. Use `@` to reference workspace files or folders.
 - Scroll up to pause following output. Hover over the turn ruler to preview a prompt, click to jump and use the down arrow to return to live output. `Ctrl+K` searches sessions.
 - In **设置 → 常规与快捷键**, edit one of the [five configurable actions](../README.md#shortcuts) and choose **保存快捷键**. **恢复默认** resets them immediately. Fixed navigation and text editing can take priority.
 - A partial CLI setting can swap defaults. After `flint shortcuts set search=Ctrl+N`, search uses `Ctrl+N` and new session uses `Ctrl+K`. Check the effective keys in Settings. Use `flint shortcuts reset` to clear all overrides.

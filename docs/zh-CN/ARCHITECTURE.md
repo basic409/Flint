@@ -74,4 +74,4 @@ Windows 启用关闭到托盘后，关闭窗口会保留后台服务。Linux 和
 
 ## 验证
 
-在仓库根目录执行适用的[贡献者检查](../../CONTRIBUTING.md#verification-commands)。协议变更后重新生成桌面绑定并审查差异。涉及存储或进程托管改动时，运行[性能检查](../../benches/perf-gate.md)，记录正确性与计时结果。
+在仓库根目录执行适用的[贡献者检查](../../CONTRIBUTING.md#verification-commands)。协议变更后重新生成桌面绑定并审查差异。涉及存储或进程托管改动时，运行[性能检查](../../benches/perf-gate.zh-CN.md)，记录正确性与计时结果。

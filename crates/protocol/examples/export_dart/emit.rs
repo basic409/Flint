@@ -242,6 +242,7 @@ fn record(
                 Codec::Primitive("bool", _) => Some("false"),
                 Codec::Primitive("String", _) => Some("''"),
                 Codec::Primitive("int", _) => Some("0"),
+                Codec::Model(ty) if ty == "GoalStatus" => Some("GoalStatus.active"),
                 _ => return Err(format!("unsupported default {name}.{key}").into()),
             },
         };

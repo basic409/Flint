@@ -402,6 +402,7 @@ impl Work {
                 json!({"assignment":assignment.description,"paths":paths,"read_only":assignment.read_only,
                     "step_id":step_id,"outline":delegations.outline}).to_string(),
             )];
+            chat.messages[0].content.push_str(turn.skill);
             // Revisions reuse this chat and only append the correction.
             flint_core::memory::attach(&mut chat, memory, route.input_capacity());
             let child_mode = if turn.task.mode == AgentMode::FullAuto {

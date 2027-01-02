@@ -416,7 +416,7 @@ def guide_pairs(pages: dict[str, str]) -> tuple[list[tuple[str, str]], list[str]
     zh = {}
     errors = []
     for name in sorted(pages):
-        if not name.startswith("docs/"):
+        if not name.startswith(("docs/", "benches/")):
             continue
         base, ext = posixpath.splitext(name)
         if name.startswith("docs/zh-CN/"):
@@ -429,10 +429,14 @@ def guide_pairs(pages: dict[str, str]) -> tuple[list[tuple[str, str]], list[str]
         if original in zh:
             errors.append(f"{original}: duplicate translations")
         zh[original] = name
-    if not en or not zh:
+    if not any(n.startswith("docs/") for n in en) or not any(n.startswith("docs/") for n in zh):
         errors.append("Missing English or Chinese documentation")
     for name in sorted(en ^ zh.keys()):
-        missing = name.replace("docs/", "docs/zh-CN/", 1) if name in en else name
+        missing = name
+        if name in en:
+            base, ext = posixpath.splitext(name)
+            missing = (base + ".zh-CN" + ext if name.startswith("benches/")
+                       else name.replace("docs/", "docs/zh-CN/", 1))
         errors.append(f"{missing}: missing translation")
     return [(name, zh[name]) for name in sorted(en & zh.keys())], errors
 
