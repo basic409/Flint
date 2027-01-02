@@ -28,7 +28,7 @@ approve the program and its arguments and prevent workspace replacement until
 the process starts. Existing Stop Hook approvals and default launches are
 unchanged.
 
-The Linux probe runs only `/usr/bin/bwrap --version`. It does not test whether
+The Linux probe runs only `bwrap --version` at the fixed system location. It does not test whether
 the kernel will permit mounts or namespaces. Windows and macOS report
 Bubblewrap as unavailable. A request for `Bubblewrap` fails when unavailable
 unless the caller sets `allow_fallback_to_direct = true`. Check
@@ -36,8 +36,8 @@ unless the caller sets `allow_fallback_to_direct = true`. Check
 access even when `allow_network = false`. Setup or execution failures never
 trigger a direct retry.
 
-- The plan mounts `/usr`, `/bin`, `/lib` and, when present, `/lib64` read-only.
-  It sets up private `/proc`, `/dev` and a temporary filesystem at `/tmp`.
+- The plan mounts the system directories `usr`, `bin`, `lib` and, when present, `lib64` read-only.
+  It creates private `proc` and `dev` mounts and a temporary filesystem for `tmp`.
 - The workspace is the only writable host bind and the starting directory.
   Use absolute paths for the workspace and program. The planner rejects the
   root, control characters, empty components, `.` and `..`. The workspace must
@@ -47,4 +47,4 @@ trigger a direct retry.
 - The plan requests separate PID, IPC and UTS namespaces, a new session
   (`--new-session`) and termination on parent death (`--die-with-parent`).
   By default, `--unshare-net` isolates the network. Setting `allow_network = true`
-  shares the host network and adds a read-only bind for `/etc/resolv.conf`.
+  shares the host network and mounts the host's `resolv.conf` read-only.
