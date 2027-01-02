@@ -9,6 +9,7 @@ use std::collections::HashMap;
 struct Preset {
     command: CheckCommand,
     program: std::result::Result<PinnedVerifier, &'static str>,
+    timeout: Duration,
 }
 
 pub(super) enum VerificationStage {
@@ -100,6 +101,7 @@ impl Verification {
             return Ok(Self::default());
         };
         let directory = PathBuf::from(directory);
+        let selected = audit.stop_hook_preset(workspace)?;
         turn.bind_workspace(audit, native)?;
         let root = turn
             .workspace
@@ -116,18 +118,33 @@ impl Verification {
             );
             // Keep a missing or unsafe program in its original slot, even if it
             // appears later. StopHook must record the failure and pending checks.
-            let program = PinnedVerifier::pin(
-                turn.workspace.root(),
-                &command,
-                turn.cancellation.native(),
-                deadline,
-            )
+            let stop = turn.cancellation.native();
+            let mut timeout = HookLimits::default().per_command;
+            let program = if id == "test"
+                && let Some(preset) = &selected
+            {
+                timeout = Duration::from_secs(preset.timeout_secs.into());
+                PinnedVerifier::pin_test_preset(
+                    turn.workspace.root(),
+                    &path,
+                    preset,
+                    stop,
+                    deadline,
+                )
+            } else {
+                PinnedVerifier::pin(turn.workspace.root(), &command, stop, deadline)
+            }
             .and_then(|p| {
                 (p.digest() == expected)
                     .then_some(p)
                     .ok_or("verification program changed since registration")
             });
-            checks.presets.push(Preset { command, program });
+            let command = program.as_ref().map_or(command, |p| p.command().clone());
+            checks.presets.push(Preset {
+                command,
+                program,
+                timeout,
+            });
         }
         Ok(checks)
     }
@@ -156,6 +173,12 @@ impl Verification {
         }
         let limits = HookLimits {
             total: remaining,
+            per_command: self
+                .presets
+                .iter()
+                .map(|item| item.timeout)
+                .max()
+                .unwrap_or(HookLimits::default().per_command),
             ..HookLimits::default()
         };
         let integrity = |id| CheckCommand::new(id, "flint:workspace-integrity", Vec::new());
@@ -329,7 +352,11 @@ impl Runner<'_, '_> {
                     operation: check.id.clone(),
                     target: check.program.clone(),
                     arguments: check.args.clone(),
-                    impact: "运行一次预装的只读验证程序。唯一参数为项目根目录。脱敏输出可在本机终端查看，退出码与短摘要保存在本机。".into(),
+                    impact: if check.args.len() > 1 {
+                        format!("将项目目录和预设命令交给已注册的测试程序，超时 {} 秒。仅批准能隔离项目代码的程序。", preset.timeout.as_secs())
+                    } else {
+                        "运行一次预装的只读验证程序。唯一参数为项目根目录。脱敏输出可在本机终端查看，退出码与短摘要保存在本机。".into()
+                    },
                     risk: "外部程序可读取项目，失败摘要会发给执行模型。仅批准已审阅且能隔离项目代码的验证程序。".into(),
                     created_at_ms: now,
                     expires_at_ms: now.saturating_add(wait.as_millis().max(1) as u64),
@@ -443,7 +470,7 @@ impl StopHookRunner for Runner<'_, '_> {
         let deadline = self.deadline.min(Instant::now() + timeout);
         if let Some(item) = self.presets.iter().find(|p| p.command == *check) {
             return self
-                .invoke(item, deadline, stop)
+                .invoke(item, deadline.min(Instant::now() + item.timeout), stop)
                 .map_err(|_| StopHookError::Runner("verification dispatch failed".into()));
         }
         if check.program != "flint:workspace-integrity" {

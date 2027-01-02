@@ -1,6 +1,6 @@
 //! Desktop IPC through the production owner, process approvals and local SSE peer.
 use super::*;
-use flint_protocol::{CliEngineKind, CliEngineProfile};
+use flint_protocol::{BudgetConfig, CliEngineKind, CliEngineProfile};
 use std::time::Instant;
 
 fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
@@ -13,7 +13,9 @@ fn register(client: &mut LocalHistoryClient, bin: &Path) -> Test {
             .status()?
             .success()
     );
-    for name in ["planner", "worker", "wait", "broken", "memo", "plain"] {
+    for name in [
+        "planner", "worker", "wait", "broken", "memo", "plain", "command",
+    ] {
         client.command(&Command::SaveCliEngineProfile {
             profile: CliEngineProfile {
                 id: name.into(),
@@ -42,23 +44,60 @@ fn matrix(planner: &str, executor: &str) -> Command {
     }
 }
 
+// The fixture model has a separate cache rate. Explicitly report zero
+// cached tokens so the ledger can price the entire input.
+fn priced_answer() -> Vec<u8> {
+    String::from_utf8(full_body())
+        .expect("fixture SSE")
+        .replace(
+            r#""prompt_tokens":12"#,
+            r#""prompt_tokens":12,"prompt_tokens_details":{"cached_tokens":0}"#,
+        )
+        .into_bytes()
+}
+
+fn session_spend(client: &mut LocalHistoryClient, id: &str) -> Result<u64, LocalIpcError> {
+    let Reply::BudgetSummary {
+        session_id,
+        summary,
+    } = client.command(&Command::GetBudgetSummary {
+        session_id: Some(id.into()),
+    })?
+    else {
+        panic!("budget summary")
+    };
+    assert_eq!(session_id.as_deref(), Some(id));
+    assert!(summary.session_has_unknown_cost, "unpriced CLI requests");
+    Ok(summary.session_usd_micros.0)
+}
+
 fn approve(
     client: &mut LocalHistoryClient,
     cursor: &mut SessionCursor,
     turn: &str,
     role: &str,
 ) -> Test {
-    let reply = approval(client, cursor, turn, role)?;
-    client.command(&reply)?;
+    let id = cli_ticket(client, cursor, role)?;
+    client.command(&decision(cursor, turn, &id, true))?;
     Ok(())
 }
 
-fn approval(
+fn decision(cursor: &SessionCursor, task: &str, id: &str, approved: bool) -> Command {
+    Command::Control {
+        session_id: cursor.session_id.clone(),
+        command: BackendControl::Reply {
+            task_id: task.into(),
+            request_id: id.into(),
+            approved,
+        },
+    }
+}
+
+fn cli_ticket(
     client: &mut LocalHistoryClient,
     cursor: &mut SessionCursor,
-    turn: &str,
     role: &str,
-) -> Result<Command, Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
     let mut id = None;
     workflow(client, cursor, |e| match e {
         Payload::ApprovalRequested {
@@ -78,14 +117,7 @@ fn approval(
         Payload::TextDelta { .. } => panic!("intermediate output leaked"),
         _ => false,
     })?;
-    Ok(Command::Control {
-        session_id: cursor.session_id.clone(),
-        command: BackendControl::Reply {
-            task_id: turn.into(),
-            request_id: id.ok_or("approval")?,
-            approved: true,
-        },
-    })
+    id.ok_or("approval".into())
 }
 
 fn answer(client: &mut LocalHistoryClient, cursor: &mut SessionCursor, expected: &str) -> Test {
@@ -108,15 +140,8 @@ fn deny(
     turn: &str,
     role: &str,
 ) -> Test {
-    let mut reply = approval(client, cursor, turn, role)?;
-    let Command::Control {
-        command: BackendControl::Reply { approved, .. },
-        ..
-    } = &mut reply
-    else {
-        panic!("approval reply")
-    };
-    *approved = false;
+    let id = cli_ticket(client, cursor, role)?;
+    let reply = decision(cursor, turn, &id, false);
     client.command(&reply)?;
     assert!(client.command(&reply).is_err());
     let mut denied = false;
@@ -180,6 +205,12 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let session = workspace(&mut client, &root, &listener)?;
     register(&mut client, &tmp.path().join("bin"))?;
+    let budget = BudgetConfig {
+        session_budget_usd_micros: Some(100),
+        daily_budget_usd_micros: Some(200),
+        ..Default::default()
+    };
+    client.command(&Command::SetBudgetConfig { budget })?;
     let mut cursor = SessionCursor {
         session_id: session.clone(),
         after: None,
@@ -193,10 +224,10 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
             )]),
         );
         assert!(has_tool(&api, "delegate_task"));
-        let child = respond(&listener, &full_body());
+        let child = respond(&listener, &priced_answer());
         assert!(!has_tool(&child, "delegate_task") && has_tool(&child, "read_file"));
         assert!(child["messages"].to_string().contains("inspect once"));
-        let review = respond(&listener, &full_body());
+        let review = respond(&listener, &priced_answer());
         assert!(
             review["messages"]
                 .to_string()
@@ -210,7 +241,7 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
             )]),
         );
         assert!(has_tool(&parent, "delegate_task"));
-        let review = respond(&listener, &full_body());
+        let review = respond(&listener, &priced_answer());
         assert!(review["messages"].to_string().contains("read only report"));
         let child = respond(
             &listener,
@@ -218,7 +249,7 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
         );
         assert!(has_tool(&child, "create_file"));
         assert!(child["messages"].to_string().contains("Review result"));
-        respond(&listener, &full_body());
+        respond(&listener, &priced_answer());
     });
     client.command(&matrix("api", "api"))?;
     client.command(&orchestrate(&session, "baseline", "inspect"))?;
@@ -227,12 +258,18 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     client.command(&orchestrate(&session, "read", "inspect"))?;
     approve(&mut client, &mut cursor, "read", "worker")?;
     answer(&mut client, &mut cursor, "你好")?;
+    // Each full API response reports 12 input and 4 output tokens. The
+    // configured rates and multiplier yield 50 microdollars per response.
+    let read_cost = session_spend(&mut client, &session)?;
+    assert_eq!(read_cost, 150);
     client.command(&matrix("planner", "api"))?;
     client.command(&orchestrate(&session, "write", "write"))?;
     for _ in 0..3 {
         approve(&mut client, &mut cursor, "write", "planner")?;
     }
     answer(&mut client, &mut cursor, "reviewed")?;
+    let write_cost = session_spend(&mut client, &session)?;
+    assert_eq!(write_cost, read_cost + 50);
     worker.join().expect("loopback peer");
     assert_eq!(fs::read_to_string(root.join("result.txt"))?, "via api");
     fs::remove_file(root.join("result.txt"))?;
@@ -252,12 +289,15 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     };
     assert_eq!(settings.routing.planner_cli.as_deref(), Some("planner"));
     assert_eq!(settings.routing.executor_cli.as_deref(), Some("worker"));
+    assert_eq!(settings.budget, budget);
+    assert_eq!(session_spend(&mut client, &session)?, write_cost);
     assert_eq!(sessions[0].planner, Some(true));
     client.command(&orchestrate(&session, "local", "work"))?;
     for role in ["planner", "planner", "worker", "worker", "planner"] {
         approve(&mut client, &mut cursor, "local", role)?;
     }
     answer(&mut client, &mut cursor, "reviewed")?;
+    assert_eq!(session_spend(&mut client, &session)?, write_cost);
     assert_eq!(fs::read_to_string(root.join("result.txt"))?, "via host");
     let Reply::UsagePage { records, .. } = client.command(&Command::ReadUsage {
         session_id: session,
@@ -282,6 +322,50 @@ fn matrix_delegates_both_directions_reviews_and_restores() -> Test {
     }
     drop(client);
     server.shutdown()?;
+    Ok(())
+}
+
+fn cancel_running_child(
+    client: &mut LocalHistoryClient,
+    cursor: &mut SessionCursor,
+    bin: &Path,
+    task: &str,
+) -> Test {
+    let start = Instant::now();
+    while !bin.join("ready").exists() {
+        assert!(start.elapsed() < Duration::from_secs(8));
+        thread::sleep(Duration::from_millis(10));
+    }
+    let lock = fs::File::open(bin.join("child"))?;
+    assert!(lock.try_lock().is_err());
+    let cancel = Instant::now();
+    client.command(&Command::Cancel {
+        session_id: cursor.session_id.clone(),
+        task_id: task.into(),
+    })?;
+    workflow(client, cursor, |e| {
+        assert!(!matches!(
+            e,
+            Payload::ApprovalRequested { .. } | Payload::TextDelta { .. }
+        ));
+        matches!(
+            e,
+            Payload::TaskStateChanged {
+                state: TaskState::Cancelled
+            }
+        )
+    })?;
+    // A descendant can release its lock just after the leader is reaped.
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if cancel.elapsed() < Duration::from_secs(6) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    assert!(cancel.elapsed() < Duration::from_secs(6));
     Ok(())
 }
 
@@ -311,7 +395,8 @@ fn matrix_cancel_reaps_child_and_failure_is_terminal() -> Test {
     for _ in 0..2 {
         approve(&mut client, &mut cursor, "stale", "planner")?;
     }
-    let reply = approval(&mut client, &mut cursor, "stale", "wait")?;
+    let id = cli_ticket(&mut client, &mut cursor, "wait")?;
+    let reply = decision(&cursor, "stale", &id, true);
     // The session is locked while approval is pending. Changing the global
     // executor must still invalidate the ticket for the previous engine.
     assert!(
@@ -344,26 +429,7 @@ fn matrix_cancel_reaps_child_and_failure_is_terminal() -> Test {
             approve(&mut client, &mut cursor, name, role)?;
         }
         if name == "wait" {
-            let start = Instant::now();
-            while !bin.join("ready").exists() {
-                assert!(start.elapsed() < Duration::from_secs(8));
-                thread::sleep(Duration::from_millis(10));
-            }
-            let lock = fs::File::open(bin.join("child"))?;
-            assert!(lock.try_lock().is_err());
-            client.command(&Command::Cancel {
-                session_id: session.clone(),
-                task_id: name.into(),
-            })?;
-            workflow(&mut client, &mut cursor, |e| {
-                matches!(
-                    e,
-                    Payload::TaskStateChanged {
-                        state: TaskState::Cancelled
-                    }
-                )
-            })?;
-            lock.try_lock()?;
+            cancel_running_child(&mut client, &mut cursor, &bin, name)?;
         } else {
             let mut error = false;
             workflow(&mut client, &mut cursor, |e| {
@@ -380,6 +446,154 @@ fn matrix_cancel_reaps_child_and_failure_is_terminal() -> Test {
             assert!(error);
         }
     }
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn matrix_cli_to_api_command_is_isolated_from_concurrent_cli_approval() -> Test {
+    concurrent_approvals("api")
+}
+
+#[test]
+fn matrix_cli_to_cli_command_is_isolated_from_concurrent_cli_approval() -> Test {
+    concurrent_approvals("command")
+}
+
+fn concurrent_approvals(executor: &'static str) -> Test {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let bin = tmp.path().join("bin");
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let project = tmp.path().join("project");
+    let other = tmp.path().join("other");
+    fs::create_dir(&project)?;
+    fs::create_dir(&other)?;
+    fs::write(
+        project.join("check.py"),
+        "with open('result.txt', 'a') as f: f.write('x')\nprint('checked-once')\n",
+    )?;
+    let mut shell = SessionCursor {
+        session_id: workspace(&mut client, &project, &listener)?,
+        after: None,
+    };
+    let mut local = SessionCursor {
+        session_id: workspace(&mut client, &other, &listener)?,
+        after: None,
+    };
+    register(&mut client, &bin)?;
+    client.command(&Command::SetBudgetConfig {
+        budget: BudgetConfig {
+            daily_budget_usd_micros: Some(50),
+            ..Default::default()
+        },
+    })?;
+    let peer = thread::spawn(move || {
+        if executor == "api" {
+            let python = if cfg!(windows) { "python" } else { "python3" };
+            let child = respond(
+                &listener,
+                &calls(&[(
+                    "run_workspace_command",
+                    json!({"program":python,"args":["check.py"]}),
+                )]),
+            );
+            assert!(has_tool(&child, "run_workspace_command"));
+        }
+        let parent = respond(
+            &listener,
+            &calls(&[(
+                "delegate_task",
+                json!({"description":"inspect","paths":[],"read_only":true}),
+            )]),
+        );
+        assert!(has_tool(&parent, "delegate_task"));
+        assert!(!has_tool(&parent, "run_workspace_command"));
+        if executor == "api" {
+            let result = respond(&listener, &priced_answer());
+            assert!(result["messages"].to_string().contains("checked-once"));
+        }
+    });
+
+    // Reuse the task ID deliberately. Only the session and the one-shot
+    // request ID distinguish these approvals at the control boundary.
+    let task = "concurrent";
+    client.command(&matrix("planner", executor))?;
+    client.command(&orchestrate(&shell.session_id, task, "check"))?;
+    for _ in 0..2 {
+        approve(&mut client, &mut shell, task, "planner")?;
+    }
+    if executor != "api" {
+        approve(&mut client, &mut shell, task, executor)?;
+    }
+    let mut ticket = None;
+    workflow(&mut client, &mut shell, |event| {
+        if let Payload::ApprovalRequested {
+            request_id,
+            operation,
+            arguments,
+            ..
+        } = event
+        {
+            assert_eq!(operation, "run_workspace_command");
+            assert_eq!(arguments[1], "check.py");
+            ticket = Some(request_id);
+            return true;
+        }
+        false
+    })?;
+    let ticket = ticket.ok_or("command approval")?;
+    client.command(&matrix("api", "wait"))?;
+    client.command(&orchestrate(&local.session_id, task, "inspect"))?;
+    let cli = cli_ticket(&mut client, &mut local, "wait")?;
+    assert!(
+        client
+            .command(&decision(&local, task, &ticket, true))
+            .is_err()
+    );
+    assert!(client.command(&decision(&shell, task, &cli, true)).is_err());
+    let launch = decision(&local, task, &cli, true);
+    assert!(!bin.join("ready").exists());
+    client.command(&launch)?;
+    cancel_running_child(&mut client, &mut local, &bin, task)?;
+    assert!(!project.join("result.txt").exists());
+    assert_eq!(session_spend(&mut client, &local.session_id)?, 0);
+
+    client.command(&matrix("planner", executor))?;
+    let run = decision(&shell, task, &ticket, true);
+    client.command(&run)?;
+    assert!(client.command(&run).is_err());
+    if executor != "api" {
+        approve(&mut client, &mut shell, task, executor)?;
+    }
+    approve(&mut client, &mut shell, task, "planner")?;
+    answer(&mut client, &mut shell, "reviewed")?;
+    peer.join().expect("loopback peer");
+    assert_eq!(fs::read(project.join("result.txt"))?, b"x");
+    let spent = session_spend(&mut client, &shell.session_id)?;
+    assert_eq!(spent, if executor == "api" { 50 } else { 0 });
+    drop(client);
+    server.shutdown()?;
+
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    assert!(client.command(&launch).is_err());
+    assert!(client.command(&run).is_err());
+    assert_eq!(session_spend(&mut client, &shell.session_id)?, spent);
+    assert_eq!(session_spend(&mut client, &local.session_id)?, 0);
+    assert_eq!(fs::read(project.join("result.txt"))?, b"x");
+
+    // The cancelled session can start a fresh turn after restart. This time
+    // the process to reap is the planner, before any API delegation.
+    fs::remove_file(bin.join("ready"))?;
+    client.command(&matrix("wait", "api"))?;
+    client.command(&orchestrate(&local.session_id, "retry", "inspect"))?;
+    approve(&mut client, &mut local, "retry", "wait")?;
+    cancel_running_child(&mut client, &mut local, &bin, "retry")?;
+    assert_eq!(session_spend(&mut client, &local.session_id)?, 0);
     drop(client);
     server.shutdown()?;
     Ok(())

@@ -19,6 +19,7 @@ import 'desktop_shortcuts.dart';
 import 'inspector.dart';
 import 'primitives.dart';
 import 'search_palette.dart';
+import 'session_export.dart';
 import 'settings.dart';
 import 'sidebar.dart';
 import 'tokens.dart';
@@ -162,7 +163,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   // Draft & active session state
   // Refreshing page one can evict the selected session from the sidebar.
-  ChatSession? _activeMeta;
+  final _activeSession = ValueNotifier<ChatSession?>(null);
+  ChatSession? get _activeMeta => _activeSession.value;
   String? get _selectedSessionId => _activeMeta?.sessionId;
   double _switchDir = 1.0;
   Workspace? _draftWorkspace;
@@ -332,6 +334,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       c.dispose();
     }
     _composerCtrl.dispose();
+    _activeSession.dispose();
     _composerHeight.dispose();
     _composerFocus.dispose();
     _searchCtrl.dispose();
@@ -541,7 +544,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       setState(() {
         _connected = false;
         _connecting = false;
-        _statusMessage = '未连接到本地 Daemon，确认服务运行后点击重试。';
+        _statusMessage = '未连接到本地服务。请确认服务已启动，然后重试。';
       });
     }
   }
@@ -815,7 +818,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       }
       _composerCtrl.value = _drafts.remove(id) ?? TextEditingValue.empty;
     }
-    _activeMeta = session;
+    _activeSession.value = session;
     if (old != id) _resetBudget();
     _sendError = _selectionErrors[id];
   }
@@ -1034,44 +1037,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
-  Future<void> _exportSession(ChatSession s, ExportFormat format) async {
-    try {
-      final first = await _exec(
-        DesktopCommandExportSession(sessionId: s.sessionId, format: format),
-      );
-      if (first is! DesktopReplyExported) {
-        throw const FormatException('Unexpected export reply');
-      }
-      final buffer = StringBuffer(first.content);
-      var nextAfter = first.nextAfter;
-      final through = first.through;
-      var pages = 0;
-      while (nextAfter != null && pages < 512) {
-        pages++;
-        final page = await _exec(
-          DesktopCommandContinueExport(
-            sessionId: s.sessionId,
-            format: format,
-            after: nextAfter,
-            through: through,
-          ),
-        );
-        if (page is! DesktopReplyExported) break;
-        buffer.write(page.content);
-        if (page.nextAfter == nextAfter) break;
-        nextAfter = page.nextAfter;
-      }
-      final text = buffer.toString();
-      await Clipboard.setData(ClipboardData(text: text));
-      if (!mounted) return;
-      final kind = format == ExportFormat.markdown ? 'Markdown' : 'JSON';
-      _showNotice('已复制 $kind 导出到剪贴板（${text.length} 字符）');
-    } on BackendErrorRejected catch (e) {
-      if (mounted) setState(() => _sendError = e.reason);
-    } on Object {
-      if (mounted) setState(() => _sendError = '导出会话失败，运行中会话需等待结束后导出');
-    }
-  }
+  Future<void> _exportSession(ChatSession s) => showSessionExportDialog(
+    context: context,
+    sessionId: s.sessionId,
+    command: _exec,
+    session: _controllers[s.sessionId],
+    activeSession: _activeSession,
+    pickDirectory: _pickDirectory,
+  );
 
   Future<void> _deleteSessionNow(ChatSession target) async {
     final session = _controllers[target.sessionId];
@@ -1191,11 +1164,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     unawaited(_renameSession(meta, next));
   }
 
+  Future<String?> _pickDirectory() => widget.pickWorkspace != null
+      ? widget.pickWorkspace!()
+      : _windowChannel.invokeMethod<String>('pickWorkspace');
+
   Future<void> _addWorkspace() async {
     try {
-      final path = widget.pickWorkspace != null
-          ? await widget.pickWorkspace!()
-          : await _windowChannel.invokeMethod<String>('pickWorkspace');
+      final path = await _pickDirectory();
       if (path == null || path.trim().isEmpty || !mounted) return;
       // A trailing space can be part of the selected directory name on Unix.
       final reply = await _exec(DesktopCommandAddWorkspace(rootPath: path));
@@ -1283,7 +1258,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final available = _settings.plannerName != null;
     if (!available) _plannerSessions.clear();
     for (final session in sessions) {
-      if (session.sessionId == _selectedSessionId) _activeMeta = session;
+      if (session.sessionId == _selectedSessionId) {
+        _activeSession.value = session;
+      }
       if (available) {
         _setPlanner(
           session.sessionId,
@@ -1635,7 +1612,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           _draftApprovalMode = AgentMode.sandboxAuto;
           _plannerSessions.remove(null);
           if (_selectedSessionId == null) {
-            _activeMeta = meta;
+            _activeSession.value = meta;
             _resetBudget();
           } else if (_drafts.remove(null) case final draft?) {
             _drafts[id] = draft;
@@ -1988,8 +1965,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                             unawaited(_pinSession(s, pinned)),
                         onArchiveSession: (s, archived) =>
                             unawaited(_archiveSession(s, archived)),
-                        onExportSession: (s, format) =>
-                            unawaited(_exportSession(s, format)),
+                        onExportSession: _exportSession,
                         onRequestDeleteSession: (s) =>
                             unawaited(_deleteSessionNow(s)),
                         onRequestRemoveWorkspace: (w) =>
@@ -2207,6 +2183,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                               ? _toggleHideToTray
                               : null,
                           workspaces: _workspaces,
+                          activeWorkspaceId: _activeWorkspace?.workspaceId,
                           reviewCommand: widget.command,
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
@@ -2443,13 +2420,21 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             ),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Row(
+              child: OverflowBar(
+                alignment: MainAxisAlignment.spaceBetween,
+                overflowAlignment: OverflowBarAlignment.center,
                 spacing: 10,
+                overflowSpacing: 6,
                 children: [
-                  Expanded(
+                  Semantics(
+                    liveRegion: true,
                     child: Text(
                       message,
-                      style: FlintText.style(size: 13, color: p.muted),
+                      style: FlintText.style(
+                        size: 13,
+                        height: 1.5,
+                        color: p.fg,
+                      ),
                     ),
                   ),
                   FlintButton(
@@ -2631,10 +2616,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         ]),
         builder: (context, _) {
           if (activeCtrl.length == 0 &&
-              activeCtrl.compactionFeedback.value == null) {
-            if (activeCtrl.status == SessionStatus.connecting) {
-              return const SizedBox.expand();
-            }
+              activeCtrl.compactionFeedback.value == null &&
+              activeCtrl.status == SessionStatus.online &&
+              !activeCtrl.pageFailed) {
             return _FlintWelcome(
               workspace: activeWs,
               hasModels:
@@ -2656,6 +2640,19 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             session: activeCtrl,
             orchestrating: _orchestrating,
             bottomPadding: _composerHeight.value + 16,
+            onReload: () {
+              final meta = _activeMeta;
+              if (meta == null || _activeController != activeCtrl) return;
+              _controllers.remove(meta.sessionId);
+              activeCtrl.reviewRevision.removeListener(
+                _onControllerReviewChanged,
+              );
+              activeCtrl.compactionFeedback.removeListener(
+                _onControllerReviewChanged,
+              );
+              activeCtrl.dispose();
+              _selectSession(meta);
+            },
             onOpenInspector: () => _setRightOpen(true, tab: 2),
             onOpenChanges: () {
               setState(() => _focusChangePath = null);
@@ -3267,7 +3264,7 @@ class _ResizeHandleState extends State<_ResizeHandle> {
           width: 6,
           child: Center(
             child: AnimatedContainer(
-              duration: FlintMotion.fast,
+              duration: FlintMotion.resolve(context, FlintMotion.fast),
               width: active ? 2 : 1,
               color: active ? p.pressed : p.divider,
             ),
@@ -3590,7 +3587,10 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                           ),
                           AnimatedRotation(
                             turns: _expanded ? 0.25 : 0.0,
-                            duration: FlintMotion.fast,
+                            duration: FlintMotion.resolve(
+                              context,
+                              FlintMotion.fast,
+                            ),
                             curve: FlintMotion.easeOut,
                             child: FlintIcon(
                               FlintGlyph.chevronRight,

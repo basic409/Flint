@@ -10,7 +10,7 @@ use std::{
     env,
     io::{self, Read, Write},
     ops::ControlFlow,
-    process::{Command, ExitStatus, Stdio},
+    process::{ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -18,15 +18,104 @@ use std::{
 pub(super) trait ProcessHost {
     fn own(command: Command) -> CommandWrap;
     fn console(verb: &'static str) -> io::Result<u32>;
-    fn release(job: Box<dyn ChildWrapper>, reaped: bool);
 }
 
-pub(super) fn owned(command: Command) -> CommandWrap {
-    Platform::own(command)
+pub(super) struct Job {
+    // All waits must go through this owner so a caller cannot reap the leader
+    // while the group is still armed.
+    child: Box<dyn ChildWrapper>,
+    #[cfg(unix)]
+    group: crate::process_group::Group,
 }
 
-pub(super) fn release(job: Box<dyn ChildWrapper>, reaped: bool) {
-    Platform::release(job, reaped)
+impl Job {
+    pub(super) fn spawn(command: Command) -> io::Result<Self> {
+        let child = Platform::own(command).spawn()?;
+        Ok(Self {
+            #[cfg(unix)]
+            group: crate::process_group::Group::new(child.id())?,
+            child,
+        })
+    }
+
+    pub(super) fn take_stdin(&mut self) -> io::Result<ChildStdin> {
+        self.child
+            .stdin()
+            .take()
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+
+    pub(super) fn take_stdout(&mut self) -> io::Result<ChildStdout> {
+        self.child
+            .stdout()
+            .take()
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn take_stderr(&mut self) -> io::Result<ChildStderr> {
+        self.child
+            .stderr()
+            .take()
+            .ok_or_else(|| io::ErrorKind::BrokenPipe.into())
+    }
+
+    pub(super) fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        #[cfg(unix)]
+        {
+            // The only Unix wrapper is ProcessGroup. Wait on its leader
+            // directly, leaving all group operations to our owner.
+            self.group.try_wait(self.child.inner_mut())
+        }
+        #[cfg(windows)]
+        self.child.try_wait()
+    }
+
+    pub(super) fn stop(&mut self, timeout: Duration) -> io::Result<()> {
+        #[cfg(unix)]
+        self.group.terminate()?;
+        #[cfg(windows)]
+        self.child.start_kill()?;
+        let until = Instant::now() + timeout;
+        while self.try_wait()?.is_none() {
+            if Instant::now() >= until {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(POLL);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Covers errors while setting up pipes or starting the reader thread.
+        if self.group.needs_cleanup() {
+            let _ = self.stop(Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn stop_finishes_reaping_after_the_group_has_been_signalled() -> io::Result<()> {
+    use nix::unistd::{Pid, getpgid, getsid};
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut command = Command::new("/bin/sleep");
+    command.arg("10");
+    let mut job = Job::spawn(command)?;
+    let leader = Pid::from_raw(job.child.id() as i32);
+    assert_eq!(getpgid(Some(leader))?, leader);
+    assert_eq!(getsid(Some(leader))?, getsid(None)?);
+    assert!(job.try_wait()?.is_none());
+    job.group.terminate()?;
+    assert!(job.group.needs_cleanup());
+    job.stop(Duration::from_secs(2))?;
+    assert!(!job.group.needs_cleanup());
+    let status = job.try_wait()?.expect("reaped leader");
+    assert_eq!(status.signal(), Some(nix::libc::SIGTERM));
+    Ok(())
 }
 
 const POLL: Duration = Duration::from_millis(5);
@@ -60,30 +149,23 @@ impl Capture {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut wrapped = Platform::own(cmd);
         if cancelled() {
             return Ok(Exit::Cancelled);
         }
         if Instant::now() >= deadline {
             return Ok(Exit::TimedOut);
         }
-        let mut job = wrapped.spawn()?;
-        let mut output = job
-            .stdout()
-            .take()
-            .ok_or_else(|| io::Error::other("no PTY output"))?;
-        let mut result = job
-            .stderr()
-            .take()
-            .ok_or_else(|| io::Error::other("no PTY status"))?;
+        let mut job = Job::spawn(cmd)?;
+        let mut output = job.take_stdout()?;
+        let mut result = job.take_stderr()?;
         let mut pump = Some(
             thread::Builder::new()
                 .name("flint-pty-capture".into())
                 .spawn(move || copy_chunks(&mut output, |data| self.push(data)))?,
         );
-        let outcome = supervise(&mut *job, deadline, &mut cancelled, &mut pump);
+        let outcome = supervise(&mut job, deadline, &mut cancelled, &mut pump);
         // Release the process tree before joining a potentially blocked reader.
-        Platform::release(job, outcome.is_ok());
+        drop(job);
         let drained = join_pump(pump);
         let status = outcome?;
         drained?;
@@ -114,28 +196,19 @@ fn join_pump(pump: Option<thread::JoinHandle<io::Result<()>>>) -> io::Result<()>
 }
 
 fn supervise(
-    job: &mut dyn ChildWrapper,
+    job: &mut Job,
     deadline: Instant,
     cancelled: &mut impl FnMut() -> bool,
     pump: &mut Option<thread::JoinHandle<io::Result<()>>>,
 ) -> io::Result<ControlFlow<Exit, ExitStatus>> {
     loop {
-        let status = job.try_wait()?;
+        // Attribute the deadline to the poll, excluding the Unix grace period.
         let remaining = deadline.saturating_duration_since(Instant::now());
+        let status = job.try_wait()?;
         let stop = cancelled();
         if stop || remaining.is_zero() {
             if status.is_none() {
-                job.start_kill()?;
-                let until = Instant::now() + Duration::from_secs(2);
-                while job.try_wait()?.is_none() {
-                    if Instant::now() >= until {
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            "PTY job did not drain",
-                        ));
-                    }
-                    thread::sleep(POLL);
-                }
+                job.stop(Duration::from_secs(2))?;
             }
             return Ok(ControlFlow::Break(if stop {
                 Exit::Cancelled
@@ -182,57 +255,6 @@ fn poll_leader(job: &mut dyn ChildWrapper) -> io::Result<Option<ExitStatus>> {
     Ok(status)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn leader_exited(pid: u32) -> io::Result<bool> {
-    use nix::sys::wait::{Id, WaitPidFlag, WaitStatus, waitid};
-    use nix::unistd::Pid;
-    let pid = Pid::from_raw(pid as i32);
-    // Keep the zombie until after signalling its group. This prevents
-    // accidentally targeting a recycled process group identifier.
-    let flags = WaitPidFlag::WEXITED | WaitPidFlag::WNOHANG | WaitPidFlag::WNOWAIT;
-    match waitid(Id::Pid(pid), flags) {
-        Ok(WaitStatus::StillAlive) | Err(nix::errno::Errno::EINTR) => Ok(false),
-        Ok(_) => Ok(true),
-        Err(error) => Err(error.into()),
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn watch_leader(pid: u32) -> io::Result<impl Fn() -> io::Result<bool>> {
-    use nix::libc::timespec;
-    use nix::sys::event::{EvFlags, EventFilter, FilterFlag, KEvent, Kqueue};
-    // NOTE_EXIT observes the leader without releasing its PID. A fast
-    // command may already have exited before the filter is installed.
-    let queue = Kqueue::new()?;
-    let event = KEvent::new(
-        pid as usize,
-        EventFilter::EVFILT_PROC,
-        EvFlags::EV_ADD | EvFlags::EV_ONESHOT,
-        FilterFlag::NOTE_EXIT,
-        0,
-        0,
-    );
-    let exited = match queue.kevent(&[event], &mut [], None) {
-        Ok(_) => false,
-        Err(nix::errno::Errno::ESRCH) => true,
-        Err(error) => return Err(error.into()),
-    };
-    Ok(move || {
-        if exited {
-            return Ok(true);
-        }
-        let timeout = timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        match queue.kevent(&[], &mut [event], Some(timeout)) {
-            Ok(n) => Ok(n != 0),
-            Err(nix::errno::Errno::EINTR) => Ok(false),
-            Err(error) => Err(error.into()),
-        }
-    })
-}
-
 /// Run one already verified headless command. Only the owner invokes the
 /// decoder, so SQLite writes and event ordering never depend on reader threads.
 pub fn stream(
@@ -253,18 +275,10 @@ pub fn stream(
     if Instant::now() >= deadline {
         return Err(io::ErrorKind::TimedOut.into());
     }
-    let mut job = owned(command).spawn()?;
-    #[cfg(target_os = "macos")]
-    let exited = watch_leader(job.id())?;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    let exited = {
-        let pid = job.id();
-        move || leader_exited(pid)
-    };
-    let missing = || io::Error::other("missing CLI pipe");
-    let stdin = job.stdin().take().ok_or_else(missing)?;
-    let stdout = job.stdout().take().ok_or_else(missing)?;
-    let stderr = job.stderr().take().ok_or_else(missing)?;
+    let mut job = Job::spawn(command)?;
+    let stdin = job.take_stdin()?;
+    let stdout = job.take_stdout()?;
+    let stderr = job.take_stderr()?;
     #[cfg(unix)]
     let closing = std::sync::atomic::AtomicBool::new(false);
     #[cfg(unix)]
@@ -279,7 +293,7 @@ pub fn stream(
     };
     thread::scope(|scope| {
         let (send, receive) = mpsc::sync_channel::<(bool, Vec<u8>)>(8);
-        let mut reaped = false;
+        let mut status = None;
         let result = (|| {
             let mut stdin = stdin;
             let writer =
@@ -300,7 +314,6 @@ pub fn stream(
             }
             drop(send);
             let mut drained = false;
-            let mut status = None;
             loop {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if cancelled() {
@@ -309,28 +322,17 @@ pub fn stream(
                 if remaining.is_zero() {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                if !reaped {
-                    #[cfg(windows)]
+                if status.is_none() {
+                    // On Unix Job observes the leader without reaping it until
+                    // the final group signal. A descendant may still own a pipe.
+                    #[cfg(unix)]
                     {
-                        status = poll_leader(&mut *job)?;
-                    }
-                    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-                    if exited()? {
-                        job.start_kill()?;
-                        status = job.inner_mut().inner_mut().try_wait()?;
-                    }
-                    // On other Unix platforms retain the group identity
-                    // until no descendant can block a pipe on cancellation.
-                    #[cfg(not(any(
-                        windows,
-                        target_os = "linux",
-                        target_os = "android",
-                        target_os = "macos"
-                    )))]
-                    if drained && writer.is_finished() {
                         status = job.try_wait()?;
                     }
-                    reaped = status.is_some();
+                    #[cfg(windows)]
+                    {
+                        status = poll_leader(&mut *job.child)?;
+                    }
                 }
                 if drained {
                     if let Some(code) = status
@@ -357,17 +359,10 @@ pub fn stream(
         drop(receive);
         #[cfg(unix)]
         closing.store(true, std::sync::atomic::Ordering::Relaxed);
-        if !reaped && job.start_kill().is_ok() {
-            let until = Instant::now() + Duration::from_secs(2);
-            while Instant::now() < until {
-                if let Ok(Some(_)) = job.try_wait() {
-                    reaped = true;
-                    break;
-                }
-                thread::sleep(POLL);
-            }
+        if status.is_none() {
+            job.stop(Duration::from_secs(2))?;
         }
-        release(job, reaped);
+        drop(job);
         result
     })
 }

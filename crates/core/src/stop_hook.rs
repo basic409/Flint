@@ -1,4 +1,5 @@
 mod display;
+mod presets;
 mod sandbox;
 pub use sandbox::{CliObserver, PinnedCli, PinnedVerifier, SandboxCheck, SandboxHook};
 
@@ -235,7 +236,29 @@ pub struct StopHook {
     limits: HookLimits,
 }
 
+/// Display data only. Even a standard test command may run untrusted project code.
+/// A host must obtain explicit opt-in and revalidate the directory and executable
+/// under its execution policy before preparing any check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopHookPreset {
+    pub id: String,
+    /// Workspace-relative path, with "." denoting the root.
+    pub working_directory: std::path::PathBuf,
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    pub timeout: Duration,
+    pub description_zh: &'static str,
+    pub description_en: &'static str,
+    pub enabled: bool,
+}
+
 impl StopHook {
+    /// Inspect marker metadata at the root and up to two subproject levels.
+    /// No manifest contents, executable discovery, approval or launch is involved.
+    pub fn detect_presets(workspace_root: &std::path::Path) -> io::Result<Vec<StopHookPreset>> {
+        presets::detect(workspace_root)
+    }
+
     pub fn new(checks: Vec<CheckCommand>, limits: HookLimits) -> Result<Self, StopHookError> {
         if checks.is_empty() {
             return Err(StopHookError::Runner(

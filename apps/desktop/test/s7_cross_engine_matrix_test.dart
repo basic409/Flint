@@ -2,10 +2,13 @@ import 'package:flint/generated/protocol.dart';
 import 'package:flint/ipc/history_pipe.dart';
 import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
+import 'package:flint/ui/budget_banner.dart';
 import 'package:flint/ui/composer.dart';
-import 'package:flint/ui/transcript.dart';
+import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/tokens.dart';
+import 'package:flint/ui/transcript.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -19,10 +22,15 @@ const other = CliEngineProfile(
   enabled: true,
 );
 
-DesktopSettings catalog(RoleRouting routing, {bool byok = true}) {
+DesktopSettings catalog(
+  RoleRouting routing, {
+  bool byok = true,
+  BudgetConfig budget = const BudgetConfig(),
+}) {
   final base = settings([engine, other], byok: byok);
   return DesktopSettings(
     cliEngines: base.cliEngines,
+    budget: budget,
     models: base.models,
     providers: base.providers,
     routing: routing,
@@ -31,7 +39,156 @@ DesktopSettings catalog(RoleRouting routing, {bool byok = true}) {
   );
 }
 
+void expectNeutral(WidgetTester tester, Finder root) {
+  Iterable<T> descendants<T extends Widget>() =>
+      tester.widgetList<T>(find.descendant(of: root, matching: find.byType(T)));
+  void neutral(Color? color) {
+    if (color == null || color.a == 0) return;
+    expect(color.r, color.g, reason: color.toString());
+    expect(color.g, color.b, reason: color.toString());
+  }
+
+  expect(descendants<DecoratedBox>(), isNotEmpty);
+  for (final box in descendants<DecoratedBox>()) {
+    if (box.decoration case final BoxDecoration decoration) {
+      expect(decoration.boxShadow, isNull);
+      expect(decoration.gradient, isNull);
+      neutral(decoration.color);
+      neutral(decoration.border?.top.color);
+    }
+  }
+  for (final text in descendants<Text>()) {
+    neutral(text.style?.color);
+  }
+  for (final icon in descendants<FlintIcon>()) {
+    neutral(icon.color);
+  }
+  for (final region in descendants<MouseRegion>()) {
+    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+  }
+}
+
 void main() {
+  const api = ModelRef(providerId: 'p', modelId: 'one');
+  for (final (label, route) in [
+    ('API → CLI', const RoleRouting(planner: api, executorCli: 'second')),
+    ('CLI → API', const RoleRouting(plannerCli: 'first', executor: api)),
+    (
+      'CLI → CLI',
+      const RoleRouting(plannerCli: 'first', executorCli: 'second'),
+    ),
+  ]) {
+    testWidgets('$label 恢复编排后按已知费用确认，取消保留草稿，确认只发送一次', (tester) async {
+      final calls = <DesktopCommand>[];
+      final saved = catalog(
+        route,
+        budget: BudgetConfig(sessionBudgetUsdMicros: WireU64('100')),
+      );
+      await pump(
+        tester,
+        FlintShell(
+          dark: false,
+          onToggleTheme: () {},
+          command: (cmd) async {
+            calls.add(cmd);
+            if (cmd is DesktopCommandSessions) {
+              return DesktopReplySessions(
+                settings: DesktopSettings.fromJson(saved.toJson()),
+                sessions: [
+                  ChatSession(
+                    sessionId: 's',
+                    label: '已恢复',
+                    after: WireU64('0'),
+                    planner: true,
+                  ),
+                ],
+              );
+            }
+            if (cmd is DesktopCommandGetBudgetSummary) {
+              return DesktopReplyBudgetSummary(
+                sessionId: cmd.sessionId,
+                summary: BudgetSummary(
+                  sessionUsdMicros: WireU64(cmd.sessionId == 's' ? '100' : '0'),
+                  sessionHasUnknownCost: cmd.sessionId == 's',
+                  dailyUsdMicros: WireU64('150'),
+                  dailyHasUnknownCost: true,
+                ),
+              );
+            }
+            return const DesktopReplyAccepted();
+          },
+        ),
+      );
+      await tap(tester, find.text('已恢复'));
+      final composer = find.byType(FlintComposer);
+      expect(tester.widget<FlintComposer>(composer).orchestrating, isTrue);
+      final input = find.descendant(
+        of: composer,
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(input, '核对费用');
+      await tester.pumpAndSettle();
+      for (final choice in ['取消', '继续发送']) {
+        calls.clear();
+        await tap(tester, find.byKey(const ValueKey('composer-send')));
+        final dialog = find.byType(FlintNextTurnBudgetDialog);
+        expect(dialog, findsOneWidget);
+        expect(
+          find.descendant(of: dialog, matching: find.textContaining('含未定价请求')),
+          findsOneWidget,
+        );
+        expect(
+          calls.whereType<DesktopCommandGetBudgetSummary>().last.sessionId,
+          's',
+        );
+        expect(calls.whereType<DesktopCommandSend>(), isEmpty);
+        await tap(tester, find.text(choice));
+        expect(calls.whereType<DesktopCommandSendCli>(), isEmpty);
+        expect(calls.whereType<DesktopCommandControl>(), isEmpty);
+        if (choice == '取消') {
+          expect(tester.widget<TextField>(input).controller!.text, '核对费用');
+          expect(calls.whereType<DesktopCommandSend>(), isEmpty);
+        } else {
+          final send = calls.whereType<DesktopCommandSend>().single;
+          expect(send.role, ModelRole.planner);
+          expect(send.sessionId, 's');
+          expect(send.prompt, '核对费用');
+        }
+      }
+    });
+  }
+
+  for (final brightness in Brightness.values) {
+    testWidgets('本地 CLI 设置和编排路由保持中性灰阶 $brightness', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(brightness),
+          home: Scaffold(
+            body: FlintSettings(
+              settings: catalog(
+                const RoleRouting(plannerCli: 'first', executorCli: 'second'),
+              ),
+              dark: brightness == Brightness.dark,
+              onToggleTheme: () {},
+              onClose: () {},
+              onSettingsUpdated: (_) {},
+              onCommand: (_) async => const DesktopReplyAccepted(),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tap(tester, find.text('本地 CLI 引擎'));
+      expect(find.text('我的引擎'), findsOneWidget);
+      expectNeutral(tester, find.byType(FlintSettings));
+      await tap(tester, find.text('编排与路由'));
+      expect(find.text('规划：Codex → 执行：Claude Code'), findsOneWidget);
+      expectNeutral(tester, find.byType(FlintSettings));
+    });
+  }
+
   testWidgets('三个角色可在两组引擎间切换并独立保存，兼容旧配置', (tester) async {
     var current = catalog(
       RoleRouting.fromJson({
@@ -297,10 +454,16 @@ void main() {
     );
   });
 
-  testWidgets('对话栏从本轮用量恢复实际角色及 CLI 名称', (tester) async {
+  (SessionController, void Function(Payload)) streaming(
+    List<DesktopCommand> calls,
+  ) {
     final session = SessionController(
       '会话',
       SessionFeed(HistoryPipe.desktop, const SessionCursor(sessionId: 'chat')),
+      command: (cmd) async {
+        calls.add(cmd);
+        return const DesktopReplyAccepted();
+      },
     );
     addTearDown(session.dispose);
     session.synchronize(
@@ -335,48 +498,129 @@ void main() {
       );
     }
 
-    append(
-      const PayloadUsageUpdated(
-        usage: Usage(
-          requestId: 'p',
-          provider: 'p',
-          model: 'one',
-          role: ModelRole.planner,
-          confidence: Confidence.unknown,
-        ),
-      ),
+    session.setCaughtUp(true);
+    return (session, append);
+  }
+
+  testWidgets('CLI 启动审批不可复用于项目命令，停止后不再接受审批', (tester) async {
+    final calls = <DesktopCommand>[];
+    final (session, append) = streaming(calls);
+    const cli = PayloadApprovalRequested(
+      requestId: 'local',
+      callId: 'run',
+      operation: 'cli_engine',
+      target: '/tools/claude',
+      arguments: ['-p'],
+      impact: '执行 CLI 将通过标准输入接收任务。',
+      risk: '高风险，程序可访问本机文件。',
     );
-    append(const PayloadToolStarted(callId: 'delegate', tool: 'delegate_task'));
-    append(
-      const PayloadUsageUpdated(
-        usage: Usage(
-          requestId: 'c',
-          provider: 'local-cli',
-          model: 'second',
-          role: ModelRole.executor,
-          confidence: Confidence.unknown,
-        ),
-      ),
+    const command = PayloadApprovalRequested(
+      requestId: 'shell',
+      callId: 'check',
+      operation: 'run_workspace_command',
+      target: '/project',
+      arguments: [
+        '/tools/python',
+        'check.py',
+        'timeout_ms=8000',
+        'max_output_bytes=65536',
+        'program=python',
+      ],
+      impact: '运行检查',
+      risk: '执行项目代码',
     );
-    append(const PayloadToolStarted(callId: 'run', tool: 'cli_engine'));
-    for (final id in ['run', 'delegate']) {
+    const waiting = PayloadTaskStateChanged(state: TaskState.awaitingApproval);
+    append(const PayloadTaskStateChanged(state: TaskState.running));
+    append(cli);
+    append(waiting);
+    await pump(tester, FlintTranscript(session: session));
+    expect(find.text('启动本地 CLI · 仅此一次'), findsOneWidget);
+    expect(find.textContaining('程序可访问本机文件'), findsOneWidget);
+    expectNeutral(tester, find.byType(FlintApprovalCard));
+    await tap(tester, find.text('仅允许一次'));
+    expect(session.pendingCount, 0);
+    append(const PayloadApprovalResolved(requestId: 'local', approved: true));
+    append(const PayloadTaskStateChanged(state: TaskState.running));
+    append(command);
+    append(waiting);
+    await tester.pumpAndSettle();
+    expect(find.text('允许运行这条命令吗？'), findsOneWidget);
+    expect(find.text('check.py'), findsOneWidget);
+    expectNeutral(tester, find.byType(FlintApprovalCard));
+    await session.respond(cli, true);
+    expect(session.pendingCount, 1);
+    await session.cancel('work');
+    await session.respond(command, true);
+    append(const PayloadApprovalResolved(requestId: 'shell', approved: false));
+    append(const PayloadTaskStateChanged(state: TaskState.cancelled));
+    await tester.pumpAndSettle();
+    expect(session.pendingCount, 0);
+    expect(find.text('允许本次'), findsNothing);
+    final decision =
+        calls.whereType<DesktopCommandControl>().single.command
+            as BackendControlReply;
+    expect(decision.requestId, 'local');
+    expect(decision.approved, isTrue);
+    expect(calls.whereType<DesktopCommandCancel>().single.taskId, 'work');
+  });
+
+  for (final success in [true, false]) {
+    testWidgets('对话栏从本轮用量恢复实际角色及 CLI 名称，执行成功 $success', (tester) async {
+      final (session, append) = streaming([]);
       append(
-        PayloadToolCompleted(
-          callId: id,
-          success: true,
-          output: InlineText('完成'),
+        const PayloadUsageUpdated(
+          usage: Usage(
+            requestId: 'p',
+            provider: 'p',
+            model: 'one',
+            role: ModelRole.planner,
+            confidence: Confidence.unknown,
+          ),
         ),
       );
-    }
-    append(const PayloadTaskStateChanged(state: TaskState.completed));
-    await pump(
-      tester,
-      FlintTranscript(session: session, settings: catalog(const RoleRouting())),
-    );
-    await tap(tester, find.textContaining('One → Claude Code'));
-    expect(find.text('主力规划'), findsOneWidget);
-    expect(find.text('执行模型'), findsOneWidget);
-    expect(find.text('Claude Code'), findsOneWidget);
-    expect(find.text('One'), findsOneWidget);
-  });
+      append(
+        const PayloadToolStarted(callId: 'delegate', tool: 'delegate_task'),
+      );
+      append(
+        const PayloadUsageUpdated(
+          usage: Usage(
+            requestId: 'c',
+            provider: 'local-cli',
+            model: 'second',
+            role: ModelRole.executor,
+            confidence: Confidence.unknown,
+          ),
+        ),
+      );
+      append(const PayloadToolStarted(callId: 'run', tool: 'cli_engine'));
+      for (final id in ['run', 'delegate']) {
+        append(
+          PayloadToolCompleted(
+            callId: id,
+            success: success,
+            output: InlineText(success ? '完成' : '未获得有效回答'),
+          ),
+        );
+      }
+      append(
+        PayloadTaskStateChanged(
+          state: success ? TaskState.completed : TaskState.failed,
+        ),
+      );
+      await pump(
+        tester,
+        FlintTranscript(
+          session: session,
+          settings: catalog(const RoleRouting()),
+        ),
+      );
+      await tap(tester, find.textContaining('One → Claude Code'));
+      expect(find.text('主力规划'), findsOneWidget);
+      expect(find.text('执行模型'), findsOneWidget);
+      expect(find.text('Claude Code'), findsOneWidget);
+      expect(find.text('One'), findsOneWidget);
+      // The turn-level failure banner is separate from the workflow card.
+      expectNeutral(tester, find.byKey(const ValueKey('wf-group-0')));
+    });
+  }
 }

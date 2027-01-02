@@ -68,6 +68,17 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
+    if args == ["command"] {
+        assert!(input.contains("run_workspace_command") && !input.contains("delegate_task"));
+        if input.contains("tool_call_id") {
+            assert!(input.contains("checked-once"));
+            print!("local report");
+        } else {
+            let python = if cfg!(windows) { "python" } else { "python3" };
+            print!(r#"{{"tool":"run_workspace_command","arguments":{{"program":"{python}","args":["check.py"]}}}}"#);
+        }
+        return Ok(());
+    }
     if args == ["memo"] {
         assert!(input.contains("Summarize") && !input.contains("create_file"));
         print!("local memo");
@@ -103,6 +114,14 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     if input.trim() == "cancel" {
+        // A normal TERM can stop the leader. The descendant must still
+        // release its lock, even when it ignores TERM across exec.
+        #[cfg(unix)]
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", r#"trap '' TERM; exec "$1" child"#, "fixture"])
+            .arg(env::current_exe()?)
+            .spawn()?;
+        #[cfg(windows)]
         let mut child = Command::new(env::current_exe()?).arg("child").spawn()?;
         while !std::path::Path::new("ready").exists() {
             thread::sleep(Duration::from_millis(5));

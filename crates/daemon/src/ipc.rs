@@ -70,19 +70,25 @@ pub enum LocalIpcError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalHistoryEndpoint {
     path: PathBuf,
+    directory: Option<PathBuf>,
 }
 
 impl LocalHistoryEndpoint {
     /// The same per-user address for both desktop and command-line clients.
     /// Resolving it never opens the store or starts a second execution owner.
     pub fn default_desktop() -> IpcResult<Self> {
-        Self::new(Platform::desktop_address()?)
+        let mut endpoint = Self::new(Platform::desktop_address()?)?;
+        endpoint.directory = Platform::desktop_store().ok().filter(|p| p.is_absolute());
+        Ok(endpoint)
     }
 
     pub fn new(path: impl Into<PathBuf>) -> IpcResult<Self> {
         let path = path.into();
         Platform::validate(&path)?;
-        Ok(Self { path })
+        Ok(Self {
+            path,
+            directory: None,
+        })
     }
 
     /// Derives the endpoint a trusted client should connect to from the same
@@ -91,11 +97,29 @@ impl LocalHistoryEndpoint {
         if !directory.is_absolute() {
             return Err(LocalIpcError::InvalidEndpoint);
         }
-        Self::new(Platform::address(directory)?)
+        let mut endpoint = Self::new(Platform::address(directory)?)?;
+        endpoint.directory = Some(directory.to_owned());
+        Ok(endpoint)
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Returns the private store when this endpoint was derived from a
+    /// directory. Custom named endpoints deliberately have no inferred path.
+    pub fn store_directory(&self) -> Option<&Path> {
+        let path = self.directory.as_deref()?;
+        #[cfg(windows)]
+        {
+            use std::path::{Component, Prefix};
+            if !matches!(path.components().next(), Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+            {
+                return None;
+            }
+        }
+        Some(path)
     }
 }
 
