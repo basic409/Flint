@@ -169,7 +169,7 @@ void main() {
                 0xff141416,
                 0xff63636b,
                 0xffecfdf3,
-                0xff067647,
+                0xff067447,
                 0xfffef3f2,
                 0xffb42318,
                 0xfffef2f2,

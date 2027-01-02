@@ -276,7 +276,7 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     muted: Color(0xFF63636B),
     accentSurface: Color(0xFFE2E2E9),
     diffAddBg: Color(0xFFECFDF3),
-    diffAddFg: Color(0xFF067647),
+    diffAddFg: Color(0xFF067447),
     diffDelBg: Color(0xFFFEF3F2),
     diffDelFg: Color(0xFFB42318),
     diffHunkBg: Color(0xFFF3F3F5),
