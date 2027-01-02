@@ -3,24 +3,32 @@
 #include <flutter_linux/flutter_linux.h>
 #include <signal.h>
 
+#include "clipboard_png.h"
 #include "flutter/generated_plugin_registrant.h"
 
 struct _MyApplication {
   GtkApplication parent_instance;
   char** dart_entrypoint_arguments;
   FlMethodChannel* channel;
+  FlView* view;  // Owned by the window containing the channel's engine.
+  GtkCssProvider* chrome;
   GSubprocess* daemon;
 };
 
 G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
 
+static gchar* bundle_directory() {
+  g_autofree gchar* image = g_file_read_link("/proc/self/exe", nullptr);
+  if (!image || !g_path_is_absolute(image)) return nullptr;
+  return g_path_get_dirname(image);
+}
+
 static bool start_daemon(MyApplication* self) {
   if (self->daemon && g_subprocess_get_identifier(self->daemon)) return true;
   g_clear_object(&self->daemon);
 
-  g_autofree gchar* image = g_file_read_link("/proc/self/exe", nullptr);
-  if (!image || !g_path_is_absolute(image)) return false;
-  g_autofree gchar* directory = g_path_get_dirname(image);
+  g_autofree gchar* directory = bundle_directory();
+  if (!directory) return false;
   g_autofree gchar* daemon =
       g_build_filename(directory, "flint-daemon", nullptr);
   if (g_file_test(daemon, G_FILE_TEST_IS_SYMLINK) ||
@@ -98,21 +106,99 @@ static void pick_files(GtkWindow* parent, FlMethodCall* call, bool images) {
   gtk_widget_destroy(dialog);
 }
 
-static bool bool_arg(FlValue* args, const char* key, bool fallback) {
-  if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) return fallback;
-  FlValue* value = fl_value_lookup_string(args, key);
-  return value && fl_value_get_type(value) == FL_VALUE_TYPE_BOOL
-             ? fl_value_get_bool(value)
+static void clipboard_received(GtkClipboard*, GtkSelectionData* selection,
+                               gpointer data) {
+  g_autoptr(FlMethodCall) call = static_cast<FlMethodCall*>(data);
+  const gint length = gtk_selection_data_get_length(selection);
+  if (length <= 0) {
+    // No PNG target. Let Flutter continue with its normal text paste.
+    fl_method_call_respond_success(call, nullptr, nullptr);
+    return;
+  }
+  const guchar* bytes = gtk_selection_data_get_data(selection);
+  const char* error = CheckClipboardPng(bytes, length);
+  if (error) {
+    fl_method_call_respond_error(call, error, "Cannot paste clipboard PNG",
+                                 nullptr, nullptr);
+    return;
+  }
+  g_autoptr(FlValue) result = fl_value_new_map();
+  fl_value_set_string_take(result, "bytes",
+                           fl_value_new_uint8_list(bytes, length));
+  fl_method_call_respond_success(call, result, nullptr);
+}
+
+static guint theme_rgb(FlValue* args, const char* key, guint fallback) {
+  FlValue* value = args ? fl_value_lookup_string(args, key) : nullptr;
+  // Dart supplies opaque ARGB. Only the low 24 bits belong in a CSS color.
+  return value && fl_value_get_type(value) == FL_VALUE_TYPE_INT
+             ? static_cast<guint>(fl_value_get_int(value)) & 0xffffff
              : fallback;
+}
+
+static void apply_theme(MyApplication* self, bool dark, FlValue* args) {
+  g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme",
+               dark, nullptr);
+  const guint bg = theme_rgb(args, "captionColor", dark ? 0x101012 : 0xffffff);
+  const guint fg = theme_rgb(args, "textColor", dark ? 0xf2f2f5 : 0x141416);
+  const guint border =
+      theme_rgb(args, "borderColor", dark ? 0x262627 : 0xebebeb);
+  g_autofree gchar* css = g_strdup_printf(
+      "decoration, headerbar { box-shadow: none; border-radius: 0; }"
+      "headerbar { background-image: none; background-color: #%06x;"
+      " color: #%06x; border-bottom: 1px solid #%06x; }",
+      bg, fg, border);
+  gtk_css_provider_load_from_data(self->chrome, css, -1, nullptr);
+  GdkRGBA background = {((bg >> 16) & 255) / 255.0, ((bg >> 8) & 255) / 255.0,
+                        (bg & 255) / 255.0, 1.0};
+  fl_view_set_background_color(self->view, &background);
+}
+
+static void configure_chrome(GtkWindow* window, GtkCssProvider* chrome) {
+  gtk_window_set_icon_name(window, "flint");
+  g_autofree gchar* directory = bundle_directory();
+  if (directory) {
+    g_autofree gchar* icon = g_build_filename(
+        directory, "share", "icons", "hicolor", "scalable", "apps",
+        "flint.svg", nullptr);
+    if (g_file_test(icon, G_FILE_TEST_IS_REGULAR)) {
+      gtk_window_set_icon_from_file(window, icon, nullptr);
+    }
+  }
+
+  // Keep GTK's native dragging, resizing and window controls. Scope the
+  // shadow override to this window so file chooser dialogs keep their theme.
+  GtkWidget* bar = gtk_header_bar_new();
+  gtk_header_bar_set_show_close_button(GTK_HEADER_BAR(bar), TRUE);
+  gtk_header_bar_set_title(GTK_HEADER_BAR(bar), gtk_window_get_title(window));
+  gtk_window_set_titlebar(window, bar);
+  gtk_widget_show(bar);
+  gtk_style_context_add_provider(
+      gtk_widget_get_style_context(GTK_WIDGET(window)),
+      GTK_STYLE_PROVIDER(chrome), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  gtk_style_context_add_provider(gtk_widget_get_style_context(bar),
+                                 GTK_STYLE_PROVIDER(chrome),
+                                 GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 }
 
 static void window_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
   auto* self = MY_APPLICATION(data);
-  GtkWindow* window = gtk_application_get_active_window(GTK_APPLICATION(self));
+  GtkWindow* window =
+      GTK_WINDOW(gtk_widget_get_toplevel(GTK_WIDGET(self->view)));
   const gchar* method = fl_method_call_get_name(call);
   FlValue* args = fl_method_call_get_args(call);
-  if (g_str_equal(method, "pickWorkspace") || g_str_equal(method, "pickImages")) {
+  if (g_str_equal(method, "pickWorkspace") ||
+      g_str_equal(method, "pickImages")) {
     pick_files(window, call, g_str_equal(method, "pickImages"));
+    return;
+  }
+  if (g_str_equal(method, "readClipboardImage")) {
+    // Request the encoded PNG asynchronously. Avoid decoding an unbounded
+    // pixbuf on the GTK thread. The callback owns the extra call reference.
+    GtkClipboard* clipboard = gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
+    const GdkAtom png = gdk_atom_intern_static_string("image/png");
+    gtk_clipboard_request_contents(clipboard, png, clipboard_received,
+                                   g_object_ref(call));
     return;
   }
   if (g_str_equal(method, "startDaemon")) {
@@ -133,32 +219,34 @@ static void window_call(FlMethodChannel*, FlMethodCall* call, gpointer data) {
                                    nullptr, nullptr);
       return;
     }
-    if (fl_value_get_bool(stop) && self->daemon) {
+    if (fl_value_get_bool(stop) && self->daemon &&
+        g_subprocess_get_identifier(self->daemon)) {
       g_subprocess_send_signal(self->daemon, SIGINT);
     }
     fl_method_call_respond_success(call, nullptr, nullptr);
     g_application_quit(G_APPLICATION(self));
     return;
   } else if (g_str_equal(method, "setTheme")) {
-    if (fl_value_get_type(args) != FL_VALUE_TYPE_MAP) {
-      fl_method_call_respond_error(call, "invalid_args", "Expected theme map",
+    FlValue* dark = args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP
+                        ? fl_value_lookup_string(args, "dark")
+                        : nullptr;
+    if (!dark || fl_value_get_type(dark) != FL_VALUE_TYPE_BOOL) {
+      fl_method_call_respond_error(call, "invalid_args", "Expected dark bool",
                                    nullptr, nullptr);
       return;
     }
-    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme",
-                 bool_arg(args, "dark", false), nullptr);
+    apply_theme(self, fl_value_get_bool(dark), args);
   } else if (g_str_equal(method, "setHideToTray")) {
     // No system tray on this runner. Closing always requests a guarded quit.
-    if (fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
+    if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
       fl_method_call_respond_error(call, "invalid_args", "Expected bool",
                                    nullptr, nullptr);
       return;
     }
-  } else if (!g_str_equal(method, "readClipboardImage")) {
+  } else {
     fl_method_call_respond_not_implemented(call, nullptr);
     return;
   }
-  // A null clipboard result leaves normal Flutter text paste enabled.
   fl_method_call_respond_success(call, nullptr, nullptr);
 }
 
@@ -172,21 +260,27 @@ static gboolean request_quit(GtkWidget*, GdkEvent*, gpointer data) {
 
 static void my_application_activate(GApplication* application) {
   MyApplication* self = MY_APPLICATION(application);
+  GtkWindow* existing = gtk_application_get_active_window(GTK_APPLICATION(self));
+  if (existing) {
+    gtk_window_present(existing);
+    return;
+  }
   GtkWindow* window =
       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
   gtk_window_set_title(window, "Flint");
   gtk_window_set_default_size(window, 1280, 840);
   gtk_widget_set_size_request(GTK_WIDGET(window), 960, 640);
+  self->chrome = gtk_css_provider_new();
+  configure_chrome(window, self->chrome);
 
   g_autoptr(FlDartProject) project = fl_dart_project_new();
   fl_dart_project_set_dart_entrypoint_arguments(
       project, self->dart_entrypoint_arguments);
   FlView* view = fl_view_new(project);
-  GdkRGBA background_color;
-  gdk_rgba_parse(&background_color, "#F5F5F5");
-  fl_view_set_background_color(view, &background_color);
-  gtk_widget_show(GTK_WIDGET(view));
+  self->view = view;
   gtk_container_add(GTK_CONTAINER(window), GTK_WIDGET(view));
+  apply_theme(self, false, nullptr);
+  gtk_widget_show(GTK_WIDGET(view));
 
   g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
   self->channel = fl_method_channel_new(
@@ -223,6 +317,7 @@ static gboolean my_application_local_command_line(GApplication* application,
 static void my_application_dispose(GObject* object) {
   MyApplication* self = MY_APPLICATION(object);
   g_clear_object(&self->channel);
+  g_clear_object(&self->chrome);
   g_clear_object(&self->daemon);
   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
