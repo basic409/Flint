@@ -56,24 +56,40 @@ python -m unittest discover -s scripts -p "test_*.py" -v
 
 ## 本地生成和验证清单
 
-把已校验的文件放进 `dist/`，在仓库根目录运行以下命令。最后一条命令需要 Ruby。
+本地构建时，把已核验的四个 Windows 和 Unix 发布文件复制到空的 `dist/` 目录。
+在仓库根目录运行以下命令，将 `1.2.3-rc.1` 换成不带 `v` 前缀的版本号。最后一条命令需要 Ruby。
 
 ```bash
 python -m unittest packaging/test_packaging.py -v
 python packaging/render-manifests.py --dry-run
+python packaging/release-checksums.py --version 1.2.3-rc.1
+python packaging/release-checksums.py --version 1.2.3-rc.1 --verify
 python packaging/render-manifests.py --version 1.2.3-rc.1 \
   --checksums-file dist/SHA256SUMS.txt --output-dir dist/manifests --verify-output
 ruby -c dist/manifests/homebrew/flint.rb
 ```
 
-`--dry-run` 只做检查，不写入文件。上例使用 `1.2.3-rc.1` 对应的汇总校验文件。
+将生成的清单打包，加入第五项校验和并复核全部五个文件。
+
+```bash
+(cd dist/manifests && python -m zipfile -c ../Flint-v1.2.3-rc.1-manifests.zip winget scoop homebrew)
+python packaging/release-checksums.py --version 1.2.3-rc.1 --include-manifests
+python packaging/release-checksums.py --version 1.2.3-rc.1 --include-manifests --verify
+```
+
+核验下载的发布包时，使用随版本发布的 `SHA256SUMS.txt`，只运行最后一条校验命令。
+可通过 `--artifact-dir` 指定其他目录。校验时会核对清单中的完整文件名集合，逐个计算文件摘要。
+生成时按文件名排序，拒绝缺失文件、空文件和链接，也不会覆盖有冲突的清单。新构建请使用空目录。
+
+`--dry-run` 只做检查，不写入文件。
 每行依次写入 64 个十六进制字符、两个空格和一个顶层文件名。渲染器也接受二进制标记
 （一个空格和 `*`）及可选的 `./` 前缀。渲染器从清单读取摘要，请先核验下载的文件。
 
 渲染器会检查语法、版本号、下载地址、校验和与残留占位符。
 使用 `--verify-output` 时，若三个清单子目录里有多余文件，渲染器会报错。
 写入后还会逐一回读核对。工作流另用 Ruby 检查配方语法。
-Winget 文件含三份供复核的 YAML 文档，提交给 Winget 前需拆成三个文件。
+工作流把三份 Winget YAML 文档合并到一个文件中供复核。
+如需分别生成版本、语言和安装器文件，请给渲染命令加上 `--split-winget`，并使用新的输出目录。
 工作流不会向包管理器发布清单。
 
 旧参数 `--checksums` 仍可作为 `--checksums-file` 的别名使用。如需覆盖某一项，可通过 `--windows-installer-sha256`、

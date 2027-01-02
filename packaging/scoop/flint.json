@@ -20,7 +20,7 @@
     "extract_dir": "Flint-v$version-windows-x64",
     "hash": {
       "url": "https://github.com/basic409/Flint/releases/download/v$version/SHA256SUMS.txt",
-      "regex": "(?i)$sha256\\s+Flint-v$version-windows-x64\\.zip"
+      "regex": "(?im)^$sha256 [ *](?:\\./)?$basename\\r?$"
     }
   }
 }

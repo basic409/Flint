@@ -63,13 +63,30 @@ bash packaging/linux/build-deb.sh --version 0.1.0 --dry-run
 
 Without `--dry-run`, use a clean output directory. Both packagers keep the runner, daemon, libraries and assets together. The Debian build requires `dpkg-deb`. The AppDir build produces `dist/Flint.AppDir` with a launcher, desktop entry and icon. Run `dist/Flint.AppDir/AppRun` to check it before using an AppImage tool. A layout check with only the CLI and daemon cannot validate Flutter assets.
 
+Directories, launchers and executables use mode `0755`. Libraries, assets, desktop entries and Debian metadata use `0644`. The Debian build writes a matching `.sha256` file. Create and check a separate checksum for the AppDir archive after packaging it.
+
+```bash
+bash packaging/linux/build-deb.sh --version 0.1.0
+python packaging/release-checksums.py --version 0.1.0 --desktop deb --verify
+bash packaging/linux/build-appdir.sh --version 0.1.0
+tar -czf dist/Flint.AppDir.tar.gz -C dist Flint.AppDir
+python packaging/release-checksums.py --version 0.1.0 --desktop appdir
+python packaging/release-checksums.py --version 0.1.0 --desktop appdir --verify
+```
+
 On macOS, check the built `flint.app` before creating a disk image.
 
 ```bash
 bash packaging/macos/build-dmg.sh --version 0.1.0 --dry-run
+bash packaging/macos/build-dmg.sh --version 0.1.0
+bash packaging/macos/verify-dmg.sh --version 0.1.0
 ```
 
 If the version check fails, compare the numeric release version with `CFBundleShortVersionString` and rebuild with the matching Flutter build name. Check that both `flint` and `flint-daemon` are executable in `Contents/MacOS`. Creating the image also checks both binaries for arm64 support.
+
+Community builds skip signing when `FLINT_MACOS_SIGN_IDENTITY` is unset. For a signed image, sign the app in Xcode first and set this variable to the signing identity in the local keychain. The script checks the app signature, signs the image offline without a secure timestamp and verifies the signed image. A signing failure stops the build. Distribution timestamping and notarization remain separate steps.
+
+The build checks the final `.sha256` file and runs `hdiutil verify` before saving `dist/flint-0.1.0-macos-arm64.dmg` and its checksum. Pass `--require-signature` to the verification script to check a signed image without setting a signing identity. To check just the checksum on any OS, run `python packaging/release-checksums.py --version 0.1.0 --desktop dmg --verify`. Desktop checksums stay separate from `SHA256SUMS.txt`.
 
 ## Local IPC
 

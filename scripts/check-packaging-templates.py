@@ -40,7 +40,7 @@ def require_lines(path: Path, *required: str) -> None:
 
 def check_manifests(directory: Path) -> None:
     version = "1.2.3-rc.1+build.7"
-    names = {key: f"Flint-v{version}-{suffix}" for key, suffix in RENDERER["ASSETS"].items()}
+    names = RENDERER["release_names"](version)
     digests = RENDERER["resolve_digests"](names, None, {}, True)
     files = RENDERER["render"](version, digests, directory)
     RENDERER["verify"](files, version, names, digests)
@@ -82,6 +82,7 @@ def check_linux(directory: Path) -> None:
     for key, expected in {
         "Type": "Application", "Version": "1.0", "Name": "Flint", "Exec": "flint",
         "TryExec": "flint", "Icon": "flint", "Terminal": "false",
+        "StartupWMClass": "dev.flint.desktop",
     }.items():
         if entry.get(key) != expected:
             raise ValueError(f"flint.desktop: missing or inconsistent {key}")
@@ -102,8 +103,11 @@ def check_linux(directory: Path) -> None:
         )
     require_lines(
         directory / "desktop-bundle.sh",
+        "umask 022",
         'install -m 0755 "$BINARY_DIR/flint" "$BINARY_DIR/flint-daemon" "$app/"',
         'cp -R "$BINARY_DIR/lib" "$BINARY_DIR/data" "$app/"',
+        'find "$app/lib" "$app/data" -type d -exec chmod 0755 {} +',
+        'find "$app/lib" "$app/data" -type f -exec chmod 0644 {} +',
         'ln -s ../lib/flint/flint "$root/usr/bin/flint"',
         'install -m 0644 "$SCRIPT_DIR/flint.desktop" "$root/usr/share/applications/flint.desktop"',
         'install -m 0644 "$SCRIPT_DIR/flint.svg" "$root/usr/share/icons/hicolor/scalable/apps/flint.svg"',
@@ -117,6 +121,7 @@ def check_linux(directory: Path) -> None:
     require_lines(
         directory / "build-deb.sh", 'PACKAGE_ARCH="amd64"', "Package: flint",
         "Version: $DEB_VERSION", "Architecture: $PACKAGE_ARCH", "Depends: libgtk-3-0",
+        'chmod 0644 "$PACKAGE_ROOT/DEBIAN/control"',
         'dpkg-deb --build --root-owner-group "$PACKAGE_ROOT" "$DEB_PATH"',
     )
 
@@ -178,8 +183,16 @@ def check_macos(root: Path) -> None:
         root / "packaging/macos/build-dmg.sh",
         'APP_BUNDLE="${APP_BUNDLE:-$REPO_ROOT/apps/desktop/build/macos/Build/Products/Release/flint.app}"',
         'DMG_NAME="flint-${VERSION}-macos-arm64.dmg"',
-        'ditto "$APP_BUNDLE" "$stage_dir/flint.app"',
-        '"$python" "$REPO_ROOT/scripts/check-packaging-templates.py" --app-bundle "$APP_BUNDLE" --version="$VERSION"',
+        'ditto "$APP_BUNDLE" "$stage_dir/payload/flint.app"',
+        '--version="$VERSION" --out-dir "$OUT_DIR"',
+        'codesign --verify --deep --strict "$stage_dir/payload/flint.app"',
+        'codesign --sign "$identity" --timestamp=none "$stage_dir/$DMG_NAME"',
+        'bash "$SCRIPT_DIR/verify-dmg.sh" --version "$VERSION" --out-dir "$stage_dir"',
+    )
+    require_lines(
+        root / "packaging/macos/verify-dmg.sh", "set -euo pipefail",
+        '--artifact-dir "$OUT_DIR" --desktop dmg --verify',
+        'hdiutil verify "$DMG_PATH"', 'codesign --verify --strict "$DMG_PATH"',
     )
 
 
@@ -201,6 +214,17 @@ def check_bundle(bundle: Path, version: str) -> None:
             raise ValueError(f"bundle file is not executable: {name}")
 
 
+def check_staging(bundle: Path, output: Path, *, macos: bool) -> None:
+    if bundle.is_symlink() or not bundle.is_dir():
+        raise ValueError("expected a local bundle directory")
+    if output.is_symlink() or (output.exists() and not output.is_dir()):
+        raise ValueError("invalid output directory")
+    # Copying into a source subtree would recursively package the staging area.
+    sources = (bundle,) if macos else (bundle / "lib", bundle / "data")
+    if any(output.resolve().is_relative_to(source.resolve()) for source in sources):
+        raise ValueError("output directory overlaps the bundle payload")
+
+
 def validate(root: Path) -> None:
     check_manifests(root / "packaging")
     check_windows(root)
@@ -210,15 +234,25 @@ def validate(root: Path) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--app-bundle", type=Path)
+    inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument("--app-bundle", type=RENDERER["local_path"])
+    inputs.add_argument("--binary-dir", type=RENDERER["local_path"])
+    parser.add_argument("--out-dir", type=RENDERER["local_path"])
     parser.add_argument("--version", type=RENDERER["parse_version"])
     args = parser.parse_args()
-    if bool(args.app_bundle) != bool(args.version):
-        parser.error("--app-bundle and --version must be used together")
+    bundle = args.app_bundle or args.binary_dir
+    if bool(bundle) != bool(args.version) or (args.out_dir and not bundle):
+        parser.error("supply --version and a bundle together for a staging check")
+    if args.binary_dir and not args.out_dir:
+        parser.error("--binary-dir requires --out-dir")
     try:
+        if args.out_dir:
+            check_staging(bundle, args.out_dir, macos=bool(args.app_bundle))
         if args.app_bundle:
             check_bundle(args.app_bundle, args.version)
             print("OK: macOS application bundle")
+        elif args.binary_dir:
+            print("OK: Linux staging paths")
         else:
             validate(ROOT)
             print("OK: Winget, Scoop, Homebrew, NSIS, Linux desktop, AppDir, Debian and macOS templates")

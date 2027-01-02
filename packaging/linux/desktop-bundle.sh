@@ -2,6 +2,8 @@
 # Shared by the AppDir and Debian packagers. The Flutter runner locates
 # its daemon, lib/ and data/ relative to the real executable.
 set -euo pipefail
+unset CDPATH
+umask 022
 
 die() {
   echo "${0##*/}: $*" >&2
@@ -34,10 +36,11 @@ desktop_inputs() {
     esac
   done
 
-  local python=python3 file
-  if [[ "${OS:-}" == Windows_NT ]]; then python=python; fi
-  "$python" "$SCRIPT_DIR/../render-manifests.py" --version="$VERSION" --check-version
-  [[ ! -L "$OUT_DIR" && ( ! -e "$OUT_DIR" || -d "$OUT_DIR" ) ]] || die "invalid output directory"
+  local file
+  PYTHON=python3
+  if [[ "${OS:-}" == Windows_NT ]]; then PYTHON=python; fi
+  "$PYTHON" "$REPO_ROOT/scripts/check-packaging-templates.py" --version="$VERSION" \
+    --binary-dir "$BINARY_DIR" --out-dir "$OUT_DIR"
   for file in "$SCRIPT_DIR/flint.desktop" "$SCRIPT_DIR/flint.svg" \
               "$BINARY_DIR/flint" "$BINARY_DIR/flint-daemon"; do
     [[ -f "$file" && -s "$file" && ! -L "$file" ]] || die "missing, empty or linked file: $file"
@@ -70,6 +73,9 @@ stage_desktop() {
     "$root/usr/share/icons/hicolor/scalable/apps"
   install -m 0755 "$BINARY_DIR/flint" "$BINARY_DIR/flint-daemon" "$app/"
   cp -R "$BINARY_DIR/lib" "$BINARY_DIR/data" "$app/"
+  # Flutter build permissions vary with the builder's umask.
+  find "$app/lib" "$app/data" -type d -exec chmod 0755 {} +
+  find "$app/lib" "$app/data" -type f -exec chmod 0644 {} +
   ln -s ../lib/flint/flint "$root/usr/bin/flint"
   install -m 0644 "$SCRIPT_DIR/flint.desktop" "$root/usr/share/applications/flint.desktop"
   install -m 0644 "$SCRIPT_DIR/flint.svg" "$root/usr/share/icons/hicolor/scalable/apps/flint.svg"

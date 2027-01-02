@@ -1,6 +1,8 @@
 """Offline release-template mutations and desktop staging tests."""
 
 import configparser
+import hashlib
+import os
 from pathlib import Path
 import plistlib
 import runpy
@@ -19,6 +21,23 @@ renderer = checker["RENDERER"]
 BASH = runpy.run_path(str(PACKAGING / "test_packaging.py"))["BASH"]
 
 
+def macos_bundle(app):
+    contents = app / "Contents"
+    for name in ("MacOS/flint", "MacOS/flint-daemon", "Resources/AppIcon.icns"):
+        file = contents / name
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_bytes(b"fixture")
+        file.chmod(0o755)
+    fields = {
+        "CFBundleDisplayName": "Flint", "CFBundlePackageType": "APPL",
+        "CFBundleName": "flint", "CFBundleExecutable": "flint",
+        "CFBundleIdentifier": "dev.flint.desktop", "CFBundleIconFile": "AppIcon.icns",
+        "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "7",
+    }
+    (contents / "Info.plist").write_bytes(plistlib.dumps(fields, fmt=plistlib.FMT_BINARY))
+    return fields
+
+
 class TemplateTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(dir=SCRIPTS)
@@ -35,6 +54,17 @@ class TemplateTests(unittest.TestCase):
 
     def test_repository_templates(self):
         checker["validate"](ROOT)
+
+    @unittest.skipUnless(BASH, "requires Bash")
+    def test_packaging_script_syntax(self):
+        for path in sorted(PACKAGING.glob("*/*.sh")):
+            with self.subTest(path=path.name):
+                source = path.read_bytes()
+                self.assertNotIn(b"\r", source)
+                self.assertIn(b"set -euo pipefail", source.splitlines())
+                subprocess.run([BASH, "-n", path.relative_to(ROOT).as_posix()], cwd=ROOT, check=True)
+        for path in PACKAGING.glob("*.py"):
+            compile(path.read_bytes(), str(path), "exec")
 
     def test_bad_manifests(self):
         for key in ("WINGET", "SCOOP", "HOMEBREW"):
@@ -122,18 +152,7 @@ class TemplateTests(unittest.TestCase):
         app = self.root / "flint.app"
         contents = app / "Contents"
         path = contents / "Info.plist"
-        for name in ("MacOS/flint", "MacOS/flint-daemon", "Resources/AppIcon.icns"):
-            file = contents / name
-            file.parent.mkdir(parents=True, exist_ok=True)
-            file.write_bytes(b"fixture")
-            file.chmod(0o755)
-        fields = {
-            "CFBundleDisplayName": "Flint", "CFBundlePackageType": "APPL",
-            "CFBundleName": "flint", "CFBundleExecutable": "flint",
-            "CFBundleIdentifier": "dev.flint.desktop", "CFBundleIconFile": "AppIcon.icns",
-            "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "7",
-        }
-        path.write_bytes(plistlib.dumps(fields, fmt=plistlib.FMT_BINARY))
+        fields = macos_bundle(app)
         checker["check_bundle"](app, "1.2.3-rc.1+build.7")
         for key, wrong in (
             ("CFBundleVersion", "$(FLUTTER_BUILD_NUMBER)"),
@@ -174,7 +193,8 @@ class LinuxStagingTests(unittest.TestCase):
 
     def build(self, kind, *options, version="1.2.3-rc.1+build.7"):
         return subprocess.run([
-            BASH, "--noprofile", "--norc", f"packaging/linux/build-{kind}.sh",
+            BASH, "--noprofile", "--norc", "-c", 'umask 077; exec bash "$@"', "stage",
+            f"packaging/linux/build-{kind}.sh",
             "--binary-dir", self.bundle.as_posix(), "--out-dir", self.out.as_posix(),
             "--version", version, *options,
         ], cwd=ROOT, capture_output=True, text=True)
@@ -191,11 +211,30 @@ class LinuxStagingTests(unittest.TestCase):
         self.assertNotEqual(self.build("appdir", "--dry-run").returncode, 0)
         self.assertFalse(self.out.exists())
 
+    def test_invalid_staging_paths_do_not_modify_the_bundle(self):
+        self.flutter_files()
+        for output in (self.bundle / "data/out", self.bundle / "lib", self.out / "../other"):
+            with self.subTest(output=output):
+                result = self.build("appdir", "--out-dir", output.as_posix())
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((output / "Flint.AppDir").exists())
+        self.assertFalse(self.out.exists())
+
+    def check_modes(self, stage):
+        if os.name == "posix":
+            for path in [stage, *stage.rglob("*")]:
+                if not path.is_symlink():
+                    executable = path.is_dir() or path.name in ("AppRun", "flint", "flint-daemon")
+                    self.assertEqual(path.stat().st_mode & 0o7777, 0o755 if executable else 0o644, path)
+
     def test_appdir_stages_complete_bundle_and_forwards_arguments(self):
         self.flutter_files()
+        (self.bundle / "lib/plugin.so").chmod(0o777)
+        (self.bundle / "data/icudtl.dat").chmod(0o600)
         result = self.build("appdir")
         self.assertEqual(result.returncode, 0, result.stderr)
         stage = self.out / "Flint.AppDir"
+        self.check_modes(stage)
         for name in ("flint.desktop", "flint.svg"):
             self.assertEqual((stage / name).read_bytes(), (PACKAGING / "linux" / name).read_bytes())
         for path in self.bundle.rglob("*"):
@@ -226,11 +265,105 @@ class LinuxStagingTests(unittest.TestCase):
         ], cwd=ROOT, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         stage = self.out / "flint_1.2.3-rc.1+build.7_amd64"
+        self.check_modes(stage)
+        checksum = self.out / (stage.name + ".deb.sha256")
+        self.assertEqual(checksum.read_bytes(), f"{hashlib.sha256(b'fixture').hexdigest()}  {stage.name}.deb\n".encode())
         control = (stage / "DEBIAN/control").read_text(encoding="utf-8")
         self.assertIn("Version: 1.2.3~rc.1+build.7\n", control)
         self.assertTrue((stage / "usr/share/applications/flint.desktop").is_file())
         self.assertTrue((stage / "usr/lib/flint/lib/libapp.so").is_file())
         self.assertTrue((stage / "usr/lib/flint/data/icudtl.dat").is_file())
+
+
+@unittest.skipUnless(BASH, "requires Bash")
+class DiskImageTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=SCRIPTS)
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name).relative_to(ROOT)
+        self.app = self.root / "input files/flint.app"
+        macos_bundle(self.app)
+        self.out = self.root / "disk images"
+        self.dmg = self.out / "flint-1.2.3-macos-arm64.dmg"
+        self.log = self.root / "tools.log"
+        # Keep the real staging, checksum and verification scripts. Replace only
+        # the native Apple commands, including those in the child Bash process.
+        for tool, body in {
+            "uname": "echo Darwin",
+            "lipo": '[[ "$1" == -verify_arch && "$2" == arm64 && -f "$3" ]]',
+            "ditto": 'cp -R "$1" "$2"',
+            "hdiutil": '''
+if [[ "$1" == create ]]; then
+  [[ "$3" == "Flint 1.2.3" && -d "$5/flint.app" && "$7" == UDZO ]]
+  printf image > "$8"
+else
+  [[ "$1" == verify && -s "$2" && "$FAIL_TOOL" != verify ]]
+fi''',
+            "codesign": '''
+if [[ "$1" == --sign ]]; then
+  [[ "$2" == "Local Test" && "$3" == --timestamp=none && -s "$4" && "$FAIL_TOOL" != sign ]]
+  printf signed >> "$4"
+else
+  [[ "$1" == --verify && -e "${!#}" && "$FAIL_TOOL" != signature ]]
+fi''',
+        }.items():
+            path = self.root / tool
+            program = '#!/usr/bin/env bash\nset -euo pipefail\necho "${0##*/} $*" >> "$TOOL_LOG"\n'
+            path.write_bytes((program + body + "\n").encode())
+            path.chmod(0o755)
+
+    def invoke(self, action="build", *options, identity="", fail=""):
+        args = ["--app-bundle", self.app.as_posix()] if action == "build" else []
+        return subprocess.run([
+            BASH, "--noprofile", "--norc", "-c", 'export PATH="$PWD/$1:$PATH"; shift; exec bash "$@"',
+            "test", self.root.as_posix(), f"packaging/macos/{action}-dmg.sh",
+            "--version", "1.2.3", "--out-dir", self.out.as_posix(), *args, *options,
+        ], env={**os.environ, "TOOL_LOG": self.log.as_posix(), "FAIL_TOOL": fail,
+                "FLINT_MACOS_SIGN_IDENTITY": identity}, cwd=ROOT, capture_output=True, text=True)
+
+    def test_community_image_and_checksum_before_native_verification(self):
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Skipping signing", result.stdout)
+        self.assertEqual(self.dmg.read_bytes(), b"image")
+        log = self.log.read_text()
+        self.assertEqual(log.count("lipo -verify_arch arm64"), 2)
+        self.assertIn("hdiutil verify", log)
+        self.assertNotIn("codesign", log)
+        self.dmg.write_bytes(b"changed")
+        result = self.invoke("verify")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("SHA256 mismatch", result.stderr)
+        self.assertEqual(self.log.read_text(), log)
+
+    def test_signed_image_hashes_final_bytes_and_can_be_checked_separately(self):
+        result = self.invoke(identity="Local Test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.dmg.read_bytes(), b"imagesigned")
+        log = self.log.read_text()
+        self.assertLess(log.index("codesign --verify --deep"), log.index("hdiutil create"))
+        self.assertLess(log.index("codesign --sign"), log.index("hdiutil verify"))
+        self.assertIn("codesign --verify --strict", log)
+        result = self.invoke("verify", "--require-signature", fail="signature")
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_failed_signing_and_verification_leave_no_image(self):
+        for tool in ("sign", "verify", "signature"):
+            with self.subTest(tool=tool):
+                result = self.invoke(identity="Local Test", fail=tool)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_dry_run_and_invalid_inputs_never_start_native_tools(self):
+        result = self.invoke("build", "--dry-run", identity="Local Test")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("sign the image", result.stdout)
+        for options in (("--version", "1.2.3/other"), ("--out-dir", self.app.as_posix()),
+                        ("--app-bundle", ""), ("--version",), ("--out-dir", "--dry-run")):
+            with self.subTest(options=options):
+                self.assertNotEqual(self.invoke("build", *options).returncode, 0)
+        self.assertFalse(self.out.exists())
+        self.assertFalse(self.log.exists())
 
 
 if __name__ == "__main__":

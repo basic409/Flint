@@ -6,6 +6,8 @@
 #   bash packaging/macos/build-dmg.sh --version 0.1.0 --app-bundle build/macos/flint.app --dry-run
 
 set -euo pipefail
+unset CDPATH
+umask 022
 
 VERSION="0.1.0"
 APP_BUNDLE=""
@@ -21,6 +23,9 @@ Options:
   --app-bundle DIRECTORY  flint.app bundle to package
   --out-dir DIRECTORY     Directory for the DMG
   --dry-run               Validate the bundle and print the hdiutil plan
+
+Set FLINT_MACOS_SIGN_IDENTITY to check the app signature and sign the DMG.
+The application must already be signed by the macOS build in this mode.
 EOF
 }
 
@@ -31,19 +36,13 @@ die() {
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
-    --version)
-      [ "$#" -ge 2 ] || die "--version requires a value"
-      VERSION="$2"
-      shift 2
-      ;;
-    --app-bundle)
-      [ "$#" -ge 2 ] || die "--app-bundle requires a value"
-      APP_BUNDLE="$2"
-      shift 2
-      ;;
-    --out-dir)
-      [ "$#" -ge 2 ] || die "--out-dir requires a value"
-      OUT_DIR="$2"
+    --version|--app-bundle|--out-dir)
+      [[ -n "${2:-}" && "$2" != -* ]] || die "$1 requires a value"
+      case "$1" in
+        --version) VERSION="$2" ;;
+        --app-bundle) APP_BUNDLE="$2" ;;
+        --out-dir) OUT_DIR="$2" ;;
+      esac
       shift 2
       ;;
     --dry-run)
@@ -69,13 +68,24 @@ DMG_PATH="$OUT_DIR/$DMG_NAME"
 
 python=python3
 if [[ "${OS:-}" == Windows_NT ]]; then python=python; fi
-"$python" "$REPO_ROOT/scripts/check-packaging-templates.py" --app-bundle "$APP_BUNDLE" --version="$VERSION"
-[[ ! -L "$OUT_DIR" && ( ! -e "$OUT_DIR" || -d "$OUT_DIR" ) ]] || die "invalid output directory"
-[[ ! -e "$DMG_PATH" && ! -L "$DMG_PATH" ]] || die "output already exists: $DMG_PATH"
+"$python" "$REPO_ROOT/scripts/check-packaging-templates.py" --app-bundle "$APP_BUNDLE" \
+  --version="$VERSION" --out-dir "$OUT_DIR"
+for path in "$DMG_PATH" "$DMG_PATH.sha256"; do
+  [[ ! -e "$path" && ! -L "$path" ]] || die "output already exists: $path"
+done
 
 echo "Plan: create $DMG_PATH from $APP_BUNDLE"
 echo "  volume name: Flint $VERSION"
 echo "  format: UDZO"
+identity="${FLINT_MACOS_SIGN_IDENTITY:-}"
+if [[ -n "$identity" ]]; then
+  [[ "$identity" != -* && "$identity" =~ [^[:space:]] && ! "$identity" =~ [[:cntrl:]] ]] \
+    || die "invalid FLINT_MACOS_SIGN_IDENTITY"
+  echo "  verify the signed app, sign the image and verify its signature"
+else
+  echo "  FLINT_MACOS_SIGN_IDENTITY is unset. Skipping signing for a community build."
+fi
+echo "  verify SHA256 and run hdiutil verify"
 
 if [ "$DRY_RUN" -eq 1 ]; then
   exit 0
@@ -93,20 +103,23 @@ for binary in flint flint-daemon; do
 done
 
 mkdir -p "$OUT_DIR"
-stage_dir="$(mktemp -d "${TMPDIR:-/tmp}/flint-dmg.XXXXXX")"
+stage_dir="$(mktemp -d "$OUT_DIR/.flint-dmg.XXXXXX")"
 trap 'rm -rf -- "$stage_dir"' EXIT
-ditto "$APP_BUNDLE" "$stage_dir/flint.app"
+mkdir "$stage_dir/payload"
+ditto "$APP_BUNDLE" "$stage_dir/payload/flint.app"
+if [[ -n "$identity" ]]; then
+  codesign --verify --deep --strict "$stage_dir/payload/flint.app"
+fi
 hdiutil create \
   -volname "Flint $VERSION" \
-  -srcfolder "$stage_dir" \
+  -srcfolder "$stage_dir/payload" \
   -format UDZO \
-  "$DMG_PATH"
+  "$stage_dir/$DMG_NAME"
 
-if command -v shasum >/dev/null 2>&1; then
-  digest="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
-elif command -v sha256sum >/dev/null 2>&1; then
-  digest="$(sha256sum "$DMG_PATH" | awk '{print $1}')"
-else
-  die "DMG created, but neither shasum nor sha256sum is available"
+if [[ -n "$identity" ]]; then
+  codesign --sign "$identity" --timestamp=none "$stage_dir/$DMG_NAME"
 fi
-printf '%s  %s\n' "$digest" "$DMG_PATH"
+"$python" "$SCRIPT_DIR/../release-checksums.py" --version "$VERSION" --artifact-dir "$stage_dir" --desktop dmg
+bash "$SCRIPT_DIR/verify-dmg.sh" --version "$VERSION" --out-dir "$stage_dir"
+mv "$stage_dir/$DMG_NAME" "$stage_dir/$DMG_NAME.sha256" "$OUT_DIR/"
+echo "Created $DMG_PATH and $DMG_PATH.sha256"
