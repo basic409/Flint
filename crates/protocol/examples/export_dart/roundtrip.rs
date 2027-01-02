@@ -504,6 +504,24 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopReply>(
         json!({"type":"Models","models":[{"model_id":"m","display_name":"模型"}]}),
     )?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"QueueFollowUp","session_id":"chat-1","prompt":"继续"}),
+    )?;
+    cases.valid::<DesktopCommand>(json!({"type":"QueueFollowUp","session_id":"chat-1","prompt":"查看","mode":"Ask","attachments":[{"turn_id":"draft","image_id":"a"}]}))?;
+    cases.invalid::<DesktopCommand>(json!({"type":"QueueFollowUp","session_id":"chat-1","prompt":"查看","attachments":[{"path":"a"}]}));
+    cases.valid::<DesktopCommand>(
+        json!({"type":"CancelQueuedFollowUp","session_id":"chat-1","queue_id":"q"}),
+    )?;
+    for command in ["GetFollowUpQueue", "ClearFollowUpQueue", "ForkSession"] {
+        cases.valid::<DesktopCommand>(json!({"type":command,"session_id":"chat-1"}))?;
+    }
+    let queue = json!({"session_id":"chat-1","entries":[{"queue_id":"q","position":1,"preview":"继续","created_at_ms":"123"}]});
+    cases.valid::<EventPage>(json!({"head":"1","events":[],"follow_up_queue":queue}))?;
+    cases.valid::<DesktopReply>(json!({"type":"FollowUpQueue","queue_id":"q","queue":queue}))?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"ForkSession","session_id":"chat-1","up_to_turn_number":2,"title":"分支"}),
+    )?;
+    cases.valid::<DesktopReply>(json!({"type":"Created","session":{"session_id":"chat-2","label":"分支","after":"1","parent_session_id":"chat-1","forked_from_turn":2}}))?;
     cases.valid::<DesktopCommand>(json!({"type":"Create"}))?;
     cases.valid::<DesktopCommand>(json!({"type":"Create","workspace_id":7}))?;
     let root_path = "/workspace/示例";

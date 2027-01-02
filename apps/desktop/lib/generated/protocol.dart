@@ -807,17 +807,79 @@ final class Subscribe {
 final class EventPage {
   final WireU64 head;
   final List<EventDelta> events;
-  const EventPage({required this.head, required this.events});
+  final FollowUpQueueSnapshot? followUpQueue;
+  const EventPage({
+    required this.head,
+    required this.events,
+    this.followUpQueue,
+  });
   factory EventPage.fromJson(Object? value) {
     final json = _object(value);
     return EventPage(
       head: WireU64.fromJson(json['head']),
       events: _list(json['events'], EventDelta.fromJson),
+      followUpQueue: _optional(
+        json['follow_up_queue'],
+        FollowUpQueueSnapshot.fromJson,
+      ),
     );
   }
   Map<String, Object?> toJson() => {
     'head': head.toJson(),
     'events': events.map((v) => v.toJson()).toList(growable: false),
+    'follow_up_queue': followUpQueue?.toJson(),
+  };
+}
+
+final class FollowUpQueueSnapshot {
+  final String sessionId;
+  final List<QueuedFollowUp> entries;
+  final String? abortedReason;
+  const FollowUpQueueSnapshot({
+    required this.sessionId,
+    required this.entries,
+    this.abortedReason,
+  });
+  factory FollowUpQueueSnapshot.fromJson(Object? value) {
+    final json = _object(value);
+    return FollowUpQueueSnapshot(
+      sessionId: _string(json['session_id']),
+      entries: _list(json['entries'], QueuedFollowUp.fromJson),
+      abortedReason: _optional(json['aborted_reason'], _string),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'session_id': _string(sessionId),
+    'entries': entries.map((v) => v.toJson()).toList(growable: false),
+    'aborted_reason': _optional(abortedReason, _string),
+  };
+}
+
+final class QueuedFollowUp {
+  final String queueId;
+  final int position;
+  final String preview;
+  final WireU64 createdAtMs;
+  const QueuedFollowUp({
+    required this.queueId,
+    required this.position,
+    required this.preview,
+    required this.createdAtMs,
+  });
+  factory QueuedFollowUp.fromJson(Object? value) {
+    final json = _object(value);
+    return QueuedFollowUp(
+      queueId: _string(json['queue_id']),
+      position: _u32(json['position']),
+      preview: _string(json['preview']),
+      createdAtMs: WireU64.fromJson(json['created_at_ms']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'queue_id': _string(queueId),
+    'position': _u32(position),
+    'preview': _string(preview),
+    'created_at_ms': createdAtMs.toJson(),
   };
 }
 
@@ -2189,6 +2251,7 @@ sealed class DesktopCommand {
     'SetSessionTags' => DesktopCommandSetSessionTags._decode(value),
     'ListSessionTags' => DesktopCommandListSessionTags._decode(value),
     'RenameSession' => DesktopCommandRenameSession._decode(value),
+    'ForkSession' => DesktopCommandForkSession._decode(value),
     'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
     'PinSession' => DesktopCommandPinSession._decode(value),
     'DeleteSession' => DesktopCommandDeleteSession._decode(value),
@@ -2277,6 +2340,10 @@ sealed class DesktopCommand {
     'UploadImage' => DesktopCommandUploadImage._decode(value),
     'DropImage' => DesktopCommandDropImage._decode(value),
     'SendWithImages' => DesktopCommandSendWithImages._decode(value),
+    'QueueFollowUp' => DesktopCommandQueueFollowUp._decode(value),
+    'CancelQueuedFollowUp' => DesktopCommandCancelQueuedFollowUp._decode(value),
+    'ClearFollowUpQueue' => DesktopCommandClearFollowUpQueue._decode(value),
+    'GetFollowUpQueue' => DesktopCommandGetFollowUpQueue._decode(value),
     'Send' => DesktopCommandSend._decode(value),
     'Cancel' => DesktopCommandCancel._decode(value),
     _ => _invalid('DesktopCommand tag'),
@@ -2839,6 +2906,37 @@ final class DesktopCommandRenameSession extends DesktopCommand {
     'type': 'RenameSession',
     'session_id': _string(sessionId),
     'title': _string(title),
+  };
+}
+
+final class DesktopCommandForkSession extends DesktopCommand {
+  final String sessionId;
+  final int? upToTurnNumber;
+  final String? title;
+  const DesktopCommandForkSession({
+    required this.sessionId,
+    this.upToTurnNumber,
+    this.title,
+  });
+  factory DesktopCommandForkSession._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'session_id',
+      'up_to_turn_number',
+      'title',
+    });
+    return DesktopCommandForkSession(
+      sessionId: _string(json['session_id']),
+      upToTurnNumber: _optional(json['up_to_turn_number'], _u32),
+      title: _optional(json['title'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ForkSession',
+    'session_id': _string(sessionId),
+    'up_to_turn_number': _optional(upToTurnNumber, _u32),
+    'title': _optional(title, _string),
   };
 }
 
@@ -4379,6 +4477,99 @@ final class DesktopCommandSendWithImages extends DesktopCommand {
   };
 }
 
+final class DesktopCommandQueueFollowUp extends DesktopCommand {
+  final String sessionId;
+  final String prompt;
+  final List<FollowUpAttachment>? attachments;
+  final AgentMode? mode;
+  const DesktopCommandQueueFollowUp({
+    required this.sessionId,
+    required this.prompt,
+    this.attachments,
+    this.mode,
+  });
+  factory DesktopCommandQueueFollowUp._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'session_id',
+      'prompt',
+      'attachments',
+      'mode',
+    });
+    return DesktopCommandQueueFollowUp(
+      sessionId: _string(json['session_id']),
+      prompt: _string(json['prompt']),
+      attachments: _optional(
+        json['attachments'],
+        (v) => _list(v, FollowUpAttachment.fromJson),
+      ),
+      mode: _optional(json['mode'], AgentMode.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'QueueFollowUp',
+    'session_id': _string(sessionId),
+    'prompt': _string(prompt),
+    'attachments': attachments?.map((v) => v.toJson()).toList(growable: false),
+    'mode': mode?.toJson(),
+  };
+}
+
+final class DesktopCommandCancelQueuedFollowUp extends DesktopCommand {
+  final String sessionId;
+  final String queueId;
+  const DesktopCommandCancelQueuedFollowUp({
+    required this.sessionId,
+    required this.queueId,
+  });
+  factory DesktopCommandCancelQueuedFollowUp._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'queue_id'});
+    return DesktopCommandCancelQueuedFollowUp(
+      sessionId: _string(json['session_id']),
+      queueId: _string(json['queue_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'CancelQueuedFollowUp',
+    'session_id': _string(sessionId),
+    'queue_id': _string(queueId),
+  };
+}
+
+final class DesktopCommandClearFollowUpQueue extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandClearFollowUpQueue({required this.sessionId});
+  factory DesktopCommandClearFollowUpQueue._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandClearFollowUpQueue(
+      sessionId: _string(json['session_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ClearFollowUpQueue',
+    'session_id': _string(sessionId),
+  };
+}
+
+final class DesktopCommandGetFollowUpQueue extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandGetFollowUpQueue({required this.sessionId});
+  factory DesktopCommandGetFollowUpQueue._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandGetFollowUpQueue(
+      sessionId: _string(json['session_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'GetFollowUpQueue',
+    'session_id': _string(sessionId),
+  };
+}
+
 final class DesktopCommandSend extends DesktopCommand {
   final AgentMode? mode;
   final String sessionId;
@@ -4471,7 +4662,26 @@ final class Workspace {
   };
 }
 
+final class FollowUpAttachment {
+  final String turnId;
+  final String imageId;
+  const FollowUpAttachment({required this.turnId, required this.imageId});
+  factory FollowUpAttachment.fromJson(Object? value) {
+    final json = _object(value, const {'turn_id', 'image_id'});
+    return FollowUpAttachment(
+      turnId: _string(json['turn_id']),
+      imageId: _string(json['image_id']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'turn_id': _string(turnId),
+    'image_id': _string(imageId),
+  };
+}
+
 final class ChatSession {
+  final String? parentSessionId;
+  final int? forkedFromTurn;
   final bool? pinned;
   final bool? archived;
   final bool? cli;
@@ -4485,6 +4695,8 @@ final class ChatSession {
   final ModelRef? model;
   final List<String>? tags;
   const ChatSession({
+    this.parentSessionId,
+    this.forkedFromTurn,
     this.pinned,
     this.archived,
     this.cli,
@@ -4501,6 +4713,8 @@ final class ChatSession {
   factory ChatSession.fromJson(Object? value) {
     final json = _object(value);
     return ChatSession(
+      parentSessionId: _optional(json['parent_session_id'], _string),
+      forkedFromTurn: _optional(json['forked_from_turn'], _u32),
       pinned: _optional(json['pinned'], _boolean),
       archived: _optional(json['archived'], _boolean),
       cli: _optional(json['cli'], _boolean),
@@ -4516,6 +4730,8 @@ final class ChatSession {
     );
   }
   Map<String, Object?> toJson() => {
+    'parent_session_id': _optional(parentSessionId, _string),
+    'forked_from_turn': _optional(forkedFromTurn, _u32),
     'pinned': _optional(pinned, _boolean),
     'archived': _optional(archived, _boolean),
     'cli': _optional(cli, _boolean),
@@ -5202,6 +5418,7 @@ sealed class DesktopReply {
     'WorkspaceStatus' => DesktopReplyWorkspaceStatus._decode(value),
     'WorkspaceRuntimeEnv' => DesktopReplyWorkspaceRuntimeEnv._decode(value),
     'Created' => DesktopReplyCreated._decode(value),
+    'FollowUpQueue' => DesktopReplyFollowUpQueue._decode(value),
     'Settings' => DesktopReplySettings._decode(value),
     'ProviderStatus' => DesktopReplyProviderStatus._decode(value),
     'Models' => DesktopReplyModels._decode(value),
@@ -6064,6 +6281,25 @@ final class DesktopReplyCreated extends DesktopReply {
   Map<String, Object?> toJson() => {
     'type': 'Created',
     'session': session.toJson(),
+  };
+}
+
+final class DesktopReplyFollowUpQueue extends DesktopReply {
+  final String? queueId;
+  final FollowUpQueueSnapshot queue;
+  const DesktopReplyFollowUpQueue({this.queueId, required this.queue});
+  factory DesktopReplyFollowUpQueue._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyFollowUpQueue(
+      queueId: _optional(json['queue_id'], _string),
+      queue: FollowUpQueueSnapshot.fromJson(json['queue']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'FollowUpQueue',
+    'queue_id': _optional(queueId, _string),
+    'queue': queue.toJson(),
   };
 }
 

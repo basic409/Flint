@@ -1070,6 +1070,8 @@ impl History {
             |r| r.get(0),
         )?;
         Ok(ChatSession {
+            parent_session_id: None,
+            forked_from_turn: None,
             pinned: Some(false),
             archived: Some(false),
             cli: None,
@@ -1098,6 +1100,12 @@ impl History {
         self.chat_sessions_in(before, false)
     }
 
+    pub const CHAT_SESSIONS_SQL: &'static str = concat!(
+        include_str!("chat_sessions.sql"),
+        " WHERE archived=?1 AND (s.pinned,s.updated_at,s.id)<(?2,?3,?4)
+          ORDER BY s.pinned DESC,s.updated_at DESC,s.id DESC LIMIT 51"
+    );
+
     pub fn chat_sessions_in(
         &self,
         before: Option<u32>,
@@ -1119,7 +1127,39 @@ impl History {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?,
         };
-        let mut query = self.db.prepare_cached(include_str!("chat_sessions.sql"))?;
+        // A read-only catalog report can precede the desktop owner's migration.
+        // Keep the indexed query unchanged on current stores.
+        let mut query = match self.db.prepare_cached(Self::CHAT_SESSIONS_SQL) {
+            Err(error) => {
+                let mut legacy = Vec::new();
+                if !self
+                    .db
+                    .column_exists(None, "desktop_sessions", "parent_session_id")?
+                    || !self
+                        .db
+                        .column_exists(None, "desktop_sessions", "forked_from_turn")?
+                {
+                    legacy.push(
+                        "desktop_sessions AS (
+                           SELECT *, NULL AS parent_session_id, NULL AS forked_from_turn
+                           FROM main.desktop_sessions
+                         )",
+                    );
+                }
+                if !self.db.table_exists(None, "session_tags")? {
+                    legacy.push("session_tags(session_id,tag) AS (SELECT NULL,NULL WHERE 0)");
+                }
+                if legacy.is_empty() {
+                    return Err(error.into());
+                }
+                self.db.prepare_cached(&format!(
+                    "WITH {} {}",
+                    legacy.join(", "),
+                    Self::CHAT_SESSIONS_SQL
+                ))?
+            }
+            Ok(query) => query,
+        };
         let mut rows = query.query(params![archived, pin, updated, id])?;
         let mut sessions = Vec::new();
         let mut last = None;
@@ -1132,32 +1172,39 @@ impl History {
             }
             let id: u32 = row.get(0)?;
             last = Some(id);
-            sessions.push(ChatSession {
-                pinned: Some(row.get(9)?),
-                archived: Some(archived),
-                cli_engine_id: row.get(11)?,
-                cli: row.get::<_, bool>(8)?.then_some(true),
-                planner: row.get::<_, bool>(10)?.then_some(true),
-                mode: decode_mode(row.get(7)?)?,
-                workspace_id: row.get(6)?,
-                session_id: format!("chat-{id}"),
-                label: row.get(1)?,
-                tags: Some(super::search::decode_tags(&row.get::<_, String>(12)?)),
-                model: match row.get(3)? {
-                    Some(provider_id) => Some(ModelRef {
-                        provider_id,
-                        model_id: row.get(4)?,
-                        reasoning_effort: effort(row, 5)?,
-                    }),
-                    None => None,
-                },
-                after: WireU64(
-                    u64::try_from(row.get::<_, i64>(2)?)
-                        .map_err(|_| super::HistoryError::Invalid("negative chat cursor"))?,
-                ),
-            });
+            sessions.push(Self::chat_summary(row, archived)?);
         }
         Ok((sessions, None))
+    }
+
+    pub(super) fn chat_summary(row: &rusqlite::Row<'_>, archived: bool) -> Result<ChatSession> {
+        let id: u32 = row.get(0)?;
+        Ok(ChatSession {
+            parent_session_id: row.get(12)?,
+            forked_from_turn: row.get(13)?,
+            tags: Some(super::search::decode_tags(&row.get::<_, String>(14)?)),
+            pinned: Some(row.get(9)?),
+            archived: Some(archived),
+            cli_engine_id: row.get(11)?,
+            cli: row.get::<_, bool>(8)?.then_some(true),
+            planner: row.get::<_, bool>(10)?.then_some(true),
+            mode: decode_mode(row.get(7)?)?,
+            workspace_id: row.get(6)?,
+            session_id: format!("chat-{id}"),
+            label: row.get(1)?,
+            model: match row.get(3)? {
+                Some(provider_id) => Some(ModelRef {
+                    provider_id,
+                    model_id: row.get(4)?,
+                    reasoning_effort: effort(row, 5)?,
+                }),
+                None => None,
+            },
+            after: WireU64(
+                u64::try_from(row.get::<_, i64>(2)?)
+                    .map_err(|_| super::HistoryError::Invalid("negative chat cursor"))?,
+            ),
+        })
     }
 }
 

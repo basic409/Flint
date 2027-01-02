@@ -231,7 +231,7 @@ fn provider_error_and_cancellation_are_explicit() -> Result<(), ByokError> {
         b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}\n\n",
     )?;
     assert!(
-        matches!(events[0], ProviderEvent::Error { ref code, ref message, retryable: false } if code == "overloaded_error" && message == "busy")
+        matches!(events[0], ProviderEvent::Error { ref code, ref message, retryable: false } if code == "overloaded_error" && message.contains("过载"))
     );
 
     let mut decoder = ByokSseDecoder::new(ProviderFormat::OpenAiCompatible, metadata());
@@ -240,6 +240,39 @@ fn provider_error_and_cancellation_are_explicit() -> Result<(), ByokError> {
         decoder.push(b"data: [DONE]\n\n"),
         Err(ByokError::Cancelled)
     ));
+    Ok(())
+}
+
+#[test]
+fn responses_redact_error_details_and_keep_permanent_causes() -> Result<(), ByokError> {
+    for (kind, cause, retry, hint) in [
+        ("bad_gateway", "server_error", true, "网关"),
+        ("overloaded_error", "server_error", true, "过载"),
+        ("rate_limit_error", "rate_limit_exceeded", true, "速率限制"),
+        ("permission_error", "response.error", false, "权限"),
+    ] {
+        let mut decoder = ByokSseDecoder::new(ProviderFormat::OpenAiResponses, metadata());
+        let frame = serde_json::json!({
+            "type":"error", "error":{"code":kind,"message":"private","retryable":true}
+        });
+        let events = decoder.push(format!("data: {frame}\n\n").as_bytes())?;
+        assert!(
+            matches!(events.as_slice(), [ProviderEvent::Error {code, message, retryable}]
+            if code == cause && *retryable == retry && message.contains(hint) && !message.contains("private"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn residual_line_cannot_exceed_the_remaining_frame_budget() -> Result<(), SseError> {
+    let mut parser = SseDecoder::new(12);
+    assert!(parser.push(b"data:a\n:comment")?.is_empty());
+    assert!(parser.push(b"\ndata:b")?.is_empty());
+    assert_eq!(
+        parser.push(b"c"),
+        Err(SseError::FrameTooLarge { limit: 12 })
+    );
     Ok(())
 }
 

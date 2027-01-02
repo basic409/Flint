@@ -302,6 +302,7 @@ mod tests {
             payload: Payload::TextDelta { text: "字".into() },
         };
         let mut page = EventPage {
+            follow_up_queue: None,
             head: WireU64(base + 3),
             events: vec![event(0), event(1), event(2)],
         };

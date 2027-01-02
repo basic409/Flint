@@ -600,6 +600,13 @@ pub enum DesktopCommand {
         session_id: String,
         title: String,
     },
+    ForkSession {
+        session_id: String,
+        #[serde(default)]
+        up_to_turn_number: Option<u32>,
+        #[serde(default)]
+        title: Option<String>,
+    },
     ArchiveSession {
         session_id: String,
         archived: bool,
@@ -899,6 +906,25 @@ pub enum DesktopCommand {
         prompt: String,
         image_ids: Vec<String>,
     },
+    /// Attachments reference completed UploadImage chunks in this chat.
+    QueueFollowUp {
+        session_id: String,
+        prompt: String,
+        #[serde(default)]
+        attachments: Option<Vec<FollowUpAttachment>>,
+        #[serde(default)]
+        mode: Option<AgentMode>,
+    },
+    CancelQueuedFollowUp {
+        session_id: String,
+        queue_id: String,
+    },
+    ClearFollowUpQueue {
+        session_id: String,
+    },
+    GetFollowUpQueue {
+        session_id: String,
+    },
     Send {
         mode: Option<AgentMode>,
         session_id: String,
@@ -923,7 +949,21 @@ pub struct Workspace {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FollowUpAttachment {
+    pub turn_id: String,
+    pub image_id: String,
+}
+
+/// Both Create and ForkSession return the catalog summary in Created.
+pub type SessionSummary = ChatSession;
+
+#[derive(Serialize, Deserialize)]
 pub struct ChatSession {
+    #[serde(default)]
+    pub parent_session_id: Option<String>,
+    #[serde(default)]
+    pub forked_from_turn: Option<u32>,
     pub pinned: Option<bool>,
     pub archived: Option<bool>,
     pub cli: Option<bool>,
@@ -1327,6 +1367,11 @@ pub enum DesktopReply {
     },
     Created {
         session: ChatSession,
+    },
+    FollowUpQueue {
+        /// Present on enqueue, including immediate dispatch on an idle chat.
+        queue_id: Option<String>,
+        queue: crate::FollowUpQueueSnapshot,
     },
     Settings {
         settings: DesktopSettings,
