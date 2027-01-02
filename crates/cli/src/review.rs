@@ -2,6 +2,7 @@
 use super::{Action, Command, LocalIpcError, Reply, Result, display, normalized_path, positive};
 use flint_protocol::{GitCommit, McpServer, MergeFile, PruneCandidate, PruneStatus, WorktreeStats};
 use std::{
+    collections::HashSet,
     io::Write,
     path::Path,
     process::ExitCode,
@@ -361,6 +362,9 @@ fn matches_git(
             else {
                 return false;
             };
+            // The disclosed range is target..source. Neither the target nor
+            // a repeated commit can account for another commit ahead.
+            let mut seen = HashSet::from([target_head.to_ascii_lowercase()]);
             normalized_path(root) == normalized_path(target)
                 && session_id == session
                 && turn_id == turn
@@ -370,9 +374,11 @@ fn matches_git(
                 && first == Some(tip)
                 && target_branch == dest
                 && target_head == base
-                && tip != base
                 && *mode == format!("{strategy:?}")
                 && commits.len() == stats.ahead as usize
+                && commits.iter().all(|c| {
+                    c.hash.len() == target_head.len() && seen.insert(c.hash.to_ascii_lowercase())
+                })
                 && *ahead == stats.ahead.to_string()
                 && *count == files.len().to_string()
                 && *added == stats.insertions.to_string()
@@ -461,7 +467,11 @@ fn matches_head(proposal: &Command, args: &[String], head: &str) -> bool {
             source_head,
             target_head,
             ..
-        } => head.len() == target_head.len() && head != target_head && head != source_head,
+        } => {
+            head.len() == target_head.len()
+                && !head.eq_ignore_ascii_case(target_head)
+                && !head.eq_ignore_ascii_case(source_head)
+        }
         Command::GitPush { .. } => args.get(4).is_some_and(|tip| tip == head),
         _ => args.get(3).is_some_and(|tip| tip == head),
     }
@@ -603,6 +613,11 @@ fn resolve(
     // No reconnect or retry. The owner may already have consumed this decision.
     let result = match exchange(&resolve) {
         Ok(reply) => reply,
+        Err(LocalIpcError::Backend(flint_protocol::BackendError::Unavailable { .. }))
+            if approved && matches!(proposal, Command::MergeWorktreeBack { .. }) =>
+        {
+            return Err("合入结果未确认，请核对目标分支，勿重复提交".into());
+        }
         Err(e @ LocalIpcError::Backend(_)) => return Err(e.into()),
         Err(LocalIpcError::Closed | LocalIpcError::Io(_)) if approved => {
             return Err(super::failure(
@@ -613,7 +628,7 @@ fn resolve(
         Err(_) if approved => return Err("审批结果未确认，请核对实际状态，勿重复提交".into()),
         Err(e) => return Err(e.into()),
     };
-    if !disclosure? {
+    if !disclosure.map_err(|_| "无法输出审批详情，未批准")? {
         return Err("审批详情含无法安全显示的内容，未批准".into());
     }
     if !valid || !current {

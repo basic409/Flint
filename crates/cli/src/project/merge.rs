@@ -29,11 +29,11 @@ pub(super) fn preflight<'a>(
         branch,
         target_branch,
         target_head,
+        merge_base,
         stats,
         merge_check,
         conflicts,
         files,
-        ..
     } = exchange(&Command::PreflightMergeWorktree {
         workspace_id: tree.workspace,
         session_id: tree.session.into(),
@@ -49,7 +49,9 @@ pub(super) fn preflight<'a>(
         || !managed(&branch)
         || review::branch_name(&target_branch).is_none()
         || !review::object_id(&target_head)
-        || !review::object_id(&stats.head)
+        || [&stats.head, &merge_base]
+            .iter()
+            .any(|oid| oid.len() != target_head.len() || !review::object_id(oid))
         || !matches!(
             (merge_check, conflicts.is_empty()),
             (MergeCheck::Conflicts, false) | (MergeCheck::Clean | MergeCheck::Unavailable, true)
@@ -116,7 +118,10 @@ impl Forecast<'_> {
         if self.stats.dirty_files != 0 {
             return Err("工作树有未提交变更，请先用 flint git commit 提交并重新预检".into());
         }
-        if self.stats.ahead == 0 || self.files.is_empty() || self.stats.head == self.target_head {
+        if self.stats.ahead == 0
+            || self.files.is_empty()
+            || self.stats.head.eq_ignore_ascii_case(&self.target_head)
+        {
             return Err("没有需要合入的新变更".into());
         }
         // The ticket names the repository by path, whereas preflight uses the
@@ -125,6 +130,15 @@ impl Forecast<'_> {
             .into_iter()
             .find(|w| w.workspace_id == self.tree.workspace)
             .ok_or(LocalIpcError::InvalidFrame)?;
+        // A shortened path or branch can name a different object. Reject a
+        // lossy disclosure before asking the owner to open a ticket.
+        if [&workspace.root_path, &self.target_branch]
+            .into_iter()
+            .chain(self.files.iter().map(|file| &file.path))
+            .any(|name| display::plain(name) != *name)
+        {
+            return Err("无法完整显示合入分支或路径，未批准".into());
+        }
         let proposal = Command::MergeWorktreeBack {
             workspace_id: self.tree.workspace,
             session_id: self.tree.session.into(),

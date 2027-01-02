@@ -63,7 +63,9 @@ flint usage --days 7 --json
 
 Use a matching local daemon for session commands. The daemon checks titles, messages, changed paths and tags for configured keys. If it cannot verify the keys, it hides affected fields in list and detail views. The CLI masks recognizable credentials and private paths and removes highlighting controls from search excerpts. Review the output before sharing.
 
-Run `flint sessions fork chat-1 --turn 3 --title "Alternative" --json` to create an independent session through turn 3. The daemon selects the boundary atomically. Turn numbers start at 1. An out-of-range or unfinished turn fails without creating a session. The table and JSON report `session_id`, `parent_session_id`, `forked_from_turn` and the sanitized `title`. The title defaults to the parent’s. An explicit title must be nonempty, with no control characters and at most 128 UTF-8 bytes. The fork inherits no running task, approval or checkout.
+Run `flint sessions fork chat-1 --turn 3 --title "Alternative" --json` to create an independent session through turn 3. The daemon selects the boundary atomically. Turn numbers start at 1. With no `--turn`, a streaming reply is skipped and the latest completed turn is used. If no turn has completed or the requested turn is unfinished or beyond the history, the command exits 1 without creating a session. An invalid number such as `0` exits 2.
+
+The table and JSON report `session_id`, `parent_session_id`, `forked_from_turn` and the sanitized `title`. The title defaults to the parent’s. An explicit title must be nonempty, with no control characters and at most 128 UTF-8 bytes. The fork inherits no running task, approval or checkout.
 
 #### Search and tag sessions
 
@@ -111,7 +113,7 @@ Copy a `worktree_id` from the list, for example `flint worktrees preflight 1:cha
 
 The forecast includes staged, unstaged and non-ignored untracked files in the task checkout and compares them with the committed local target. It excludes edits in the primary checkout. Line counts (`+N -M`) start at the merge base. Ahead and behind count only commits. A completed forecast exits 0 even with conflicts. Scripts should check `merge_check` for `Clean`, `Conflicts` or `Unavailable`. A clean forecast does not authorize a merge.
 
-Start with `flint worktrees create --workspace . --base topic --title "Fix tests"`. The daemon provisions the checkout first. If the subsequent rename or branch lookup fails, use the reported session ID to inspect the result before retrying. After the task finishes, copy its ID from `flint worktrees list`. An explicit `--workspace` on `merge` must match the embedded workspace. The starting branch does not change the merge target.
+Start with `flint worktrees create --workspace . --base topic --title "Fix tests"`. Use the returned `session_id` immediately with `flint send`. The daemon provisions the checkout first. If the subsequent rename or branch lookup fails, use the reported session ID to inspect the result before retrying. After the task finishes, copy the `worktree_id` from `flint worktrees list`. An explicit `--workspace` on `merge` must match the embedded workspace. The starting branch does not change the merge target.
 
 ```sh
 flint worktrees merge 1:chat-2:edit --json
@@ -122,7 +124,9 @@ flint worktrees merge 1:chat-2:edit --strategy squash --apply --json
 
 Without `--apply`, `merge` only runs the read-only forecast and creates no approval. JSON adds `dry_run`, `strategy`, `file_count`, `stats` and `head` to the preflight fields. The source commit is `stats.head`. The new target commit is `head`, which is `null` during preview. Commit pending task edits first and keep the primary checkout clean.
 
-**`--apply` grants one approval without another prompt.** Flint repeats the forecast, pins both heads, discloses the proposal on stderr and resolves it once on the same connection. Conflicts, a refusal or stale refs return nonzero. Inspect the branch before retrying an unconfirmed result. The `merge` strategy creates a two-parent commit. The `squash` strategy creates one single-parent commit. Both retain the task branch and checkout.
+**`--apply` grants one approval without another prompt.** Flint runs a fresh forecast, pins both heads, discloses the proposal on stderr and resolves it once on the same connection. If the target branch or a path would be masked or shortened in the proposal, Flint stops before requesting approval. The daemon checks and locks both refs before updating the target. The `merge` strategy creates a two-parent commit. The `squash` strategy creates one single-parent commit. Both retain the task branch and checkout.
+
+With `--apply`, conflicts, a dirty task or primary checkout, a refusal or stale refs return 1. A lost connection returns 3. On these failures stdout stays empty, even with `--json`. If the result is unconfirmed, check the target branch before retrying.
 
 Run `flint worktrees prune --workspace 1` for a read-only preview (`dry_run: true`). **`--apply` authorizes removal without a prompt, including in scripts.** Flint repeats the preview, discloses each `Eligible` checkout on stderr and approves it individually on the same daemon connection. The daemon rechecks eligibility and keeps branches and commits. Flint skips `Active`, `Dirty`, `Incomplete`, `Locked` and `Unverified` checkouts.
 

@@ -70,11 +70,41 @@ fn fork_uses_the_last_answered_turn_and_rejects_a_streaming_tip() -> Result<()> 
     let _stream = request(&listener)?;
     assert!(rejected(&server, &fork)?.contains("已完成"));
     let table = String::from_utf8(invoke(&server, &fork[..3], "")?)?;
+    assert!(table.starts_with("SESSION_ID\tPARENT_SESSION_ID\tFORKED_FROM_TURN\tTITLE\n"));
     assert!(table.contains("chat-3\tchat-1\t2\t"), "{table}");
     query(
         &server,
         &["cancel", "chat-1", task["task_id"].as_str().ok_or("task")?],
     )?;
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn create_table_names_the_usable_session_and_short_local_branch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = init_repo(temp.path())?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    query(&server, &["add-workspace", repo.to_str().ok_or("path")?])?;
+    let table = String::from_utf8(invoke(
+        &server,
+        &["worktrees", "create", "--workspace", "1"],
+        "",
+    )?)?;
+    let mut rows = table.lines();
+    assert_eq!(
+        rows.next(),
+        Some("SESSION_ID\tWORKSPACE_ID\tBRANCH\tBASE_COMMIT")
+    );
+    let fields: Vec<_> = rows.next().ok_or("missing checkout")?.split('\t').collect();
+    let [id, "1", branch, base] = fields.as_slice() else {
+        panic!("invalid checkout row")
+    };
+    assert!(rows.next().is_none() && branch.starts_with("flint/task-"));
+    assert_eq!(git(&repo, &["rev-parse", branch])?, *base);
+    assert_eq!(*base, git(&repo, &["rev-parse", "HEAD"])?);
+    let summary = query(&server, &["sessions", "show", id, "--json"])?;
+    assert_eq!(summary["session"]["session_id"], *id);
     server.shutdown()?;
     Ok(())
 }
@@ -114,6 +144,7 @@ fn isolated_checkout_preview_denial_and_single_approval_preserve_both_refs_until
         assert_eq!(created["base_commit"], base);
         let session = created["session_id"].as_str().ok_or("chat")?;
         let branch = created["branch"].as_str().ok_or("branch")?;
+        assert!(branch.starts_with("flint/task-"));
         assert_eq!(git(&repo, &["rev-parse", branch])?, base);
         assert_eq!(
             query(&server, &["sessions", "show", session, "--json"])?["session"]["title"],
@@ -172,6 +203,17 @@ fn isolated_checkout_preview_denial_and_single_approval_preserve_both_refs_until
         assert_eq!(snapshot()?, before);
 
         args.push("--apply");
+        // The forecast compares commits. The owner must independently
+        // protect untracked files in the primary checkout before approval.
+        let local = repo.join("local.txt");
+        std::fs::write(&local, "keep")?;
+        let message = rejected(&server, &args)?;
+        assert!(message.contains("工作区有变更"), "{message}");
+        assert!(!message.contains("GitApproval"));
+        assert_eq!(std::fs::read_to_string(&local)?, "keep");
+        assert_eq!(snapshot()?, before);
+        std::fs::remove_file(local)?;
+
         let mut out = Vec::new();
         let code = run_cli(
             &args,
