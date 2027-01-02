@@ -2926,7 +2926,7 @@ void main() {
       final menu = tester.widget<FlintPillTabs>(tabs);
       expect(
         menu.labels,
-        containsAll(['工作区运行环境', '预算与上下文', '本地技能', '项目验证', '常用提示模板']),
+        containsAll(['工作区设置', '预算与上下文', '本地技能', '项目验证', '常用提示模板']),
       );
       expect(menu.itemHeight, FlintButtonSize.compact.height);
       // Four pixels between rows and three on each outer edge.

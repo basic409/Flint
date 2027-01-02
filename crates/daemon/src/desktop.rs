@@ -30,6 +30,7 @@ pub(crate) fn redact_git_subject(text: &str) -> String {
 }
 mod images;
 mod mcp;
+pub(crate) mod memory;
 mod preferences;
 mod presets;
 mod snapshots;
@@ -1637,6 +1638,17 @@ impl Desktop {
                     branch: crate::worktree::current_branch(&root),
                     direct: crate::worktree::git_marker(&root).ok().map(|git| !git),
                 })
+            }
+            DesktopCommand::ListWorkspaceMemories { workspace_id } => {
+                memory::list(db, workspace_id)
+            }
+            DesktopCommand::UpsertWorkspaceMemory {
+                workspace_id,
+                id,
+                memory,
+            } => memory::save(db, workspace_id, id, memory),
+            DesktopCommand::DeleteWorkspaceMemory { workspace_id, id } => {
+                memory::delete(db, workspace_id, id)
             }
             DesktopCommand::GetWorkspaceRuntimeEnv { workspace_id } => {
                 workspace::root(db, workspace_id)?;

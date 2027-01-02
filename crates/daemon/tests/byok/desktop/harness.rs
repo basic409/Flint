@@ -24,6 +24,9 @@ mod summary;
 #[path = "compression.rs"]
 mod compression;
 
+#[path = "memory.rs"]
+mod memory;
+
 #[path = "resilience.rs"]
 mod resilience;
 

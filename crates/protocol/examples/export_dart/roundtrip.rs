@@ -112,6 +112,21 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
             .valid::<DesktopReply>(json!({"type":"SessionGoal","chat_id":"chat-1","goal":value}))?;
     }
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
+    let mut note = json!({"title":"构建","content":"本地验证","pinned":true,"enabled":false});
+    let mut save_note = json!({"type":"UpsertWorkspaceMemory","workspace_id":7,"memory":note});
+    cases.valid::<DesktopCommand>(save_note.clone())?;
+    save_note["id"] = json!(3);
+    cases.valid::<DesktopCommand>(save_note.clone())?;
+    save_note["memory"]["category"] = json!("workflow");
+    cases.invalid::<DesktopCommand>(save_note);
+    note["id"] = json!(3);
+    note["updated_at"] = json!("123");
+    cases.valid::<DesktopReply>(
+        json!({"type":"WorkspaceMemories","workspace_id":7,"memories":[note]}),
+    )?;
+    cases.valid::<DesktopReply>(
+        json!({"type":"WorkspaceMemorySaved","workspace_id":7,"memory":note}),
+    )?;
     cases.valid::<DesktopCommand>(json!({"type":"GetPriceCatalog"}))?;
     cases.valid::<DesktopReply>(json!({"type":"PriceCatalog","entries":[{
         "provider":"openai","model_id":"gpt-4o","input_price":"2.5","output_price":"10",
