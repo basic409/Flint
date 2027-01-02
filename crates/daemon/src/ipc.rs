@@ -78,8 +78,15 @@ impl LocalHistoryEndpoint {
     /// Resolving it never opens the store or starts a second execution owner.
     pub fn default_desktop() -> IpcResult<Self> {
         let mut endpoint = Self::new(Platform::desktop_address()?)?;
-        endpoint.directory = Platform::desktop_store().ok().filter(|p| p.is_absolute());
+        endpoint.directory = Self::default_store_directory();
         Ok(endpoint)
+    }
+
+    /// Offline operations do not need a valid pipe name or Unix socket path.
+    pub fn default_store_directory() -> Option<PathBuf> {
+        Platform::desktop_store()
+            .ok()
+            .filter(|path| Self::is_local_store(path))
     }
 
     pub fn new(path: impl Into<PathBuf>) -> IpcResult<Self> {
@@ -109,17 +116,22 @@ impl LocalHistoryEndpoint {
     /// Returns the private store when this endpoint was derived from a
     /// directory. Custom named endpoints deliberately have no inferred path.
     pub fn store_directory(&self) -> Option<&Path> {
-        let path = self.directory.as_deref()?;
+        self.directory
+            .as_deref()
+            .filter(|path| Self::is_local_store(path))
+    }
+
+    fn is_local_store(path: &Path) -> bool {
         #[cfg(windows)]
         {
             use std::path::{Component, Prefix};
             if !matches!(path.components().next(), Some(Component::Prefix(prefix))
                 if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
             {
-                return None;
+                return false;
             }
         }
-        Some(path)
+        path.is_absolute()
     }
 }
 

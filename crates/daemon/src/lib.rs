@@ -20,6 +20,7 @@ pub use flint_cli_host::unix_fs;
 #[cfg(windows)]
 pub use flint_core::lock_directories;
 pub use flint_core::plugins;
+pub use flint_storage as storage;
 pub use private_fs::PrivateDir;
 mod tools;
 mod worktree;
