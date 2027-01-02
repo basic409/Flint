@@ -26,10 +26,12 @@ TEMPLATE_FILES = (
     PACKAGING / "linux/build-appdir.sh",
     PACKAGING / "linux/desktop-bundle.sh",
     PACKAGING / "macos/build-dmg.sh",
+    PACKAGING / "macos/verify-dmg.sh",
     PACKAGING / WINGET,
     PACKAGING / SCOOP,
     PACKAGING / HOMEBREW,
     RENDERER,
+    PACKAGING / "release-checksums.py",
 )
 SHELL_FILES = (
     ROOT / "scripts/package-unix.sh",
@@ -38,6 +40,7 @@ SHELL_FILES = (
     PACKAGING / "linux/build-appdir.sh",
     PACKAGING / "linux/desktop-bundle.sh",
     PACKAGING / "macos/build-dmg.sh",
+    PACKAGING / "macos/verify-dmg.sh",
 )
 
 
@@ -118,7 +121,10 @@ class PackagingAssetsTest(unittest.TestCase):
         self.assertIn("Terminal=false", desktop)
 
     def test_no_literal_release_digests(self) -> None:
-        for path in (*TEMPLATE_FILES, Path(__file__), WORKFLOW):
+        sources = {WORKFLOW, *TEMPLATE_FILES, *PACKAGING.glob("*.py"), PACKAGING / "windows/flint.nsi"}
+        for suffix in ("py", "sh", "ps1"):
+            sources.update((ROOT / "scripts").glob(f"*.{suffix}"))
+        for path in sources:
             self.assertNotRegex(path.read_bytes(), rb"[a-fA-F0-9]{64}", path)
 
     def test_all_shell_scripts_use_lf_and_strict_mode(self) -> None:
@@ -572,12 +578,14 @@ class ManifestRendererTest(unittest.TestCase):
     def test_output_cannot_overwrite_a_linked_file(self) -> None:
         target = self.output / SCOOP
         target.parent.mkdir(parents=True)
-        target.hardlink_to(self.sums)
-        original = self.sums.read_bytes()
+        # Keep the input list independent so verification reaches the output check.
+        original = self.root / "existing-file"
+        original.write_bytes(b"preserve")
+        target.hardlink_to(original)
         result = self.render()
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("unsafe output", result.stderr)
-        self.assertEqual(self.sums.read_bytes(), original)
+        self.assertEqual(original.read_bytes(), b"preserve")
         self.assertFalse((self.output / WINGET).exists())
 
     def test_verify_checks_each_winget_document_version(self) -> None:

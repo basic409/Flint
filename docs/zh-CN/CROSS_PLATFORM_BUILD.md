@@ -64,13 +64,30 @@ bash packaging/linux/build-deb.sh --version 0.1.0 --dry-run
 
 去掉 `--dry-run` 前请准备干净的输出目录。两种打包方式都会将应用程序、后台服务、库与资源一起保留。Debian 构建需要 `dpkg-deb`。AppDir 构建会生成包含启动器、桌面入口和图标的 `dist/Flint.AppDir`，使用 AppImage 工具前可运行 `dist/Flint.AppDir/AppRun` 检查。只提供 CLI 与后台服务的布局预检无法验证 Flutter 资源。
 
+目录、启动器和可执行文件使用 `0755` 权限，库、资源、桌面入口和 Debian 元数据使用 `0644`。Debian 构建会同时生成对应的 `.sha256` 文件。将 AppDir 打包后，单独生成并核验压缩包的校验和。
+
+```bash
+bash packaging/linux/build-deb.sh --version 0.1.0
+python packaging/release-checksums.py --version 0.1.0 --desktop deb --verify
+bash packaging/linux/build-appdir.sh --version 0.1.0
+tar -czf dist/Flint.AppDir.tar.gz -C dist Flint.AppDir
+python packaging/release-checksums.py --version 0.1.0 --desktop appdir
+python packaging/release-checksums.py --version 0.1.0 --desktop appdir --verify
+```
+
 在 macOS 上，创建磁盘映像前检查已构建的 `flint.app`。
 
 ```bash
 bash packaging/macos/build-dmg.sh --version 0.1.0 --dry-run
+bash packaging/macos/build-dmg.sh --version 0.1.0
+bash packaging/macos/verify-dmg.sh --version 0.1.0
 ```
 
 版本检查失败时，核对发布版本的数字部分与 `CFBundleShortVersionString`，用匹配的 Flutter 构建版本名重新构建。检查 `Contents/MacOS` 中的 `flint` 与 `flint-daemon` 是否都可执行。实际创建映像时还会检查两个程序是否都支持 arm64。
+
+未设置 `FLINT_MACOS_SIGN_IDENTITY` 时，社区构建会跳过签名。需要签名时，先用 Xcode 签署应用，再把该变量设为本机钥匙串中的签名身份。脚本会核验应用签名，离线签署映像并验证映像签名。签名失败会终止构建。离线签名不带安全时间戳，分发所需的时间戳和公证需另行处理。
+
+脚本会核对最终的 `.sha256` 文件并运行 `hdiutil verify`，通过后才保存 `dist/flint-0.1.0-macos-arm64.dmg` 和校验文件。未设置签名身份时，可给校验脚本传入 `--require-signature` 来核验已签名映像。在任意系统上只检查校验和时，运行 `python packaging/release-checksums.py --version 0.1.0 --desktop dmg --verify`。桌面包校验文件独立于 `SHA256SUMS.txt`。
 
 ## 本地 IPC
 
