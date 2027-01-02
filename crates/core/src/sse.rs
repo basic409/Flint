@@ -115,6 +115,10 @@ pub struct SseDecoder {
 }
 
 impl SseDecoder {
+    pub(crate) fn has_pending_data(&self) -> bool {
+        self.builder.data_seen || self.residual.starts_with(b"data:")
+    }
+
     pub fn new(max_frame_bytes: usize) -> Self {
         Self {
             residual: Vec::new(),

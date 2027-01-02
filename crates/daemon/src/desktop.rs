@@ -36,7 +36,7 @@ mod presets;
 mod snapshots;
 #[cfg(windows)]
 pub(crate) mod updater;
-pub(crate) use export::{redact, redact_chunk};
+pub(crate) use export::{redact, redact_chunk, session_mask};
 pub(crate) use mcp::{Registrations, mcp_filter};
 mod workspace;
 
@@ -1883,6 +1883,27 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn session_previews_hide_text_if_provider_keys_cannot_be_checked() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        let db = &mut desktop.owner.history;
+        assert_eq!(session_mask(db)("ordinary".into()), "ordinary");
+        let mut settings = db.desktop_settings()?;
+        settings.providers.push(ProviderConfig {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            enabled: false,
+            format: ByokFormat::OpenAiCompatible,
+            base_url: String::new(),
+        });
+        // No corresponding record, so the test never needs a system keyring.
+        db.save_desktop_settings(&settings, None)?;
+        assert_eq!(session_mask(db)("unchecked".into()), "[redacted]");
+        desktop.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn reporting_does_not_revoke_disconnected_approvals() -> crate::Result<()> {
