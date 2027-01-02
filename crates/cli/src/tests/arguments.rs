@@ -10,6 +10,42 @@ fn invalid(args: &[&str]) {
 }
 
 #[test]
+fn memory_requires_one_bounded_title_and_body_and_canonical_ids() {
+    let title = "字".repeat(96);
+    let body = "📌".repeat(2048);
+    assert!(parse(&["memory", "add", &title, "--content", &body]).is_some());
+    assert!(parse(&["memory", "add", "rules", "--content", "- one\n- two\t!"]).is_some());
+    for args in [
+        &["add"][..],
+        &["add", "title"],
+        &["add", "", "--content", "text"],
+        &["add", " \t", "--content", "text"],
+        &["add", "a\nb", "--content", "text"],
+        &["add", "a", "--content", " \n "],
+        &["add", "a", "--content", "\u{1b}text"],
+        &["add", "a", "--content", "ab\u{202e}cd"],
+        &["add", &format!("{title}x"), "--content", "text"],
+        &["add", "title", "--content", &format!("{body}x")],
+        &["add", "title", "--content", "--json"],
+        &["add", "--pinned", "--content", "text"],
+        &["add", "a", "--content", "b", "--content", "c"],
+        &["add", "a", "--pinned", "--content", "b", "--pinned"],
+        &["add", "a", "--disabled", "--disabled", "--content", "b"],
+        &["add", "a", "--content", "b", "--apply"],
+        &["pin", "1", "--content", "body"],
+        &["unpin", "0"],
+        &["enable", "01"],
+        &["disable", "4294967296"],
+        &["remove", "-1"],
+        &["remove", "1", "2"],
+        &["remove", "1", "--workspace", "0"],
+        &["list", "--pinned"],
+    ] {
+        invalid(&[&["memory"][..], args].concat());
+    }
+}
+
+#[test]
 fn search_and_prompts_enforce_byte_limits_and_unique_options() {
     let max_query = format!("{}x", "字".repeat(85));
     assert!(matches!(

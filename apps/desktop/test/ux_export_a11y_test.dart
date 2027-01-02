@@ -91,6 +91,7 @@ Widget _dialog({
   Future<DesktopReply> Function(DesktopCommand)? command,
   Future<String?> Function()? pickDirectory,
   ValueNotifier<ChatSession?>? activeSession,
+  SessionController? session,
 }) => Builder(
   builder: (context) => FlintButton(
     label: '打开',
@@ -98,6 +99,7 @@ Widget _dialog({
       context: context,
       sessionId: 'sample',
       command: command ?? (_) async => _page(),
+      session: session,
       activeSession: activeSession,
       pickDirectory: pickDirectory ?? () async => null,
     ),
@@ -146,6 +148,21 @@ Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.pumpAndSettle();
 }
 
+String _stats(String text) =>
+    '${text.characters.length} 个字符 · ${const LineSplitter().convert(text).length} 行';
+
+// Large exports use real isolates, which run independently of the fake clock.
+Future<void> _waitFor(WidgetTester tester, Finder target) async {
+  for (var i = 0; i < 200 && target.evaluate().isEmpty; i++) {
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 10)),
+    );
+    await tester.pump();
+  }
+  expect(target, findsOneWidget);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   const checklist = [
     {'text': '离线验证', 'done': true},
@@ -157,7 +174,7 @@ void main() {
     'criteria': checklist,
   };
 
-  test('仅有目标的会话也可导出，两种格式均按开关保存且不生成虚构轮次', () async {
+  test('仅有目标的会话也可导出，三种格式均按开关保存且不生成虚构轮次', () async {
     final directory = await Directory('build').createTemp('export-goal-');
     addTearDown(() => directory.delete(recursive: true));
     final exporter = await SessionExporter.load(
@@ -186,6 +203,14 @@ void main() {
           await File.fromUri(directory.uri.resolve(name)).readAsString(),
           body,
         );
+        if (format == SessionExportFormat.json) {
+          expect(jsonDecode(body), {
+            'title': '草稿',
+            if (include) 'goal': {...goal, 'status': 'completed'},
+            'turns': [],
+          });
+          continue;
+        }
         if (!include) {
           expect(body, md ? '# 草稿\n' : '草稿\n');
           continue;
@@ -222,10 +247,17 @@ void main() {
     for (final format in SessionExportFormat.values) {
       final text = exporter.format(format: format);
       final lines = const LineSplitter().convert(text);
-      expect(lines.where((l) => l.startsWith('- [')), hasLength(2));
-      expect(lines.where((l) => l.endsWith('轮')), hasLength(1));
-      expect(lines.where((l) => l.startsWith('目标（')), hasLength(1));
-      expect(text, endsWith('真实答复\n'));
+      if (format == SessionExportFormat.json) {
+        final data = jsonDecode(text) as Map;
+        expect(data['goal']['criteria'], hasLength(2));
+        expect(data['turns'], hasLength(1));
+        expect(data['turns'][0]['assistant'], '真实答复');
+      } else {
+        expect(lines.where((l) => l.startsWith('- [')), hasLength(2));
+        expect(lines.where((l) => l.endsWith('轮')), hasLength(1));
+        expect(lines.where((l) => l.startsWith('目标（')), hasLength(1));
+        expect(text, endsWith('真实答复\n'));
+      }
       expect(text, contains('（已隐藏路径）'));
       expect(text, contains('（敏感内容已隐藏）'));
       expect(
@@ -321,15 +353,12 @@ void main() {
       expect(copied!.contains('交付工作台'), include);
       expect(copied!.contains('验收进度：1 / 2'), include);
       expect(copied!, isNot(contains('##')));
-      expect(
-        find.text('内容预览 · 共 ${preview().characters.length} 个字符'),
-        findsOneWidget,
-      );
+      expect(find.text(_stats(preview())), findsOneWidget);
     }
     expect(tester.takeException(), isNull);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
-  test('两种格式和所有摘要组合只使用公开内容，保留代码缩进', () async {
+  test('三种格式和所有摘要组合只使用公开内容，保留代码缩进', () async {
     final session = _session()
       ..synchronize(HistoryPage(sessionId: 'sample', turns: [_turn(1)]));
     _event(session, 1, const PayloadThinkingDelta(text: '思考原文'));
@@ -351,6 +380,23 @@ void main() {
             includeTools: tools,
             includeThinking: thinking,
           );
+          if (format == SessionExportFormat.json) {
+            expect(jsonDecode(text), {
+              'title': '计划 👩‍💻',
+              'turns': [
+                {
+                  'turn_no': 1,
+                  'user': '如何开始？',
+                  'assistant':
+                      '## 步骤\n**运行** `示例`\n```dart\n  print(1 < 2);\n```',
+                  if (tools) 'tool_summary': {'calls': 1, 'file_changes': 1},
+                  if (thinking)
+                    'thinking_summary': {'count': 1, 'characters': 4},
+                },
+              ],
+            });
+            continue;
+          }
           final markdown = format == SessionExportFormat.markdown;
           expect(text.contains('工具活动摘要'), tools);
           expect(text.contains('调用工具 1 次，记录文件变更 1 项'), tools);
@@ -445,7 +491,10 @@ void main() {
       ),
     );
     for (final format in SessionExportFormat.values) {
-      final text = exporter.format(format: format);
+      final output = exporter.format(format: format);
+      final text = format == SessionExportFormat.json
+          ? jsonDecode(output)['turns'][0]['assistant'] as String
+          : output;
       expect(text, contains(code));
       expect(text, contains('__init__'));
       expect(text, contains('print("（已隐藏路径）")'));
@@ -538,7 +587,7 @@ void main() {
     }
   });
 
-  test('两种格式写入与预览同源的完整文件，重复保存不覆盖', () async {
+  test('三种格式写入与预览同源的完整文件，重复保存不覆盖', () async {
     final root = await Directory('build').create();
     final directory = await root.createTemp('session-export-');
     addTearDown(() async {
@@ -557,10 +606,7 @@ void main() {
         final text = exporter.format(format: format, includeTools: tools);
         final name = await format.save(directory, text);
         expect(names.add(name), isTrue);
-        expect(
-          name,
-          endsWith(format == SessionExportFormat.markdown ? '.md' : '.txt'),
-        );
+        expect(name, endsWith('.${format.extension}'));
         expect(name, isNot(contains('计划')));
         expect(
           await File.fromUri(directory.uri.resolve(name)).readAsString(),
@@ -568,7 +614,7 @@ void main() {
         );
       }
     }
-    expect(await directory.list().length, 4);
+    expect(await directory.list().length, 6);
   });
 
   test('长单行和跨块多行会话分批写入，保留末尾内容和代码围栏', () async {
@@ -598,6 +644,12 @@ void main() {
         isTrue,
       );
       expect(saved.contains(line), isTrue);
+      if (format == SessionExportFormat.json) {
+        final turn = jsonDecode(saved)['turns'][0];
+        expect(turn['user'] == line, isTrue);
+        expect(turn['assistant'] == '```text\n$body末行', isTrue);
+        continue;
+      }
       expect(saved.contains('$body末行'), isTrue);
       expect(
         saved.endsWith(
@@ -605,6 +657,89 @@ void main() {
         ),
         isTrue,
       );
+    }
+  });
+
+  testWidgets('切换格式和摘要后预览、剪贴板与实际文件逐字一致', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final root = (await tester.runAsync(
+      () => Directory('build').createTemp('export-dialog-'),
+    ))!;
+    addTearDown(() async {
+      await for (final file in root.list()) {
+        await file.delete();
+      }
+      await root.delete();
+    });
+    final session = _session()
+      ..synchronize(HistoryPage(sessionId: 'sample', turns: [_turn(1)]));
+    _event(session, 1, const PayloadThinkingDelta(text: '思考原文'));
+    String? clipboard;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        clipboard = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(
+      _host(
+        _dialog(
+          session: session,
+          pickDirectory: () async => root.path,
+          command: (_) async => _page(
+            title: '重试策略 ~/private',
+            question: '边界测试 /ho\u2060me/private/work',
+            answer:
+                r'代码 "\\private\share\notes 1.txt" [redacted sensitive output]',
+          ),
+        ),
+        Brightness.light,
+      ),
+    );
+    Future<void> tap(String label) async {
+      await tester.tap(find.text(label));
+      await tester.pumpAndSettle();
+    }
+
+    await tap('打开');
+    for (final format in SessionExportFormat.values) {
+      await tap(format.label);
+      for (final tools in [false, true]) {
+        for (final thinking in [false, true]) {
+          for (final (i, value) in [tools, thinking].indexed) {
+            final toggle = find.byType(FlintSwitch).at(i);
+            if (tester.widget<FlintSwitch>(toggle).value != value) {
+              await tester.tap(toggle);
+              await tester.pumpAndSettle();
+            }
+          }
+          final text = tester
+              .widget<Text>(
+                find.byKey(const ValueKey('session-export-preview')),
+              )
+              .data!;
+          expect(text.contains(RegExp('工具活动摘要|tool_summary')), tools);
+          expect(text.contains(RegExp('思考过程摘要|thinking_summary')), thinking);
+          expect(text, contains('敏感内容已隐藏'));
+          expect('已隐藏路径'.allMatches(text), hasLength(3));
+          expect(text, isNot(contains(RegExp('private|隐藏工具正文|隐藏补丁|思考原文'))));
+          clipboard = null;
+          await tap('复制到剪贴板');
+          expect(clipboard, text);
+          await tap('保存到文件夹');
+          final saved = find.textContaining('已保存为 ');
+          await _waitFor(tester, saved);
+          final name = tester.widget<Text>(saved).data!.split(' ').last;
+          expect(name, endsWith('.${format.extension}'));
+          final file = File.fromUri(root.uri.resolve(name));
+          expect(await tester.runAsync(() => file.readAsString()), text);
+        }
+      }
     }
   });
 
@@ -748,7 +883,9 @@ void main() {
     final preview = tester
         .widget<Text>(find.byKey(const ValueKey('session-export-preview')))
         .data!;
-    expect(preview.characters.length, 481);
+    expect(preview.length, lessThanOrEqualTo(4097));
+    expect(preview, contains('很长的答复'));
+    expect(find.textContaining('预览已截断'), findsOneWidget);
     expect(preview, endsWith('…'));
     await _key(tester, LogicalKeyboardKey.escape);
     expect(find.text('导出会话'), findsNothing);
@@ -761,24 +898,25 @@ void main() {
       question: 'a${'\u0301' * 12000}',
       answer: '分行 👩‍💻\n' * 16000,
     );
-    final exporter = await SessionExporter.load(
-      sessionId: 'sample',
-      command: (_) async => page,
-    );
+    final exporter = (await tester.runAsync(
+      () =>
+          SessionExporter.load(sessionId: 'sample', command: (_) async => page),
+    ))!;
     await tester.pumpWidget(
       _host(_dialog(command: (_) async => page), Brightness.light),
     );
     await tester.tap(find.text('打开'));
     await tester.pumpAndSettle();
+    await _waitFor(
+      tester,
+      find.byKey(const ValueKey('session-export-preview')),
+    );
     final preview = tester
         .widget<Text>(find.byKey(const ValueKey('session-export-preview')))
         .data!;
     expect(preview.length, lessThan(4096));
     expect(preview, endsWith('…'));
-    expect(
-      find.text('内容预览 · 共 ${exporter.format().characters.length} 个字符'),
-      findsOneWidget,
-    );
+    expect(find.text(_stats(exporter.format())), findsOneWidget);
     for (final label in ['保存到文件夹', '复制到剪贴板']) {
       final button = find.widgetWithText(FlintButton, label);
       await tester.ensureVisible(button);
@@ -787,6 +925,121 @@ void main() {
       expect(tester.getRect(button).right, lessThanOrEqualTo(180));
     }
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('长会话可滚动，快速切换只展示最后的脱敏结果，复制包含完整末尾', (tester) async {
+    final page = _page(
+      question: '排查 /home/team-alpha/project [redacted sensitive output]',
+      answer: '${'**检查** 👩‍💻\n' * 3000}最后的答复',
+    );
+    var reads = 0;
+    String? copied;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') {
+        copied = (call.arguments as Map)['text'] as String;
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(
+      _host(
+        _dialog(
+          command: (_) async {
+            reads++;
+            return page;
+          },
+        ),
+        Brightness.dark,
+      ),
+    );
+    await tester.tap(find.text('打开'));
+    final body = find.byKey(const ValueKey('session-export-preview'));
+    await _waitFor(tester, body);
+    final text = tester.widget<Text>(body);
+    expect(text.style!.fontFamily, FlintText.mono);
+    expect(text.style!.fontFamilyFallback, FlintText.monoFallback);
+    expect(text.data, contains('（已隐藏路径） （敏感内容已隐藏）'));
+    expect(text.data, isNot(contains('最后的答复')));
+    expect('\n'.allMatches(text.data!), hasLength(120));
+    final start = tester.getTopLeft(body).dy;
+    await tester.dragFrom(
+      tester.getTopLeft(body) + const Offset(40, 90),
+      const Offset(0, -80),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(body).dy, lessThan(start));
+    await tester.tap(find.text('纯文本'));
+    await tester.pump();
+    await tester.tap(find.text('包含工具活动摘要'));
+    await tester.pump();
+    await tester.tap(find.text('JSON'));
+    await tester.pump();
+    await _waitFor(tester, body);
+    expect(tester.getTopLeft(body).dy, start);
+    final preview = tester.widget<Text>(body).data!;
+    expect(preview, startsWith('{\n'));
+    expect(preview, endsWith('…'));
+    await tester.tap(find.text('复制到剪贴板'));
+    await _waitFor(tester, find.text('已复制 JSON'));
+    expect(
+      copied!.startsWith(preview.substring(0, preview.length - 1)),
+      isTrue,
+    );
+    expect(find.text(_stats(copied!)), findsOneWidget);
+    final turn = jsonDecode(copied!)['turns'][0];
+    expect(turn['assistant'] as String, endsWith('最后的答复'));
+    expect(turn['tool_summary'], {'calls': 1, 'file_changes': 1});
+    expect(copied!.contains(RegExp('team-alpha|隐藏工具正文|隐藏补丁|隐藏元数据')), isFalse);
+    expect(reads, 1);
+    await _key(tester, LogicalKeyboardKey.escape);
+    await tester.pump(const Duration(seconds: 3));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('剪贴板失败允许重试，成功后按钮就地反馈并自动复原', (tester) async {
+    var attempts = 0;
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData' && ++attempts == 1) {
+        throw PlatformException(code: 'unavailable');
+      }
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    await tester.pumpWidget(_host(_dialog(), Brightness.light, reduced: false));
+    await tester.tap(find.text('打开'));
+    await tester.pumpAndSettle();
+    final button = find.widgetWithText(FlintButton, '复制到剪贴板');
+    final rect = tester.getRect(button);
+    expect(tester.widget<FlintButton>(button).primary, isTrue);
+    expect(find.byTooltip('复制 Markdown 到剪贴板'), findsOneWidget);
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('复制失败'), findsOneWidget);
+    await tester.tap(button);
+    await tester.pump();
+    final fade = find.ancestor(
+      of: button,
+      matching: find.byType(TweenAnimationBuilder<double>),
+    );
+    expect(
+      tester.widget<TweenAnimationBuilder<double>>(fade).duration,
+      const Duration(milliseconds: 160),
+    );
+    await tester.pump(const Duration(milliseconds: 160));
+    final checked = find.widgetWithText(FlintButton, '已复制 Markdown');
+    expect(tester.widget<FlintButton>(checked).icon, FlintGlyph.check);
+    expect(tester.getRect(checked), rect);
+    expect(find.textContaining('复制失败'), findsNothing);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(tester.getRect(button), rect);
+    expect(attempts, 2);
   });
 
   testWidgets('弹窗格式、开关与操作按钮可键盘遍历，鼠标切换后清除焦点环', (tester) async {
@@ -824,6 +1077,11 @@ void main() {
     expect(keyboardFill, findsOneWidget);
     await _key(tester, LogicalKeyboardKey.enter);
     expect(tester.widget<FlintPillTabs>(find.byType(FlintPillTabs)).index, 1);
+    await _key(tester, LogicalKeyboardKey.tab);
+    expect(
+      find.ancestor(of: find.text('JSON'), matching: ring),
+      findsOneWidget,
+    );
     await _key(tester, LogicalKeyboardKey.tab);
     expect(
       find.descendant(of: find.byType(FlintSwitch).first, matching: inverse),
@@ -875,6 +1133,59 @@ void main() {
     final p = brightness == Brightness.light
         ? FlintPalette.light
         : FlintPalette.dark;
+    testWidgets('导出弹窗使用细边框，悬停和聚焦无墨水光晕 $brightness', (tester) async {
+      await tester.pumpWidget(_host(_dialog(), brightness, reduced: false));
+      await tester.tap(find.text('打开'));
+      await tester.pumpAndSettle();
+      final dialog = find.byWidgetPredicate(
+        (w) => w is Material && w.shape == p.popoverShape(12),
+      );
+      expect(tester.widget<Material>(dialog).elevation, 0);
+      expect(
+        find.descendant(
+          of: dialog,
+          matching: find.byWidgetPredicate((w) {
+            if (w case DecoratedBox(
+              decoration: BoxDecoration(:final border, :final borderRadius),
+            )) {
+              return border == p.hairline &&
+                  borderRadius == BorderRadius.circular(10);
+            }
+            return false;
+          }),
+        ),
+        findsNWidgets(2),
+      );
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      addTearDown(mouse.removePointer);
+      for (final target in [
+        find.byTooltip('关闭导出窗口'),
+        find.text('JSON'),
+        find.byType(FlintSwitch).first,
+        find.text('保存到文件夹'),
+        find.text('复制到剪贴板'),
+      ]) {
+        await mouse.moveTo(tester.getCenter(target));
+        await tester.pumpAndSettle();
+        _checkControls(tester);
+      }
+      final wells = tester.widgetList<InkWell>(
+        find.descendant(of: dialog, matching: find.byType(InkWell)),
+      );
+      expect(wells, hasLength(8));
+      for (final well in wells) {
+        expect(well.splashFactory, NoSplash.splashFactory);
+        for (final state in [
+          WidgetState.hovered,
+          WidgetState.focused,
+          WidgetState.pressed,
+        ]) {
+          expect(well.overlayColor!.resolve({state}), Colors.transparent);
+        }
+      }
+    });
+
     testWidgets('导出弹窗预览、复制、切换及取消保存 $brightness', (tester) async {
       await tester.binding.setSurfaceSize(const Size(360, 720));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -913,10 +1224,7 @@ void main() {
           .widget<Text>(find.byKey(const ValueKey('session-export-preview')))
           .data!;
       expect(clipboard, isNull);
-      expect(
-        find.text('内容预览 · 共 ${preview().characters.length} 个字符'),
-        findsOneWidget,
-      );
+      expect(find.text(_stats(preview())), findsOneWidget);
       for (final toggle in tester.widgetList<FlintSwitch>(
         find.byType(FlintSwitch),
       )) {
@@ -936,10 +1244,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('没有可统计的思考记录'), findsOneWidget);
       expect(preview(), contains('工具活动摘要'));
-      expect(
-        find.text('内容预览 · 共 ${preview().characters.length} 个字符'),
-        findsOneWidget,
-      );
+      expect(find.text(_stats(preview())), findsOneWidget);
       await tester.tap(find.text('复制到剪贴板'));
       await tester.pumpAndSettle();
       expect(clipboard, preview());

@@ -72,6 +72,12 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
                                             默认只读预览，--apply 逐棵批准回收，不再提示，保留分支和提交
   flint memory list [--workspace ID|PATH] [--json]
                                             查看项目记忆的脱敏标题、置顶和启用状态
+  flint memory add TITLE --content TEXT [--pinned] [--disabled] [--workspace ID|PATH] [--json]
+                                            新增记忆，标题最多 96 字符，正文最多 2048 字符
+  flint memory pin|unpin|enable|disable ID [--workspace ID|PATH] [--json]
+                                            置顶、取消置顶、启用或停用一条记忆
+  flint memory remove ID [--workspace ID|PATH] [--json]
+                                            立即删除一条记忆，不再提示
   flint sessions [--archived] [--before N]  会话和工作区
   flint sessions list [--tag TAG] [--workspace ID] [--limit N] [--archived] [--json]
                                             按最近事件倒序，默认 20 条，--archived 仅查归档
@@ -118,7 +124,7 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
   flint usage SESSION                       单个会话用量和费用
   flint usage [--days N] [--json]             本地用量、消息和已知费用汇总
   flint stats [--days N] [--json]             本地用量、消息和已知费用汇总
-  flint doctor [--json] [--strict]            离线检查本机环境，--strict 将警告也视为失败
+  flint doctor [--json] [--strict]            离线检查本机环境、插件和 CLI 引擎路径，--strict 将警告也视为失败
   flint completions bash|zsh|fish|powershell 输出对应 Shell 的补全脚本
   flint events SESSION [--after N] [--follow]
                                             读取一页事件或持续订阅
@@ -140,6 +146,7 @@ git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认�
 会话更新时间取最近事件的 UTC 时间，无事件时为 null。
 --workspace 使用 flint workspaces 中的数字 ID，sessions search 也接受已登记的根目录。
 worktrees 和 memory 也接受已登记的根目录，省略时从当前目录向上查找最近的工作区。
+memory 不输出正文。命令行参数可能留在 Shell 历史和进程列表中，请勿写入敏感信息。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
 退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
 
@@ -1116,6 +1123,12 @@ fn diagnostic(
         }
         Some(LocalIpcError::Backend(flint_protocol::BackendError::Rejected { reason })) => {
             match reason.as_str() {
+                "项目记忆不存在" => {
+                    return (
+                        MISSING,
+                        "项目记忆不存在，请运行 flint memory list 核对 ID 和工作区".into(),
+                    );
+                }
                 "会话不存在" => {
                     return (
                         MISSING,
@@ -1171,6 +1184,16 @@ fn dispatch(
     }
     let Some(action) = parse(args) else {
         let hint = match args {
+            ["memory", "add", ..] => {
+                "新增记忆需要非空标题（最多 96 字符）和 --content 正文（最多 2048 字符），两者均不能以 -- 开头。"
+            }
+            [
+                "memory",
+                "pin" | "unpin" | "enable" | "disable" | "remove",
+                rest @ ..,
+            ] if rest.first().and_then(|id| positive(id)).is_none() => {
+                "记忆 ID 必须是 1 到 4294967295 的十进制整数，不能带符号或前导零。"
+            }
             ["sessions", "tag", ..] => {
                 "请用完整会话 ID，--clear 不能与增删同用，同一标签不能同时增删。最多 8 个标签，每个 1–24 字符，不能包含敏感内容或控制字符。"
             }

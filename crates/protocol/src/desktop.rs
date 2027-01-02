@@ -436,6 +436,52 @@ pub enum UpdatePhase {
     Failed,
 }
 
+/// The private preference key is one portable directory ID, never a path.
+pub fn valid_plugin_dir_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn plugin_dir_name<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let name = String::deserialize(deserializer)?;
+    if !valid_plugin_dir_name(&name) {
+        return Err(serde::de::Error::custom("invalid plugin directory ID"));
+    }
+    Ok(name)
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum PluginScope {
+    Workspace,
+    Global,
+}
+
+/// The selected copy only. Hooks and MCP count configuration files, not commands.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginInfo {
+    #[serde(deserialize_with = "plugin_dir_name")]
+    pub dir_name: String,
+    pub name: String,
+    pub scope: PluginScope,
+    pub shadows_global: bool,
+    pub enabled: bool,
+    pub enabled_override: Option<bool>,
+    pub hooks: u8,
+    pub skills: u32,
+    pub rules: u32,
+    pub mcp: u8,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PluginDiagnostic {
+    pub path: String,
+    pub reason: String,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkillSource {
@@ -535,6 +581,18 @@ pub enum DesktopCommand {
     },
     ClearStopHook {
         workspace_id: u32,
+    },
+    /// Without a workspace, inspect global bundles alone.
+    ListPlugins {
+        workspace_id: Option<u32>,
+    },
+    /// A private preference shared by directory ID. None restores the default.
+    SetPluginEnabled {
+        #[serde(deserialize_with = "plugin_dir_name")]
+        dir_name: String,
+        // An explicit null resets the preference. Omission is not a reset request.
+        #[serde(deserialize_with = "Option::deserialize")]
+        enabled: Option<bool>,
     },
     McpServers {},
     InspectMcpServer {
@@ -1218,6 +1276,10 @@ pub enum DesktopReply {
         preset: Option<Box<StopHookPresetInfo>>,
         /// Registration alone never grants approval for a launch.
         verifier_registered: bool,
+    },
+    Plugins {
+        plugins: Vec<PluginInfo>,
+        diagnostics: Vec<PluginDiagnostic>,
     },
     UpdateState {
         phase: UpdatePhase,
