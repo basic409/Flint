@@ -345,6 +345,48 @@ pub enum WorkspaceRuntimeEnv {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMemoryCategory {
+    Preference,
+    Architecture,
+    Pitfall,
+    Workflow,
+}
+
+impl WorkspaceMemoryCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Architecture => "architecture",
+            Self::Pitfall => "pitfall",
+            Self::Workflow => "workflow",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMemoryDraft {
+    pub title: String,
+    pub category: WorkspaceMemoryCategory,
+    pub content: String,
+    pub pinned: bool,
+    pub enabled: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceMemory {
+    pub id: u32,
+    pub title: String,
+    pub category: WorkspaceMemoryCategory,
+    pub content: String,
+    pub pinned: bool,
+    pub enabled: bool,
+    /// Unix time in milliseconds, assigned by the host.
+    pub updated_at: WireU64,
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum ExportFormat {
     Markdown,
@@ -509,6 +551,19 @@ pub enum DesktopCommand {
     },
     WorkspaceStatus {
         workspace_id: u32,
+    },
+    ListWorkspaceMemories {
+        workspace_id: u32,
+    },
+    UpsertWorkspaceMemory {
+        workspace_id: u32,
+        /// Absent to create. An existing ID cannot move between workspaces.
+        id: Option<u32>,
+        memory: WorkspaceMemoryDraft,
+    },
+    DeleteWorkspaceMemory {
+        workspace_id: u32,
+        id: u32,
     },
     GetWorkspaceRuntimeEnv {
         workspace_id: u32,
@@ -927,6 +982,14 @@ pub enum DesktopReply {
     },
     WorkspaceAdded {
         workspace: Workspace,
+    },
+    WorkspaceMemories {
+        workspace_id: u32,
+        memories: Vec<WorkspaceMemory>,
+    },
+    WorkspaceMemorySaved {
+        workspace_id: u32,
+        memory: WorkspaceMemory,
     },
     WorkspaceStatus {
         branch: Option<String>,

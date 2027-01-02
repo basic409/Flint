@@ -21,6 +21,9 @@ mod summary;
 #[path = "compression.rs"]
 mod compression;
 
+#[path = "memory.rs"]
+mod memory;
+
 #[path = "worktree.rs"]
 mod worktree;
 

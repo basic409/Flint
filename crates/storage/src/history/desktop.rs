@@ -201,6 +201,7 @@ impl History {
         super::sessions::migrate(&tx)?;
         super::search::migrate(&tx)?;
         super::images::migrate(&tx)?;
+        super::memory::migrate(&tx)?;
         tx.commit()?;
         self.collect_session_blobs()?;
         Ok(())

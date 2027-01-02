@@ -1,0 +1,220 @@
+//! Desktop catalog data. Never append memory bodies to session events or summaries.
+use super::{History, HistoryError, Result, SummaryBatch};
+use flint_protocol::{WireU64, WorkspaceMemory, WorkspaceMemoryCategory, WorkspaceMemoryDraft};
+use rusqlite::{OptionalExtension, Row, Transaction, params};
+
+const MAX_ENTRIES: u32 = 32;
+const TITLE_CHARS: usize = 96;
+const CONTENT_CHARS: usize = 2048;
+
+pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    // Never recycle an ID: a delayed edit must not target a replacement entry.
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS workspace_memories (
+            id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(id BETWEEN 1 AND 4294967295),
+            workspace_id INTEGER NOT NULL REFERENCES desktop_workspaces(id) ON DELETE CASCADE,
+            title TEXT NOT NULL CHECK(length(title) BETWEEN 1 AND {TITLE_CHARS}),
+            category TEXT NOT NULL CHECK(category IN ('preference','architecture','pitfall','workflow')),
+            content TEXT NOT NULL CHECK(length(content) BETWEEN 1 AND {CONTENT_CHARS}),
+            pinned INTEGER NOT NULL CHECK(pinned IN (0,1)),
+            enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+            updated_at INTEGER NOT NULL CHECK(updated_at>=0)
+        ) STRICT;
+        CREATE INDEX IF NOT EXISTS workspace_memories_priority
+            ON workspace_memories(workspace_id,pinned DESC,updated_at DESC,id DESC);"
+    ))?;
+    Ok(())
+}
+
+fn memory(row: &Row<'_>) -> rusqlite::Result<WorkspaceMemory> {
+    let category: String = row.get(2)?;
+    Ok(WorkspaceMemory {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        category: match category.as_str() {
+            "preference" => WorkspaceMemoryCategory::Preference,
+            "architecture" => WorkspaceMemoryCategory::Architecture,
+            "pitfall" => WorkspaceMemoryCategory::Pitfall,
+            "workflow" => WorkspaceMemoryCategory::Workflow,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        },
+        content: row.get(3)?,
+        pinned: row.get(4)?,
+        enabled: row.get(5)?,
+        updated_at: WireU64(
+            row.get::<_, i64>(6)?
+                .try_into()
+                .map_err(|_| rusqlite::Error::InvalidQuery)?,
+        ),
+    })
+}
+
+fn sensitive(text: &str) -> bool {
+    if SummaryBatch::sensitive_line(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        concat!("gh", "o_"),
+        concat!("gh", "u_"),
+        concat!("gh", "s_"),
+        concat!("gh", "r_"),
+        concat!("xo", "xp-"),
+        concat!("xo", "xa-"),
+        concat!("xo", "xr-"),
+        concat!("xo", "xs-"),
+        concat!("-----be", "gin "),
+    ]
+    .iter()
+    .any(|prefix| lower.contains(prefix))
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
+            .any(|word| {
+                word.starts_with(concat!("r", "k-"))
+                    || word.len() >= 12
+                        && [concat!("ak", "ia"), concat!("as", "ia"), concat!("ey", "j")]
+                            .iter()
+                            .any(|prefix| word.starts_with(prefix))
+            })
+        || lower
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|s| s.len() >= 32)
+}
+
+impl History {
+    /// Enforce the storage boundary even for callers outside desktop IPC.
+    pub fn valid_workspace_memory_text(title: &str, content: &str) -> bool {
+        !title.trim().is_empty()
+            && !content.trim().is_empty()
+            && title.chars().count() <= TITLE_CHARS
+            && content.chars().count() <= CONTENT_CHARS
+            && !title.chars().any(char::is_control)
+            && !content.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            && !title.chars().chain(content.chars()).any(|c| matches!(
+                c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+            ))
+            && !sensitive(title)
+            && !sensitive(content)
+            && !sensitive(&content.replace(['\n', '\r', '\t'], ""))
+    }
+
+    pub fn workspace_memories(&self, workspace: u32) -> Result<Vec<WorkspaceMemory>> {
+        // Read-only inspection of an old catalog must not trigger a migration.
+        if !self.db.table_exists(None, "workspace_memories")? {
+            return Ok(Vec::new());
+        }
+        let mut query = self.db.prepare_cached(
+            "SELECT id,title,category,content,pinned,enabled,updated_at
+             FROM workspace_memories WHERE workspace_id=?1
+             ORDER BY pinned DESC,updated_at DESC,id DESC LIMIT ?2",
+        )?;
+        Ok(query
+            .query_map(params![workspace, MAX_ENTRIES], memory)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn upsert_workspace_memory(
+        &self,
+        workspace: u32,
+        id: Option<u32>,
+        draft: &WorkspaceMemoryDraft,
+        now_ms: u64,
+    ) -> Result<WorkspaceMemory> {
+        if !Self::valid_workspace_memory_text(&draft.title, &draft.content) {
+            return Err(HistoryError::Invalid("invalid memory text"));
+        }
+        let now_ms = i64::try_from(now_ms).map_err(|_| HistoryError::Invalid("memory time"))?;
+        // A single write statement serializes the capacity check with insertion.
+        // Updating at capacity remains possible and never falls back to insertion.
+        let (sql, last) = if let Some(id) = id {
+            (
+                "UPDATE workspace_memories SET title=?2,category=?3,content=?4,pinned=?5,
+                 enabled=?6,updated_at=?7 WHERE workspace_id=?1 AND id=?8
+              RETURNING id,title,category,content,pinned,enabled,updated_at",
+                id,
+            )
+        } else {
+            ("INSERT INTO workspace_memories(workspace_id,title,category,content,pinned,enabled,updated_at)
+              SELECT ?1,?2,?3,?4,?5,?6,?7
+              WHERE (SELECT count(*) FROM workspace_memories WHERE workspace_id=?1) < ?8
+              RETURNING id,title,category,content,pinned,enabled,updated_at", MAX_ENTRIES)
+        };
+        self.db
+            .query_row(
+                sql,
+                params![
+                    workspace,
+                    draft.title,
+                    draft.category.as_str(),
+                    draft.content,
+                    draft.pinned,
+                    draft.enabled,
+                    now_ms,
+                    last
+                ],
+                memory,
+            )
+            .optional()?
+            .ok_or(HistoryError::Invalid(
+                "unknown memory or memory limit reached",
+            ))
+    }
+
+    pub fn delete_workspace_memory(&self, workspace: u32, id: u32) -> Result<()> {
+        if self.db.execute(
+            "DELETE FROM workspace_memories WHERE workspace_id=?1 AND id=?2",
+            params![workspace, id],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("unknown memory"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_desktop_catalog_upgrades_in_place_without_changing_chat_bindings() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = History::open(root.path())?;
+        db.db.execute_batch(
+            "CREATE TABLE desktop_workspaces (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL, root_path TEXT NOT NULL UNIQUE) STRICT;
+             CREATE TABLE desktop_sessions (
+                id INTEGER PRIMARY KEY, workspace_id INTEGER REFERENCES desktop_workspaces(id)) STRICT;
+             INSERT INTO desktop_workspaces VALUES(7,'old','project');
+             INSERT INTO desktop_sessions VALUES(12,7);"
+        )?;
+        drop(db);
+        let reader = History::read_only(root.path())?;
+        assert!(reader.workspace_memories(7)?.is_empty());
+        assert!(!reader.db.table_exists(None, "workspace_memories")?);
+        drop(reader);
+
+        let db = History::open(root.path())?;
+        db.init_desktop()?;
+        let mut draft = WorkspaceMemoryDraft {
+            title: "使用事务".into(),
+            category: WorkspaceMemoryCategory::Pitfall,
+            content: "不要分开提交".into(),
+            pinned: false,
+            enabled: true,
+        };
+        let saved = db.upsert_workspace_memory(7, None, &draft, 123)?;
+        draft.content = concat!("to", "ken", "=", "sample").into();
+        assert!(
+            db.upsert_workspace_memory(7, Some(saved.id), &draft, 124)
+                .is_err()
+        );
+        db.init_desktop()?;
+        assert_eq!(db.chat_workspace(12)?, Some(7));
+        let entries = db.workspace_memories(7)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].content, saved.content);
+        assert_eq!(entries[0].updated_at, WireU64(123));
+        Ok(())
+    }
+}
