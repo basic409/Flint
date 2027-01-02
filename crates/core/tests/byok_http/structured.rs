@@ -114,6 +114,7 @@ fn sse(data: &[Value]) -> String {
 async fn http_health_uses_the_requested_effort_in_all_four_formats() -> Test {
     use ReasoningEffort::{High, Low, Off, XHigh};
 
+    let _guard = HEALTH_TESTS.lock().await;
     let client = ByokClient::new()?;
     let mut health = ByokSseDecoder::subscribe_health();
     for format in FORMATS {

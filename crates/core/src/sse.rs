@@ -83,6 +83,9 @@ impl FrameBuilder {
             }
             "id" => self.id = Some(value.to_owned()),
             "retry" => {
+                if !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return Err(SseError::InvalidRetry);
+                }
                 self.retry = Some(value.parse().map_err(|_| SseError::InvalidRetry)?);
             }
             _ => (),
@@ -116,7 +119,9 @@ pub struct SseDecoder {
 
 impl SseDecoder {
     pub(crate) fn has_pending_data(&self) -> bool {
-        self.builder.data_seen || self.residual.starts_with(b"data:")
+        // Even the first byte of a field may precede billable output. A
+        // comment or an empty line alone is only a keepalive.
+        self.builder.frame_started || !matches!(self.residual.first(), None | Some(b':' | b'\r'))
     }
 
     pub fn new(max_frame_bytes: usize) -> Self {
@@ -145,7 +150,7 @@ impl SseDecoder {
                     rest = &rest[1..];
                 }
             } else if let Some((line_len, consumed)) = line_boundary(rest, false) {
-                self.check_residual_budget(line_len)?;
+                self.check_residual_budget(&rest[..line_len])?;
                 self.residual.extend_from_slice(&rest[..line_len]);
                 let result = self.builder.handle_line(&self.residual);
                 self.residual.clear();
@@ -155,7 +160,7 @@ impl SseDecoder {
                 rest = &rest[consumed..];
             } else {
                 let content_len = rest.len() - usize::from(rest.last() == Some(&b'\r'));
-                self.check_residual_budget(content_len)?;
+                self.check_residual_budget(&rest[..content_len])?;
                 self.residual.extend_from_slice(rest);
                 return Ok(frames);
             }
@@ -171,7 +176,7 @@ impl SseDecoder {
 
         if !rest.is_empty() {
             let content_len = rest.len() - usize::from(rest.last() == Some(&b'\r'));
-            self.check_residual_budget(content_len)?;
+            self.check_residual_budget(&rest[..content_len])?;
             self.residual.extend_from_slice(rest);
         }
 
@@ -194,9 +199,11 @@ impl SseDecoder {
         Ok(frames)
     }
 
-    fn check_residual_budget(&self, additional_content: usize) -> Result<(), SseError> {
-        let total = self.residual.len().saturating_add(additional_content);
-        if total > self.builder.max_frame_bytes {
+    fn check_residual_budget(&self, additional: &[u8]) -> Result<(), SseError> {
+        let comment = self.residual.first().or(additional.first()) == Some(&b':');
+        let used = if comment { 0 } else { self.builder.frame_bytes };
+        let total = self.residual.len().saturating_add(additional.len());
+        if total > self.builder.max_frame_bytes.saturating_sub(used) {
             return Err(SseError::FrameTooLarge {
                 limit: self.builder.max_frame_bytes,
             });
