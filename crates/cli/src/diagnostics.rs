@@ -8,8 +8,8 @@ use std::{
     fs,
     io::Write,
     path::Path,
-    process::{Command, ExitCode, Stdio},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 mod inventory;
@@ -212,110 +212,51 @@ fn numeric_version(version: &str) -> bool {
         })
 }
 
+// Inspect only local prerequisites. Running a helper can activate a service,
+// create key material or execute an untrusted program from the environment.
 #[cfg(windows)]
-fn keyring_probe() -> Option<Command> {
-    let root = std::env::var_os("SystemRoot")?;
-    let system = Path::new(&root).join("System32");
-    let mut cmd = Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"));
-    // The daemon uses current-user DPAPI. Protect an empty buffer in memory,
-    // without opening, enumerating or persisting any credential.
-    cmd.env_clear()
-        .env("SystemRoot", &root)
-        .env("WINDIR", &root)
-        .current_dir(system)
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-Command",
-            concat!(
-                "$ErrorActionPreference = 'Stop'; Add-Type -AssemblyName System.Security; ",
-                "$null = [Security.Cryptography.ProtectedData]::Protect(",
-                "[byte[]]::new(0), $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)"
-            ),
-        ]);
-    Some(cmd)
-}
-
-// Use only the system tools, independent of the working directory and PATH.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn system_tool(name: &str) -> std::path::PathBuf {
-    Path::new("/").join("usr/bin").join(name)
+fn keyring_available() -> bool {
+    std::env::var_os("SystemRoot").is_some_and(|root| {
+        inventory::executable_image(&Path::new(&root).join("System32/crypt32.dll"))
+    })
 }
 
 #[cfg(target_os = "macos")]
-fn keyring_probe() -> Option<Command> {
-    let mut cmd = Command::new(system_tool("security"));
-    cmd.env_clear()
-        .current_dir("/")
-        .args(["default-keychain", "-d", "user"]);
-    Some(cmd)
+fn keyring_available() -> bool {
+    inventory::executable(Path::new("/usr/bin/security"))
 }
 
 #[cfg(target_os = "linux")]
-fn keyring_probe() -> Option<Command> {
-    use std::os::unix::fs::PermissionsExt;
-    let tool = fs::metadata(system_tool("secret-tool")).ok()?;
-    if !tool.is_file() || tool.permissions().mode() & 0o111 == 0 {
-        return None;
+fn keyring_available() -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    if !inventory::executable(Path::new("/usr/bin/secret-tool")) {
+        return false;
     }
-    let mut cmd = Command::new(system_tool("gdbus"));
-    cmd.env_clear().current_dir("/");
-    for name in ["DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "HOME"] {
-        if let Some(value) = std::env::var_os(name) {
-            // The offline probe must not follow a remote bus address.
-            if name == "DBUS_SESSION_BUS_ADDRESS"
-                && !value
-                    .to_str()
-                    .is_some_and(|s| s.starts_with("unix:") && !s.contains(';'))
-            {
-                return None;
-            }
-            cmd.env(name, value);
+    // Do not contact D-Bus or auto-start Secret Service.
+    let socket = match std::env::var_os("DBUS_SESSION_BUS_ADDRESS") {
+        Some(address) => {
+            let Some(path) = address
+                .to_str()
+                .and_then(|s| s.strip_prefix("unix:path="))
+                .filter(|s| !s.contains([';', ',', '%']))
+            else {
+                return false;
+            };
+            Path::new(path).to_owned()
         }
-    }
-    cmd.args([
-        "call",
-        "--session",
-        "--dest",
-        "org.freedesktop.secrets",
-        "--object-path",
-        "/org/freedesktop/secrets",
-        "--method",
-        "org.freedesktop.DBus.Peer.Ping",
-        "--timeout",
-        "2",
-    ]);
-    Some(cmd)
+        None => {
+            let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") else {
+                return false;
+            };
+            Path::new(&dir).join("bus")
+        }
+    };
+    socket.is_absolute() && fs::symlink_metadata(socket).is_ok_and(|m| m.file_type().is_socket())
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn keyring_probe() -> Option<Command> {
-    None
-}
-
 fn keyring_available() -> bool {
-    keyring_probe().is_some_and(|mut probe| {
-        let Ok(mut child) = probe
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
-            return false;
-        };
-        let end = Instant::now() + Duration::from_secs(4);
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => return status.success(),
-                Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return false;
-                }
-            }
-        }
-    })
+    false
 }
 
 fn keyring_check(available: bool) -> Check {
@@ -330,51 +271,31 @@ fn keyring_check(available: bool) -> Check {
     Check {
         name: "keyring",
         state: CheckState::Ok,
-        detail: "系统密钥库接口可用，未读取任何条目".into(),
+        detail: "已找到系统密钥库本地组件，未测试解锁或读取条目".into(),
         suggestion: None,
     }
 }
 
-fn git_check() -> Check {
-    // Inherited Git trace settings can write to files even for --version.
-    let mut git = Command::new("git");
-    git.env_clear();
-    for name in ["PATH", "SystemRoot", "WINDIR"] {
-        if let Some(value) = std::env::var_os(name) {
-            git.env(name, value);
-        }
-    }
-    let output = git
-        .arg("--version")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env(
-            "GIT_CONFIG_GLOBAL",
-            if cfg!(windows) { "NUL" } else { "/dev/null" },
-        )
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output();
-    if let Ok(result) = output
-        && result.status.success()
-        && let Ok(text) = std::str::from_utf8(&result.stdout)
-        && let Some(version) = text.trim().strip_prefix("git version ")
-        && let Some(version) = version.split_whitespace().next()
-        && let Some((major, minor)) = version.split_once('.')
-        && let Ok(major) = major.parse::<u32>()
-        && let Some(minor) = minor.split('.').next()
-        && let Ok(minor) = minor.parse::<u32>()
-    {
+fn git_check(search: Option<&std::ffi::OsStr>) -> Check {
+    let binary = if cfg!(windows) { "git.exe" } else { "git" };
+    let found = search.is_some_and(|path| {
+        std::env::split_paths(path)
+            .filter(|dir| dir.is_absolute())
+            .any(|dir| inventory::executable(&dir.join(binary)))
+    });
+    if found {
         return Check {
             name: "git",
             state: CheckState::Ok,
-            detail: format!("Git {major}.{minor} 可用"),
+            detail: "已找到 Git 可执行文件，未运行版本检查".into(),
             suggestion: None,
         };
     }
     Check {
         name: "git",
         state: CheckState::Warn,
-        detail: "无法确认 Git 版本".into(),
-        suggestion: Some("安装 Git 并在终端运行 git --version 验证"),
+        detail: "未找到可用的本地 Git 可执行文件".into(),
+        suggestion: Some("安装 Git 并检查可执行文件的搜索路径和权限"),
     }
 }
 
@@ -435,24 +356,30 @@ pub(super) fn doctor(
     out: &mut dyn Write,
 ) -> Result<ExitCode> {
     let store = endpoint.and_then(LocalHistoryEndpoint::store_directory);
+    #[cfg(windows)]
+    let store_guard = store.and_then(inventory::directory_guard);
+    #[cfg(windows)]
+    let store = store.filter(|_| store_guard.is_some());
     let storage = store_check(store);
-    let report = endpoint.and_then(|endpoint| LocalReport::open(endpoint).ok());
+    let report = store
+        .and(endpoint)
+        .and_then(|endpoint| LocalReport::open(endpoint).ok());
     let version = report.as_ref().map(LocalReport::schema_version);
     let sqlite = sqlite_check(version);
     let (catalog, catalog_value) = catalog_check(report.as_ref());
     drop(report);
-    let mut client = endpoint.and_then(|endpoint| LocalHistoryClient::connect(endpoint).ok());
-    let daemon_version = client
-        .as_mut()
-        .and_then(|client| client.report_version().ok());
+    // report_version uses the diagnostic ping. Desktop commands can run
+    // maintenance even when the requested data itself is read-only.
+    let daemon_version = endpoint
+        .and_then(|endpoint| LocalHistoryClient::connect(endpoint).ok())
+        .and_then(|mut client| client.report_version().ok());
     let daemon = daemon_check(daemon_version.as_deref());
     let (engines, engine_value) =
-        inventory::engines(client.as_mut().filter(|_| daemon.state == CheckState::Ok));
-    drop(client);
+        inventory::engines(store.filter(|_| daemon.state == CheckState::Ok && version.is_some()));
     let (plugins, plugin_value) =
         inventory::plugins(store, std::env::current_dir().ok().as_deref());
     let keyring = keyring_check(keyring_available());
-    let git = git_check();
+    let git = git_check(std::env::var_os("PATH").as_deref());
     let checks = [
         storage, sqlite, daemon, keyring, git, catalog, plugins, engines,
     ];

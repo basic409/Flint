@@ -1,7 +1,7 @@
 //! Read-only doctor checks. Never print a path, a manifest field, a profile
 //! name, an argument, or an error from the filesystem or daemon.
-use super::{Check, CheckState, LocalHistoryClient};
-use flint_protocol::{DesktopCommand, DesktopReply};
+use super::{Check, CheckState};
+use flint_daemon::plugins::diagnostics::cli_engine_counts;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
@@ -22,6 +22,10 @@ pub(super) fn plugins(store: Option<&Path>, cwd: Option<&Path>) -> (Check, Value
     // Use the same shadowing and legacy hook rules as "plugins list". If
     // scanning the workspace fails, still report what we can see globally.
     let inventory = |root| flint_daemon::plugins::inventory(store?, root).ok();
+    #[cfg(windows)]
+    let cwd_guard = cwd.and_then(directory_guard);
+    #[cfg(windows)]
+    let cwd = cwd.filter(|_| cwd_guard.is_some());
     let (items, partial) = match cwd.and_then(|root| inventory(Some(root))) {
         Some(items) => (items, false),
         None => match inventory(None) {
@@ -98,34 +102,19 @@ pub(super) fn plugins(store: Option<&Path>, cwd: Option<&Path>) -> (Check, Value
     )
 }
 
-pub(super) fn engines(client: Option<&mut LocalHistoryClient>) -> (Check, Value) {
-    // Sessions includes configured profiles. ProbeCliEngines would launch
-    // binaries from PATH, which is inappropriate for an offline health check.
-    let reply = client.and_then(|client| {
-        client
-            .command(&DesktopCommand::Sessions {
-                before: None,
-                archived: None,
-            })
-            .ok()
-    });
-    let Some(DesktopReply::Sessions { settings, .. }) = reply else {
+pub(super) fn engines(store: Option<&Path>) -> (Check, Value) {
+    let Some((count, available)) = store.and_then(|root| cli_engine_counts(root, executable))
+    else {
         return (
             check(
                 "cli_engines",
                 "无法读取本地 CLI 引擎配置".into(),
                 true,
-                "确认与 CLI 版本一致的 Flint 后台服务正在运行",
+                "检查本地历史库，确认与 CLI 版本一致的 Flint 后台服务正在运行",
             ),
             Value::Null,
         );
     };
-    let count = settings.cli_engines.len();
-    let available = settings
-        .cli_engines
-        .iter()
-        .filter(|profile| executable(Path::new(&profile.program)))
-        .count();
     let unavailable = count - available;
     (
         check(
@@ -141,24 +130,30 @@ pub(super) fn engines(client: Option<&mut LocalHistoryClient>) -> (Check, Value)
 }
 
 #[cfg(windows)]
-fn executable(path: &Path) -> bool {
-    use std::{
-        os::windows::fs::{MetadataExt, OpenOptionsExt},
-        path::{Component, Prefix},
-    };
-    if !path.is_absolute()
-        || !matches!(path.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
-        || !path
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+pub(super) fn directory_guard(path: &Path) -> Option<Vec<fs::File>> {
+    if !flint_daemon::plugins::diagnostics::local_volume(path) {
+        return None;
+    }
+    flint_daemon::lock_directories(path).ok()
+}
+
+#[cfg(windows)]
+pub(super) fn executable(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+        && executable_image(path)
+}
+
+#[cfg(windows)]
+pub(super) fn executable_image(path: &Path) -> bool {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    if path
+        .file_name()
+        .is_none_or(|s| s.as_encoded_bytes().contains(&b':'))
     {
         return false;
     }
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Ok(_guard) = flint_daemon::lock_directories(parent) else {
+    let Some(_guard) = path.parent().and_then(directory_guard) else {
         return false;
     };
     // Ask for execute access without launching the program or following a
@@ -178,7 +173,7 @@ fn executable(path: &Path) -> bool {
 }
 
 #[cfg(unix)]
-fn executable(path: &Path) -> bool {
+pub(super) fn executable(path: &Path) -> bool {
     use flint_daemon::unix_fs;
     use std::os::unix::fs::PermissionsExt;
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -193,6 +188,45 @@ fn executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn reject_nonlocal_paths_before_opening_any_files() {
+        for path in [
+            r"\\host\share\git.exe",
+            r"\\?\UNC\host\share\git.exe",
+            r"\\.\pipe\engine.exe",
+            r"C:engine.exe",
+            r"C:\tools\..\engine.exe",
+        ] {
+            assert!(!flint_daemon::plugins::diagnostics::local_volume(
+                Path::new(path)
+            ));
+        }
+    }
+
+    #[test]
+    fn git_check_only_inspects_local_files() -> std::io::Result<()> {
+        use super::super::git_check;
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().canonicalize()?.join("private-search-dir");
+        fs::create_dir(&dir)?;
+        let program = dir.join(format!("git{}", std::env::consts::EXE_SUFFIX));
+        let probe = || git_check(Some(dir.as_os_str()));
+        assert_eq!(probe().state.as_str(), "warn");
+        // A successful check must not require executing this file.
+        fs::write(&program, b"fixture")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        }
+        let found = probe();
+        assert_eq!(found.state.as_str(), "ok");
+        assert!(!found.json().to_string().contains("private-search-dir"));
+        assert_eq!(fs::read(program)?, b"fixture");
+        Ok(())
+    }
 
     #[test]
     fn plugin_paths_group_by_scope_and_respect_workspace_shadowing() -> std::io::Result<()> {

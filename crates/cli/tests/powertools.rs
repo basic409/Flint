@@ -246,8 +246,16 @@ fn memory_commands_preserve_text_and_scope_across_the_full_lifecycle() -> Result
         json!({"workspace_id":1, "removed_id":1})
     );
     assert_eq!(memory(&["list"], "1", 0)["memories"], json!([]));
-    memory(&["remove", "1"], "1", 4);
-    memory(&["unpin", "1"], "1", 4);
+    for verb in ["pin", "unpin", "enable", "disable", "remove"] {
+        memory(&[verb, "1"], "1", 4);
+        for id in ["0", "01", "+1", "-1", "4294967296", "invalid-note-id"] {
+            let error = memory(&[verb, id], "1", 2);
+            assert!(error.as_str().is_some_and(|s| s.contains("前导零")));
+            assert!(!error.to_string().contains("invalid-note-id"));
+        }
+    }
+    let extra = memory(&["pin", "1", "--content", body], "1", 2);
+    assert!(!extra.to_string().contains("记忆 ID"));
     let text = invoke(
         endpoint,
         &[
@@ -711,6 +719,9 @@ fn connected_daemon_without_a_store_path_reports_errors_in_both_modes() -> Resul
     for args in [&["doctor", "--json"][..], &["doctor", "--strict", "--json"]] {
         let data = report(&address, args, 1);
         assert_eq!(data["daemon_connected"], true);
+        // A desktop Sessions command could still return profiles here, but
+        // would also run maintenance. Only the read-only store may supply them.
+        assert_eq!(data["cli_engines"], Value::Null);
         assert_eq!(data["strict"], args.contains(&"--strict"));
         let checks = data["checks"].as_array().expect("checks");
         for name in ["storage", "sqlite"] {

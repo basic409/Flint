@@ -2,10 +2,12 @@
 use super::{
     Command, Exchange, LocalIpcError, MISSING, Reply, Result, display, failure, line, positive,
 };
-use flint_protocol::{WorkspaceMemory, WorkspaceMemoryDraft};
+use flint_protocol::{BackendError, WorkspaceMemory, WorkspaceMemoryDraft};
 use serde::Serialize;
 use serde_json::json;
 use std::io::Write;
+
+const MISSING_NOTE: &str = "项目记忆不存在，请运行 flint memory list 核对 ID 和工作区";
 
 pub(super) enum Operation {
     List,
@@ -25,7 +27,6 @@ fn valid_text(text: &str, multiline: bool) -> bool {
     let max = if multiline { 2048 } else { 96 };
     text.len() <= max * 4
         && !text.trim().is_empty()
-        && !text.starts_with("--")
         && text.chars().count() <= max
         && !text.chars().any(|c| {
             (c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
@@ -40,7 +41,7 @@ impl Operation {
     pub(super) fn parse<'a, 'b>(args: &'a [&'b str]) -> Option<(Self, &'a [&'b str])> {
         Some(match args {
             ["list", rest @ ..] => (Self::List, rest),
-            ["add", title, rest @ ..] if valid_text(title, false) => (
+            ["add", title, rest @ ..] if !title.starts_with("--") && valid_text(title, false) => (
                 Self::Add(WorkspaceMemoryDraft {
                     title: (*title).into(),
                     content: String::new(),
@@ -65,7 +66,9 @@ impl Operation {
         let Self::Add(draft) = self else { return None };
         match args {
             ["--content", value, rest @ ..]
-                if draft.content.is_empty() && valid_text(value, true) =>
+                if draft.content.is_empty()
+                    && !value.starts_with("--")
+                    && valid_text(value, true) =>
             {
                 draft.content = (*value).into();
                 Some(rest)
@@ -126,12 +129,7 @@ impl Operation {
                 let current = list(exchange, workspace_id)?
                     .into_iter()
                     .find(|m| m.id == id)
-                    .ok_or_else(|| {
-                        failure(
-                            MISSING,
-                            "项目记忆不存在，请运行 flint memory list 核对 ID 和工作区",
-                        )
-                    })?;
+                    .ok_or_else(|| failure(MISSING, MISSING_NOTE))?;
                 let (pinned, enabled) = match flag {
                     Flag::Pinned(value) => (value, current.enabled),
                     Flag::Enabled(value) => (current.pinned, value),
@@ -143,6 +141,9 @@ impl Operation {
                     // Never persist it in place of the original text.
                     if current.title == "[redacted]" || current.content == "[redacted]" {
                         return Err(failure(1, "项目记忆已脱敏，无法安全更新，请检查系统密钥库"));
+                    }
+                    if !valid_text(&current.title, false) || !valid_text(&current.content, true) {
+                        return Err(LocalIpcError::InvalidFrame.into());
                     }
                     let draft = WorkspaceMemoryDraft {
                         title: current.title,
@@ -191,7 +192,16 @@ fn save(
         id,
         memory,
     };
-    let reply = exchange(&request)?;
+    let reply = match exchange(&request) {
+        // The owner shares one diagnostic for a full insert and a vanished
+        // update. Capacity only applies to inserts, even at 32 entries.
+        Err(LocalIpcError::Backend(BackendError::Rejected { reason }))
+            if id.is_some() && reason == "项目记忆不存在或已达到条目上限" =>
+        {
+            return Err(failure(MISSING, MISSING_NOTE));
+        }
+        result => result?,
+    };
     let (
         Command::UpsertWorkspaceMemory { memory: draft, .. },
         Reply::WorkspaceMemorySaved {
@@ -225,9 +235,20 @@ struct Note {
 
 impl From<WorkspaceMemory> for Note {
     fn from(m: WorkspaceMemory) -> Self {
+        // The generic renderer abbreviates long digests. Memory rejects even
+        // 32 hex digits, so never expose a prefix from an unchecked reply.
+        let title = if !valid_text(&m.title, false)
+            || m.title
+                .split(|c: char| !c.is_ascii_hexdigit())
+                .any(|s| s.len() >= 32)
+        {
+            "[redacted]".into()
+        } else {
+            display::field(m.title)
+        };
         Self {
             id: m.id,
-            title: display::field(m.title),
+            title,
             pinned: m.pinned,
             enabled: m.enabled,
         }

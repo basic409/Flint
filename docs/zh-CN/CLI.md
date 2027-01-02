@@ -29,7 +29,7 @@ flint usage --days 7 --json
 
 | 命令 | 说明 |
 | --- | --- |
-| `flint doctor [--json] [--strict]` | 检查本地存储、SQLite、后台服务连接、系统密钥库、Git 版本、厂商和模型及 MCP 服务数量、插件包和本地 CLI 引擎路径。 |
+| `flint doctor [--json] [--strict]` | 检查本地存储、SQLite、后台服务连接、本地密钥库组件、Git 可执行文件路径、厂商和模型及 MCP 服务数量、插件包和本地 CLI 引擎路径。 |
 | `flint completions bash\|zsh\|fish\|powershell` | 将指定 Shell 的补全脚本写入标准输出，无需启动后台服务。 |
 | `flint status` | 检查后台服务连通性、CLI 包版本、未归档会话数与工作区数 |
 | `flint server-info` | 查看运行中服务的包版本、可执行路径与 PID |
@@ -37,12 +37,12 @@ flint usage --days 7 --json
 
 `doctor` 和用量汇总只读本地历史记录，不会启动后台服务或迁移数据库。后台服务停止时，连接检查会失败，仍可查询用量汇总。
 
-`doctor --json` 在检查失败时也会向标准输出写入一个 JSON 对象。各项状态为 `ok`、`warn` 或 `error`。无桌面会话时可能无法确认密钥库可用，此时显示 `warn`。探测不会读取已保存的凭据。只有警告时默认返回 0，加 `--strict` 返回 1。发生错误时返回 1，后台服务不可达时优先返回 3。仅当退出码为 0 时，顶层 `ok` 为 true。`strict` 字段表示是否启用了严格模式。
+`doctor --json` 在检查失败时也会向标准输出写入一个 JSON 对象。各项状态为 `ok`、`warn` 或 `error`。无桌面会话时可能无法确认密钥库可用，此时显示 `warn`。体检仅检查本地文件并以只读方式查询后台服务版本。它不会启动 Git、密钥库工具、插件脚本或 CLI 引擎，不联系模型厂商，也不读取已保存的凭据。检查通过表示已找到 Git 路径或密钥库的本地依赖，不代表已验证 Git 版本或解锁密钥库。只有警告时默认返回 0，加 `--strict` 返回 1。发生错误时返回 1，后台服务不可达时优先返回 3。仅当退出码为 0 时，顶层 `ok` 为 true。`strict` 字段表示是否启用了严格模式。
 
 以下两项只读检查还会在 JSON 顶层提供摘要。无法获取摘要时，对应字段为 `null`，检查状态为 `warn`。
 
 - `plugins` 与 `flint plugins list` 一样，盘点当前目录和全局的插件，包括已停用的插件。摘要包含插件数量 `count`、问题总数 `diagnostics`、缺失或损坏的清单数量 `invalid_manifests`。`paths` 数组按脱敏路径模板汇总这些清单的数量。发现问题或只能检查全局插件（`global_only: true`）时会发出警告。
-- `cli_engines` 从版本匹配且正在运行的后台服务读取所有已配置的引擎，包括已停用的引擎。摘要包含总数 `count`、路径可用数 `available` 和不可用数 `unavailable`，不显示名称、路径或参数。可执行文件路径缺失或不可用时会发出警告。检查只查看本地文件，不启动引擎、不联系厂商，也不验证登录状态。
+- 当运行中的后台服务与 CLI 版本一致时，`cli_engines` 从本地历史库只读获取所有已配置的引擎，包括已停用的引擎。摘要包含总数 `count`、路径可用数 `available` 和不可用数 `unavailable`，不显示名称、路径或参数。可执行文件路径缺失或不可用时会发出警告。检查只查看本地文件，不启动引擎、不联系厂商，也不验证登录状态。
 
 ### 工作区与会话
 
@@ -86,9 +86,9 @@ flint usage --days 7 --json
 | `flint memory enable\|disable <ID> [--workspace ID\|PATH] [--json]` | 控制项目上下文是否引用这条记忆，停用后保留条目。返回与 `add` 相同的摘要。 |
 | `flint memory remove <ID> [--workspace ID\|PATH] [--json]` | **立即删除，不再提示。** JSON 包含 `workspace_id` 和 `removed_id`。 |
 
-例如，运行 `flint memory add "Tests" --content "Run cargo test before merging" --pinned --json`，后续操作使用返回的 `memory.id`。标题和正文均须包含非空白文本，上限分别为 96 和 2048 个 Unicode 字符。每个工作区最多保存 32 条记忆。Shell 历史记录和进程列表可能记录命令行参数，请勿在 `--content` 中填写敏感信息。
+例如，运行 `flint memory add "Tests" --content "Run cargo test before merging" --pinned --json`，后续操作使用返回的 `memory.id`。标题和正文均须包含非空白文本，上限分别为 96 和 2048 个 Unicode 字符，空白字符也计入长度。两项参数都不能以 `--` 开头。每个工作区最多保存 32 条记忆。Shell 历史记录和进程列表可能记录命令行参数，请勿在 `--content` 中填写敏感信息。
 
-记忆命令的结果和错误信息均不输出正文。参数无效返回 2，记忆或工作区不存在返回 4，保存被拒绝（如包含敏感信息或条目已满）返回 1。后台服务对记忆脱敏时，Flint 会拒绝改写该条目的状态，以免覆盖原文。失败时标准输出为空，错误信息写入标准错误。
+记忆命令的结果和错误信息均不输出正文。记忆 ID 为 1 到 4294967295 的十进制整数，不能带正负号或前导零。参数无效返回 2。记忆或工作区不存在返回 4，更新状态期间记忆被删除也返回 4。保存被拒绝（如包含敏感信息或条目已满）返回 1。后台服务对记忆脱敏时，Flint 会拒绝改写该条目的状态，以免覆盖原文。失败时标准输出为空，错误信息写入标准错误。
 
 从列表复制 `worktree_id` 即可在任意目录预检，例如 `flint worktrees preflight 1:chat-2:edit --json`。ID 依次标识工作区、会话和轮次。会话已删除或轮次 ID 需脱敏时，列表中的 ID 为 `null`。列表和预检表格最多显示目标分支的前 48 个字符，JSON 保留完整脱敏分支名 `target_branch` 和完整目标提交 ID `target_head`。
 

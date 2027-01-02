@@ -141,6 +141,7 @@ git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认�
 体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
 会话更新时间取最近事件的 UTC 时间，无事件时为 null。--workspace 使用 flint workspaces 中的数字 ID。
 worktrees 和 memory 也接受已登记的根目录，省略时从当前目录向上查找最近的工作区。
+memory 不输出正文。命令行参数可能留在 Shell 历史和进程列表中，请勿写入敏感信息。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
 退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
 
@@ -1171,13 +1172,15 @@ fn dispatch(
     let Some(action) = parse(args) else {
         let hint = match args {
             ["memory", "add", ..] => {
-                "新增记忆需要非空标题（最多 96 字符）和 --content 正文（最多 2048 字符），请检查参数并运行 flint --help"
+                "新增记忆需要非空标题（最多 96 字符）和 --content 正文（最多 2048 字符），两者均不能以 -- 开头。请检查参数并运行 flint --help"
             }
             [
                 "memory",
                 "pin" | "unpin" | "enable" | "disable" | "remove",
-                ..,
-            ] => "记忆 ID 必须是正整数，请检查参数并运行 flint --help",
+                rest @ ..,
+            ] if rest.first().and_then(|id| positive(id)).is_none() => {
+                "记忆 ID 必须是 1 到 4294967295 的十进制整数，不能带符号或前导零。请运行 flint --help"
+            }
             _ => "参数无效。请运行 flint --help",
         };
         let _ = writeln!(err, "{hint}");

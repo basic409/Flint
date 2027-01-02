@@ -237,6 +237,7 @@ check '--workspace' memory list --json
 check '--content --pinned --disabled --workspace --json' memory add title
 check '' memory add title --content
 check '--disabled --workspace --json' memory add title --content body --pinned
+check '--pinned --disabled --workspace --json' memory add title --content 'use --pinned here'
 check '--json' memory unpin 2 --workspace 1
 check 'list enable disable reset init' plugins
 check '--workspace --json' plugins list
@@ -276,6 +277,7 @@ check 'flint memory list --' --workspace --apply
 check 'flint memory a' add list
 check 'flint memory add title --' --content --apply
 check 'flint memory add title --content body --' --pinned --content
+check 'flint memory add title --content "use --pinned here" --' --pinned --content
 check 'flint memory disable 2 --' --json --disabled
 check 'flint plugins ' init prune
 check 'flint plugins list --' --json --force
@@ -318,6 +320,7 @@ check '' memory add ''
 check '--content --pinned --disabled --workspace --json' memory add title ''
 check '' memory add title --content ''
 check '--pinned --workspace --json' memory add title --disabled --content body ''
+check '--pinned --disabled --workspace --json' memory add title --content 'use --pinned here' ''
 check '' memory remove ''
 check '--workspace' memory pin 2 --json ''
 check '--workspace --json' memory enable 2 ''
@@ -380,6 +383,7 @@ foreach ($sample in @(
     @('flint memory un', 'unpin'),
     @('flint memory add title --', '--content --pinned --disabled --workspace --json'),
     @('flint memory add title --content "body text" --disabled --', '--pinned --workspace --json'),
+    @('flint memory add title --content "use --pinned here" --', '--pinned --disabled --workspace --json'),
     @('flint memory remove 2 --json --', '--workspace'),
     @('flint plugins d', 'disable'),
     @('flint plugins list --', '--workspace --json'),

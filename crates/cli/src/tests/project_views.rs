@@ -11,44 +11,57 @@ fn options<'a>(args: &[&'a str]) -> project::Options<'a> {
 
 #[test]
 fn redacts_a_complete_memory_title_before_clipping_in_either_format() -> Result<()> {
-    for json in [false, true] {
-        let mut args = vec!["memory", "list", "--workspace", "1"];
-        if json {
-            args.push("--json");
+    for title in [
+        format!("{}{}", "界".repeat(47), concat!("api", "_key")),
+        format!("{}{}", "界".repeat(47), concat!("api", "\u{200b}", "_key")),
+        format!("界{}", "a".repeat(32)),
+        format!("界{}", "b".repeat(64)),
+        "界".repeat(97),
+    ] {
+        for json in [false, true] {
+            let mut args = vec!["memory", "list", "--workspace", "1"];
+            if json {
+                args.push("--json");
+            }
+            let mut out = Vec::new();
+            project::run(
+                |command| {
+                    assert!(matches!(
+                        command,
+                        Command::ListWorkspaceMemories { workspace_id: 1 }
+                    ));
+                    Ok(Reply::WorkspaceMemories {
+                        workspace_id: 1,
+                        memories: vec![WorkspaceMemory {
+                            id: 3,
+                            title: title.clone(),
+                            content: "never print this".repeat(4096),
+                            pinned: false,
+                            enabled: true,
+                            updated_at: WireU64(0),
+                        }],
+                    })
+                },
+                options(&args),
+                &mut out,
+                &mut io::sink(),
+            )?;
+            let rendered = String::from_utf8(out)?;
+            assert!(rendered.contains("[redacted]"));
+            assert!(!rendered.contains("never") && !rendered.contains('界'));
         }
-        let mut out = Vec::new();
-        project::run(
-            |command| {
-                assert!(matches!(
-                    command,
-                    Command::ListWorkspaceMemories { workspace_id: 1 }
-                ));
-                Ok(Reply::WorkspaceMemories {
-                    workspace_id: 1,
-                    memories: vec![WorkspaceMemory {
-                        id: 3,
-                        title: format!("{}{}", "界".repeat(47), concat!("api", "\u{200b}", "_key")),
-                        content: "never print this".repeat(4096),
-                        pinned: false,
-                        enabled: true,
-                        updated_at: WireU64(0),
-                    }],
-                })
-            },
-            options(&args),
-            &mut out,
-            &mut io::sink(),
-        )?;
-        let rendered = String::from_utf8(out)?;
-        assert!(rendered.contains("[redacted]"));
-        assert!(!rendered.contains("never") && !rendered.contains('界'));
     }
     Ok(())
 }
 
 #[test]
 fn memory_updates_never_write_back_masked_or_ambiguous_rows() {
-    for (workspace_id, copies) in [(1, 1), (1, 2), (2, 1)] {
+    for (workspace_id, copies, body) in [
+        (1, 1, "[redacted]"),
+        (1, 2, "body"),
+        (2, 1, "body"),
+        (1, 1, &"界".repeat(2049)),
+    ] {
         let mut out = Vec::new();
         let error = project::run(
             |command| {
@@ -61,8 +74,8 @@ fn memory_updates_never_write_back_masked_or_ambiguous_rows() {
                     memories: (0..copies)
                         .map(|_| WorkspaceMemory {
                             id: 1,
-                            title: "[redacted]".into(),
-                            content: "[redacted]".into(),
+                            title: "title".into(),
+                            content: body.into(),
                             pinned: false,
                             enabled: true,
                             updated_at: WireU64(0),
@@ -76,11 +89,53 @@ fn memory_updates_never_write_back_masked_or_ambiguous_rows() {
         )
         .expect_err("must refuse the edit");
         assert!(out.is_empty());
-        if copies == 1 && workspace_id == 1 {
+        if body == "[redacted]" {
             assert!(error.to_string().contains("脱敏"));
         } else {
             assert!(error.is::<LocalIpcError>());
         }
+    }
+}
+
+#[test]
+fn memory_distinguishes_a_concurrent_deletion_from_an_insert_at_capacity() {
+    for (args, code) in [
+        (&["pin", "7"][..], MISSING),
+        (&["add", "title", "--content", "private body"], 1),
+    ] {
+        let mut out = Vec::new();
+        let args = [&["memory"][..], args, &["--workspace", "1", "--json"]].concat();
+        let error = project::run(
+            |command| match command {
+                Command::ListWorkspaceMemories { workspace_id: 1 } => {
+                    Ok(Reply::WorkspaceMemories {
+                        workspace_id: 1,
+                        memories: vec![WorkspaceMemory {
+                            id: 7,
+                            title: "title".into(),
+                            content: "private body".into(),
+                            pinned: false,
+                            enabled: true,
+                            updated_at: WireU64(0),
+                        }],
+                    })
+                }
+                Command::UpsertWorkspaceMemory { id, .. } => {
+                    assert_eq!(*id, (code == MISSING).then_some(7));
+                    Err(LocalIpcError::Backend(BackendError::Rejected {
+                        reason: "项目记忆不存在或已达到条目上限".into(),
+                    }))
+                }
+                _ => panic!("unexpected memory operation"),
+            },
+            options(&args),
+            &mut out,
+            &mut io::sink(),
+        )
+        .expect_err("owner rejected the save");
+        let (actual, message) = diagnostic(error.as_ref(), project::message);
+        assert_eq!(actual, code);
+        assert!(out.is_empty() && !message.contains("private body"));
     }
 }
 

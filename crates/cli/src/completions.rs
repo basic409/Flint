@@ -135,7 +135,8 @@ fi"#,
 const BASH: &str = r#"_flint() {
     local n=$((COMP_CWORD - 1)) cur="${COMP_WORDS[COMP_CWORD]}"
     local first="${COMP_WORDS[1]-}" second="${COMP_WORDS[2]-}"
-    local prev="${COMP_WORDS[COMP_CWORD-1]}" used=" ${COMP_WORDS[*]:0:COMP_CWORD} "
+    local prev="${COMP_WORDS[COMP_CWORD-1]}"
+    local -a prior=("${COMP_WORDS[@]:0:COMP_CWORD}")
     if (( n >= 6 )) && [[ $first == mcp && ${COMP_WORDS[COMP_CWORD-2]} == --arg ]]; then
         prev=
     fi
@@ -150,7 +151,8 @@ const ZSH: &str = r#"#compdef flint
 _flint() {
     emulate -L zsh
     local n=$((CURRENT - 2)) first="${words[2]-}" second="${words[3]-}"
-    local prev="${words[CURRENT-1]}" used=" ${(j: :)words[1,CURRENT-1]} "
+    local prev="${words[CURRENT-1]}"
+    local -a prior=("${(@)words[1,CURRENT-1]}")
     if (( n >= 6 )) && [[ $first == mcp && $words[CURRENT-2] == --arg ]]; then
         prev=
     fi
@@ -164,8 +166,12 @@ _flint() {
     fi
 "#;
 
-const SHARED: &str = r#"    local key="$first" word
+const SHARED: &str = r#"    local key="$first" word used=" "
     local -a choices
+    # A quoted title or body may mention a flag without setting it.
+    for word in "${prior[@]}"; do
+        [[ $word == --* && $word != *' '* ]] && used+="$word "
+    done
     if (( n == 0 )); then
         key=root
     elif (( n >= 2 )); then
