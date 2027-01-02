@@ -39,6 +39,8 @@ fn unknown_commands_and_extra_arguments_are_rejected() -> io::Result<()> {
         vec!["unknown"],
         vec!["probe", "unexpected"],
         vec!["check", "--min-lines-per-sec", "0"],
+        vec!["check", "--json", "--markdown"],
+        vec!["check", "--json", "--json"],
     ] {
         let result = Command::new(env!("CARGO_BIN_EXE_pty_flood"))
             .args(args)

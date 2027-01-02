@@ -6,11 +6,17 @@ See the [performance gate](perf-gate.md) to run both checks with the workflow th
 
 ## HeavyDB-v1 (seed_heavy_db)
 
-Generate and verify an isolated 2,000-turn SQLite WAL + BLAKE3 blob fixture in a temporary directory:
+Run the [performance gate](perf-gate.md) on a temporary 2,000-turn SQLite WAL database with external BLAKE3 blobs. Use `--json` for machine-readable measurements.
 
 ```bash
-cargo run --release --locked -p seed_heavy_db -- generate target/HeavyDB-v1 42
-cargo run --release --locked -p seed_heavy_db -- verify target/HeavyDB-v1
+cargo run --release --locked --offline -p seed_heavy_db -- --check
+```
+
+To keep a reusable fixture, specify a new destination. The generator refuses to overwrite an existing directory.
+
+```bash
+cargo run --release --locked --offline -p seed_heavy_db -- generate target/HeavyDB-v1 42
+cargo run --release --locked --offline -p seed_heavy_db -- verify target/HeavyDB-v1
 ```
 
 Run the Criterion recent-history query benchmark:

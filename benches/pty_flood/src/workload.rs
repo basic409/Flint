@@ -16,11 +16,15 @@ pub fn main() -> io::Result<ExitCode> {
     if let [cmd, options @ ..] = args.as_slice()
         && cmd == "check"
     {
-        return flood::check(gate::Options::parse(
-            options,
-            "--min-lines-per-sec",
-            10_000,
-        )?);
+        let (options, json) = match options {
+            [flag, rest @ ..] | [rest @ .., flag] if flag == "--json" => (rest, true),
+            _ => (options, false),
+        };
+        let options = gate::Options::parse(options, "--min-lines-per-sec", 10_000)?;
+        if json && options.markdown {
+            return Err(io::Error::other("choose either --json or --markdown"));
+        }
+        return flood::check(options, json);
     }
     let [arg] = args.as_slice() else {
         return Err(io::Error::other("expected one workload"));
