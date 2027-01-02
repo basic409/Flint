@@ -91,8 +91,10 @@ Run `flint plugins --help` for a quick reference. Run these commands from the pr
 
 ```sh
 flint plugins init style
+flint plugins list
 flint plugins list --json
 flint plugins disable style
+flint plugins enable style
 flint plugins reset style
 ```
 
@@ -106,11 +108,15 @@ flint plugins reset style
 
 The directory name is the ID. A workspace copy shadows the entire global copy, even when disabled or broken. The table shows the effective state and its source (`default` or `override`). `list --json` returns `plugins` and `diagnostics` in one object. Each row includes `id`, `scope`, `enabled`, `enabled_override` (`null` for the default) and `shadows_global`. The `skills` and `rules` counts cover Markdown files. The `hooks` and `mcp` counts indicate configuration file presence (0 or 1). Check diagnostic paths and reasons for rejected copies.
 
-Switches apply to that ID **across workspaces** through the private `config.json`. The workspace selects the copy to inspect. A successful change with `--json` returns its updated row. An unknown or unavailable ID exits 4 without changing preferences.
+Switches apply to that ID **across workspaces** through the private `config.json`. The workspace selects the copy to inspect. A successful change prints the effective scope and any shadowing, or returns the updated row with `--json`. An unknown or unavailable ID exits 4 without changing preferences. With `init --scope global`, pass `--workspace PATH` to check whether a local copy shadows the new plugin.
 
 Use 1–64 ASCII letters, digits, hyphens or underscores for `NAME`. Names cannot start with a hyphen or use a reserved device name. Flint creates `.flint/plugins/NAME` under the project or `plugins/NAME` under the private store (`%LOCALAPPDATA%/Flint` on Windows, `~/.flint` on Unix). Existing directories require `--force`, which replaces only `plugin.json`, `rules/style.md`, `skills/sample/SKILL.md` and `hooks.json`. Linked directories are refused even with `--force`.
 
-Review the Markdown before the next turn. The sample hook starts disabled. Enabling a plugin grants no hook trust and registers no MCP servers. Follow [Hook authorization](HOOKS.md#authorize-a-workspace-or-plugin) to review the command and arguments, then pin the executable and final configuration with lowercase BLAKE3 digests in the private `hooks.json`. Review changes before renewing trust.
+Keep each of `plugins/`, `rules/` and `skills/` within 128 entries, including hidden files. At the limit, `--force` can still replace existing templates.
+
+To try the example, edit the Python indentation rule in `rules/style.md` or change the review steps in `skills/sample/SKILL.md`. Run `flint plugins list` and check that the row is enabled with one rule and one skill. Review the Markdown before the next turn, then ask for a short Python function or a sample review.
+
+The sample hook starts disabled. Enabling a plugin grants no hook trust and registers no MCP servers. Follow [Hook authorization](HOOKS.md#authorize-a-workspace-or-plugin) to review the command and arguments, then pin the executable, any file arguments and the final configuration with lowercase BLAKE3 digests in the private `hooks.json`. The generated `_comment` gives the exact configuration key for this scope. Review changes before renewing trust.
 
 ### Sending, streaming and metering
 

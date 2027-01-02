@@ -35,6 +35,16 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
     ] {
         let text = script(shell);
         assert!(text.contains(registration));
+        let directories = match shell {
+            "bash" => "compopt +o default -o dirnames",
+            "zsh" => "_files -/",
+            "fish" => "__fish_complete_directories",
+            _ => "ProviderContainer",
+        };
+        assert!(
+            text.contains(directories),
+            "{shell} lacks directory completion"
+        );
         let root = text
             .rsplit_once("'root'")
             .expect("root rule")
@@ -296,6 +306,9 @@ check '--workspace' plugins reset sample --json ''
 check '--scope --workspace --force' plugins init sample ''
 check 'workspace global' plugins init sample --force --scope ''
 check '--workspace' plugins init sample --scope global --force ''
+compopt() { opts="$*"; }
+check '' plugins init sample --workspace ''
+[[ "$opts" == '+o default -o dirnames' ]] || exit 1
 check '--json --strict' doctor ''
 check '--strict' doctor --json ''
 check '--json' doctor --strict ''
@@ -329,6 +342,11 @@ fn powershell_registers_native_completions_for_partial_tokens() -> Result {
     let driver = r#"
 $ErrorActionPreference = 'Stop'
 . ([ScriptBlock]::Create([Console]::In.ReadToEnd()))
+$line = 'flint plugins list --workspace ./'
+$paths = (TabExpansion2 $line $line.Length).CompletionMatches
+if (!$paths.Count -or ($paths | Where-Object { $_.ResultType -ne 'ProviderContainer' })) {
+    throw 'expected workspace directories only'
+}
 foreach ($sample in @(
     @('flint sessions list --w', '--workspace'),
     @('flint worktrees pr', 'preflight prune'),

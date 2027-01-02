@@ -91,8 +91,10 @@ flint usage --days 7 --json
 
 ```sh
 flint plugins init style
+flint plugins list
 flint plugins list --json
 flint plugins disable style
+flint plugins enable style
 flint plugins reset style
 ```
 
@@ -106,11 +108,15 @@ flint plugins reset style
 
 目录名就是 ID。工作区副本会整体遮蔽同名全局副本，即使已停用或损坏。表格显示生效状态及其来源（`default` 或 `override`）。`list --json` 输出一个包含 `plugins` 和 `diagnostics` 的对象。每行包括 `id`、`scope`、`enabled`、`enabled_override`（默认值为 `null`）和 `shadows_global`。`skills` 与 `rules` 统计 Markdown 文件数，`hooks` 与 `mcp` 表示配置文件是否存在（0 或 1）。诊断中列出被拒绝的路径和原因。
 
-开关保存在私有 `config.json` 中，按 ID **跨工作区生效**。工作区用于选择要检查的副本。修改成功时，`--json` 返回更新后的一行。ID 不存在或不可用时返回 4，保留原偏好。
+开关保存在私有 `config.json` 中，按 ID **跨工作区生效**。工作区用于选择要检查的副本。修改成功时，文本显示生效范围和遮蔽关系，`--json` 返回更新后的一行。ID 不存在或不可用时返回 4，保留原偏好。执行 `init --scope global` 时，可传入 `--workspace PATH` 检查该工作区是否有同名副本遮蔽新插件。
 
 `NAME` 限 1–64 个 ASCII 字母、数字、短横线或下划线，不能以短横线开头或使用保留设备名。插件位于项目下的 `.flint/plugins/NAME` 或私有目录下的 `plugins/NAME`（Windows 为 `%LOCALAPPDATA%/Flint`，Unix 为 `~/.flint`）。目录已存在时必须显式传入 `--force`，仅覆盖 `plugin.json`、`rules/style.md`、`skills/sample/SKILL.md` 和 `hooks.json`。即使传入 `--force` 也会拒绝符号链接目录。
 
-请在下一轮前审阅 Markdown。示例钩子默认关闭。启用插件不会授予钩子信任或注册 MCP 服务。按[钩子授信步骤](HOOKS.md#授信工作区或插件)审阅命令和参数，再在私有 `hooks.json` 中填入可执行文件和最终配置的 BLAKE3 小写摘要。文件变化后请重新审阅再授信。
+`plugins/`、`rules/` 和 `skills/` 每个目录最多容纳 128 个条目，隐藏文件也计入。达到上限后，仍可用 `--force` 替换已有模板。
+
+试用示例时，可修改 `rules/style.md` 中的 Python 缩进规则，或调整 `skills/sample/SKILL.md` 中的审查步骤。运行 `flint plugins list`，确认插件已启用，规则和技能各一项。审阅 Markdown 后，在下一轮请模型写一个简短的 Python 函数或做一次示例审查。
+
+示例钩子默认关闭。启用插件不会授予钩子信任或注册 MCP 服务。按[钩子授信步骤](HOOKS.md#授信工作区或插件)审阅命令和参数，再在私有 `hooks.json` 中填入可执行文件、文件参数和最终配置的 BLAKE3 小写摘要。生成的 `_comment` 会给出当前作用域对应的配置键。文件变化后请重新审阅再授信。
 
 ### 发送、流式订阅与计量
 

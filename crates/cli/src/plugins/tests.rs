@@ -55,6 +55,8 @@ fn rejects_missing_extra_duplicate_and_misplaced_options() {
         &["list", "--workspace"],
         &["list", "--workspace", "--json"],
         &["list", "--workspace", ""],
+        &["list", "--workspace", "  "],
+        &["init", "demo", "--workspace", "bad\npath"],
         &["list", "--json", "--json"],
         &["reset", "demo", "--workspace", "x", "--workspace", "y"],
         &["disable", "demo", "--scope", "global"],
@@ -66,6 +68,16 @@ fn rejects_missing_extra_duplicate_and_misplaced_options() {
         &["init", "demo", "--force", "--force"],
     ] {
         assert!(parse(args).is_none(), "accepted {args:?}");
+    }
+}
+
+#[test]
+fn reserved_devices_are_rejected_case_insensitively_on_all_platforms() {
+    for name in ["CoN", "PrN", "aUx", "NuL", "com0", "Com9", "LPT1", "lpt9"] {
+        assert!(scaffold::reserved(name), "{name}");
+    }
+    for name in ["console", "nul2", "com10", "LPT_1"] {
+        assert!(!scaffold::reserved(name), "{name}");
     }
 }
 

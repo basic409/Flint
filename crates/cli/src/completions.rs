@@ -130,6 +130,10 @@ const BASH: &str = r#"_flint() {
         prev=
     fi
     COMPREPLY=()
+    if [[ $first == plugins && $prev == --workspace ]]; then
+        compopt +o default -o dirnames 2>/dev/null
+        return 0
+    fi
 "#;
 
 const ZSH: &str = r#"#compdef flint
@@ -261,6 +265,11 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
     }
     if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
         $prev = $words[-1]
+        if ($words[0] -eq 'plugins' -and $prev -eq '--workspace') {
+            [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) |
+                Where-Object { $_.ResultType -eq 'ProviderContainer' }
+            return
+        }
         if ($prev -in '--mode','--format','--scope') { $key += ' ' + $prev }
         elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
     }

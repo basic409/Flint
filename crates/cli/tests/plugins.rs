@@ -1,5 +1,5 @@
 //! Run the installed CLI path with an isolated user store and no daemon.
-use flint_daemon::plugins::instructions;
+use flint_daemon::plugins::{instructions, lock_writes};
 use serde_json::{Value, json};
 use std::{
     fs, io,
@@ -78,21 +78,30 @@ fn read(path: &Path) -> Value {
 fn scaffold_is_discoverable_safe_and_selectively_replaceable() -> Result {
     let f = Fixture::new()?;
     assert_eq!(f.json(&["list"]), json!({"plugins": [], "diagnostics": []}));
+    assert!(f.run(&["list"], 0).contains("flint plugins init"));
     let args = ["init", "demo-1"];
     let message = f.run(&args, 0);
     assert!(message.contains("BLAKE3") && message.contains(".flint/plugins/demo-1/hooks.json"));
+    assert!(message.contains("flint plugins list"));
     let dir = f.project.join(".flint/plugins/demo-1");
     let manifest = dir.join("plugin.json");
     assert_eq!(read(&manifest)["name"], "demo-1");
     let hooks = read(&dir.join("hooks.json"));
     assert_eq!(hooks["hooks"]["PreToolUse"][0]["enabled"], false);
-    assert!(
-        hooks["_comment"]
-            .as_str()
-            .is_some_and(|s| s.contains("trustedFiles"))
-    );
+    assert!(hooks["_comment"].as_str().is_some_and(
+        |s| s.contains("trustedFiles") && s.contains(".flint/plugins/demo-1/hooks.json")
+    ));
     for file in ["rules/style.md", "skills/sample/SKILL.md"] {
-        assert!(!fs::read_to_string(dir.join(file))?.trim().is_empty());
+        assert!(message.contains(file));
+        let sample = fs::read_to_string(dir.join(file))?;
+        assert!(!sample.trim().is_empty());
+        let edited = format!("Custom instructions for {file}");
+        fs::write(dir.join(file), &edited)?;
+        assert!(
+            instructions(&f.store(), &f.project)?
+                .iter()
+                .any(|e| { e.key.ends_with(file) && e.content.ends_with(edited.as_bytes()) })
+        );
     }
     assert_eq!(instructions(&f.store(), &f.project)?.len(), 2);
     fs::write(dir.join("mcp_config.json"), "{}")?;
@@ -146,11 +155,33 @@ fn workspace_wins_even_when_disabled_or_broken_and_reset_uses_its_manifest() -> 
     ] {
         assert!(table.contains(token), "{table}");
     }
+    let notice = f.run(
+        &[
+            "init",
+            "style",
+            "--workspace",
+            "other project",
+            "--scope",
+            "global",
+            "--force",
+        ],
+        0,
+    );
+    assert!(notice.contains("遮蔽"));
+    let hook = read(&f.store().join("plugins/style/hooks.json"));
+    let comment = hook["_comment"].as_str().expect("instructions");
+    assert!(comment.contains("plugins/style/hooks.json") && !comment.contains(".flint/"));
     for (action, enabled, choice) in [
         ("enable", true, json!(true)),
         ("disable", false, json!(false)),
         ("reset", false, Value::Null),
     ] {
+        let text = f.run(&[action, "style", "--workspace", "other project"], 0);
+        assert!(
+            text.contains("workspace")
+                && text.contains("shadows global")
+                && text.contains("跨工作区")
+        );
         let changed = f.json(&[action, "style", "--workspace", "other project"]);
         assert_eq!(changed["id"], "style");
         assert_eq!(changed["enabled"], enabled);
@@ -178,7 +209,12 @@ fn workspace_wins_even_when_disabled_or_broken_and_reset_uses_its_manifest() -> 
     assert!(f.run(&list, 0).contains("invalid JSON"));
     f.run(&["enable", "style", "--workspace", "other project"], 4);
     for action in ["enable", "disable", "reset"] {
-        assert!(f.run(&[action, "missing", "--json"], 4).contains("missing"));
+        let message = f.run(&[action, "missing", "--json"], 4);
+        assert!(
+            message.starts_with("flint: ")
+                && message.contains("missing")
+                && message.contains("flint plugins list")
+        );
     }
     assert_eq!(fs::read(config)?, before);
     Ok(())
@@ -204,6 +240,21 @@ fn concurrent_processes_keep_other_preferences_and_fail_closed_on_bad_config() -
             "other":7, "plugins":{"one":{"custom":42,"enabled":false},"two":{"enabled":false}}
         })
     );
+    let lock = lock_writes(&f.store())?;
+    let mut first = f.command(&["reset", "one"]).stdout(Stdio::null()).spawn()?;
+    let mut second = f
+        .command(&["enable", "two"])
+        .stdout(Stdio::null())
+        .spawn()?;
+    drop(lock);
+    assert!(first.wait()?.success());
+    assert!(second.wait()?.success());
+    assert_eq!(
+        read(&config),
+        json!({
+            "other":7, "plugins":{"one":{"custom":42},"two":{"enabled":true}}
+        })
+    );
     fs::write(&config, "broken")?;
     assert!(f.run(&["enable", "one"], 1).contains("config.json"));
     assert_eq!(fs::read_to_string(config)?, "broken");
@@ -226,7 +277,9 @@ fn rejects_traversal_device_names_invalid_workspaces_and_store_overlap() -> Resu
         "x:y",
         "two words",
         "x\n",
+        "x\u{1b}",
         "con",
+        "NUL",
         "Lpt1",
         "-x",
         "--force",
@@ -236,6 +289,9 @@ fn rejects_traversal_device_names_invalid_workspaces_and_store_overlap() -> Resu
     }
     assert!(!f.project.join(".flint").exists());
     assert!(!f.store().exists());
+    for path in ["  ", "dir\tname"] {
+        f.run(&["list", "--workspace", path], 2);
+    }
     f.run(&["init", "demo", "--workspace", "absent"], 4);
     f.run(&["list"], 0);
     f.run(
@@ -263,6 +319,90 @@ fn init_does_not_push_the_collection_past_the_inventory_limit() -> Result {
     assert!(!dir.join("extra").exists());
     f.run(&["init", "first", "--force"], 0);
     assert_eq!(f.json(&["list"])["plugins"][0]["id"], "first");
+    Ok(())
+}
+
+#[test]
+fn concurrent_inits_share_the_last_available_slot() -> Result {
+    let f = Fixture::new()?;
+    f.run(&["init", "first"], 0);
+    let dir = f.project.join(".flint/plugins");
+    for index in 1..127 {
+        fs::write(dir.join(format!(".entry-{index}")), "")?;
+    }
+    let lock = lock_writes(&f.store())?;
+    let start = |name: &str| {
+        f.command(&["init", name, "--force"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+    };
+    let first = start("a")?;
+    let second = start("b")?;
+    drop(lock);
+    let mut results = [first.wait_with_output()?, second.wait_with_output()?];
+    results.sort_by_key(|r| r.status.code());
+    assert!(results[0].status.success());
+    assert_eq!(results[1].status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&results[1].stderr).contains("128"));
+    assert_eq!(fs::read_dir(dir)?.count(), 128);
+    assert_eq!(
+        f.json(&["list"])["plugins"].as_array().expect("rows").len(),
+        2
+    );
+    Ok(())
+}
+
+#[test]
+fn force_checks_rule_and_skill_capacity_before_overwriting_files() -> Result {
+    let f = Fixture::new()?;
+    for (name, kind, leaf) in [("one", "rules", "style.md"), ("two", "skills", "sample")] {
+        let bundle = f.project.join(".flint/plugins").join(name);
+        let dir = bundle.join(kind);
+        fs::create_dir_all(&dir)?;
+        fs::write(bundle.join("plugin.json"), "{}")?;
+        for index in 0..128 {
+            fs::write(dir.join(format!(".entry-{index}")), "")?;
+        }
+        let args = ["init", name, "--force"];
+        assert!(f.run(&args, 1).contains("128"));
+        assert_eq!(fs::read_to_string(bundle.join("plugin.json"))?, "{}");
+        assert!(!dir.join(leaf).exists());
+        assert_eq!(fs::read_dir(&bundle)?.count(), 2, "no partial scaffold");
+        fs::remove_file(dir.join(".entry-0"))?;
+        f.run(&args, 0);
+        f.run(&args, 0);
+        assert_eq!(fs::read_dir(dir)?.count(), 128);
+    }
+    Ok(())
+}
+
+#[test]
+fn force_rejects_invalid_template_targets_before_creating_subdirectories() -> Result {
+    let f = Fixture::new()?;
+    let bundle = f.project.join(".flint/plugins/demo");
+    fs::create_dir_all(bundle.join("hooks.json"))?;
+    fs::write(bundle.join("plugin.json"), "{}")?;
+    f.run(&["init", "demo", "--force"], 1);
+    assert_eq!(fs::read_to_string(bundle.join("plugin.json"))?, "{}");
+    assert_eq!(fs::read_dir(&bundle)?.count(), 2);
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn init_refuses_a_junction_in_the_workspace_plugin_path() -> Result {
+    let f = Fixture::new()?;
+    fs::create_dir(f.project.join(".flint"))?;
+    let result = Command::new("cmd.exe")
+        .current_dir(f.project.join(".flint"))
+        .args(["/D", "/C", "mklink", "/J", "plugins", r"..\..\home"])
+        .output()?;
+    assert!(result.status.success());
+    for args in [&["init", "demo"][..], &["init", "demo", "--force"]] {
+        f.run(args, 1);
+        assert!(!f.home.join("demo").exists());
+    }
     Ok(())
 }
 

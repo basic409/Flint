@@ -24,7 +24,8 @@ pub(super) const HELP: &str = "\
   flint plugins init NAME [--scope workspace|global] [--workspace PATH] [--force]
                                             默认创建工作区插件，--force 仅覆盖四个模板文件
 
-插件命令使用本地目录，默认当前目录。ID 对应插件目录名，钩子需单独授信。
+插件命令使用本地目录，默认当前目录。ID 对应插件目录名，工作区副本遮蔽同名全局副本。
+init --scope global 可用 --workspace 检查遮蔽。每个插件目录最多 128 个条目，钩子需单独授信。
 NAME 仅允许 1–64 个 ASCII 字母、数字、短横线或下划线，不能以短横线开头或使用保留设备名。";
 
 pub(super) struct Options<'a> {
@@ -54,7 +55,10 @@ pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
     while !rest.is_empty() {
         rest = match (&mut operation, rest) {
             (_, ["--workspace", path, tail @ ..])
-                if workspace.is_none() && !path.is_empty() && !path.starts_with('-') =>
+                if workspace.is_none()
+                    && !path.trim().is_empty()
+                    && !path.starts_with('-')
+                    && !path.contains(char::is_control) =>
             {
                 workspace = Some(*path);
                 tail
@@ -115,13 +119,15 @@ pub(super) fn run(
 ) -> Result<()> {
     use Operation::*;
     match options.operation {
-        Init(name, ..) if name.starts_with('-') || scaffold::reserved(name) => {
+        Init(name, ..)
+            if !identifier(name) || name.starts_with('-') || scaffold::reserved(name) =>
+        {
             return Err(failure(
                 ARGUMENT,
-                "插件名称不能以短横线开头或使用保留设备名",
+                "插件名称限 1–64 个 ASCII 字母、数字、短横线或下划线，不能以短横线开头或使用保留设备名",
             ));
         }
-        Set(id, _) | Init(id, ..) if !identifier(id) => {
+        Set(id, _) if !identifier(id) => {
             return Err(failure(
                 ARGUMENT,
                 "插件 ID 仅允许 1–64 个 ASCII 字母、数字、短横线或下划线，不能以 -- 开头",
@@ -156,7 +162,14 @@ pub(super) fn run(
                     .ok_or_else(|| failure(MISSING, "未找到工作区"))?,
                 Scope::Global => store,
             };
-            scaffold::create(base, name, scope, force, out)
+            scaffold::create(store, base, name, scope, force, out)?;
+            if scope == Scope::Global
+                && let Some(root) = root
+                && fs::symlink_metadata(root.join(".flint/plugins").join(name)).is_ok()
+            {
+                writeln!(out, "提示：此工作区的同名插件遮蔽了全局副本。")?;
+            }
+            Ok(())
         }
         Set(id, enabled) => set(store, &inventory.plugins, id, enabled, options.json, out),
         List => list(inventory, store, root.as_deref(), options.json, out),
@@ -185,7 +198,18 @@ fn set(
     if json {
         line(out, &row)
     } else {
-        writeln!(out, "{}  {}  ({})", id, row.status(), row.source())?;
+        let shadow = if row.shadows_global {
+            ", shadows global"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "{id}  {}  ({})  {}{shadow}  按 ID 跨工作区生效",
+            row.status(),
+            row.source(),
+            row.scope,
+        )?;
         Ok(())
     }
 }
@@ -225,6 +249,9 @@ fn list(
         "{:width$}  SCOPE      STATE     SOURCE    HOOKS  SKILLS  RULES  MCP  SHADOWED",
         "ID"
     )?;
+    if rows.is_empty() && diagnostics.is_empty() {
+        writeln!(out, "暂无插件，可运行 flint plugins init demo 创建示例插件")?;
+    }
     for row in rows {
         writeln!(
             out,
