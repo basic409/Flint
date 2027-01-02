@@ -248,8 +248,8 @@ class _CopyChipState extends State<_CopyChip> {
           onTap: _copy,
           child: AnimatedContainer(
             duration: FlintMotion.fast,
-            height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 9),
+            height: FlintButtonSize.compact.height,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             decoration: BoxDecoration(
               color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
               borderRadius: BorderRadius.circular(7),

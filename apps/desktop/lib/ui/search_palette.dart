@@ -134,7 +134,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       setState(() {
         _hits = const [];
         _loading = false;
-        _error = '搜索失败，请确认 Daemon 已连接';
+        _error = '搜索失败，请检查本地服务连接';
       });
     }
   }
@@ -228,7 +228,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 12, 12, 10),
                         child: Row(
-                          spacing: 10,
+                          spacing: 8,
                           children: [
                             FlintIcon(
                               FlintGlyph.search,
@@ -242,7 +242,11 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                                 focusNode: _focus,
                                 style: FlintText.style(size: 15, color: p.fg),
                                 cursorColor: p.fg,
+                                textAlignVertical: TextAlignVertical.center,
                                 decoration: InputDecoration(
+                                  constraints: BoxConstraints.tightFor(
+                                    height: FlintButtonSize.toolbar.height,
+                                  ),
                                   isDense: true,
                                   border: InputBorder.none,
                                   hintText: '全文搜索历史对话或输入快捷命令…',
@@ -259,6 +263,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                             if (widget.activeWorkspace case final ws?)
                               Flexible(
                                 child: FlintButton(
+                                  size: FlintButtonSize.toolbar,
                                   label: _scopeCurrentWorkspace
                                       ? ws.displayName
                                       : '全部',
@@ -266,19 +271,13 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                                       ? '当前仅搜索 ${ws.displayName}，点击切换为全部'
                                       : '当前搜索全部工作区，点击限定到 ${ws.displayName}',
                                   selected: _scopeCurrentWorkspace,
-                                  height: 30,
-                                  fontSize: 12.5,
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 10,
-                                  ),
                                   onPressed: _toggleScope,
                                 ),
                               ),
                             FlintButton(
+                              size: FlintButtonSize.toolbar,
                               icon: FlintGlyph.close,
                               tooltip: '关闭 (Esc)',
-                              height: 30,
-                              iconSize: 14,
                               onPressed: widget.onClose,
                             ),
                           ],

@@ -2912,12 +2912,18 @@ void main() {
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
       final tabs = find.byType(FlintPillTabs).first;
-      final labels = tester.widget<FlintPillTabs>(tabs).labels;
+      final navigation = tester.widget<FlintPillTabs>(tabs);
+      final labels = navigation.labels;
+      expect(labels, contains('常用提示模板'));
       expect(labels, containsAll(['工作区运行环境', '预算与上下文', '项目验证']));
-      // Allow 4px between rows and 3px of padding at each edge.
+      expect(navigation.itemHeight, FlintButtonSize.compact.height);
       expect(
         tester.getSize(tabs).height,
-        lessThanOrEqualTo(32 * labels.length + 4 * (labels.length - 1) + 6),
+        lessThanOrEqualTo(
+          FlintButtonSize.compact.height * labels.length +
+              4 * (labels.length - 1) +
+              6,
+        ),
       );
 
       // Editing an existing provider expands downward directly below its card.

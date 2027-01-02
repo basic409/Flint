@@ -494,14 +494,17 @@ void main() {
       expect(f.previews, ['rollback-saved']);
       final right = t.getTopRight(find.byType(FlintInspector)).dx;
       final close = find.byTooltip('关闭检查器 (Ctrl+Alt+B)');
-      expect(right - t.getTopRight(close).dx, closeTo(10, 1));
+      expect(right - t.getTopRight(close).dx, closeTo(12, 1));
       final buttons = t.widgetList<FlintButton>(
         find.descendant(
           of: find.byType(FlintInspector),
           matching: find.byType(FlintButton),
         ),
       );
-      expect(buttons.map((b) => b.height), everyElement(isIn([28, 32, 36])));
+      expect(
+        buttons.map((b) => b.height),
+        everyElement(isIn([28, 32, 36, 38])),
+      );
       expect(t.widget<FlintButton>(_restore).onPressed, isNotNull);
     });
   }
@@ -529,7 +532,7 @@ void main() {
       final buttons = t.widgetList<FlintButton>(
         find.descendant(of: panel, matching: find.byType(FlintButton)),
       );
-      expect(buttons.map((b) => b.height), unorderedEquals([28, 32, 36]));
+      expect(buttons.map((b) => b.height), unorderedEquals([28, 32, 38]));
       expect(t.takeException(), isNull);
     });
   }
