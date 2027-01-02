@@ -2,10 +2,37 @@ import Cocoa
 import FlutterMacOS
 import UniformTypeIdentifiers
 
+// NSNumber also bridges the integers 0 and 1 to Bool. Only accept codec booleans.
+private func isBoolean(_ value: Any?) -> Bool {
+  guard let number = value as? NSNumber else { return false }
+  return CFGetTypeID(number) == CFBooleanGetTypeID()
+}
+
+struct WindowTheme {
+  let dark: Bool
+  let captionColor: UInt32
+
+  init?(_ fields: [String: Any]?) {
+    func color(_ value: Any?) -> UInt32? {
+      guard let number = value as? NSNumber, !isBoolean(number),
+            !CFNumberIsFloatType(number as CFNumber) else { return nil }
+      return number as? UInt32
+    }
+    guard let fields = fields, let dark = fields["dark"] as? Bool, isBoolean(fields["dark"]),
+          let caption = color(fields["captionColor"]),
+          color(fields["textColor"]) != nil, color(fields["borderColor"]) != nil
+    else { return nil }
+    self.dark = dark
+    captionColor = caption
+  }
+}
+
 class MainFlutterWindow: NSWindow, NSWindowDelegate {
   private var channel: FlutterMethodChannel?
   private var confirmed = false
+  private var minimizeOnClose = false
   private var daemon: Process?
+  private let clipboard = ClipboardImageReader()
 
   override func awakeFromNib() {
     // Mirror std::env::home_dir before either Dart or the child reads HOME.
@@ -19,6 +46,7 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       project.dartEntrypointArguments = Array(arguments)
     }
     let controller = FlutterViewController(project: project)
+    applyTheme(dark: false, color: 0xFFF5F5F5)
     contentViewController = controller
     contentMinSize = NSSize(width: 960, height: 640)
     setContentSize(NSSize(width: 1280, height: 840))
@@ -40,6 +68,11 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
+    // The Dock is the macOS restore surface. Command-Q always asks Dart.
+    if minimizeOnClose && !confirmed {
+      miniaturize(nil)
+      return false
+    }
     return requestQuit()
   }
 
@@ -68,38 +101,50 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
       if isMiniaturized { deminiaturize(nil) }
       makeKeyAndOrderFront(nil)
     case "confirmQuit":
-      guard let stopDaemon = args?["stopDaemon"] as? Bool else {
+      guard let stopDaemon = args?["stopDaemon"] as? Bool,
+            isBoolean(args?["stopDaemon"]) else {
         result(FlutterError(code: "invalid_args", message: "Expected stopDaemon", details: nil))
         return
       }
+      result(nil)
+      if confirmed { return }
       confirmed = true
+      clipboard.cancel()
       if stopDaemon, let child = daemon, child.isRunning {
         child.interrupt()
       }
-      result(nil)
       DispatchQueue.main.async { NSApp.terminate(nil) }
       return
     case "setTheme":
-      guard let theme = args else {
-        result(FlutterError(code: "invalid_args", message: "Expected theme map", details: nil))
+      guard let theme = WindowTheme(args) else {
+        result(FlutterError(code: "invalid_args", message: "Expected dark and ARGB colors", details: nil))
         return
       }
-      appearance = NSAppearance(named: theme["dark"] as? Bool == true ? .darkAqua : .aqua)
+      applyTheme(dark: theme.dark, color: theme.captionColor)
     case "setHideToTray":
-      // This runner uses the Dock. Closing always requests a guarded quit.
-      guard call.arguments is Bool else {
+      guard let value = call.arguments as? Bool, isBoolean(call.arguments) else {
         result(FlutterError(code: "invalid_args", message: "Expected bool", details: nil))
         return
       }
+      minimizeOnClose = value
     case "readClipboardImage":
-      // Null delegates ordinary text paste to Flutter.
-      result(nil)
+      clipboard.read(from: NSPasteboard.general, result: result)
       return
     default:
       result(FlutterMethodNotImplemented)
       return
     }
     result(nil)
+  }
+
+  private func applyTheme(dark: Bool, color: UInt32) {
+    // AppKit derives the native title text and border from the appearance.
+    appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+    titlebarAppearsTransparent = true
+    backgroundColor = NSColor(
+      srgbRed: CGFloat((color >> 16) & 0xff) / 255,
+      green: CGFloat((color >> 8) & 0xff) / 255,
+      blue: CGFloat(color & 0xff) / 255, alpha: 1)
   }
 
   private func startDaemon() throws {
@@ -129,7 +174,8 @@ class MainFlutterWindow: NSWindow, NSWindowDelegate {
     if images { panel.allowedContentTypes = [.png, .jpeg, .webP] }
     panel.beginSheetModal(for: self) { response in
       if images {
-        result(response == .OK ? panel.urls.filter(\.isFileURL).prefix(4).map(\.path) : [])
+        let limit = ClipboardImageReader.maxFiles
+        result(response == .OK ? panel.urls.prefix(limit).filter(\.isFileURL).map(\.path) : [])
       } else if response != .OK {
         result(nil)
       } else if let url = panel.url, url.isFileURL {

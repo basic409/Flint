@@ -788,6 +788,7 @@ class FlintButton extends StatefulWidget {
     this.showLockBadge = false,
     this.icon,
     this.trailingIcon,
+    this.keyHint,
     this.focusNode,
     this.primary = false,
     this.tonal = false,
@@ -813,6 +814,7 @@ class FlintButton extends StatefulWidget {
   final bool showLockBadge;
   final FlintGlyph? icon;
   final FlintGlyph? trailingIcon;
+  final String? keyHint;
   final FocusNode? focusNode;
   final bool primary;
   final bool tonal;
@@ -963,6 +965,28 @@ class _FlintButtonState extends State<FlintButton> {
                       weight: widget.primary
                           ? FontWeight.w600
                           : FontWeight.w500,
+                    ),
+                  ),
+                ),
+              if (widget.keyHint case final hint? when enabled)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: p.hairline,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 1,
+                    ),
+                    child: Text(
+                      hint,
+                      style: FlintText.style(
+                        size: 10,
+                        monospace: true,
+                        color: fg(_states.value),
+                        height: 1.25,
+                      ),
                     ),
                   ),
                 ),
@@ -2008,13 +2032,35 @@ class FlintField extends StatelessWidget {
 /// The composer owns focus after its transient menus close. Standalone
 /// pickers (e.g. in settings) keep normal keyboard traversal on the trigger.
 class FlintMenuFocus extends InheritedWidget {
-  const FlintMenuFocus({super.key, required this.target, required super.child});
+  const FlintMenuFocus({
+    super.key,
+    required this.resolve,
+    required this.activeMenus,
+    required super.child,
+  });
 
-  final FocusNode? target;
+  final Set<Object> activeMenus;
+
+  // Focus can still be on the old control during the first frame, or
+  // already back on the editor while a popup is fading out.
+  static bool blocksKey(BuildContext context, KeyEvent event) {
+    final key = event.logicalKey;
+    if (key != LogicalKeyboardKey.enter &&
+        key != LogicalKeyboardKey.numpadEnter &&
+        key != LogicalKeyboardKey.escape) {
+      return false;
+    }
+    return of(context)?.activeMenus.isNotEmpty == true;
+  }
+
+  // Inline editing can start or end without rebuilding the workbench.
+  final FocusNode? Function() resolve;
+
+  static FlintMenuFocus? of(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<FlintMenuFocus>();
 
   static void restore(BuildContext context, FocusNode trigger, bool keyboard) {
-    final scope = context.getInheritedWidgetOfExactType<FlintMenuFocus>();
-    if (scope?.target case final target?) {
+    if (of(context)?.resolve() case final target?) {
       target.requestFocus();
     } else if (keyboard) {
       trigger.requestFocus();
@@ -2025,7 +2071,31 @@ class FlintMenuFocus extends InheritedWidget {
 
   @override
   bool updateShouldNotify(FlintMenuFocus oldWidget) =>
-      oldWidget.target != target;
+      oldWidget.resolve != resolve || oldWidget.activeMenus != activeMenus;
+}
+
+/// Track the entire visible lifetime, including both animation edges.
+class FlintMenuPortal {
+  final controller = OverlayPortalController();
+  Set<Object>? _activeMenus;
+
+  bool get isShowing => controller.isShowing;
+
+  void show(BuildContext context) {
+    _activeMenus = FlintMenuFocus.of(context)?.activeMenus;
+    _activeMenus?.add(this);
+    controller.show();
+  }
+
+  void hide() {
+    controller.hide();
+    dispose();
+  }
+
+  void dispose() {
+    _activeMenus?.remove(this);
+    _activeMenus = null;
+  }
 }
 
 /// Content-fitted, trigger-anchored popover menu with animated
@@ -2046,6 +2116,7 @@ class FlintPopoverMenu extends StatefulWidget {
     this.showLockBadge = false,
     this.compact = false,
     this.expand = false,
+    this.maxHeight = 288,
   });
 
   final String label;
@@ -2063,6 +2134,7 @@ class FlintPopoverMenu extends StatefulWidget {
   final bool showLockBadge;
   final bool compact;
   final bool expand;
+  final double maxHeight;
 
   @override
   State<FlintPopoverMenu> createState() => _FlintPopoverMenuState();
@@ -2073,7 +2145,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
   static const _rowHeight = 38.0;
   static const _inset = 6.0;
 
-  final _overlay = OverlayPortalController();
+  final _overlay = FlintMenuPortal();
   final _trigger = FocusNode();
   final _menu = FocusScopeNode();
   late final AnimationController _motion =
@@ -2118,6 +2190,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 
   @override
   void dispose() {
+    _overlay.dispose();
     _trigger.dispose();
     _menu.dispose();
     _motion.dispose();
@@ -2137,7 +2210,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       }
     });
     if (show) {
-      if (!_overlay.isShowing) _overlay.show();
+      if (!_overlay.isShowing) _overlay.show(context);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted && _open) _menu.requestFocus();
       });
@@ -2211,7 +2284,10 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
         widget.options.length * _rowHeight +
         widget.sectionLabels.length * sectionHeight +
         widget.subtitles.length * subtitleHeight;
-    final desiredH = math.min(288.0, contentH + _inset * 2 + footerH);
+    final desiredH = math.min(
+      widget.maxHeight,
+      contentH + _inset * 2 + footerH,
+    );
     final aboveRoom = origin.dy - 14.0;
     final belowRoom = size.height - bottom - 14.0;
     final showAbove = widget.above
@@ -2435,7 +2511,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     groupId: _overlay,
     onTapOutside: _open ? (_) => _toggle(false, restoreFocus: false) : null,
     child: OverlayPortal.overlayChildLayoutBuilder(
-      controller: _overlay,
+      controller: _overlay.controller,
       overlayChildBuilder: _popup,
       child: FlintButton(
         focusNode: _trigger,

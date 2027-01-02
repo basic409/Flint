@@ -59,6 +59,29 @@ fn invalid_command_lines_fail_before_resolving_a_service() -> Result {
         &["sessions", "list", "--json", "--json"],
         &["sessions", "list", "--archived", "--archived"],
         &["sessions", "list", "--before", "1"],
+        &["sessions", "list", "--tag", " "],
+        &["sessions", "list", "--tag", "x", "--tag", "y"],
+        &["sessions", "search"],
+        &["sessions", "search", "--json"],
+        &["sessions", "search", ""],
+        &["sessions", "search", " \t "],
+        &["sessions", "search", "*():\""],
+        &["sessions", "search", "（），。！？"],
+        &["sessions", "search", "x", "--limit", "101"],
+        &["sessions", "search", "x", "--limit", "0"],
+        &["sessions", "search", "x", "--limit", "18446744073709551616"],
+        &["sessions", "search", "x", "--workspace", "--json"],
+        &["sessions", "search", "x", "--tag", "--archived"],
+        &["sessions", "search", "x", "--json", "--json"],
+        &["sessions", "tag", "chat-", "--clear"],
+        &["sessions", "tag", "chat-1", "--remove"],
+        &["sessions", "tag", "chat-1", "--add", "--json"],
+        &["sessions", "tag", "chat-1", "--add", "one", "-h"],
+        &["sessions", "tag", "chat-1", "--clear", "--clear"],
+        &["sessions", "tag", "chat-1", "--remove", " "],
+        &["sessions", "tag", "chat-1", "--add", "one", "--clear"],
+        &["sessions", "tag", "chat-1", "--clear", "--remove", "one"],
+        &["sessions", "tag", "chat-1", "--add", "a", "--remove", "A"],
         &["sessions", "show"],
         &["sessions", "show", "--json"],
         &["sessions", "show", "  "],
@@ -376,7 +399,8 @@ fn workspace_filter_reaches_later_pages_and_limit_applies_after_filtering() -> R
             "ok": true, "total": 3,
             "sessions": [{
                 "session_id": "chat-3", "workspace_id": 1, "mode": "plan", "title": "新对话",
-                "pinned": false, "archived": false, "planner": false, "updated_at_ms": null
+                "pinned": false, "archived": false, "planner": false, "updated_at_ms": null,
+                "tags": []
             }]
         })
     );
@@ -404,6 +428,21 @@ fn workspace_filter_reaches_later_pages_and_limit_applies_after_filtering() -> R
         assert!(text.contains(label), "{text}");
     }
     assert!(!text.contains("chat-2"));
+    invoke(
+        endpoint,
+        &["sessions", "tag", "chat-1", "--add", "Later"],
+        0,
+    );
+    let tagged = report(
+        endpoint,
+        &[
+            "sessions", "list", "--tag", "later", "--limit", "1", "--json",
+        ],
+        0,
+    );
+    assert_eq!(tagged["total"], 1);
+    assert_eq!(tagged["sessions"][0]["session_id"], "chat-1");
+    assert_eq!(tagged["sessions"][0]["tags"], json!(["Later"]));
     assert!(
         invoke(
             endpoint,
@@ -426,6 +465,270 @@ fn workspace_filter_reaches_later_pages_and_limit_applies_after_filtering() -> R
         "every catalog page must contribute candidates"
     );
     assert!(!ambiguous.contains("新对话"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn session_tags_edit_once_preserve_spelling_and_validate_before_writing() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    invoke(endpoint, &["new"], 0);
+    let added = report(
+        endpoint,
+        &[
+            "sessions",
+            "tag",
+            "chat-1",
+            "--add",
+            "  Café  A ",
+            "项目",
+            "--add",
+            "CAFÉ A",
+            "Next",
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(
+        added,
+        json!({"ok":true,"session_id":"chat-1","tags":["Café A","Next","项目"]})
+    );
+    let noop = [
+        "sessions", "tag", "chat-1", "--add", "NEXT", "--remove", "other",
+    ];
+    assert!(invoke(endpoint, &noop, 0).contains("标签未变"));
+    assert_eq!(
+        report(endpoint, &[&noop[..], &["--json"]].concat(), 0),
+        added
+    );
+    for args in [
+        &[
+            "sessions", "tag", "chat-1", "--add", "valid", "密钥", "--json",
+        ][..],
+        &["sessions", "list", "--tag", "密钥", "--json"],
+        &["sessions", "search", "test", "--tag", "密钥", "--json"],
+    ] {
+        let error = invoke(endpoint, args, 2);
+        assert!(error.contains("标签") && !error.contains("密钥"));
+    }
+    assert_eq!(
+        report(endpoint, &["sessions", "tag", "chat-1", "--json"], 0),
+        added
+    );
+    let edited = report(
+        endpoint,
+        &[
+            "sessions", "tag", "chat-1", "--remove", "项目", "NEXT", "--add", "Beta", "alpha",
+            "café a", "--json",
+        ],
+        0,
+    );
+    assert_eq!(edited["tags"], json!(["alpha", "Beta", "Café A"]));
+    assert!(invoke(endpoint, &["sessions", "list", "--tag", "CAFÉ  a"], 0).contains("Beta"));
+    assert_eq!(
+        report(
+            endpoint,
+            &["sessions", "list", "--tag", "项目", "--json"],
+            0
+        )["total"],
+        0
+    );
+    invoke(
+        endpoint,
+        &[
+            "sessions", "tag", "chat-1", "--add", "1", "2", "3", "4", "5", "6", "--json",
+        ],
+        2,
+    );
+    invoke(
+        endpoint,
+        &["sessions", "tag", "chat-99", "--clear", "--json"],
+        4,
+    );
+    invoke(endpoint, &["archive", "chat-1"], 0);
+    assert_eq!(
+        report(endpoint, &["sessions", "tag", "chat-1", "--json"], 0),
+        edited
+    );
+    assert!(invoke(endpoint, &["sessions", "tag", "chat-1"], 0).contains("alpha, Beta, Café A"));
+    assert_eq!(
+        report(
+            endpoint,
+            &["sessions", "tag", "chat-1", "--clear", "--json"],
+            0
+        )["tags"],
+        json!([])
+    );
+    assert_eq!(
+        report(endpoint, &["sessions", "show", "chat-1", "--json"], 0)["session"]["tags"],
+        json!([])
+    );
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn session_search_uses_fts_with_workspace_tags_and_archive_filters() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    let root = tmp.path().join("项目 A");
+    fs::create_dir(&root)?;
+    let path = root.to_str().expect("UTF-8");
+    invoke(endpoint, &["add-workspace", path], 0);
+    invoke(endpoint, &["new", "1"], 0);
+    invoke(endpoint, &["rename", "chat-1", "中文检索 Flint roadmap"], 0);
+    invoke(
+        endpoint,
+        &["sessions", "tag", "chat-1", "--add", "Sprint", "待办"],
+        0,
+    );
+    for id in ["chat-2", "chat-3"] {
+        invoke(endpoint, &["new"], 0);
+        invoke(endpoint, &["rename", id, "Flint roadmap"], 0);
+    }
+    invoke(endpoint, &["archive", "chat-3"], 0);
+
+    let chinese = report(
+        endpoint,
+        &["sessions", "search", "检索", "--workspace", path, "--json"],
+        0,
+    );
+    assert_eq!(
+        chinese,
+        json!({"ok":true,"truncated":false,"results":[{
+            "session_id":"chat-1", "workspace_id":1, "title":"中文检索 Flint roadmap",
+            "tags":["Sprint","待办"], "snippet":"中文检索 Flint roadmap", "turn_no":0,
+            "match_offset":2, "updated_at_ms":null, "pinned":false, "archived":false
+        }]})
+    );
+    for filter in [["--tag", "sPRINT"], ["--workspace", "1"]] {
+        let result = report(
+            endpoint,
+            &[
+                "sessions",
+                "search",
+                "flint roa",
+                filter[0],
+                filter[1],
+                "--json",
+            ],
+            0,
+        );
+        assert_eq!(result["results"].as_array().expect("hits").len(), 1);
+        assert_eq!(result["results"][0]["session_id"], "chat-1");
+    }
+    let text = invoke(
+        endpoint,
+        &["sessions", "search", "Flint", "--tag", "待办"],
+        0,
+    );
+    for value in [
+        "WORKSPACE",
+        "UPDATED (UTC)",
+        "chat-1",
+        "Sprint",
+        "中文检索",
+        "roadmap",
+    ] {
+        assert!(text.contains(value), "{text}");
+    }
+    assert!(!text.contains(['\x02', '\x03']) && !text.contains(path));
+    let one = report(
+        endpoint,
+        &["sessions", "search", "Flint", "--limit", "1", "--json"],
+        0,
+    );
+    assert_eq!(one["results"].as_array().expect("limited").len(), 1);
+    assert_eq!(one["results"][0]["archived"], false);
+    assert_eq!(one["truncated"], true);
+    let note = invoke(
+        endpoint,
+        &["sessions", "search", "Flint", "--limit", "1"],
+        0,
+    );
+    assert!(note.contains("前 1 条") && note.contains("--limit"));
+    let archived = report(
+        endpoint,
+        &["sessions", "search", "Flint", "--archived", "--json"],
+        0,
+    );
+    assert_eq!(archived["results"][0]["session_id"], "chat-3");
+    assert_eq!(archived["results"][0]["archived"], true);
+    for query in [
+        "nohits",
+        "flint\" OR (missing*)",
+        "Flint NOT roadmap",
+        "OR",
+        "NOT",
+        "title:missing",
+        &"x".repeat(256),
+    ] {
+        assert_eq!(
+            report(endpoint, &["sessions", "search", query, "--json"], 0),
+            json!({"ok":true,"results":[],"truncated":false})
+        );
+    }
+    for query in ["\"Flint\"", "(Flint*)", "（中文，检索）"] {
+        let result = report(
+            endpoint,
+            &["sessions", "search", query, "--limit", "100", "--json"],
+            0,
+        );
+        assert!(!result["results"].as_array().expect("matches").is_empty());
+    }
+    let empty = invoke(endpoint, &["sessions", "search", "nohits"], 0);
+    assert!(empty.contains("未找到") && empty.contains("--archived"));
+    let child = root.join("child");
+    fs::create_dir(&child)?;
+    for selector in [
+        "99",
+        child.to_str().expect("child"),
+        root.join("missing").to_str().expect("missing"),
+    ] {
+        let error = invoke(
+            endpoint,
+            &[
+                "sessions",
+                "search",
+                "Flint",
+                "--workspace",
+                selector,
+                "--json",
+            ],
+            4,
+        );
+        assert!(error.contains("flint workspaces") && !error.contains(path));
+    }
+    let relative = tempfile::tempdir_in(".")?;
+    let registered = relative.path().canonicalize()?;
+    invoke(
+        endpoint,
+        &[
+            "add-workspace",
+            registered.to_str().expect("registered root"),
+        ],
+        0,
+    );
+    let relative_path = registered
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("relative root");
+    let scoped = report(
+        endpoint,
+        &[
+            "sessions",
+            "search",
+            "Flint",
+            "--workspace",
+            relative_path,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(scoped["results"], json!([]));
     server.shutdown()?;
     Ok(())
 }
@@ -539,6 +842,8 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
     for args in [
         &["status"][..],
         &["sessions", "list", "--json"],
+        &["sessions", "search", "query", "--json"],
+        &["sessions", "tag", "chat-1", "--add", "one", "--json"],
         &["sessions", "show", "cha", "--json"],
         &["sessions", "export", "chat-1", "--format", "json"],
         &["memory", "list", "--workspace", "1", "--json"],

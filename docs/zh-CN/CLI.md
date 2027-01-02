@@ -52,7 +52,9 @@ flint usage --days 7 --json
 | `flint add-workspace <ABS_PATH>` | 登记本地项目目录（须为绝对路径） |
 | `flint remove-workspace <WORKSPACE_ID> --confirm` | 解除工作区登记（保留磁盘源码） |
 | `flint sessions [--archived] [--before N]` | 分页列出活跃或已归档会话 |
-| `flint sessions list [--workspace ID] [--limit N] [--archived] [--json]` | 默认列出最近更新的 20 个活跃会话，加 `--archived` 仅查归档。JSON 的总数按筛选后的全部结果计算，不受条数限制。 |
+| `flint sessions list [--tag TAG] [--workspace ID] [--limit N] [--archived] [--json]` | 默认列出最近更新的 20 个活跃会话及其标签。JSON 包含 `sessions[].tags`，`total` 按筛选后的全部会话计算，不受条数限制。 |
+| `flint sessions search QUERY [--tag TAG] [--workspace ID\|PATH] [--archived] [--limit N] [--json]` | 用 FTS5 全文检索标题和消息。每行显示会话 ID、工作区 ID、UTC 更新时间、标签、标题和命中片段。 |
+| `flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]` | 用完整 ID 查看或编辑活跃及归档会话的标签。单独使用 `--clear` 清空标签。 |
 | `flint sessions show ID [--json]` | 查看最近 20 轮和变更文件。完整 ID 优先，前缀须在活跃与归档会话中唯一。歧义时向标准错误列出候选 ID 并返回 2。 |
 | `flint new [WORKSPACE_ID]` | 创建会话（省略工作区时为纯对话会话） |
 | `flint rename <SESSION> <TITLE>` | 重命名会话 |
@@ -63,7 +65,30 @@ flint usage --days 7 --json
 | `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | 按时间顺序脱敏导出会话记录。默认将 Markdown 写入标准输出，省略工具摘要和已记录的思考内容。 |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | 脱敏导出会话（默认 Markdown，运行中需等任务结束） |
 
-`sessions list` 和 `sessions show` 需要匹配的后台服务。后台服务会遮盖包含已配置密钥的标题、轮次文本和变更路径。无法核对密钥时，会隐藏这些字段。CLI 还会遮盖可识别的凭据和私密路径。分享前请检查输出。
+会话命令需要版本匹配的本地后台服务。后台服务会检查标题、消息、变更路径和标签中是否包含已配置的密钥。无法核对密钥时，列表和详情会隐藏这些字段。CLI 会遮盖可识别的凭据和私密路径，并移除命中片段中的高亮控制符。分享前请检查输出。
+
+#### 检索会话与管理标签
+
+```sh
+flint sessions tag chat-1 --add release "needs review" --remove draft
+flint sessions list --tag release --json
+flint sessions search "build failure" --workspace . --tag release --limit 5
+flint sessions search "构建失败" --archived --json
+flint sessions tag chat-1 --json
+flint sessions tag chat-1 --clear
+```
+
+`list` 和 `search` 默认仅查活跃会话，加 `--archived` 仅查归档。两者都接受数字工作区 ID。检索时还可使用指向已登记根目录的相对或绝对路径。子目录必须单独登记为工作区根目录。省略 `--workspace` 可跨工作区检索。指定的会话、工作区或路径不存在时返回 4。
+
+在 Shell 中用引号包住含空格的查询。FTS5 按字面短语检索，最后一个词按前缀匹配。输入中的引号和运算符不会改变检索语法。查询至少包含一个汉字、字母或数字，最多 256 个 UTF-8 字节。检索条数范围为 1–100，默认 20 条。同一会话的标题和多个轮次可以分别命中。
+
+表格围绕首次命中位置截取较长的片段。可用 `--json` 查看更多上下文。两种格式都会去掉片段中的高亮控制符并合并连续空白。字符偏移以原始标题或消息为准。
+
+检索加 `--json` 返回 `ok`、`results` 和 `truncated`。每条结果含 `session_id`、`workspace_id`（可为 null）、`title`、`tags`、`snippet`、`turn_no`（0 表示标题）、`match_offset`（字符偏移）、`updated_at_ms`（最近事件的 Unix 毫秒时间，无事件时为 null）、`pinned` 和 `archived`。无命中时返回空数组，退出码为 0。后台服务在活跃与归档会话中合计最多返回 100 条命中，CLI 先按归档状态筛选，再应用条数限制。命中达到 100 条或条数限制截断了结果时，`truncated` 为 true。可用更具体的查询、工作区或标签缩小范围。
+
+省略编辑选项时，`tag` 显示现有标签。`--add` 和 `--remove` 均可重复使用，也可一次给出多个值。标签忽略大小写，连续空白会合并。每个会话最多保留 8 个不同标签，每个最多 24 个字符。空标签、敏感内容、不可见字符、冲突的增删操作和无效查询均返回 2。
+
+添加已有标签或移除不存在的标签均返回 0。若增删后标签未变，CLI 会跳过写入，并在文本模式下提示。显式指定 `--clear` 也会清除隐藏的标签。CLI 在一次请求中写入完整列表，请避免同时编辑同一会话的标签。标签命令的 JSON 包含 `ok`、`session_id` 和操作后的 `tags` 数组。
 
 两个导出命令都要求本地后台服务正在运行且会话空闲。导出时不会连接模型厂商。后台服务会将文本与已配置的密钥比对，CLI 会遮盖含有可识别凭据或私密路径的字段。分享前请检查文本，尤其是选择导出的工具摘要和已记录的思考内容。
 

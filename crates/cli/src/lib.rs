@@ -79,8 +79,12 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
   flint memory remove ID [--workspace ID|PATH] [--json]
                                             立即删除一条记忆，不再提示
   flint sessions [--archived] [--before N]  会话和工作区
-  flint sessions list [--workspace ID] [--limit N] [--archived] [--json]
+  flint sessions list [--tag TAG] [--workspace ID] [--limit N] [--archived] [--json]
                                             按最近事件倒序，默认 20 条，--archived 仅查归档
+  flint sessions search QUERY [--tag TAG] [--workspace ID|PATH] [--archived] [--limit N] [--json]
+                                            全文检索，最多 256 字节，默认 20 条，范围 1–100，--archived 仅查归档
+  flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]
+                                            查看或批量增删标签，最多 8 个，每个最多 24 字符，--clear 单独清空
   flint sessions show ID [--json]            完整 ID 或唯一前缀，含归档、最近 20 轮和变更文件
   flint search QUERY [--workspace ID] [--limit N] [--text]
                                             全文检索，最多 256 字节，默认 20 条，范围 1–100
@@ -139,7 +143,8 @@ MODE 可选 ask、plan、sandbox-auto、full-auto。--full-auto 等同于 --mode
 git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒绝并返回非零。
 仅 --approve 批准本次操作。discard 的 --confirm 不能代替 --approve。
 体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
-会话更新时间取最近事件的 UTC 时间，无事件时为 null。--workspace 使用 flint workspaces 中的数字 ID。
+会话更新时间取最近事件的 UTC 时间，无事件时为 null。
+--workspace 使用 flint workspaces 中的数字 ID，sessions search 也接受已登记的根目录。
 worktrees 和 memory 也接受已登记的根目录，省略时从当前目录向上查找最近的工作区。
 memory 不输出正文。命令行参数可能留在 Shell 历史和进程列表中，请勿写入敏感信息。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
@@ -154,7 +159,9 @@ enum Action<'a> {
     Plugins(plugins::Options<'a>),
     AddWorkspace(&'a str),
     Sessions(Option<u32>, bool),
-    List(sessions::List),
+    List(sessions::Filters<u32>),
+    SessionSearch(sessions::Search<'a>),
+    Tag(sessions::Tag<'a>),
     Show {
         prefix: &'a str,
         json: bool,
@@ -268,6 +275,10 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["add-workspace", path] if Path::new(path).is_absolute() => Action::AddWorkspace(path),
         ["sessions", "export", id, rest @ ..] => return export::parse(id, rest, true),
         ["sessions", "list", rest @ ..] => Action::List(sessions::parse_list(rest)?),
+        ["sessions", "search", query, rest @ ..] => {
+            Action::SessionSearch(sessions::parse_search(query, rest)?)
+        }
+        ["sessions", "tag", id, rest @ ..] => Action::Tag(sessions::parse_tag(id, rest)?),
         ["sessions", "show", prefix, rest @ ..]
             if !prefix.is_empty()
                 && !prefix.starts_with('-')
@@ -841,6 +852,8 @@ fn run_with_err(
         }
         Action::Export(options) => export::run(&mut connect(endpoint)?, options, out)?,
         Action::List(options) => sessions::list(&mut connect(endpoint)?, options, out)?,
+        Action::SessionSearch(options) => sessions::search(&mut connect(endpoint)?, options, out)?,
+        Action::Tag(options) => sessions::tag(&mut connect(endpoint)?, options, out)?,
         Action::Show { prefix, json } => {
             sessions::show(&mut connect(endpoint)?, prefix, json, out)?
         }
@@ -1172,18 +1185,27 @@ fn dispatch(
     let Some(action) = parse(args) else {
         let hint = match args {
             ["memory", "add", ..] => {
-                "新增记忆需要非空标题（最多 96 字符）和 --content 正文（最多 2048 字符），两者均不能以 -- 开头。请检查参数并运行 flint --help"
+                "新增记忆需要非空标题（最多 96 字符）和 --content 正文（最多 2048 字符），两者均不能以 -- 开头。"
             }
             [
                 "memory",
                 "pin" | "unpin" | "enable" | "disable" | "remove",
                 rest @ ..,
             ] if rest.first().and_then(|id| positive(id)).is_none() => {
-                "记忆 ID 必须是 1 到 4294967295 的十进制整数，不能带符号或前导零。请运行 flint --help"
+                "记忆 ID 必须是 1 到 4294967295 的十进制整数，不能带符号或前导零。"
             }
-            _ => "参数无效。请运行 flint --help",
+            ["sessions", "tag", ..] => {
+                "请用完整会话 ID，--clear 不能与增删同用，同一标签不能同时增删。最多 8 个标签，每个 1–24 字符，不能包含敏感内容或控制字符。"
+            }
+            ["sessions", "list", rest @ ..] if rest.contains(&"--tag") => {
+                "--tag 需要一个非空标签，最多 24 字符，不能包含敏感内容或控制字符。"
+            }
+            ["sessions", "search", ..] => {
+                "查询需包含字母、汉字或数字，最多 256 个 UTF-8 字节。--limit 范围为 1–100，--tag 需要 1–24 字符的非敏感标签。"
+            }
+            _ => "",
         };
-        let _ = writeln!(err, "{hint}");
+        let _ = writeln!(err, "参数无效。{hint}请运行 flint --help");
         return ExitCode::from(ARGUMENT);
     };
     let message = match action {
@@ -1193,6 +1215,8 @@ fn dispatch(
         | Action::Plugins(_)
         | Action::Export(_)
         | Action::List(_)
+        | Action::SessionSearch(_)
+        | Action::Tag(_)
         | Action::Show { .. } => report_message,
         Action::Project(_) => project::message,
         _ => |error: &(dyn std::error::Error + 'static)| error.to_string(),

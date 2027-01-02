@@ -118,7 +118,9 @@ String? validateDaemonEndpointProfile(DaemonEndpointProfile profile) {
   if (profile.note.length > 256) return '备注最多 256 个字符。';
   final path = profile.socketPath;
   // Match DomainSocket::validate before splitting or encoding long input.
-  if (path != null && (path.length >= 100 || utf8.encode(path).length >= 100)) {
+  if (path != null &&
+      (path.length > maxUnixEndpointBytes ||
+          utf8.encode(path).length > maxUnixEndpointBytes)) {
     return '套接字路径过长，UTF-8 编码后需少于 100 字节。';
   }
   if ([profile.name, profile.note, ?path].any(_credentialMarker.hasMatch)) {
@@ -151,11 +153,10 @@ String? validateDaemonEndpointProfile(DaemonEndpointProfile profile) {
     if (profile.host != null || profile.port != null) {
       return 'Unix 套接字不能同时指定地址或端口。';
     }
-    if (path == null ||
-        !path.startsWith('/') ||
-        path.contains(r'\') ||
-        path.split('/').skip(1).any(const {'', '.', '..'}.contains)) {
-      return '请填写本机 Unix 套接字的绝对路径，去掉重复的斜杠和相对目录。';
+    try {
+      validateUnixEndpoint(path ?? '');
+    } on FormatException catch (error) {
+      return error.message;
     }
   }
   return null;
@@ -202,11 +203,13 @@ Future<DaemonHealth> probeDaemonProfile(
 final class _ProbeOperation {
   final _cancelled = Completer<void>();
   ConnectionTask<Socket>? _pending;
+  UnixSocketConnection? _unix;
 
   void cancel() {
     if (_cancelled.isCompleted) return;
     _cancelled.complete();
     _pending?.cancel();
+    _unix?.cancel();
   }
 
   Future<void> _wait(Future<void> connection, Duration timeout) async {
@@ -238,24 +241,19 @@ final class _ProbeOperation {
           HistoryPipe.connect(HistoryPipe.desktop).then((pipe) => pipe.close()),
           timeout,
         );
+      } else if (profile.kind == DaemonEndpointKind.loopbackTcp) {
+        await _wait(
+          _connectAndClose(loopbackAddressFor(profile), profile.port!),
+          timeout,
+        );
       } else {
-        final InternetAddress address;
-        if (profile.kind == DaemonEndpointKind.loopbackTcp) {
-          address = loopbackAddressFor(profile);
-        } else {
-          if (Platform.isWindows) throw UnsupportedError('Unix socket');
-          final path =
-              profile.socketPath ??
-              _desktopDirectory()?.uri.resolve('history.sock').toFilePath();
-          if (path == null) {
-            return const DaemonHealth(
-              DaemonHealthState.unreachable,
-              reason: '无法确定本机套接字路径。',
-            );
-          }
-          address = InternetAddress(path, type: InternetAddressType.unix);
-        }
-        await _wait(_connectAndClose(address, profile.port ?? 0), timeout);
+        if (Platform.isWindows) throw UnsupportedError('Unix socket');
+        final path = profile.socketPath ?? defaultUnixEndpoint();
+        final unix = _unix = UnixSocketConnection();
+        await _wait(
+          unix.open(path).then((socket) => socket.destroy()),
+          timeout,
+        );
       }
       return DaemonHealth(
         DaemonHealthState.reachable,
@@ -268,16 +266,13 @@ final class _ProbeOperation {
         DaemonHealthState.unsupported,
         reason: '当前平台不支持 Unix 套接字，请使用本机端口转发。',
       );
-    } on DesktopDaemonMismatch {
-      return const DaemonHealth(
+    } on PipeDisconnected catch (error) {
+      return DaemonHealth(
         DaemonHealthState.unreachable,
-        reason: '本机服务与当前应用不匹配。',
+        reason: error.toString(),
       );
-    } on DesktopDaemonMissing {
-      return const DaemonHealth(
-        DaemonHealthState.unreachable,
-        reason: '未找到本机内置服务。',
-      );
+    } on FormatException catch (error) {
+      return DaemonHealth(DaemonHealthState.invalid, reason: error.message);
     } on Object {
       return DaemonHealth(
         DaemonHealthState.unreachable,

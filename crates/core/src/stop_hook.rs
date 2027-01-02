@@ -8,6 +8,7 @@ use flint_storage::{
 };
 use std::{
     io::{self, Read},
+    path::{Component, Path},
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -252,7 +253,155 @@ pub struct StopHookPreset {
     pub enabled: bool,
 }
 
+/// A root-level suggestion, never an approved check. The host must obtain
+/// explicit opt-in and revalidate the project and tool before any execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestedPreset {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub program: &'static str,
+    pub args: &'static [&'static str],
+    /// Fixed basenames only. No manifest text or user-provided paths.
+    pub trigger_files: Vec<&'static str>,
+    pub enabled: bool,
+}
+
 impl StopHook {
+    /// Suggest checks from root marker metadata only. Unlike the selectable
+    /// sandbox presets, these do not scan subprojects or register any checks.
+    pub fn suggest_presets(workspace_root: &Path) -> io::Result<Vec<SuggestedPreset>> {
+        // Check before absolute() can normalize away a parent component.
+        if workspace_root.as_os_str().is_empty()
+            || workspace_root
+                .components()
+                .any(|c| c == Component::ParentDir)
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let root = std::path::absolute(workspace_root)?;
+        #[cfg(windows)]
+        if !matches!(
+            root.components().next(),
+            Some(Component::Prefix(p))
+                if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))
+        ) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        // Bind all probes to the same directory even if a parent is renamed.
+        #[cfg(unix)]
+        let has = {
+            use flint_cli_host::unix_fs;
+            let dir = unix_fs::pin(&root)?;
+            move |name: &str| unix_fs::is_regular_file(&dir, name.as_ref())
+        };
+        #[cfg(not(unix))]
+        let _guards = crate::path_guard::lock_directories(&root)?;
+        #[cfg(not(unix))]
+        let has = |name: &str| presets::is_regular_marker(&root.join(name));
+        let mut suggestions = Vec::new();
+        let mut add = |name, description, program, args: &'static [&'static str], trigger_files| {
+            suggestions.push(SuggestedPreset {
+                name,
+                description,
+                program,
+                args,
+                trigger_files,
+                enabled: false,
+            });
+        };
+        if has("Cargo.toml")? {
+            add(
+                "Rust check",
+                "Check Rust code. Build scripts may run.",
+                "cargo",
+                &["check"],
+                vec!["Cargo.toml"],
+            );
+            add(
+                "Rust tests",
+                "Run Rust tests and build scripts.",
+                "cargo",
+                &["test"],
+                vec!["Cargo.toml"],
+            );
+        }
+        if has("package.json")? {
+            let mut markers = vec!["package.json"];
+            // Prefer pnpm to Yarn in mixed-lockfile checkouts. Never parse or
+            // interpolate package scripts, even when a test script is missing.
+            let (manager, type_args): (_, &'static [&'static str]) = if has("pnpm-lock.yaml")? {
+                markers.push("pnpm-lock.yaml");
+                ("pnpm", &["exec", "tsc", "--noEmit"])
+            } else if has("yarn.lock")? {
+                markers.push("yarn.lock");
+                ("yarn", &["run", "tsc", "--noEmit"])
+            } else {
+                (
+                    "npm",
+                    &["exec", "--offline", "--no", "--", "tsc", "--noEmit"],
+                )
+            };
+            add(
+                "Node.js tests",
+                "Run the project's test and lifecycle scripts.",
+                manager,
+                &["test"],
+                markers.clone(),
+            );
+            if has("tsconfig.json")? {
+                markers.push("tsconfig.json");
+                add(
+                    "TypeScript check",
+                    "Check types with the project's TypeScript compiler without emitting files.",
+                    manager,
+                    type_args,
+                    markers,
+                );
+            }
+        }
+        let mut python = Vec::new();
+        for name in ["pyproject.toml", "pytest.ini"] {
+            if has(name)? {
+                python.push(name);
+            }
+        }
+        if !python.is_empty() {
+            add(
+                "Python tests",
+                "Run pytest. Project plugins may load.",
+                "pytest",
+                &[],
+                python,
+            );
+        }
+        if has("pubspec.yaml")? {
+            add(
+                "Flutter analysis",
+                "Analyze Dart code in the Flutter project.",
+                "flutter",
+                &["analyze"],
+                vec!["pubspec.yaml"],
+            );
+            add(
+                "Flutter tests",
+                "Run Flutter project tests.",
+                "flutter",
+                &["test"],
+                vec!["pubspec.yaml"],
+            );
+        }
+        if has("go.mod")? {
+            add(
+                "Go tests",
+                "Run tests for all packages in the Go module.",
+                "go",
+                &["test", "./..."],
+                vec!["go.mod"],
+            );
+        }
+        Ok(suggestions)
+    }
+
     /// Inspect marker metadata at the root and up to two subproject levels.
     /// No manifest contents, executable discovery, approval or launch is involved.
     pub fn detect_presets(workspace_root: &std::path::Path) -> io::Result<Vec<StopHookPreset>> {

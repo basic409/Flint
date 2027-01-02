@@ -238,6 +238,15 @@ void main() {
 
     final oversized = LengthFrameDecoder(maxBytes: 3);
     expect(() => oversized.add([0, 0, 0, 4]), throwsFormatException);
+    Iterable<int> oversizedInput() sync* {
+      yield* [1, 0, 0, 1];
+      fail('Read payload after an oversized header');
+    }
+
+    expect(
+      () => LengthFrameDecoder.history().add(oversizedInput()),
+      throwsFormatException,
+    );
 
     final zero = LengthFrameDecoder();
     expect(() => zero.add([0, 0, 0, 0]), throwsFormatException);
@@ -320,6 +329,57 @@ void main() {
         throwsFormatException,
       );
     }
+  });
+
+  test('malformed replies discard parser input in all transports', () {
+    for (final bytes in [
+      [0, ...utf8.encode('/example/private/entry')],
+      [1, 255],
+    ]) {
+      expect(
+        () => decodeIpcResponse(
+          const DesktopCommandSessions(),
+          Uint8List.fromList(bytes),
+        ),
+        throwsA(
+          isA<FormatException>()
+              .having((error) => error.source, 'source', isNull)
+              .having(
+                (error) => error.toString(),
+                'message',
+                isNot(contains('/example')),
+              ),
+        ),
+      );
+    }
+  });
+
+  test('a bad coalesced reply preserves earlier FIFO results only', () {
+    final valid = encodeLengthFrame([0, 123, 125]);
+    final decoder = LengthFrameDecoder.history();
+    final frames = <Uint8List>[];
+    expect(
+      () => decoder.read(
+        Uint8List.fromList([...valid, 0xff, 0xff, 0xff, 0xff]),
+        frames.add,
+        maxFrames: 2,
+      ),
+      throwsFormatException,
+    );
+    expect(frames, [
+      [0, 123, 125],
+    ]);
+    decoder.reset();
+    frames.clear();
+    expect(
+      () => decoder.read(
+        Uint8List.fromList([...valid, 0]),
+        frames.add,
+        maxFrames: 1,
+      ),
+      throwsFormatException,
+    );
+    expect(frames, isEmpty);
   });
 
   test('validates Windows and Unix local endpoints', () {

@@ -39,7 +39,7 @@ const _catalog = DesktopReplyPriceCatalog(
       inputPrice: '0.15',
       outputPrice: '0.6',
       cacheReadPrice: '0.075',
-      catalogVersion: 'text-usd-2026-12',
+      catalogVersion: 'text-usd-2027-01',
     ),
   ],
 );
@@ -297,7 +297,7 @@ void main() {
     }
     await tester.enterText(model, 'OpenAI/GPT-4O-MINI');
     await tester.pumpAndSettle();
-    expect(find.text(r'内置参考价（2026-12）：输入 $0.15 / 输出 $0.6'), findsOneWidget);
+    expect(find.text(r'内置参考价（2027-01）：输入 $0.15 / 输出 $0.6'), findsOneWidget);
     expect(_value(tester, r'输入 $/1M'), isEmpty);
     await _tap(tester, '填入参考价');
     expect(_value(tester, r'输入 $/1M'), '0.15');

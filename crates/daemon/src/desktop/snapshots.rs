@@ -24,7 +24,16 @@ impl Desktop {
                             == crate::worktree::desktop_checkout(
                                 &self.owner.store,
                                 session,
-                                &row.turn_id,
+                                if self
+                                    .owner
+                                    .history
+                                    .owns_session_checkout(session, &row.turn_id)
+                                    .map_err(unavailable)?
+                                {
+                                    ""
+                                } else {
+                                    &row.turn_id
+                                },
                             ) =>
                 {
                     checkout
