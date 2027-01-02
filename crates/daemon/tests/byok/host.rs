@@ -600,6 +600,69 @@ async fn graceful_shutdown_drains_an_admitted_turn_after_reader_disconnect() -> 
 }
 
 #[tokio::test]
+async fn rate_limit_wait_is_woken_by_cancel_or_the_original_deadline() -> Test {
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut route = config(format!("http://{}/stream", listener.local_addr()?));
+        if !cancel {
+            // Longer than a 429's default cooldown, shorter than the capped hint.
+            route.timeout = Duration::from_millis(1600);
+        }
+        let host = ByokAskBackend::open(dir.path(), "对话", route).await?;
+        let (ready, response) = tokio::sync::oneshot::channel();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("first attempt");
+            read_request(&mut socket);
+            let hint = if cancel {
+                "86400"
+            } else {
+                "Thu, 31 Dec 2099 00:00:00 GMT"
+            };
+            write!(socket, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {hint}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("limited");
+            drop(socket);
+            ready.send(listener).expect("waiting client");
+        });
+        let stream = host.start(ask("limited")).await.expect("start");
+        let listener = timeout(EVENT_WAIT, response).await??;
+        peer.join().expect("provider");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if cancel {
+            host.control(BackendControl::Cancel {
+                task_id: "limited".into(),
+            })
+            .await
+            .expect("cancel");
+        }
+        let limit_ms = if cancel { 750 } else { 2500 };
+        let events = timeout(Duration::from_millis(limit_ms), collect(stream)).await?;
+        host.shutdown().await?;
+        listener.set_nonblocking(true)?;
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let db = History::read_only(dir.path())?;
+        let turn = db.page("对话", None, 1)?.remove(0);
+        assert!(turn.assistant_text.is_empty());
+        if cancel {
+            assert_eq!(turn.ask_state, Some(AskState::Cancelled));
+            assert!(matches!(
+                events.last().map(|e| &e.payload),
+                Some(Payload::TaskStateChanged {
+                    state: TaskState::Cancelled
+                })
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e.payload, Payload::Error { .. }))
+            );
+        } else {
+            assert_eq!(turn.ask_state, Some(AskState::TimedOut));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_shutdown_cancels_stalled_requests_and_replays_one_terminal() -> Test {
     use std::io::{ErrorKind, Read};
 

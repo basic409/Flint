@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../session_controller.dart';
+import 'choice_prompt.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 
@@ -13,7 +14,7 @@ import 'tokens.dart';
 /// Every mutating Git operation opens a dedicated `DesktopReviewSession` so the
 /// connection-bound `GitApproval` -> `ResolveGit` handshake runs on the exact
 /// same peer connection and closes cleanly afterward.
-class FlintGitPanel extends StatefulWidget {
+class FlintGitPanel extends StatelessWidget {
   const FlintGitPanel({
     super.key,
     required this.workspace,
@@ -31,20 +32,39 @@ class FlintGitPanel extends StatefulWidget {
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final VoidCallback? onBranchChanged;
 
+  // Drafts, focus and pending decisions all belong to one review context.
   @override
-  State<FlintGitPanel> createState() => _FlintGitPanelState();
+  Widget build(BuildContext context) => _RepositoryView(
+    key: ValueKey((
+      workspace?.workspaceId,
+      session?.feed.cursor.sessionId,
+      directWorkspace,
+    )),
+    panel: this,
+  );
 }
 
-class _FlintGitPanelState extends State<FlintGitPanel> {
+class _RepositoryView extends StatefulWidget {
+  const _RepositoryView({super.key, required this.panel});
+  final FlintGitPanel panel;
+
+  @override
+  State<_RepositoryView> createState() => _RepositoryViewState();
+}
+
+class _RepositoryViewState extends State<_RepositoryView> {
+  FlintGitPanel get panel => widget.panel;
+
+  final _scroll = ScrollController();
   bool _loading = false;
   bool _busy = false;
   String? get _mutationBlock {
     if (_busy) return '正在处理 Git 操作，请稍候';
-    if (widget.session?.generating.value != null) {
+    if (panel.session?.generating.value != null) {
       return runningHint('更改 Git 状态');
     }
-    if (widget.workspaceRunning) return '此项目有任务正在执行，停止或等待任务完成后可操作 Git';
-    if (widget.session?.compacting == true) return '正在压缩上下文，请稍候';
+    if (panel.workspaceRunning) return '此项目有任务正在执行，停止或等待任务完成后可操作 Git';
+    if (panel.session?.compacting == true) return '正在压缩上下文，请稍候';
     return null;
   }
 
@@ -74,10 +94,10 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   DesktopReplyGitApproval? _pendingApproval;
 
   Future<DesktopReply> _exec(DesktopCommand cmd) =>
-      (widget.command ?? HistoryPipe.command)(cmd);
+      (panel.command ?? HistoryPipe.command)(cmd);
 
   String? get _latestWorktreeTurnId {
-    final s = widget.session;
+    final s = panel.session;
     if (s == null || s.length == 0) return null;
     final turnId = s[0].turnId;
     if (turnId == null || turnId.isEmpty) return null;
@@ -94,19 +114,9 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   }
 
   @override
-  void didUpdateWidget(FlintGitPanel oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.workspace?.workspaceId != widget.workspace?.workspaceId ||
-        oldWidget.session?.feed.cursor.sessionId !=
-            widget.session?.feed.cursor.sessionId) {
-      unawaited(_closeReviewPipe());
-      unawaited(_refresh());
-    }
-  }
-
-  @override
   void dispose() {
     unawaited(_closeReviewPipe());
+    _scroll.dispose();
     _newBranchCtrl.dispose();
     _newBranchFocus.dispose();
     _commitMsgCtrl.dispose();
@@ -131,34 +141,23 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   }
 
   Future<void> _refresh() async {
-    final ws = widget.workspace;
-    if (ws == null || widget.directWorkspace) {
-      if (mounted) {
-        setState(() {
-          _branches = const [];
-          _remotes = const [];
-          _summary = null;
-          _loading = false;
-          _error = null;
-        });
-      }
-      return;
-    }
-    if (mounted) {
-      setState(() {
-        _loading = true;
-        _error = null;
-      });
-    }
+    final ws = panel.workspace;
+    if (ws == null || panel.directWorkspace) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
     try {
       final branchReply = await _exec(
         DesktopCommandGitBranches(workspaceId: ws.workspaceId),
       );
+      if (!mounted) return;
       final remoteReply = await _exec(
         DesktopCommandGitRemotes(workspaceId: ws.workspaceId),
       );
+      if (!mounted) return;
       DesktopReplyWorktreeSummary? summary;
-      final s = widget.session;
+      final s = panel.session;
       final turnId = _latestWorktreeTurnId;
       if (s != null && turnId != null) {
         try {
@@ -217,7 +216,15 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   }
 
   Future<void> _propose(DesktopCommand cmd) async {
-    if (_mutationBlock != null) return;
+    if (_mutationBlock != null || _pendingApproval != null) return;
+    for (final field in [
+      _newBranchFocus,
+      _commitMsgFocus,
+      _pushSourceFocus,
+      _pushTargetFocus,
+    ]) {
+      if (field.hasFocus) field.unfocus();
+    }
     setState(() {
       _busy = true;
       _error = null;
@@ -225,8 +232,13 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
       _compareUrl = null;
     });
     await _closeReviewPipe();
+    if (!mounted) return;
     try {
-      final pipe = await DesktopReviewSession.open(command: widget.command);
+      final pipe = await DesktopReviewSession.open(command: panel.command);
+      if (!mounted) {
+        await pipe.close();
+        return;
+      }
       _reviewPipe = pipe;
       final reply = await pipe.send(cmd);
       if (!mounted) {
@@ -234,6 +246,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
         return;
       }
       if (reply is DesktopReplyGitApproval) {
+        if (_scroll.hasClients) _scroll.jumpTo(0);
         setState(() {
           _pendingApproval = reply;
           _busy = false;
@@ -241,13 +254,14 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
         return;
       }
       await _closeReviewPipe();
+      if (!mounted) return;
       if (reply is DesktopReplyGitResult) {
         setState(() {
           _busy = false;
           _notice = '${reply.operation} 完成（HEAD ${_shortHash(reply.head)}）';
           _compareUrl = reply.compareUrl;
         });
-        widget.onBranchChanged?.call();
+        panel.onBranchChanged?.call();
         unawaited(_refresh());
       } else {
         setState(() => _busy = false);
@@ -310,7 +324,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
         }
       });
       if (approved) {
-        widget.onBranchChanged?.call();
+        panel.onBranchChanged?.call();
         unawaited(_refresh());
       }
     } on BackendErrorRejected catch (e) {
@@ -337,19 +351,19 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
   @override
   Widget build(BuildContext context) => ListenableBuilder(
     listenable: Listenable.merge([
-      widget.session?.generating,
-      widget.session?.compactionFeedback,
+      panel.session?.generating,
+      panel.session?.compactionFeedback,
     ]),
     builder: (context, _) => _buildPanel(context),
   );
 
   Widget _buildPanel(BuildContext context) {
     final p = FlintPalette.of(context);
-    final ws = widget.workspace;
-    if (ws == null || widget.directWorkspace) {
+    final ws = panel.workspace;
+    if (ws == null || panel.directWorkspace) {
       return Center(
-        child: Padding(
-          padding: const EdgeInsets.all(24),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             spacing: 8,
@@ -382,8 +396,12 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
         ? -1
         : localBranches.indexOf(currentBranch);
 
+    final blocked = _pendingApproval == null
+        ? _mutationBlock
+        : '请先处理待审批的 Git 操作';
     return ListView(
-      padding: const EdgeInsets.fromLTRB(14, 4, 14, 20),
+      controller: _scroll,
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 16),
       children: [
         Row(
           spacing: 8,
@@ -391,8 +409,6 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
             Expanded(
               child: Text(
                 ws.displayName,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
                 style: FlintText.style(
                   size: 13,
                   weight: FontWeight.w600,
@@ -405,7 +421,12 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
               icon: FlintGlyph.refresh,
               tooltip: '刷新 Git 状态',
               disabledTooltip: '正在更新 Git 状态，请稍候',
-              onPressed: _loading || _busy ? null : () => unawaited(_refresh()),
+              onPressed: _loading || _busy
+                  ? null
+                  : () {
+                      panel.onBranchChanged?.call();
+                      unawaited(_refresh());
+                    },
             ),
           ],
         ),
@@ -438,19 +459,13 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
           expanded: _pendingApproval != null,
           child: _pendingApproval == null
               ? const SizedBox.shrink()
-              : _GitApprovalCard(
-                  approval: _pendingApproval!,
-                  busy: _busy,
-                  approveDisabledTooltip: _mutationBlock,
-                  onApprove: () => unawaited(_resolveApproval(true)),
-                  onDeny: () => unawaited(_resolveApproval(false)),
-                ),
+              : _approvalCard(_pendingApproval!),
         ),
         // Section 1: Branches
         _GitCard(
-          child: Column(
+          content: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 10,
+            spacing: 12,
             children: [
               Row(
                 spacing: 8,
@@ -470,8 +485,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                     size: FlintButtonSize.toolbar,
                     label: _showCreateBranch ? '收起' : '新建分支',
                     tonal: true,
-                    disabledTooltip: _mutationBlock,
-                    onPressed: _mutationBlock != null
+                    disabledTooltip: blocked,
+                    onPressed: blocked != null
                         ? null
                         : () => setState(
                             () => _showCreateBranch = !_showCreateBranch,
@@ -480,48 +495,45 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                 ],
               ),
               if (localBranches.isNotEmpty)
-                Row(
+                Wrap(
+                  alignment: WrapAlignment.spaceBetween,
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 8,
+                  runSpacing: 8,
                   children: [
-                    Flexible(
-                      child: FlintPopoverMenu(
-                        compact: true,
-                        label: currentBranch?.name ?? '选择分支',
-                        options: [for (final b in localBranches) b.name],
-                        index: currentIdx,
-                        disabledTooltip:
-                            widget.session?.generating.value != null
-                            ? runningHint('切换分支')
-                            : _mutationBlock,
-                        showLockBadge: true,
-                        onSelected: _mutationBlock != null
-                            ? null
-                            : (i) {
-                                final target = localBranches[i];
-                                if (target.current) return;
-                                unawaited(
-                                  _propose(
-                                    DesktopCommandGitSwitchBranch(
-                                      workspaceId: ws.workspaceId,
-                                      branch: target.name,
-                                      create: false,
-                                    ),
+                    FlintPopoverMenu(
+                      compact: true,
+                      label: currentBranch?.name ?? '选择分支',
+                      options: [for (final b in localBranches) b.name],
+                      index: currentIdx,
+                      disabledTooltip: panel.session?.generating.value != null
+                          ? runningHint('切换分支')
+                          : blocked,
+                      showLockBadge: true,
+                      onSelected: blocked != null
+                          ? null
+                          : (i) {
+                              final target = localBranches[i];
+                              if (target.current) return;
+                              unawaited(
+                                _propose(
+                                  DesktopCommandGitSwitchBranch(
+                                    workspaceId: ws.workspaceId,
+                                    branch: target.name,
+                                    create: false,
                                   ),
-                                );
-                              },
-                      ),
+                                ),
+                              );
+                            },
                     ),
                     if (currentBranch?.ahead != null ||
                         currentBranch?.behind != null)
-                      ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 88),
-                        child: Text(
-                          '↑${currentBranch?.ahead ?? 0} ↓${currentBranch?.behind ?? 0}',
-                          style: FlintText.style(
-                            size: 12,
-                            color: p.muted,
-                            monospace: true,
-                          ),
+                      Text(
+                        '↑${currentBranch?.ahead ?? 0} ↓${currentBranch?.behind ?? 0}',
+                        style: FlintText.style(
+                          size: 12,
+                          color: p.muted,
+                          monospace: true,
                         ),
                       ),
                   ],
@@ -531,40 +543,38 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   _loading ? '正在加载分支…' : '未检测到本地分支',
                   style: FlintText.style(size: 12, color: p.muted),
                 ),
-              FlintAccordion(
-                expanded: _showCreateBranch,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  spacing: 8,
-                  children: [
-                    FlintField(
-                      controller: _newBranchCtrl,
-                      focusNode: _newBranchFocus,
-                      hint: '新分支名称，例如 feat/ui',
-                      onRail: true,
-                    ),
-                    FlintButton(
-                      label: '创建并切换',
-                      primary: true,
-                      disabledTooltip: _mutationBlock,
-                      onPressed: _mutationBlock != null
-                          ? null
-                          : () {
-                              final name = _newBranchCtrl.text.trim();
-                              if (name.isEmpty) return;
-                              unawaited(
-                                _propose(
-                                  DesktopCommandGitSwitchBranch(
-                                    workspaceId: ws.workspaceId,
-                                    branch: name,
-                                    create: true,
-                                  ),
-                                ),
-                              );
-                            },
-                    ),
-                  ],
-                ),
+            ],
+          ),
+          expanded: _showCreateBranch,
+          form: Column(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            spacing: 8,
+            children: [
+              FlintField(
+                controller: _newBranchCtrl,
+                focusNode: _newBranchFocus,
+                hint: '新分支名称，例如 feat/ui',
+                onRail: true,
+              ),
+              FlintButton(
+                label: '创建并切换',
+                primary: true,
+                disabledTooltip: blocked,
+                onPressed: blocked != null
+                    ? null
+                    : () {
+                        final name = _newBranchCtrl.text.trim();
+                        if (name.isEmpty) return;
+                        unawaited(
+                          _propose(
+                            DesktopCommandGitSwitchBranch(
+                              workspaceId: ws.workspaceId,
+                              branch: name,
+                              create: true,
+                            ),
+                          ),
+                        );
+                      },
               ),
             ],
           ),
@@ -572,51 +582,66 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
         // Section 2: Active Task Worktree Delivery
         if (_summary case final sum?)
           _GitCard(
-            child: Column(
+            content: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 10,
+              spacing: 12,
               children: [
-                Row(
+                Text(
+                  '任务工作树 · ${sum.branch}',
+                  style: FlintText.style(
+                    size: 14,
+                    weight: FontWeight.w600,
+                    color: p.fg,
+                  ),
+                ),
+                Wrap(
                   spacing: 8,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.spaceBetween,
                   children: [
-                    Expanded(
-                      child: Text(
-                        '任务工作树 · ${sum.branch}',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 13,
-                          weight: FontWeight.w600,
-                          color: p.fg,
+                    Text(
+                      '${sum.filesChanged} 个改动文件',
+                      style: FlintText.style(
+                        size: 12,
+                        color: p.muted,
+                        monospace: true,
+                      ),
+                    ),
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        Text(
+                          '+${sum.insertions}',
+                          style: FlintText.style(
+                            size: 12,
+                            weight: FontWeight.w600,
+                            color: p.diffAddFg,
+                            monospace: true,
+                          ),
                         ),
-                      ),
-                    ),
-                    Text(
-                      '+${sum.insertions}',
-                      style: FlintText.style(
-                        size: 12,
-                        weight: FontWeight.w600,
-                        color: p.diffAddFg,
-                        monospace: true,
-                      ),
-                    ),
-                    Text(
-                      '-${sum.deletions}',
-                      style: FlintText.style(
-                        size: 12,
-                        weight: FontWeight.w600,
-                        color: p.diffDelFg,
-                        monospace: true,
-                      ),
+                        Text(
+                          '-${sum.deletions}',
+                          style: FlintText.style(
+                            size: 12,
+                            weight: FontWeight.w600,
+                            color: p.diffDelFg,
+                            monospace: true,
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
                 Text(
-                  '基准 ${_shortHash(sum.baseCommit)} -> HEAD ${_shortHash(sum.head)} · '
-                  '${sum.filesChanged} 个改动文件 · '
+                  '基准 ${_shortHash(sum.baseCommit)} → HEAD ${_shortHash(sum.head)}\n'
                   '${sum.dirty ? '有未提交变更' : '工作树干净'} · '
                   '${sum.canFastForward ? '可快进合并' : '需核对合并'}',
-                  style: FlintText.style(size: 12, color: p.muted, height: 1.4),
+                  style: FlintText.style(
+                    size: 12,
+                    color: p.muted,
+                    monospace: true,
+                    height: 1.5,
+                  ),
                 ),
                 if (sum.commits.isNotEmpty)
                   Column(
@@ -636,22 +661,21 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                         ),
                     ],
                   ),
-                Row(
-                  spacing: 6,
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  spacing: 8,
                   children: [
-                    Expanded(
-                      child: FlintField(
-                        controller: _commitMsgCtrl,
-                        focusNode: _commitMsgFocus,
-                        hint: '输入提交说明（Commit Message）',
-                        onRail: true,
-                      ),
+                    FlintField(
+                      controller: _commitMsgCtrl,
+                      focusNode: _commitMsgFocus,
+                      hint: '输入提交说明（Commit Message）',
+                      onRail: true,
                     ),
                     FlintButton(
                       label: '提交',
                       primary: true,
-                      disabledTooltip: _mutationBlock,
-                      onPressed: _mutationBlock != null
+                      disabledTooltip: blocked,
+                      onPressed: blocked != null
                           ? null
                           : () {
                               final msg = _commitMsgCtrl.text.trim();
@@ -670,16 +694,16 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                   ],
                 ),
                 Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
+                  spacing: 8,
+                  runSpacing: 8,
                   children: [
                     FlintButton(
                       size: FlintButtonSize.toolbar,
                       label: '合并回 ${currentBranch?.name ?? 'main'}',
                       tooltip: '合并回 ${currentBranch?.name ?? 'main'}',
                       tonal: true,
-                      disabledTooltip: _mutationBlock,
-                      onPressed: _mutationBlock != null
+                      disabledTooltip: blocked,
+                      onPressed: blocked != null
                           ? null
                           : () => unawaited(
                               _propose(
@@ -695,8 +719,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       size: FlintButtonSize.toolbar,
                       label: '清理工作树',
                       danger: true,
-                      disabledTooltip: _mutationBlock,
-                      onPressed: _mutationBlock != null
+                      disabledTooltip: blocked,
+                      onPressed: blocked != null
                           ? null
                           : () => unawaited(
                               _propose(
@@ -715,9 +739,9 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
           ),
         // Section 3: Remotes and push approval
         _GitCard(
-          child: Column(
+          content: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 10,
+            spacing: 12,
             children: [
               Row(
                 spacing: 8,
@@ -738,8 +762,8 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       size: FlintButtonSize.toolbar,
                       label: _showPushForm ? '收起' : '推送分支',
                       tonal: true,
-                      disabledTooltip: _mutationBlock,
-                      onPressed: _mutationBlock != null
+                      disabledTooltip: blocked,
+                      onPressed: blocked != null
                           ? null
                           : () =>
                                 setState(() => _showPushForm = !_showPushForm),
@@ -755,7 +779,7 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                 for (final r in _remotes)
                   Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 2,
+                    spacing: 4,
                     children: [
                       Text(
                         r.name,
@@ -767,75 +791,67 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
                       ),
                       Text(
                         r.url,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
                         style: FlintText.style(
-                          size: 11,
+                          size: 12,
                           color: p.muted,
                           monospace: true,
                         ),
                       ),
                     ],
                   ),
-              FlintAccordion(
-                expanded: _showPushForm && _remotes.isNotEmpty,
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: 10,
-                  children: [
-                    Align(
-                      alignment: Alignment.centerLeft,
-                      child: FlintPopoverMenu(
-                        label:
-                            _selectedRemote ?? _remotes.firstOrNull?.name ?? '',
-                        options: [for (final r in _remotes) r.name],
-                        index: _remotes.indexWhere(
-                          (r) => r.name == _selectedRemote,
-                        ),
-                        onSelected: (i) =>
-                            setState(() => _selectedRemote = _remotes[i].name),
-                      ),
-                    ),
-                    FlintField(
-                      controller: _pushSourceCtrl,
-                      focusNode: _pushSourceFocus,
-                      hint: '源分支（例如 main）',
-                      onRail: true,
-                    ),
-                    FlintField(
-                      controller: _pushTargetCtrl,
-                      focusNode: _pushTargetFocus,
-                      hint: '目标分支（例如 main）',
-                      onRail: true,
-                    ),
-                    Align(
-                      alignment: Alignment.centerRight,
-                      child: FlintButton(
-                        label: '发起推送审批',
-                        primary: true,
-                        disabledTooltip: _mutationBlock,
-                        onPressed: _mutationBlock != null
-                            ? null
-                            : () {
-                                final remote =
-                                    _selectedRemote ?? _remotes.first.name;
-                                final src = _pushSourceCtrl.text.trim();
-                                final dst = _pushTargetCtrl.text.trim();
-                                if (src.isEmpty || dst.isEmpty) return;
-                                unawaited(
-                                  _propose(
-                                    DesktopCommandGitPush(
-                                      workspaceId: ws.workspaceId,
-                                      remote: remote,
-                                      sourceBranch: src,
-                                      targetBranch: dst,
-                                    ),
-                                  ),
-                                );
-                              },
-                      ),
-                    ),
-                  ],
+            ],
+          ),
+          expanded: _showPushForm && _remotes.isNotEmpty,
+          form: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 12,
+            children: [
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FlintPopoverMenu(
+                  label: _selectedRemote ?? _remotes.firstOrNull?.name ?? '',
+                  options: [for (final r in _remotes) r.name],
+                  index: _remotes.indexWhere((r) => r.name == _selectedRemote),
+                  onSelected: (i) =>
+                      setState(() => _selectedRemote = _remotes[i].name),
+                ),
+              ),
+              FlintField(
+                controller: _pushSourceCtrl,
+                focusNode: _pushSourceFocus,
+                hint: '源分支（例如 main）',
+                onRail: true,
+              ),
+              FlintField(
+                controller: _pushTargetCtrl,
+                focusNode: _pushTargetFocus,
+                hint: '目标分支（例如 main）',
+                onRail: true,
+              ),
+              Align(
+                alignment: Alignment.centerRight,
+                child: FlintButton(
+                  label: '发起推送审批',
+                  primary: true,
+                  disabledTooltip: blocked,
+                  onPressed: blocked != null
+                      ? null
+                      : () {
+                          final remote = _selectedRemote ?? _remotes.first.name;
+                          final src = _pushSourceCtrl.text.trim();
+                          final dst = _pushTargetCtrl.text.trim();
+                          if (src.isEmpty || dst.isEmpty) return;
+                          unawaited(
+                            _propose(
+                              DesktopCommandGitPush(
+                                workspaceId: ws.workspaceId,
+                                remote: remote,
+                                sourceBranch: src,
+                                targetBranch: dst,
+                              ),
+                            ),
+                          );
+                        },
                 ),
               ),
             ],
@@ -844,23 +860,67 @@ class _FlintGitPanelState extends State<FlintGitPanel> {
       ],
     );
   }
+
+  Widget _approvalCard(DesktopReplyGitApproval approval) => Padding(
+    padding: const EdgeInsets.only(bottom: 12),
+    child: FlintDecisionCard(
+      key: ValueKey(approval.requestId),
+      title: '待审批 · ${approval.operation}',
+      details: [
+        ('目标', approval.target),
+        if (approval.arguments.isNotEmpty)
+          ('参数', approval.arguments.join(' · ')),
+        ('影响', approval.impact),
+        if (approval.commits.isNotEmpty)
+          (
+            '涉及提交',
+            [
+              for (final c in approval.commits)
+                '${_shortHash(c.hash)}  ${c.subject}',
+            ].join('\n'),
+          ),
+      ],
+      risk: approval.risk,
+      confirmLabel: '批准执行',
+      disabledReason: _mutationBlock,
+      onConfirm: _mutationBlock == null
+          ? () => unawaited(_resolveApproval(true))
+          : null,
+      onReject: _busy ? null : () => unawaited(_resolveApproval(false)),
+    ),
+  );
 }
 
 class _GitCard extends StatelessWidget {
-  const _GitCard({required this.child});
-  final Widget child;
+  const _GitCard({required this.content, this.expanded = false, this.form});
+  final Widget content;
+  final bool expanded;
+  final Widget? form;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.only(bottom: 12),
       padding: const EdgeInsets.all(12),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(FlintButtonSize.radius + 12),
+        borderRadius: BorderRadius.circular(12),
       ),
-      child: child,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          content,
+          if (form != null)
+            FlintAccordion(
+              expanded: expanded,
+              child: Padding(
+                padding: const EdgeInsets.only(top: 12),
+                child: form!,
+              ),
+            ),
+        ],
+      ),
     );
   }
 }
@@ -884,150 +944,43 @@ class _GitBanner extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
         color: danger ? p.dangerBg : p.surface,
-        borderRadius: BorderRadius.circular(10),
+        borderRadius: BorderRadius.circular(12),
       ),
       child: Row(
         spacing: 8,
         children: [
           Expanded(
-            child: Text(
-              text,
-              style: FlintText.style(
-                size: 12,
-                color: danger ? p.dangerFg : p.fg,
-              ),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text(
+                  text,
+                  style: FlintText.style(
+                    size: 12,
+                    color: danger ? p.dangerFg : p.fg,
+                  ),
+                ),
+                if (actionLabel != null && onAction != null)
+                  FlintButton(
+                    size: FlintButtonSize.compact,
+                    label: actionLabel!,
+                    tonal: true,
+                    onPressed: onAction,
+                  ),
+              ],
             ),
           ),
-          if (actionLabel != null && onAction != null)
-            FlintButton(
-              size: FlintButtonSize.compact,
-              label: actionLabel!,
-              tonal: true,
-              onPressed: onAction,
-            ),
           FlintButton(
             size: FlintButtonSize.compact,
             icon: FlintGlyph.close,
             tooltip: '关闭',
             onPressed: onDismiss,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _GitApprovalCard extends StatelessWidget {
-  const _GitApprovalCard({
-    required this.approval,
-    required this.busy,
-    required this.approveDisabledTooltip,
-    required this.onApprove,
-    required this.onDeny,
-  });
-
-  final DesktopReplyGitApproval approval;
-  final bool busy;
-  final String? approveDisabledTooltip;
-  final VoidCallback onApprove;
-  final VoidCallback onDeny;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: p.dangerBg,
-        borderRadius: BorderRadius.circular(FlintButtonSize.radius + 12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        spacing: 6,
-        children: [
-          Row(
-            spacing: 6,
-            children: [
-              FlintIcon(FlintGlyph.shield, size: 14, color: p.dangerFg),
-              Expanded(
-                child: Text(
-                  '待审批 · ${approval.operation}',
-                  style: FlintText.style(
-                    size: 13,
-                    weight: FontWeight.w600,
-                    color: p.dangerFg,
-                  ),
-                ),
-              ),
-            ],
-          ),
-          Text(
-            '目标：${approval.target}',
-            style: FlintText.style(size: 12, color: p.fg, monospace: true),
-          ),
-          if (approval.arguments.isNotEmpty)
-            Text(
-              '参数：${approval.arguments.join(' · ')}',
-              style: FlintText.style(size: 12, color: p.muted, monospace: true),
-            ),
-          Text(
-            '影响：${approval.impact}',
-            style: FlintText.style(size: 12, color: p.fg),
-          ),
-          Text(
-            '风险：${approval.risk}',
-            style: FlintText.style(size: 12, color: p.dangerFg),
-          ),
-          if (approval.commits.isNotEmpty)
-            Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              spacing: 2,
-              children: [
-                Text(
-                  '涉及提交（${approval.commits.length}）：',
-                  style: FlintText.style(
-                    size: 11,
-                    weight: FontWeight.w600,
-                    color: p.muted,
-                  ),
-                ),
-                for (final c in approval.commits.take(6))
-                  Text(
-                    '${c.hash.length > 8 ? c.hash.substring(0, 8) : c.hash}  ${c.subject}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: FlintText.style(
-                      size: 11,
-                      color: p.fg,
-                      monospace: true,
-                    ),
-                  ),
-              ],
-            ),
-          const SizedBox(height: 4),
-          Wrap(
-            runSpacing: 8,
-            alignment: WrapAlignment.end,
-            spacing: 8,
-            children: [
-              FlintButton(
-                label: '拒绝',
-                tonal: true,
-                disabledTooltip: '正在处理 Git 操作，请稍候',
-                onPressed: busy ? null : onDeny,
-              ),
-              FlintButton(
-                label: '批准执行',
-                danger: true,
-                disabledTooltip: approveDisabledTooltip,
-                onPressed: approveDisabledTooltip != null ? null : onApprove,
-              ),
-            ],
           ),
         ],
       ),
