@@ -140,7 +140,6 @@ impl<'a> Workspace<'a> {
 }
 
 pub(super) struct Turn<'a> {
-    pub retry_wake: Arc<tokio::sync::Notify>,
     pub loop_guard: loop_guard::LoopGuard,
     pub output: &'a Arc<flint_cli_host::Capture>,
     pub allowance: super::summary::Allowance,
@@ -462,8 +461,7 @@ pub(super) fn run(
     let result = closed.and(result);
     seal()?;
     let outcome = match &result {
-        Ok(answer) if turn.cancellation.is_cancelled() => {
-            let _ = answer;
+        Ok(_) | Err(ExecutionError::Byok(_)) if turn.cancellation.is_cancelled() => {
             AskOutcome::Cancelled
         }
         Ok(answer) => AskOutcome::Answered(answer),
@@ -701,7 +699,6 @@ impl Turn<'_> {
             } = stream::Step {
                 client: self.client,
                 cancellation: &self.cancellation,
-                retry_wake: &self.retry_wake,
                 deadline: tokio::time::Instant::from_std(deadline),
                 writer: &mut self.writer,
                 notify: self.notify,
@@ -709,12 +706,7 @@ impl Turn<'_> {
                 first: step == 0,
                 staged: delegated || staged,
             }
-            .run(
-                &runtime,
-                prepared,
-                || chat.prepare_with_rules(transcript, self.rules, allow_write),
-                &mut bytes,
-            )?;
+            .run(&runtime, prepared, &mut bytes)?;
             if !delegated && !staged {
                 answer.push_str(&step_text);
             }

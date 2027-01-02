@@ -18,7 +18,7 @@ use std::{
     thread,
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 
 mod cli;
 pub(crate) use cli::capabilities as cli_capabilities;
@@ -115,7 +115,6 @@ type Admission = std::result::Result<u64, BackendError>;
 struct Job {
     task: StartTask,
     cancellation: CancellationToken,
-    retry_wake: Arc<Notify>,
     admitted: oneshot::Sender<Admission>,
     approval: harness::Inbox,
     trim: harness::Trim,
@@ -124,18 +123,8 @@ struct Job {
 struct Active {
     task_id: String,
     cancellation: CancellationToken,
-    retry_wake: Arc<Notify>,
     approval: harness::Port,
     trim: harness::Trim,
-}
-
-impl Active {
-    fn cancel(&self) {
-        self.cancellation.cancel();
-        // The transport owns the token's async waiter. Wake the single
-        // session worker too, including cancellation just before it sleeps.
-        self.retry_wake.notify_one();
-    }
 }
 
 type Slot = Arc<Mutex<Option<Active>>>;
@@ -369,7 +358,7 @@ impl SessionBackend {
             .map_err(|_| ExecutionError::Worker)
             .map(|slot| {
                 if let Some(active) = slot.as_ref() {
-                    active.cancel();
+                    active.cancellation.cancel();
                 }
             })
     }
@@ -403,14 +392,12 @@ impl SessionBackend {
             return Err(unavailable());
         }
         let cancellation = CancellationToken::new();
-        let retry_wake = Arc::new(Notify::new());
         let (port, approval) = harness::approval_channel();
         let trim = harness::Trim::default();
         let active = Active {
             trim: trim.clone(),
             task_id: task.task_id.clone(),
             cancellation: cancellation.clone(),
-            retry_wake: Arc::clone(&retry_wake),
             approval: port,
         };
         let (admitted, reply) = oneshot::channel();
@@ -419,7 +406,6 @@ impl SessionBackend {
                 trim,
                 task,
                 cancellation,
-                retry_wake,
                 admitted,
                 approval,
             })
@@ -472,7 +458,6 @@ fn run_job(
         trim,
         task,
         cancellation,
-        retry_wake,
         admitted,
         approval,
     } = job;
@@ -606,7 +591,6 @@ fn run_job(
         let result = harness::run(
             harness::Turn {
                 allowance,
-                retry_wake,
                 loop_guard: Default::default(),
                 trim,
                 output: desktop.ok_or(ExecutionError::State)?.output,
@@ -642,7 +626,6 @@ fn run_job(
         stream::Step {
             client,
             cancellation: &cancellation,
-            retry_wake: &retry_wake,
             deadline: tokio::time::Instant::from_std(allowance.deadline),
             writer: &mut writer,
             notify,
@@ -650,16 +633,13 @@ fn run_job(
             first: true,
             staged: false,
         }
-        .run(
-            &runtime,
-            plain.ok_or(ExecutionError::State)?,
-            || chat.prepare_step(&flint_core::ToolConversation::new(chat.format), None, false),
-            &mut 0,
-        )
+        .run(&runtime, plain.ok_or(ExecutionError::State)?, &mut 0)
     })();
     seal()?;
     let outcome = match &result {
-        Ok(_) if cancellation.is_cancelled() => AskOutcome::Cancelled,
+        Ok(_) | Err(ExecutionError::Byok(_)) if cancellation.is_cancelled() => {
+            AskOutcome::Cancelled
+        }
         Ok(step) if step.round.is_none() && !step.text.trim().is_empty() => {
             AskOutcome::Answered(&step.text)
         }
@@ -756,7 +736,7 @@ impl AgentBackend for SessionBackend {
             }
             match command {
                 BackendControl::Cancel { .. } => {
-                    active.cancel();
+                    active.cancellation.cancel();
                     Ok(())
                 }
                 BackendControl::Reply {

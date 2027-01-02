@@ -55,6 +55,7 @@ impl LoopGuard {
                 | "git_read"
                 | "git_diff_stat"
                 | "symbol_outline"
+                | "windows_shell"
         ) {
             Outcome::Read(blake3::hash(output.as_bytes()))
         } else {
