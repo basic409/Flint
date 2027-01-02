@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/rendering.dart' show RenderAbstractViewport;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -195,7 +196,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
         _hits = hits;
         _loading = false;
       });
-      if (_selectionMoved) _revealSelection(forward: true);
+      if (_selectionMoved) _revealSelection();
     } on BackendErrorRejected {
       if (!mounted || token != _seq) return;
       setState(() {
@@ -223,21 +224,26 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
 
   void _select(int index, {bool hover = false}) {
     _selectionMoved = true;
-    final forward = index > _selectedIndex;
-    if (_selectedIndex != index) setState(() => _selectedIndex = index);
-    if (!hover) _revealSelection(forward: forward);
+    if (hover && _selectedIndex == index) return;
+    setState(() => _selectedIndex = index);
+    if (!hover) _revealSelection();
   }
 
-  void _revealSelection({required bool forward}) {
+  void _revealSelection() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final context = _selectedKey.currentContext;
       if (mounted && context != null) {
+        // After manual scrolling even ArrowDown can target a row above view.
+        final target = context.findRenderObject()!;
+        final viewport = RenderAbstractViewport.of(target);
+        final position = Scrollable.of(context).position;
+        final top = viewport.getOffsetToReveal(target, 0).offset;
         unawaited(
-          Scrollable.ensureVisible(
-            context,
-            alignmentPolicy: forward
-                ? ScrollPositionAlignmentPolicy.keepVisibleAtEnd
-                : ScrollPositionAlignmentPolicy.keepVisibleAtStart,
+          position.ensureVisible(
+            target,
+            alignmentPolicy: top < position.pixels
+                ? ScrollPositionAlignmentPolicy.keepVisibleAtStart
+                : ScrollPositionAlignmentPolicy.keepVisibleAtEnd,
           ),
         );
       }
@@ -294,30 +300,44 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final cmds = _filteredCommands;
+    final hits = _hits;
+    // An edit or an async response can replace these lists before the next
+    // frame. Pointer events still hit the rows from the previous layout.
+    bool rowsAreCurrent() =>
+        identical(hits, _hits) && identical(cmds, _filteredCommands);
     final hasQuery = _query.isNotEmpty && !_composing;
     final status =
         _error ??
         (_loading
             ? (_indexing ? '正在准备历史索引…' : '正在检索…')
-            : hasQuery && _hits.isEmpty && cmds.isEmpty
+            : hasQuery && hits.isEmpty && cmds.isEmpty
             ? '没有匹配的历史记录或命令'
             : null);
 
     Widget row(int index, Widget child) {
       final selected = index == _selectedIndex;
+      final item = index < hits.length
+          ? hits[index]
+          : cmds[index - hits.length].command.id;
       return Semantics(
-        key: selected ? _selectedKey : null,
+        key: ValueKey((index, item)),
         button: true,
         selected: selected,
         liveRegion: selected,
         child: MouseRegion(
           cursor: SystemMouseCursors.click,
           // A stationary pointer must not steal selection during key scrolling.
-          onHover: (_) => _select(index, hover: true),
+          onHover: (_) {
+            if (rowsAreCurrent()) _select(index, hover: true);
+          },
           child: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: () => _activate(index),
+            onTap: () {
+              if (rowsAreCurrent()) _activate(index);
+            },
             child: DecoratedBox(
+              // Only move the scroll target, never a pending tap recognizer.
+              key: selected ? _selectedKey : null,
               // Switch immediately, so even mid-frame only one row is lit.
               decoration: BoxDecoration(
                 color: selected ? p.popoverActive : Colors.transparent,
@@ -378,6 +398,9 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
         onFilter: _refilter,
         onClose: widget.onClose,
         child: SingleChildScrollView(
+          // A new query or filter starts at the first row, even if results
+          // arrive before the empty state has been laid out.
+          key: ValueKey(_seq),
           padding: const EdgeInsets.fromLTRB(8, 4, 8, 8),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -393,15 +416,15 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                     ),
                   ),
                 ),
-              if (_hits.isNotEmpty) ...[
-                heading('历史对话匹配（${_hits.length}）'),
-                for (var i = 0; i < _hits.length; i++)
-                  row(i, _SearchHitTile(hit: _hits[i], query: _query)),
+              if (hits.isNotEmpty) ...[
+                heading('历史对话匹配（${hits.length}）'),
+                for (var i = 0; i < hits.length; i++)
+                  row(i, _SearchHitTile(hit: hits[i], query: _query)),
               ],
               if (cmds.isNotEmpty) ...[
                 heading('快捷命令', hint: hasQuery ? null : '输入关键词，搜索会话标题与全文'),
                 for (var i = 0; i < cmds.length; i++)
-                  row(_hits.length + i, _CommandTile(match: cmds[i])),
+                  row(hits.length + i, _CommandTile(match: cmds[i])),
               ],
             ],
           ),

@@ -19,10 +19,11 @@ Future<void> _mount(
   WidgetTester tester, {
   VoidCallback? toggle,
   int hitCount = 1,
+  Size size = const Size(1440, 900),
   bool disableAnimations = false,
   Brightness brightness = Brightness.light,
 }) async {
-  await tester.binding.setSurfaceSize(const Size(1440, 900));
+  await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     MaterialApp(
@@ -127,6 +128,9 @@ void _checkSurface(WidgetTester tester, FlintPalette p) {
   for (final shape in objects.whereType<RenderPhysicalShape>()) {
     expect(shape.elevation, 0);
   }
+  for (final model in objects.whereType<RenderPhysicalModel>()) {
+    expect(model.elevation, 0);
+  }
   for (final region in objects.whereType<MouseTrackerAnnotation>()) {
     expect(region.cursor, isNot(SystemMouseCursors.forbidden));
   }
@@ -199,6 +203,111 @@ void main() {
       _expectSelected('打开设置');
     },
   );
+
+  testWidgets('a hover from the previous frame cannot select a stale index', (
+    tester,
+  ) async {
+    await _mount(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    final oldRow = find.descendant(of: _palette, matching: find.text('打开设置'));
+    final point = tester.getCenter(oldRow);
+    // The controller is synchronous, but hit testing still sees the old rows.
+    tester.widget<TextField>(_input).controller!.text = '历史';
+    await mouse.moveTo(point);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    _expectSelected('主题设置');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pump();
+    expect(_palette, findsNothing);
+  });
+
+  testWidgets('a tap cannot run a replacement command at the same index', (
+    tester,
+  ) async {
+    var runs = 0;
+    await _mount(tester, toggle: () => runs++);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
+    final first = find.descendant(of: _palette, matching: find.text('新建会话'));
+    final point = tester.getCenter(first);
+    tester.widget<TextField>(_input).controller!.text = '主题';
+    await tester.tapAt(point);
+    await tester.pump();
+    expect(runs, 0);
+    _expectSelected('切换到暗色主题');
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+  });
+
+  testWidgets('a held click cannot follow the highlight to a different row', (
+    tester,
+  ) async {
+    var runs = 0;
+    await _mount(tester, toggle: () => runs++);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
+    final first = find.descendant(of: _palette, matching: find.text('新建会话'));
+    final gesture = await tester.startGesture(tester.getCenter(first));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pump();
+    _expectSelected('切换到暗色主题');
+    await gesture.up();
+    await tester.pumpAndSettle();
+    expect(runs, 0);
+  });
+
+  testWidgets('filtering a scrolled list reveals the first result at 720p', (
+    tester,
+  ) async {
+    await _mount(tester, size: const Size(1280, 720), hitCount: 25);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(_input, '历史');
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.end);
+    await tester.pumpAndSettle();
+    expect(find.text('历史记录 25').hitTestable(), findsOneWidget);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    final filter = find.text('仅收藏');
+    await mouse.moveTo(tester.getCenter(filter));
+    await tester.pumpAndSettle();
+    _checkSurface(tester, FlintPalette.light);
+    await tester.tap(filter);
+    await tester.pumpAndSettle();
+    _expectSelected('历史记录 1');
+    expect(find.text('历史记录 1').hitTestable(), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(_palette, findsNothing);
+    await _ctrl(tester, LogicalKeyboardKey.slash);
+    _checkSurface(tester, FlintPalette.light);
+    expect(find.text('自定义快捷键').hitTestable(), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('arrow navigation recovers after scrolling past the selection', (
+    tester,
+  ) async {
+    await _mount(tester, hitCount: 25);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
+    await tester.enterText(_input, '历史');
+    await tester.pump(const Duration(milliseconds: 180));
+    await tester.pumpAndSettle();
+    final second = find.text('历史记录 2');
+    await tester.drag(second, const Offset(0, -580));
+    await tester.pumpAndSettle();
+    expect(second.hitTestable(), findsNothing);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.pumpAndSettle();
+    _expectSelected('历史记录 2');
+    expect(second.hitTestable(), findsOneWidget);
+  });
 
   testWidgets('Home and End reveal the selection under a stationary pointer', (
     tester,
