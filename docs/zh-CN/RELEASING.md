@@ -65,5 +65,5 @@ ruby -c dist/manifests/homebrew/flint.rb
 Winget 文件含三份供复核的 YAML 文档，提交给 Winget 前需拆成三个文件。
 工作流不会向包管理器发布清单。
 
-旧参数 `--checksums` 仍可用。如需覆盖某一项，可通过 `--windows-installer-sha256`、
+旧参数 `--checksums` 仍可作为 `--checksums-file` 的别名使用。如需覆盖某一项，可通过 `--windows-installer-sha256`、
 `--windows-zip-sha256`、`--linux-cli-sha256` 或 `--macos-cli-sha256` 指定独立核验过的摘要。
