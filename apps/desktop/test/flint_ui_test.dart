@@ -2906,7 +2906,7 @@ void main() {
       final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
       expect(widthCmd.leftWidth, greaterThan(248));
 
-      // Budget and skills have separate rows. Keep the same compact spacing.
+      // Settings keeps compact 32px rows as more sections are added.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
@@ -2918,7 +2918,10 @@ void main() {
         ),
       );
       final menu = tester.widget<FlintPillTabs>(tabs);
-      expect(menu.labels, containsAll(['预算与上下文', '本地技能']));
+      expect(
+        menu.labels,
+        containsAll(['工作区运行环境', '预算与上下文', '本地技能', '项目验证']),
+      );
       expect(menu.itemHeight, 32);
       // Four pixels between rows and three on each outer edge.
       expect(tester.getSize(tabs).height, menu.labels.length * 36 + 2);
