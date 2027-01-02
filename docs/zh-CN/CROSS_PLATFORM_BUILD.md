@@ -19,7 +19,7 @@ arm64 构建请将路径中的 `x64` 换成 `arm64`。CMake 会调用 Cargo 构�
 
 ## macOS
 
-需要 macOS 12 或更高版本、Xcode、命令行工具和 Swift Package Manager。请在 Xcode 构建脚本能找到 Cargo 的终端中执行 Flutter 命令。Runner 会将本机架构的 daemon 安装到 `Contents/MacOS`，并在启用代码签名时为其签名。为与 CLI 共用当前用户的服务，本地版本未启用 App Sandbox。仅 Debug 和 Profile 启用 JIT。发布签名和公证需单独完成。
+需要 macOS 12 或更高版本、Xcode、命令行工具和 Swift Package Manager。请在 Xcode 构建脚本能找到 Cargo 的终端中执行 Flutter 命令。Runner 会将本机架构的 daemon 安装到 `Contents/MacOS`，并在启用代码签名时为其签名。为与 CLI 共用当前用户的服务，本地版本未启用 App Sandbox。仅 Debug 申请 JIT 权限，Profile 和 Release 共用空的发布权限清单。发布签名和公证需单独完成。
 
 ```sh
 cd apps/desktop
@@ -35,6 +35,7 @@ open build/macos/Build/Products/Release/flint.app
 
 ```sh
 flutter pub get --offline
+python -B tool/test_macos_runner.py
 dart format --output=none --set-exit-if-changed lib test
 flutter analyze --no-pub
 flutter test --no-pub -r compact
@@ -48,7 +49,7 @@ flutter test --no-pub --dart-define=FLINT_TEST_DAEMON=true test/unix_ipc_test.da
 
 手动验证时，先取消工作区选择，再打开选择器并选取本地目录。尝试将窗口缩至 960 × 640。任务运行中或等待审批时关闭窗口，macOS 还需测试 ⌘Q。再次关闭窗口时，退出确认提示应继续显示。先取消退出，确认任务仍在，再确认退出。如果检查后台任务时服务响应超时，窗口会在中断子进程前请求确认。关闭仅查看历史记录的窗口时，后台服务应继续运行。
 
-这两个平台暂不提供托盘设置和 Windows 图片剪贴板功能。
+托盘设置仅在 Windows 上显示。在 macOS 输入框中用 ⌘V 分别粘贴截图、在访达中复制的五张以上图片和纯文本。Runner 接受单帧 PNG 和 TIFF 图片数据，PNG 上限为 10 MiB，访达粘贴最多返回四个本地图片路径。Linux 暂不支持粘贴剪贴板图片。
 
 ## 桌面包检查
 

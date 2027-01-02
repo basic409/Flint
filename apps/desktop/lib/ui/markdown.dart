@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../markdown_blocks.dart';
+import 'context_menu.dart';
 import 'display_prefs.dart';
 import 'primitives.dart';
 import 'syntax.dart';
@@ -132,7 +133,7 @@ class _CodeBlock extends StatelessWidget {
         18;
     final label = language.trim().isEmpty ? 'code' : language.trim();
 
-    return ClipRRect(
+    final content = ClipRRect(
       borderRadius: BorderRadius.circular(10),
       child: Container(
         decoration: BoxDecoration(
@@ -232,6 +233,11 @@ class _CodeBlock extends StatelessWidget {
           ],
         ),
       ),
+    );
+    return FlintMessageTarget(
+      text: cleanCode,
+      language: language,
+      child: content,
     );
   }
 }
