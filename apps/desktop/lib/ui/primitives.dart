@@ -1985,9 +1985,11 @@ class _FlintFieldFrameState extends State<FlintFieldFrame> {
           decoration: BoxDecoration(color: widget.color, borderRadius: radius),
           foregroundDecoration: BoxDecoration(
             borderRadius: radius,
-            border: Border.all(
-              color: edge ?? (widget.outlined ? p.divider : Colors.transparent),
-            ),
+            border: edge != null
+                ? Border.all(color: edge)
+                : widget.outlined
+                ? p.hairline
+                : null,
           ),
           child: widget.child,
         ),
