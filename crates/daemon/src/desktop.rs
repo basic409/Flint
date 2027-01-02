@@ -865,6 +865,12 @@ impl Desktop {
                 }
                 settings.routing = routing;
             }
+            DesktopCommand::SetBudgetConfig { budget } => {
+                if !budget.is_valid() {
+                    return Err(rejected("提醒比例应为 1% 到 100%，预算须大于零或留空"));
+                }
+                settings.budget = budget;
+            }
             DesktopCommand::SetCompression { compression } => {
                 if !compression.is_valid() {
                     return Err(rejected(
@@ -1201,6 +1207,18 @@ impl Desktop {
                 self.drain().map_err(unavailable)?;
                 self.owner.history.checkpoint_wal().map_err(unavailable)?;
                 Ok(DesktopReply::Accepted {})
+            }
+            DesktopCommand::GetBudgetSummary { session_id } => {
+                if let Some(id) = &session_id {
+                    self.chat_id(id)?;
+                }
+                let summary = db
+                    .budget_summary(session_id.as_deref(), cancelled)
+                    .map_err(unavailable)?;
+                Ok(DesktopReply::BudgetSummary {
+                    session_id,
+                    summary,
+                })
             }
             DesktopCommand::ReadUsageTotals { session_id } => {
                 self.usage_totals(session_id, cancelled)

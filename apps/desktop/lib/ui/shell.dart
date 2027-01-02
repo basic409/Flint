@@ -119,7 +119,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (next.shortcuts != _currentSettings.shortcuts) {
       _shortcuts = DesktopShortcuts(next.shortcuts);
     }
+    final changed = !_currentSettings.budget.sameAs(next.budget);
     _currentSettings = next;
+    if (changed) {
+      for (final state in _budgets.values) {
+        state.dismissedTurn = null;
+      }
+      _resetBudget();
+    }
   }
 
   DesktopSettings _currentSettings = const DesktopSettings(
@@ -197,11 +204,62 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _promptTemplatesLoaded = false;
   final Map<String, SessionController> _controllers = {};
   final _budgets = <String, FlintSessionBudget>{};
+  BudgetSummary? _budgetSummary;
+  int _budgetRequest = 0;
+  Timer? _budgetRefresh;
+  Timer? _budgetMidnight;
   final List<String> _recentIds = [];
   static const _maxIdleControllers = 2;
 
   Future<DesktopReply> _exec(DesktopCommand cmd) =>
       (widget.command ?? HistoryPipe.command)(cmd);
+
+  bool get _needsBudget =>
+      _showSettings || _settings.budget.appliesTo(_selectedSessionId);
+
+  void _resetBudget() {
+    _budgetRequest++;
+    _budgetSummary = null;
+    _budgetRefresh?.cancel();
+    if (_needsBudget) unawaited(_refreshBudget());
+  }
+
+  // Usage from a background conversation also changes today's spend.
+  void _usageChanged() {
+    if (!mounted || !_needsBudget || _budgetRefresh?.isActive == true) return;
+    _budgetRefresh = Timer(const Duration(milliseconds: 120), () {
+      if (mounted && _needsBudget) unawaited(_refreshBudget());
+    });
+  }
+
+  Future<BudgetSummary?> _refreshBudget({bool beforeSend = false}) async {
+    _budgetRefresh?.cancel();
+    final request = ++_budgetRequest;
+    final id = _selectedSessionId;
+    BudgetSummary? summary;
+    try {
+      summary = await readBudgetSummary(_exec, id);
+    } on Object {
+      if (mounted && request == _budgetRequest && beforeSend) {
+        _showNotice('暂时无法核对预算，本次发送未检查费用上限');
+      }
+    }
+    if (!mounted || id != _selectedSessionId) return null;
+    if (request == _budgetRequest) {
+      setState(() => _budgetSummary = summary);
+    }
+    return summary;
+  }
+
+  void _watchUtcDay() {
+    final now = DateTime.now().toUtc();
+    final next = DateTime.utc(now.year, now.month, now.day + 1);
+    _budgetMidnight = Timer(next.difference(now), () {
+      if (!mounted) return;
+      setState(_resetBudget);
+      _watchUtcDay();
+    });
+  }
 
   AgentMode get _currentApprovalMode {
     final id = _selectedSessionId;
@@ -247,6 +305,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   void initState() {
     super.initState();
     _windowChannel.setMethodCallHandler(_handleWindowCall);
+    _watchUtcDay();
     _measureComposer();
     unawaited(_bootstrap());
   }
@@ -262,6 +321,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   @override
   void dispose() {
     _noticeTimer?.cancel();
+    _budgetRefresh?.cancel();
+    _budgetMidnight?.cancel();
     _updates.dispose();
     _windowChannel.setMethodCallHandler(null);
     for (final c in _controllers.values) {
@@ -439,6 +500,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       meta.label,
       feed,
       budget: _budgets.putIfAbsent(meta.sessionId, FlintSessionBudget.new),
+      onUsageChanged: _usageChanged,
       command: widget.command ?? HistoryPipe.command,
     );
     ctrl.reviewRevision.addListener(_onControllerReviewChanged);
@@ -635,6 +697,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _composerCtrl.value = _drafts.remove(id) ?? TextEditingValue.empty;
     }
     _activeMeta = session;
+    if (old != id) _resetBudget();
     _sendError = _selectionErrors[id];
   }
 
@@ -918,6 +981,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         setState(() => _showSession(null));
       }
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      _usageChanged();
       _showNotice('已删除会话「${target.label}」');
     } on BackendErrorRejected catch (e) {
       if (mounted) setState(() => _sendError = e.reason);
@@ -1354,23 +1418,34 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     });
     try {
       final session = _activeController;
-      final alert = cli ? null : session?.nextTurnCostAlert;
-      if (alert != null && alert.shouldConfirmNextTurn) {
+      final budget = _settings.budget;
+      if (!cli && budget.confirmBeforeOverBudget) {
         final head = session?.head;
-        final confirmed = await FlintNextTurnBudgetDialog.show(
-          context: context,
-          alert: alert,
-        );
-        if (!mounted ||
-            !confirmed ||
-            session != _activeController ||
-            session?.head != head ||
-            session?.generating.value != null ||
-            session?.compacting == true ||
-            _changing ||
-            _needsSync.contains(id) ||
-            _composerCtrl.text != text) {
-          return;
+        bool unchanged() =>
+            mounted &&
+            id == _selectedSessionId &&
+            session == _activeController &&
+            session?.head == head &&
+            session?.generating.value == null &&
+            session?.compacting != true &&
+            !_changing &&
+            !_needsSync.contains(id) &&
+            _composerCtrl.text == text &&
+            budget.sameAs(_settings.budget);
+        BudgetSummary? summary;
+        if (budget.appliesTo(id)) {
+          summary = await _refreshBudget(beforeSend: true);
+          if (!mounted || !unchanged()) return;
+        }
+        final alert = session == null
+            ? evaluateBudgetAlert(budget: budget, summary: summary)
+            : session.nextTurnCostAlert(budget, summary);
+        if (alert != null && alert.shouldConfirmNextTurn) {
+          final confirmed = await FlintNextTurnBudgetDialog.show(
+            context: context,
+            alert: alert,
+          );
+          if (!confirmed || !unchanged()) return;
         }
       }
       if (id == null) {
@@ -1394,6 +1469,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           _plannerSessions.remove(null);
           if (_selectedSessionId == null) {
             _activeMeta = meta;
+            _resetBudget();
           } else if (_drafts.remove(null) case final draft?) {
             _drafts[id] = draft;
           }
@@ -1948,6 +2024,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           updates: _updates,
                           showUpdates: _showUpdates,
                           settings: _settings,
+                          budgetSummary: _budgetSummary,
                           dark: widget.dark,
                           onToggleTheme: widget.onToggleTheme,
                           hideToTray: _hideToTray,
@@ -1957,6 +2034,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           reviewCommand: widget.command,
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
+                            if (!mounted) return;
                             setState(() {
                               _settings = next;
                               if (next.resolveModel(next.routing.planner) ==
@@ -2532,6 +2610,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               controller: _composerCtrl,
               focusNode: _composerFocus,
               settings: _settings,
+              budgetSummary: _budgetSummary,
               workspaces: _workspaces,
               selectedWorkspace: activeWs,
               branch: activeBranch,

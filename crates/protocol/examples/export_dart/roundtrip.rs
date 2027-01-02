@@ -308,6 +308,29 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"SaveProvider","provider":provider}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SaveModel","model":model}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SetRouting","routing":routing}))?;
+    for budget in [
+        json!({}),
+        json!({"context_warn_percent":70,"session_budget_usd_micros":"1",
+               "daily_budget_usd_micros":u64::MAX.to_string(),"confirm_before_over_budget":false}),
+    ] {
+        cases.valid::<DesktopCommand>(json!({"type":"SetBudgetConfig","budget":budget}))?;
+        let mut updated = settings.clone();
+        updated["budget"] = budget;
+        cases.valid::<DesktopReply>(json!({"type":"Settings","settings":updated}))?;
+    }
+    for invalid in [
+        json!({"context_warn_percent":256}),
+        json!({"confirm_before_over_budget":null}),
+        json!({"session_budget_usd_micros":"-1"}),
+        json!({"daily_budget_usd_micros":"18446744073709551616"}),
+    ] {
+        cases.invalid::<DesktopCommand>(json!({"type":"SetBudgetConfig","budget":invalid}));
+    }
+    cases.valid::<DesktopCommand>(json!({"type":"GetBudgetSummary"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"GetBudgetSummary","session_id":"chat-1"}))?;
+    cases.valid::<DesktopReply>(json!({"type":"BudgetSummary","session_id":"chat-1",
+        "summary":{"session_usd_micros":"0","daily_usd_micros":"9007199254740993",
+        "session_has_unknown_cost":false,"daily_has_unknown_cost":true}}))?;
     for compression in [
         json!({}),
         json!({"auto_enabled":false,"threshold_tokens":200_000}),

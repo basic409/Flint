@@ -4,6 +4,7 @@ import 'dart:math' as math;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../budget_monitor.dart';
 import '../generated/protocol.dart';
 import '../session_controller.dart';
 import '../usage_summary.dart';
@@ -89,6 +90,7 @@ class FlintComposer extends StatefulWidget {
     required this.controller,
     required this.focusNode,
     required this.settings,
+    this.budgetSummary,
     required this.workspaces,
     required this.selectedWorkspace,
     required this.branch,
@@ -126,6 +128,7 @@ class FlintComposer extends StatefulWidget {
   final TextEditingController controller;
   final FocusNode focusNode;
   final DesktopSettings settings;
+  final BudgetSummary? budgetSummary;
   final List<Workspace> workspaces;
   final Workspace? selectedWorkspace;
   final String? branch;
@@ -229,6 +232,10 @@ class _FlintComposerState extends State<FlintComposer> {
   @override
   void didUpdateWidget(FlintComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (widget.session != oldWidget.session ||
+        !widget.settings.budget.sameAs(oldWidget.settings.budget)) {
+      _draftBudgetDismissed = false;
+    }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_resetSlash);
       widget.controller.addListener(_resetSlash);
@@ -470,6 +477,22 @@ class _FlintComposerState extends State<FlintComposer> {
     },
   );
 
+  bool _draftBudgetDismissed = false;
+
+  FlintBudgetAlert? get _draftBudgetAlert {
+    if (widget.session != null ||
+        widget.useCli ||
+        _draftBudgetDismissed ||
+        widget.settings.budget.dailyBudgetUsdMicros == null) {
+      return null;
+    }
+    final alert = evaluateBudgetAlert(
+      budget: widget.settings.budget,
+      summary: widget.budgetSummary,
+    );
+    return alert.severity == FlintBudgetSeverity.none ? null : alert;
+  }
+
   Widget _budgetSlot(SessionController session, FlintUsageButton usage) {
     return ListenableBuilder(
       listenable: session.meterRevision,
@@ -480,6 +503,8 @@ class _FlintComposerState extends State<FlintComposer> {
             secondary != null && (secondary.ratio ?? 0) > (primary.ratio ?? 0);
         final alert = session.budgetAlert(
           executorHigher ? secondary : primary,
+          budget: widget.settings.budget,
+          summary: widget.budgetSummary,
           contextRole: secondary == null
               ? null
               : executorHigher
@@ -631,6 +656,12 @@ class _FlintComposerState extends State<FlintComposer> {
                 if (showWorkspaceStrip) _buildWorkspaceStrip(p),
                 if (widget.session case final session? when !widget.useCli)
                   _budgetSlot(session, usage),
+                if (_draftBudgetAlert case final alert?)
+                  FlintBudgetBanner(
+                    alert: alert,
+                    onDismiss: () =>
+                        setState(() => _draftBudgetDismissed = true),
+                  ),
                 _slashMenu(p),
                 Container(
                   key: const ValueKey('composer-card'),
