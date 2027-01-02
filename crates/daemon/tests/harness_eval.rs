@@ -6,6 +6,8 @@
 mod cockpit;
 #[path = "harness_eval/fixture.rs"]
 mod fixture;
+#[path = "harness_eval/workflows.rs"]
+mod workflows;
 
 use fixture::{Harness, MODEL, TURN, Test, usage};
 use flint_core::{ByokSseDecoder, ProviderFormat};
@@ -637,20 +639,34 @@ fn swe_harness_scorecard() -> Test {
     }
     let mut samples = Vec::new();
     card.case("read_e2e", "latency", |h| latency(h, &mut samples))?;
+    card.case(
+        "lifecycle_hooks",
+        "pre_tool_fail_closed",
+        workflows::pre_tool,
+    )?;
+    card.case(
+        "cross_engine",
+        "planner_cli_executor",
+        workflows::cross_engine,
+    )?;
     samples.sort_unstable();
     let percentile = |rank: usize| {
         let n = (samples.len() * rank).div_ceil(100);
         n.checked_sub(1).map(|i| samples[i].as_micros())
     };
     let mut rates = json!({});
-    for (group, (passed, total)) in card.groups {
-        rates[group] = json!({"passed":passed, "total":total, "pass_pct":100.0 * passed as f64 / total as f64});
+    let mut total = 0;
+    for (group, (passed, count)) in card.groups {
+        total += count;
+        rates[group] = json!({"passed":passed, "total":count, "pass_pct":100.0 * passed as f64 / count as f64});
     }
     let report = json!({
         "suite":"swe_harness", "rates":rates, "failed":card.failed,
+        "passed":total - card.failed.len(), "total":total,
         "read_e2e":{"samples":samples.len(),"p50_us":percentile(50),"p95_us":percentile(95)}
     });
     writeln!(io::stdout().lock(), "{report}")?;
+    assert_eq!(total, 22, "unexpected scorecard size");
     assert!(card.failed.is_empty(), "failed cases: {:?}", card.failed);
     Ok(())
 }

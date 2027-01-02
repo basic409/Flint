@@ -23,12 +23,21 @@ const TIMEOUT: Duration = Duration::from_secs(90);
 pub const TURN: &str = "eval";
 pub const MODEL: &str = "gpt-5";
 
+pub fn loopback_model() -> ModelRef {
+    ModelRef {
+        provider_id: "eval".into(),
+        model_id: MODEL.into(),
+        reasoning_effort: Some(ReasoningEffort::High),
+    }
+}
+
 pub struct Harness {
     pub client: LocalHistoryClient,
     server: LocalHistoryServer,
     provider: TcpListener,
     runtime: Runtime,
     dir: tempfile::TempDir,
+    pub store: PathBuf,
     pub root: PathBuf,
     pub workspace: u32,
     pub session: String,
@@ -43,12 +52,15 @@ impl Harness {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("project");
         fs::create_dir(&root)?;
-        let server = LocalHistoryServer::desktop(&dir.path().join("store"))?;
+        let store = dir.path().join("store");
+        let server = LocalHistoryServer::desktop(&store)?;
         let mut client = LocalHistoryClient::connect(server.endpoint())?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
         let provider = runtime.block_on(TcpListener::bind(("127.0.0.1", 0)))?;
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).expect("test entropy");
         client.command(&Command::SaveProvider {
             provider: ProviderConfig {
                 id: "eval".into(),
@@ -57,7 +69,7 @@ impl Harness {
                 base_url: format!("http://{}/v1", provider.local_addr()?),
                 enabled: true,
             },
-            credential: Some(concat!("local", "-eval", "-fixture").into()),
+            credential: Some(u128::from_le_bytes(bytes).to_string()),
         })?;
         client.command(&Command::SaveModel {
             model: ModelConfig {
@@ -78,13 +90,8 @@ impl Harness {
         })?;
         client.command(&Command::SetRouting {
             routing: RoleRouting {
-                executor: Some(ModelRef {
-                    provider_id: "eval".into(),
-                    model_id: MODEL.into(),
-                    reasoning_effort: Some(ReasoningEffort::High),
-                }),
-                planner: None,
-                summarizer: None,
+                executor: Some(loopback_model()),
+                ..RoleRouting::default()
             },
         })?;
         let Reply::WorkspaceAdded { workspace } = client.command(&Command::AddWorkspace {
@@ -99,6 +106,7 @@ impl Harness {
             provider,
             runtime,
             dir,
+            store,
             root,
             workspace: workspace.workspace_id,
             session: String::new(),
@@ -123,14 +131,18 @@ impl Harness {
     }
 
     pub fn history(&self) -> Test<History> {
-        Ok(History::read_only(&self.dir.path().join("store"))?)
+        Ok(History::read_only(&self.store)?)
     }
 
     pub fn send(&mut self, prompt: &str) -> Test {
+        self.send_as(ModelRole::Executor, prompt)
+    }
+
+    pub fn send_as(&mut self, role: ModelRole, prompt: &str) -> Test {
         let reply = self.client.command(&Command::Send {
             session_id: self.session.clone(),
             turn_id: TURN.into(),
-            role: ModelRole::Executor,
+            role,
             mode: None,
             prompt: prompt.into(),
         })?;
