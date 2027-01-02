@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -23,6 +24,7 @@ TEMPLATE_FILES = (
     PACKAGING / "linux/flint.svg",
     PACKAGING / "linux/build-deb.sh",
     PACKAGING / "linux/build-appdir.sh",
+    PACKAGING / "linux/desktop-bundle.sh",
     PACKAGING / "macos/build-dmg.sh",
     PACKAGING / WINGET,
     PACKAGING / SCOOP,
@@ -34,6 +36,7 @@ SHELL_FILES = (
     ROOT / "scripts/install.sh",
     PACKAGING / "linux/build-deb.sh",
     PACKAGING / "linux/build-appdir.sh",
+    PACKAGING / "linux/desktop-bundle.sh",
     PACKAGING / "macos/build-dmg.sh",
 )
 
@@ -56,6 +59,11 @@ RELEASE_SHELL = BASH and (os.name == "nt" or shutil.which("sha256sum"))
 
 
 class PackagingAssetsTest(unittest.TestCase):
+    def test_cross_platform_templates(self) -> None:
+        subprocess.run(
+            [sys.executable, "scripts/check-packaging-templates.py"], cwd=ROOT, check=True
+        )
+
     def test_templates_are_utf8_lf_and_free_of_illegal_controls(self) -> None:
         for path in TEMPLATE_FILES:
             self.assertTrue(path.is_file(), path)
@@ -105,7 +113,7 @@ class PackagingAssetsTest(unittest.TestCase):
             }.issubset(fields)
         )
         self.assertIn("Type=Application", desktop)
-        self.assertIn("Exec=flint %U", desktop)
+        self.assertIn("Exec=flint", desktop.splitlines())
         self.assertIn("Icon=flint", desktop)
         self.assertIn("Terminal=false", desktop)
 
@@ -129,14 +137,23 @@ class PackagingAssetsTest(unittest.TestCase):
 
     @unittest.skipUnless(BASH, "requires Bash")
     def test_desktop_dry_runs_validate_layout_without_writing(self) -> None:
-        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        with tempfile.TemporaryDirectory(dir=PACKAGING) as tmp:
             inputs = Path(tmp).relative_to(ROOT)
-            (inputs / "flint").touch()
-            (inputs / "flint-daemon").touch()
-            app = inputs / "Flint.app"
+            app = inputs / "flint.app"
             (app / "Contents/MacOS").mkdir(parents=True)
-            (app / "Contents/MacOS/Flint").touch()
-            (app / "Contents/Info.plist").touch()
+            for folder in (inputs, app / "Contents/MacOS"):
+                for name in ("flint", "flint-daemon"):
+                    file = folder / name
+                    file.write_bytes(b"#!/bin/sh\nexit 0\n")
+                    file.chmod(0o755)
+            (app / "Contents/Resources").mkdir()
+            (app / "Contents/Resources/AppIcon.icns").write_bytes(b"icns")
+            (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
+                "CFBundleDisplayName": "Flint", "CFBundlePackageType": "APPL",
+                "CFBundleName": "flint", "CFBundleExecutable": "flint",
+                "CFBundleIdentifier": "dev.flint.desktop", "CFBundleIconFile": "AppIcon",
+                "CFBundleShortVersionString": "1.2.3", "CFBundleVersion": "1",
+            }))
             output = inputs / "out"
             for script, option, source, expected in (
                 ("linux/build-deb.sh", "--binary-dir", inputs, "flint_1.2.3_amd64.deb"),
@@ -246,7 +263,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
     @unittest.skipUnless(RELEASE_SHELL, "requires Bash and sha256sum")
     def test_release_files_survive_staging_and_recheck(self) -> None:
         for job in ("render-package-manifests", "publish"):
-            with self.subTest(job=job), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            with self.subTest(job=job), tempfile.TemporaryDirectory(dir=PACKAGING) as tmp:
                 root = Path(tmp)
                 assets = self.make_builds(root)
                 # A stray ZIP in a different artifact must not replace the Windows build.
@@ -274,7 +291,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
 
     @unittest.skipUnless(RELEASE_SHELL, "requires Bash and sha256sum")
     def test_publish_rejects_incomplete_final_checksums(self) -> None:
-        with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        with tempfile.TemporaryDirectory(dir=PACKAGING) as tmp:
             root = Path(tmp)
             self.make_builds(root)
             result = self.run_step("publish", "Stage only", root)
@@ -289,7 +306,7 @@ class ReleaseWorkflowTest(unittest.TestCase):
     @unittest.skipUnless(RELEASE_SHELL, "requires Bash and sha256sum")
     def test_staging_rejects_invalid_fragments_and_assets(self) -> None:
         for case in ("missing", "empty", "changed", "path", "extra"):
-            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+            with self.subTest(case=case), tempfile.TemporaryDirectory(dir=PACKAGING) as tmp:
                 root = Path(tmp)
                 assets = self.make_builds(root)
                 directory = root / "builds/windows-x64"
@@ -317,7 +334,7 @@ class ManifestRendererTest(unittest.TestCase):
     )
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        tmp = tempfile.TemporaryDirectory(dir=PACKAGING)
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
         self.output = self.root / "rendered"

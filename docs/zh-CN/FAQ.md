@@ -10,6 +10,8 @@
 2. 单独安装后台服务时，用一个终端运行 `flint-daemon desktop-serve` 并保持运行，同一系统用户在另一个终端执行 `flint status`。CLI 需要连接已启动的服务。
 3. 用 `flint server-info` 核对运行中服务的程序路径和进程号。它和 `flint --version` 显示的是各自的包版本，可能与「设置 → 应用更新」中的发布版本不同。若装了多个版本，先完成任务并完全退出旧版，再启动要用的版本。
 
+运行 [`flint doctor --json`](CLI.md#服务管理)，区分连接错误与存储问题。如果只有后台服务检查失败，停服期间仍可尝试用 `flint usage --days 7 --json` 读取本地汇总。若 SQLite 无法打开，尝试恢复前请保留完整数据目录。
+
 ## Windows 10 为什么打不开私有存储？
 
 在 Windows 10 内部版本 19045 上，即使是普通本地 NTFS 磁盘，打开盘符根目录也可能返回 `STATUS_REPARSE_POINT_ENCOUNTERED`。包含 [#13](../../CHANGELOG.md#unreleased) 修复的版本仅在确认映射到本地磁盘后重试这一步。
@@ -53,10 +55,12 @@ flint sessions
 flint history chat-1
 flint events chat-1 > events.json
 flint terminal chat-1 TURN_ID > terminal.txt
-flint export chat-1 --format markdown --output conversation.md
+flint sessions export chat-1 --format md --output conversation.md
 ```
 
 `events` 每次返回一页，下一页用 `--after N` 传入已读的最后一个事件序号。`terminal` 保存仍可读取的输出，截断提示写入标准错误。会话导出会进行脱敏。请人工复查**所有**文件，移除私有路径、源码、提示词和凭据。只分享必要片段、系统版本、应用版本和复现步骤。安全漏洞请[私下报告](../../SECURITY.md)。
+
+导出失败时，核对会话 ID，等待任务结束并检查后台服务连接。请换用已有可写目录中的新文件名重试。也可以通过[桌面导出](USER_GUIDE.md#导出会话)直接保存可阅读的副本。
 
 ## 为什么无法更新？
 
