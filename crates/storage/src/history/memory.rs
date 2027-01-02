@@ -53,8 +53,30 @@ fn sensitive(text: &str) -> bool {
     if SummaryBatch::sensitive_line(text) {
         return true;
     }
-    let lower = text.to_ascii_lowercase();
+    let mut lower = text.to_ascii_lowercase();
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
+        .any(|word| {
+            word.starts_with(concat!("r", "k-"))
+                || word.len() >= 12
+                    && [concat!("ak", "ia"), concat!("as", "ia"), concat!("ey", "j")]
+                        .iter()
+                        .any(|prefix| word.starts_with(prefix))
+        })
+        || lower
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .any(|s| s.len() >= 32)
+    {
+        return true;
+    }
+    // Check split markers without treating a whole paragraph as a single
+    // high-entropy word.
+    lower.retain(|c| !c.is_whitespace());
     [
+        concat!("gh", "p_"),
+        concat!("github_", "pat_"),
+        concat!("gl", "pat-"),
+        concat!("ai", "za"),
         concat!("gh", "o_"),
         concat!("gh", "u_"),
         concat!("gh", "s_"),
@@ -63,39 +85,47 @@ fn sensitive(text: &str) -> bool {
         concat!("xo", "xa-"),
         concat!("xo", "xr-"),
         concat!("xo", "xs-"),
-        concat!("-----be", "gin "),
+        concat!("xo", "xb-"),
+        concat!("-----be", "gin"),
     ]
     .iter()
     .any(|prefix| lower.contains(prefix))
-        || lower
-            .split(|c: char| !c.is_ascii_alphanumeric() && !"-_".contains(c))
-            .any(|word| {
-                word.starts_with(concat!("r", "k-"))
-                    || word.len() >= 12
-                        && [concat!("ak", "ia"), concat!("as", "ia"), concat!("ey", "j")]
-                            .iter()
-                            .any(|prefix| word.starts_with(prefix))
-            })
-        || lower
-            .split(|c: char| !c.is_ascii_hexdigit())
-            .any(|s| s.len() >= 32)
 }
 
 impl History {
     /// Enforce the storage boundary even for callers outside desktop IPC.
     pub fn valid_workspace_memory_text(title: &str, content: &str) -> bool {
-        !title.trim().is_empty()
+        if !(title.len() <= TITLE_CHARS * 4
+            && content.len() <= CONTENT_CHARS * 4
+            && !title.trim().is_empty()
             && !content.trim().is_empty()
             && title.chars().count() <= TITLE_CHARS
             && content.chars().count() <= CONTENT_CHARS
             && !title.chars().any(char::is_control)
-            && !content.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
-            && !title.chars().chain(content.chars()).any(|c| matches!(
-                c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
-            ))
-            && !sensitive(title)
-            && !sensitive(content)
-            && !sensitive(&content.replace(['\n', '\r', '\t'], ""))
+            && !content
+                .chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+            && !title.chars().chain(content.chars()).any(|c| {
+                matches!(
+                    c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2060}'..='\u{206f}' | '\u{feff}'
+                )
+            }))
+        {
+            return false;
+        }
+        // Apply the same checks even to direct storage callers. A marker can
+        // straddle fields or Unicode line separators, including indentation.
+        let flatten = |s: &str| {
+            s.split(['\n', '\r', '\t', '\u{2028}', '\u{2029}'])
+                .map(str::trim)
+                .collect::<String>()
+        };
+        if sensitive(title) || sensitive(content) {
+            return false;
+        }
+        let flat = flatten(content);
+        (flat == content || !sensitive(&flat)) && !sensitive(&(flatten(title) + &flat))
     }
 
     pub fn workspace_memories(&self, workspace: u32) -> Result<Vec<WorkspaceMemory>> {
@@ -175,6 +205,37 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_rejects_split_markers_before_any_write() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = History::open(root.path())?;
+        db.init_desktop()?;
+        let workspace = db.add_workspace("project", "project")?.workspace_id;
+        for (title, content) in [
+            ("to", "ken = sample"),
+            ("gh", "s_sample"),
+            ("note", "gh\u{2028}  u_sample"),
+            ("note", "value\nrk-sample"),
+            ("note", "api\u{2029} key"),
+            ("note", "unsafe\u{061c}direction"),
+            ("note", "soft\u{ad}hyphen"),
+        ] {
+            let draft = WorkspaceMemoryDraft {
+                title: title.into(),
+                category: WorkspaceMemoryCategory::Workflow,
+                content: content.into(),
+                pinned: false,
+                enabled: false,
+            };
+            assert!(matches!(
+                db.upsert_workspace_memory(workspace, None, &draft, 1),
+                Err(HistoryError::Invalid("invalid memory text"))
+            ));
+        }
+        assert!(db.workspace_memories(workspace)?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn old_desktop_catalog_upgrades_in_place_without_changing_chat_bindings() -> Result<()> {

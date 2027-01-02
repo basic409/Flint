@@ -584,27 +584,6 @@ impl Turn<'_> {
             .max_blocking_threads(1)
             .build()?;
         let executor = self.executor.take();
-        // Freeze one low-trust reference for this turn. It lives outside the
-        // compactable transcript, but inside prefix auditing and cost reservation.
-        let capacity = executor
-            .as_ref()
-            .map_or(self.config.input_capacity(), |(route, _)| {
-                self.config.input_capacity().min(route.input_capacity())
-            });
-        let memory = crate::desktop::memory::reference(
-            &audit,
-            &self.task.session_id,
-            capacity,
-            std::iter::once(&self.config.api_key)
-                .chain(executor.iter().map(|(route, _)| &route.api_key))
-                .chain(&self.mcp.keys),
-        )?;
-        if !memory.is_empty() {
-            self.chat
-                .system
-                .get_or_insert_with(String::new)
-                .push_str(&memory);
-        }
         let mut delegations = orchestration::Delegations::default();
         let mut conversation = definitions(self.config, self.task.mode, false);
         peers.discover(self, deadline)?;
@@ -633,6 +612,27 @@ impl Turn<'_> {
                 state: TaskState::Planning,
             })?;
         }
+        // Freeze one reference outside the compactable transcript. Only the
+        // fixed notice enters the system prefix. Cost reservation covers both.
+        let capacity = executor
+            .as_ref()
+            .map_or(self.config.input_capacity(), |(route, _)| {
+                self.config.input_capacity().min(route.input_capacity())
+            });
+        let memory = if self.config.role == ModelRole::Summarizer {
+            String::new()
+        } else {
+            crate::desktop::memory::reference(
+                &audit,
+                &self.task.session_id,
+                &self.chat,
+                capacity,
+                std::iter::once(&self.config.api_key)
+                    .chain(executor.iter().map(|(route, _)| &route.api_key))
+                    .chain(&self.mcp.keys),
+            )?
+        };
+        flint_core::memory::attach(&mut self.chat, &memory, capacity);
         for step in 0..step_limit {
             if self.cancellation.is_cancelled() {
                 return Err(ByokError::Cancelled.into());
@@ -994,23 +994,15 @@ impl Turn<'_> {
                         continue;
                     }
                 };
-                let mut child = orchestration::Work::start(
+                *work = Some(orchestration::Work::start(
                     self,
-                    route,
+                    (route, &memory),
                     round,
                     id,
                     review.take(),
                     &mut delegations,
                     assignment,
-                )?;
-                // A revision reuses the previous child's system prompt.
-                if !memory.is_empty() {
-                    let system = child.step.chat.system.get_or_insert_with(String::new);
-                    if !system.ends_with(&memory) {
-                        system.push_str(&memory);
-                    }
-                }
-                *work = Some(child);
+                )?);
                 self.loop_guard = Default::default();
                 continue;
             }

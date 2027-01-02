@@ -73,13 +73,18 @@ pub(super) fn delete(db: &History, workspace_id: u32, id: u32) -> Result<Desktop
 pub(crate) fn reference<'a>(
     db: &History,
     session: &str,
+    chat: &flint_core::ChatRequest,
     input_capacity: usize,
     routed_keys: impl Iterator<Item = &'a ApiKey>,
 ) -> crate::Result<String> {
-    let chat = chat_number(session).ok_or(ExecutionError::State)?;
-    let workspace = db.chat_workspace(chat)?.ok_or(ExecutionError::Workspace)?;
+    let id = chat_number(session).ok_or(ExecutionError::State)?;
+    let workspace = db.chat_workspace(id)?.ok_or(ExecutionError::Workspace)?;
     let memories = db.workspace_memories(workspace)?;
     if !memories.iter().any(|entry| entry.enabled) {
+        return Ok(String::new());
+    }
+    let input_capacity = memory::remaining_capacity(chat, input_capacity);
+    if input_capacity == 0 {
         return Ok(String::new());
     }
     // Include keys rotated since admission. Fail closed without disabling chat.
