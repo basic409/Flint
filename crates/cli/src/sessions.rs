@@ -1,4 +1,4 @@
-//! Read-only session views. The catalog cursor is an opaque ID, not a time.
+//! Session views and tags. The catalog cursor is an opaque ID, not a time.
 use super::{
     ARGUMENT, Command, HistoryQuery, LocalHistoryClient, LocalIpcError, MISSING, Reply, Result,
     display::{clip, field},
@@ -9,9 +9,14 @@ use flint_protocol::{AgentMode, BackendError, ChatSession, Workspace};
 use serde::Serialize;
 use std::{
     cmp::Reverse,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io::Write,
 };
+
+mod search;
+mod tags;
+pub(super) use search::{Search, parse_search, search};
+pub(super) use tags::{Tag, parse_tag, tag};
 
 pub(super) fn chat_number(id: &str) -> Option<u32> {
     positive(id.strip_prefix("chat-")?)
@@ -73,8 +78,27 @@ impl Catalog {
         if self.done {
             return Ok(None);
         }
-        let page = client.report_sessions(self.before, self.archived, workspace)?;
-        self.advance(page.next_before)?;
+        // Report pages mask configured keys in titles but omit tags. Join only
+        // the owner-checked tags from the same catalog cursor, never its labels.
+        let mut page = client.report_sessions(self.before, self.archived, workspace)?;
+        if page.items.is_empty() {
+            self.advance(page.next_before)?;
+            return Ok(Some(page.items));
+        }
+        let catalog = self.next(client)?.ok_or(LocalIpcError::InvalidFrame)?;
+        if page.next_before != self.before {
+            return Err(LocalIpcError::InvalidFrame.into());
+        }
+        let mut tags: HashMap<_, _> = catalog
+            .sessions
+            .into_iter()
+            .map(|chat| (chat.session_id, chat.tags))
+            .collect();
+        for chat in &mut page.items {
+            chat.tags = tags
+                .remove(&chat.session_id)
+                .ok_or(LocalIpcError::InvalidFrame)?;
+        }
         // Only canonical desktop IDs may reach stdout or a diagnostic.
         if page.items.iter().any(|chat| {
             chat_number(&chat.session_id).is_none()
@@ -99,32 +123,39 @@ impl Catalog {
     }
 }
 
-pub(super) struct List {
-    workspace: Option<u32>,
+pub(super) struct Filters<W> {
+    workspace: Option<W>,
+    tag: Option<String>,
     limit: usize,
     archived: bool,
     json: bool,
 }
 
-pub(super) fn parse_list(args: &[&str]) -> Option<List> {
-    let (mut workspace, mut limit) = (None, None);
+fn filters<'a, W>(args: &[&'a str], selector: impl Fn(&'a str) -> Option<W>) -> Option<Filters<W>> {
+    let (mut workspace, mut limit, mut tag) = (None, None, None);
     let (mut archived, mut json) = (false, false);
     let mut args = args.iter().copied();
     while let Some(flag) = args.next() {
         match flag {
-            "--workspace" if workspace.is_none() => workspace = Some(positive(args.next()?)?),
+            "--workspace" if workspace.is_none() => workspace = Some(selector(args.next()?)?),
+            "--tag" if tag.is_none() => tag = Some(tags::normalize(args.next()?)?),
             "--limit" if limit.is_none() => limit = Some(positive(args.next()?)? as usize),
             "--archived" if !archived => archived = true,
             "--json" if !json => json = true,
             _ => return None,
         }
     }
-    Some(List {
+    Some(Filters {
         workspace,
+        tag,
         limit: limit.unwrap_or(20),
         archived,
         json,
     })
+}
+
+pub(super) fn parse_list(args: &[&str]) -> Option<Filters<u32>> {
+    filters(args, positive)
 }
 
 #[derive(Serialize)]
@@ -133,6 +164,7 @@ struct Session {
     title: String,
     mode: &'static str,
     workspace_id: Option<u32>,
+    tags: Vec<String>,
     pinned: bool,
     archived: bool,
     planner: bool,
@@ -141,7 +173,7 @@ struct Session {
 
 impl Session {
     fn read(client: &mut LocalHistoryClient, chat: ChatSession) -> Result<Self> {
-        let updated_at_ms = events::updated_at(client, &chat)?;
+        let updated_at_ms = events::updated_at(client, &chat.session_id, chat.after)?;
         let mode = if chat.cli == Some(true) {
             "cli"
         } else if chat.workspace_id.is_none() {
@@ -159,6 +191,7 @@ impl Session {
             title: field(chat.label),
             mode,
             workspace_id: chat.workspace_id,
+            tags: tags::display(chat.tags.unwrap_or_default()),
             pinned: chat.pinned.unwrap_or(false),
             archived: chat.archived.unwrap_or(false),
             planner: chat.planner.unwrap_or(false),
@@ -219,7 +252,7 @@ fn utc(ms: Option<u64>) -> String {
 
 pub(super) fn list(
     client: &mut LocalHistoryClient,
-    options: List,
+    options: Filters<u32>,
     out: &mut dyn Write,
 ) -> Result<()> {
     let mut catalog = Catalog::new(options.archived);
@@ -230,8 +263,18 @@ pub(super) fn list(
         rows.sort_by_key(|row| Reverse(row.updated_at_ms));
         rows.truncate(options.limit);
     };
+    let tag = options.tag.map(|value| value.to_lowercase());
     while let Some(page) = catalog.preview(client, options.workspace)? {
         for chat in page {
+            if let Some(key) = &tag
+                && !chat
+                    .tags
+                    .iter()
+                    .flatten()
+                    .any(|tag| tag.to_lowercase() == *key)
+            {
+                continue;
+            }
             rows.push(Session::read(client, chat)?);
             count += 1;
             // Do not allocate based on the user-supplied limit.
@@ -259,16 +302,17 @@ pub(super) fn list(
     }
     writeln!(
         out,
-        "{:<16} {:<13} {:<20} 标题",
+        "{:<16} {:<13} {:<20} 标签 | 标题",
         "ID", "MODE", "UPDATED (UTC)"
     )?;
     for row in &rows {
         writeln!(
             out,
-            "{:<16} {:<13} {:<20} {}",
+            "{:<16} {:<13} {:<20} {} | {}",
             row.session_id,
             row.mode,
             utc(row.updated_at_ms),
+            clip(&tags::label(&row.tags), 32),
             clip(&row.title, 48)
         )?;
     }
@@ -419,6 +463,9 @@ pub(super) fn show(
         );
     }
     writeln!(out, "{}  {}", session.session_id, session.title)?;
+    if !session.tags.is_empty() {
+        writeln!(out, "标签 {}", tags::label(&session.tags))?;
+    }
     writeln!(
         out,
         "工作区 {}  模式 {}  {}{}{}  更新（UTC）{}",

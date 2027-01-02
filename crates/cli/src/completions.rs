@@ -18,9 +18,23 @@ const RULES: &[(&str, usize, &str)] = &[
     ("worktrees prune", 2, "--workspace --apply --json"),
     ("memory", 1, "list"),
     ("memory list", 2, "--workspace --json"),
-    ("sessions", 1, "list show export --archived --before"),
+    (
+        "sessions",
+        1,
+        "list search tag show export --archived --before",
+    ),
     ("sessions --archived", 2, "--before"),
-    ("sessions list", 2, "--workspace --limit --archived --json"),
+    (
+        "sessions list",
+        2,
+        "--tag --workspace --limit --archived --json",
+    ),
+    (
+        "sessions search",
+        3,
+        "--tag --workspace --archived --limit --json",
+    ),
+    ("sessions tag", 3, "--add --remove --clear --json"),
     ("sessions show", 3, "--json"),
     (
         "sessions export",
@@ -152,7 +166,7 @@ const SHARED: &str = r#"    local key="$first" word
     fi
     case "$prev" in
         --mode|--format) key="$key $prev" ;;
-        --message|--arg|--days|--before|--after|--limit|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
+        --message|--arg|--days|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
     esac
     if [[ $key == 'git commit' && $used == *' --message '* ]] ||
        [[ $key == 'git discard' && $used == *' --confirm '* ]]; then
@@ -162,8 +176,10 @@ const SHARED: &str = r#"    local key="$first" word
 @rules@
     esac
     for word in "${choices[@]}"; do
-        [[ $word == --* && $word != --arg && $used == *" $word "* ]] && continue
+        [[ $word == --* && $word != --arg && $word != --add && $word != --remove && $used == *" $word "* ]] && continue
         case "$word" in
+            --add|--remove) [[ $used == *' --clear '* ]] && continue ;;
+            --clear) [[ $used == *' --add '* || $used == *' --remove '* ]] && continue ;;
             --cli) [[ $used == *' --planner '* || $used == *' --mode '* || $used == *' --full-auto '* ]] && continue ;;
             --planner) [[ $used == *' --cli '* ]] && continue ;;
             --mode|--full-auto) [[ $used == *' --cli '* || $used == *' --mode '* || $used == *' --full-auto '* ]] && continue ;;
@@ -199,7 +215,7 @@ const FISH: &str = r#"function __flint_candidates
         switch "$prev"
             case --mode --format
                 set key "$key $words[-1]"
-            case --message --arg --days --before --after --limit --workspace --output --approve --deny --allow-once --follow
+            case --message --arg --days --before --after --limit --tag --add --remove --workspace --output --approve --deny --allow-once --follow
                 return
         end
     end
@@ -213,10 +229,15 @@ const FISH: &str = r#"function __flint_candidates
 @rules@
     end
     for word in $choices
-        if string match -q -- '--*' $word; and test "$word" != --arg; and contains -- $word $words
+        if string match -q -- '--*' $word; and not contains -- $word --arg --add --remove; and contains -- $word $words
             continue
         end
         switch $word
+            case --add --remove
+                contains -- --clear $words; and continue
+            case --clear
+                contains -- --add $words; and continue
+                contains -- --remove $words; and continue
             case --cli
                 contains -- --planner $words; and continue
                 contains -- --mode $words; and continue
@@ -250,7 +271,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
     if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
         $prev = $words[-1]
         if ($prev -in '--mode','--format') { $key += ' ' + $prev }
-        elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
+        elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
     }
     if (($key -eq 'git commit' -and $words -contains '--message') -or
         ($key -eq 'git discard' -and $words -contains '--confirm')) { $key += ' reviewed' }
@@ -259,7 +280,9 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
 @rules@
     }
     foreach ($word in $choices) {
-        if ($word -like '--*' -and $word -ne '--arg' -and $words -contains $word) { continue }
+        if ($word -like '--*' -and $word -notin '--arg','--add','--remove' -and $words -contains $word) { continue }
+        if ($word -in '--add','--remove' -and $words -contains '--clear') { continue }
+        if ($word -eq '--clear' -and ($words -contains '--add' -or $words -contains '--remove')) { continue }
         if ($word -eq '--cli' -and $words -contains '--planner') { continue }
         if ($word -in '--planner','--mode','--full-auto' -and $words -contains '--cli') { continue }
         if ($word -in '--cli','--mode','--full-auto' -and

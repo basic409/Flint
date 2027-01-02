@@ -668,6 +668,20 @@ mod windows {
         let turn = events.first().ok_or("missing turn")?.turn_id.as_str();
         let hits = query(&server, &["search", "done", "--workspace", "1"])?;
         assert_eq!(hits["results"][0]["turn_no"], 1);
+        let body = query(
+            &server,
+            &["sessions", "search", "done", "--workspace", "1", "--json"],
+        )?;
+        assert_eq!(body["results"][0]["turn_no"], 1);
+        assert_eq!(
+            body["results"][0]["updated_at_ms"],
+            events.last().expect("last event").timestamp.0
+        );
+        assert!(
+            body["results"][0]["snippet"]
+                .as_str()
+                .is_some_and(|text| text.contains("done") && !text.contains(['\x02', '\x03']))
+        );
         let text = invoke(&server, &["search", "done", "--text"], "")?;
         assert!(String::from_utf8(text)?.contains("chat-2\t第 1 轮\t本轮交付\t"));
         let summary = ["git", "summary", "chat-2", turn];

@@ -50,6 +50,17 @@ pub(super) fn message(error: &(dyn std::error::Error + 'static)) -> String {
     }
 }
 
+pub(super) fn workspace_selector(value: &str) -> Option<&str> {
+    if value.trim().is_empty()
+        || value.starts_with('-')
+        || value.contains(char::is_control)
+        || (value.bytes().all(|b| b.is_ascii_digit()) && positive(value).is_none())
+    {
+        return None;
+    }
+    Some(value)
+}
+
 pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
     let (mut view, mut rest) = match args {
         ["worktrees", "list", rest @ ..] => (View::Worktrees, rest),
@@ -88,14 +99,7 @@ pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
             ["--workspace", value, tail @ ..]
                 if workspace.is_none() && !matches!(view, View::Preflight { .. }) =>
             {
-                if value.trim().is_empty()
-                    || value.starts_with('-')
-                    || value.contains(char::is_control)
-                    || (value.bytes().all(|b| b.is_ascii_digit()) && positive(value).is_none())
-                {
-                    return None;
-                }
-                workspace = Some(*value);
+                workspace = Some(workspace_selector(value)?);
                 tail
             }
             _ => return None,
@@ -121,7 +125,7 @@ pub(super) fn workspaces(exchange: &mut Exchange<'_>) -> Result<Vec<Workspace>> 
     }
 }
 
-fn workspace_id(exchange: &mut Exchange<'_>, selector: Option<&str>) -> Result<u32> {
+pub(super) fn workspace_id(exchange: &mut Exchange<'_>, selector: Option<&str>) -> Result<u32> {
     if let Some(id) = selector.and_then(positive) {
         return Ok(id);
     }

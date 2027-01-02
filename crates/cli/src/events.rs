@@ -90,9 +90,10 @@ fn read_page(
 /// the whole journal for a list row, even if a new turn is streaming.
 pub(super) fn updated_at(
     client: &mut LocalHistoryClient,
-    chat: &flint_protocol::ChatSession,
+    id: &str,
+    after: WireU64,
 ) -> ReadResult<Option<u64>> {
-    let first = read_page(client, &chat.session_id, chat.after, 1)?;
+    let first = read_page(client, id, after, 1)?;
     let Some(event) = first.events.first() else {
         return if first.head.0 == 0 {
             Ok(None)
@@ -103,7 +104,7 @@ pub(super) fn updated_at(
     if event.sequence == first.head {
         return Ok(Some(event.timestamp.0));
     }
-    let last = read_page(client, &chat.session_id, WireU64(first.head.0 - 1), 1)?;
+    let last = read_page(client, id, WireU64(first.head.0 - 1), 1)?;
     let event = last
         .events
         .first()

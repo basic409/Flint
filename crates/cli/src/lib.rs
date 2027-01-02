@@ -72,8 +72,12 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint memory list [--workspace ID|PATH] [--json]
                                             查看项目记忆的脱敏标题、置顶和启用状态
   flint sessions [--archived] [--before N]  会话和工作区
-  flint sessions list [--workspace ID] [--limit N] [--archived] [--json]
+  flint sessions list [--tag TAG] [--workspace ID] [--limit N] [--archived] [--json]
                                             按最近事件倒序，默认 20 条，--archived 仅查归档
+  flint sessions search QUERY [--tag TAG] [--workspace ID|PATH] [--archived] [--limit N] [--json]
+                                            全文检索，最多 256 字节，默认 20 条，范围 1–100，--archived 仅查归档
+  flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]
+                                            查看或批量增删标签，最多 8 个，每个最多 24 字符，--clear 单独清空
   flint sessions show ID [--json]            完整 ID 或唯一前缀，含归档、最近 20 轮和变更文件
   flint search QUERY [--workspace ID] [--limit N] [--text]
                                             全文检索，最多 256 字节，默认 20 条，范围 1–100
@@ -131,7 +135,8 @@ MODE 可选 ask、plan、sandbox-auto、full-auto。--full-auto 等同于 --mode
 git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒绝并返回非零。
 仅 --approve 批准本次操作。discard 的 --confirm 不能代替 --approve。
 体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
-会话更新时间取最近事件的 UTC 时间，无事件时为 null。--workspace 使用 flint workspaces 中的数字 ID。
+会话更新时间取最近事件的 UTC 时间，无事件时为 null。
+--workspace 使用 flint workspaces 中的数字 ID，sessions search 也接受已登记的根目录。
 worktrees 和 memory 也接受已登记的根目录，省略时从当前目录向上查找最近的工作区。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
 退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
@@ -144,7 +149,9 @@ enum Action<'a> {
     Project(project::Options<'a>),
     AddWorkspace(&'a str),
     Sessions(Option<u32>, bool),
-    List(sessions::List),
+    List(sessions::Filters<u32>),
+    SessionSearch(sessions::Search<'a>),
+    Tag(sessions::Tag<'a>),
     Show {
         prefix: &'a str,
         json: bool,
@@ -257,6 +264,10 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
         ["add-workspace", path] if Path::new(path).is_absolute() => Action::AddWorkspace(path),
         ["sessions", "export", id, rest @ ..] => return export::parse(id, rest, true),
         ["sessions", "list", rest @ ..] => Action::List(sessions::parse_list(rest)?),
+        ["sessions", "search", query, rest @ ..] => {
+            Action::SessionSearch(sessions::parse_search(query, rest)?)
+        }
+        ["sessions", "tag", id, rest @ ..] => Action::Tag(sessions::parse_tag(id, rest)?),
         ["sessions", "show", prefix, rest @ ..]
             if !prefix.is_empty()
                 && !prefix.starts_with('-')
@@ -829,6 +840,8 @@ fn run_with_err(
         }
         Action::Export(options) => export::run(&mut connect(endpoint)?, options, out)?,
         Action::List(options) => sessions::list(&mut connect(endpoint)?, options, out)?,
+        Action::SessionSearch(options) => sessions::search(&mut connect(endpoint)?, options, out)?,
+        Action::Tag(options) => sessions::tag(&mut connect(endpoint)?, options, out)?,
         Action::Show { prefix, json } => {
             sessions::show(&mut connect(endpoint)?, prefix, json, out)?
         }
@@ -1155,6 +1168,8 @@ fn dispatch(
         | Action::Doctor { .. }
         | Action::Export(_)
         | Action::List(_)
+        | Action::SessionSearch(_)
+        | Action::Tag(_)
         | Action::Show { .. } => report_message,
         Action::Project(_) => project::message,
         _ => |error: &(dyn std::error::Error + 'static)| error.to_string(),
