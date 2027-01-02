@@ -22,10 +22,10 @@ class RuntimeEnvPanel extends StatelessWidget {
     final current = workspace;
     return Container(
       width: double.infinity,
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.all(18),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(14),
       ),
       // Dispose drafts and ignore pending replies when switching workspaces.
       child: current == null
@@ -204,7 +204,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
     final note = FlintText.style(size: 13, color: p.muted, height: 1.45);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: 12,
+      spacing: 14,
       children: [
         Text(
           widget.workspace.displayName,
@@ -218,19 +218,16 @@ class _RuntimeFormState extends State<_RuntimeForm> {
         if (_loaded) ...[
           IgnorePointer(
             ignoring: _busy,
-            child: LayoutBuilder(
-              builder: (context, bounds) => FlintPillTabs(
-                vertical: bounds.maxWidth < 360,
-                labels: const ['本机环境', 'WSL2 发行版', 'Docker 容器'],
-                index: _mode.index,
-                onChanged: (index) {
-                  if (_busy) return;
-                  setState(() {
-                    _mode = _Mode.values[index];
-                    _message = null;
-                  });
-                },
-              ),
+            child: FlintPillTabs(
+              labels: const ['本机环境', 'WSL2 发行版', 'Docker 容器'],
+              index: _mode.index,
+              onChanged: (index) {
+                if (_busy) return;
+                setState(() {
+                  _mode = _Mode.values[index];
+                  _message = null;
+                });
+              },
             ),
           ),
           if (_mode == _Mode.wsl2)
@@ -253,8 +250,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
             ),
           ],
         ],
-        if (_message != null)
-          Semantics(liveRegion: true, child: Text(_message!, style: note)),
+        if (_message != null) Text(_message!, style: note),
         if (_loaded || !_busy)
           Align(
             alignment: Alignment.centerRight,
@@ -265,7 +261,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
                   ? '保存中…'
                   : '保存运行环境',
               primary: true,
-              disabledTooltip: '正在保存运行环境',
+              expand: true,
               onPressed: _busy
                   ? null
                   : _loaded
@@ -284,7 +280,7 @@ class _RuntimeFormState extends State<_RuntimeForm> {
     FocusNode focus,
   ) => Column(
     crossAxisAlignment: CrossAxisAlignment.start,
-    spacing: 8,
+    spacing: 6,
     children: [
       Text(
         label,
