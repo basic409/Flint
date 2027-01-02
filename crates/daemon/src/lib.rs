@@ -13,6 +13,14 @@ pub use reports::{LocalReport, ReportChange, ReportPage, ReportTurn};
 mod ipc;
 pub use history::SessionHistory;
 pub use ipc::{LocalHistoryClient, LocalHistoryEndpoint, LocalHistoryServer, LocalIpcError};
+// Local plugin commands share the host's store and filesystem guards without
+// acquiring a second execution owner.
+#[cfg(unix)]
+pub use flint_cli_host::unix_fs;
+#[cfg(windows)]
+pub use flint_core::lock_directories;
+pub use flint_core::plugins;
+pub use private_fs::PrivateDir;
 mod tools;
 mod worktree;
 pub use tools::{ApprovalPort, ApprovalPrompt, ToolCall};

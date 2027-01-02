@@ -89,6 +89,23 @@ fn writer(store: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Serializes plugin changes made through the same private store.
+pub struct WriteLock {
+    _writer: fs::File,
+    _directories: Vec<fs::File>,
+}
+
+/// Hold the store's existing lock across a scaffold's capacity check and writes.
+/// Release it before calling `set_enabled`, which acquires the same lock.
+pub fn lock_writes(store: &Path) -> io::Result<WriteLock> {
+    local_path(store)?;
+    let directories = lock_directories(store)?;
+    Ok(WriteLock {
+        _writer: writer(store)?,
+        _directories: directories,
+    })
+}
+
 /// Save a choice by directory ID across workspaces, even while uninstalled.
 /// Pass `None` to restore the manifest default. Only the private store is written.
 pub fn set_enabled(
@@ -100,9 +117,7 @@ pub fn set_enabled(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let enabled = enabled.into();
-    local_path(store)?;
-    let _guard = lock_directories(store)?;
-    let _writer = writer(store)?;
+    let _lock = lock_writes(store)?;
     let mut config = preferences(store)?;
     if config["plugins"][dir_name]["enabled"].as_bool() == enabled {
         return Ok(());

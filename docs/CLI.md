@@ -2,7 +2,7 @@
 
 [Home](../README.md) · **English** · [简体中文](zh-CN/CLI.md)
 
-[Quick start](#quick-start) · [Service](#service) · [Workspaces](#workspaces-and-sessions) · [Worktrees and memory](#worktrees-and-project-memory) · [Sending](#sending-streaming-and-metering) · [Usage](#usage-reports) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
+[Quick start](#quick-start) · [Service](#service) · [Workspaces](#workspaces-and-sessions) · [Worktrees and memory](#worktrees-and-project-memory) · [Plugins](#plugins) · [Sending](#sending-streaming-and-metering) · [Usage](#usage-reports) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
 
 `flint` connects to the local `flint-daemon` and shares sessions, workspaces, approvals, usage totals and running tasks with the desktop app. Use `--json` for diagnostics and aggregate usage reports in scripts.
 
@@ -84,6 +84,39 @@ The forecast includes staged, unstaged and non-ignored untracked files in the ta
 Run `flint worktrees prune --workspace 1` for a read-only preview (`dry_run: true`). **`--apply` authorizes removal without a prompt, including in scripts.** Flint repeats the preview, discloses each `Eligible` checkout on stderr and approves it individually on the same daemon connection. The daemon rechecks eligibility and keeps branches and commits. Flint skips `Active`, `Dirty`, `Incomplete`, `Locked` and `Unverified` checkouts.
 
 A rejected or unconfirmed approval stops the batch. Rejection returns 1 and a lost connection returns 3. Flint reports the number of confirmed removals on stderr and emits no partial JSON on stdout. Earlier removals stand. Inspect a new preview before retrying.
+
+### Plugins
+
+Run `flint plugins --help` for a quick reference. Run these commands from the project root or pass an existing local directory with `--workspace PATH`. The default is the current directory. Plugin commands work without a running daemon or a registered workspace.
+
+```sh
+flint plugins init style
+flint plugins list
+flint plugins list --json
+flint plugins disable style
+flint plugins enable style
+flint plugins reset style
+```
+
+| Command | Description |
+| --- | --- |
+| `flint plugins list [--workspace PATH] [--json]` | Inspect workspace and global plugins, including disabled bundles and diagnostics for rejected files. |
+| `flint plugins enable ID [--workspace PATH] [--json]` | Enable this plugin by directory ID. |
+| `flint plugins disable ID [--workspace PATH] [--json]` | Disable this plugin and keep its files. |
+| `flint plugins reset ID [--workspace PATH] [--json]` | Remove the override and use the manifest default, including `"disabled": true`. |
+| `flint plugins init NAME [--scope workspace\|global] [--workspace PATH] [--force]` | Create a workspace plugin by default. Use `--scope global` to install in the private Flint store. |
+
+The directory name is the ID. A workspace copy shadows the entire global copy, even when disabled or broken. The table shows the effective state and its source (`default` or `override`). `list --json` returns `plugins` and `diagnostics` in one object. Each row includes `id`, `scope`, `enabled`, `enabled_override` (`null` for the default) and `shadows_global`. The `skills` and `rules` counts cover Markdown files. The `hooks` and `mcp` counts indicate configuration file presence (0 or 1). Check diagnostic paths and reasons for rejected copies.
+
+Switches apply to that ID **across workspaces** through the private `config.json`. The workspace selects the copy to inspect. A successful change prints the effective scope and any shadowing, or returns the updated row with `--json`. An unknown or unavailable ID exits 4 without changing preferences. With `init --scope global`, pass `--workspace PATH` to check whether a local copy shadows the new plugin.
+
+Use 1–64 ASCII letters, digits, hyphens or underscores for `NAME`. Names cannot start with a hyphen or use a reserved device name. Flint creates `.flint/plugins/NAME` under the project or `plugins/NAME` under the private store (`%LOCALAPPDATA%/Flint` on Windows, `~/.flint` on Unix). Existing directories require `--force`, which replaces only `plugin.json`, `rules/style.md`, `skills/sample/SKILL.md` and `hooks.json`. Linked directories are refused even with `--force`.
+
+Keep each of `plugins/`, `rules/` and `skills/` within 128 entries, including hidden files. At the limit, `--force` can still replace existing templates.
+
+To try the example, edit the Python indentation rule in `rules/style.md` or change the review steps in `skills/sample/SKILL.md`. Run `flint plugins list` and check that the row is enabled with one rule and one skill. Review the Markdown before the next turn, then ask for a short Python function or a sample review.
+
+The sample hook starts disabled. Enabling a plugin grants no hook trust and registers no MCP servers. Follow [Hook authorization](HOOKS.md#authorize-a-workspace-or-plugin) to review the command and arguments, then pin the executable, any file arguments and the final configuration with lowercase BLAKE3 digests in the private `hooks.json`. The generated `_comment` gives the exact configuration key for this scope. Review changes before renewing trust.
 
 ### Sending, streaming and metering
 
@@ -170,4 +203,4 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 | `1` | A failed check, a warning under `doctor --strict`, a runtime error, or a synchronous task that failed, was cancelled or exceeded its budget |
 | `2` | Invalid arguments or flag combination |
 | `3` | Daemon unreachable or connection lost |
-| `4` | Requested session, workspace or local history store not found |
+| `4` | Requested session, workspace, plugin or local history store unavailable |
