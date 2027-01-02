@@ -11,6 +11,7 @@ import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/line_delta.dart';
 import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/prompt_snippets.dart';
+import 'package:flint/ui/session_search_dialog.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/tokens.dart';
@@ -190,6 +191,19 @@ Future<void> _mount(
           command: (cmd) async {
             sent.add(cmd);
             switch (cmd) {
+              case DesktopCommandCreate(:final workspaceId) ||
+                  DesktopCommandCreateWorktreeSession(
+                    workspaceId: final int? workspaceId,
+                  ):
+                return DesktopReplyCreated(
+                  session: ChatSession(
+                    sessionId: 'created',
+                    label: '新任务',
+                    workspaceId: workspaceId,
+                    after: WireU64('0'),
+                    model: _executor,
+                  ),
+                );
               case DesktopCommandQueueFollowUp(:final sessionId, :final prompt):
                 final queue = queues.putIfAbsent(sessionId, () => []);
                 final id = 'queued-${++serial}';
@@ -424,7 +438,7 @@ Future<void> _capture(
   });
 }
 
-void _streamRetry(SessionController session) {
+void _streamRetry(SessionController session, {String prompt = '继续'}) {
   session.synchronize(
     HistoryPage(
       sessionId: session.feed.cursor.sessionId,
@@ -442,7 +456,7 @@ void _streamRetry(SessionController session) {
           number: 1,
           turnId: 'edit',
           askState: AskState.answered,
-          userText: '继续',
+          userText: prompt,
           assistantText:
               '已将固定间隔改为**指数退避**，仅在收到 429 或 503 时重试。\n\n'
               '每次请求最多重试 3 次，等待时间从 1 秒递增到 4 秒。边界测试已通过。',
@@ -785,6 +799,97 @@ void main() {
     expect(commands.whereType<DesktopCommandUndo>().single.turnId, 'edit');
   });
 
+  testWidgets('启动台审查在当前工作区创建会话并发出只读提示', (tester) async {
+    final commands = <DesktopCommand>[];
+    await _mount(tester, commands);
+    await tester.tap(find.text('审查未提交改动'));
+    await _settle(tester);
+    expect(commands.whereType<DesktopCommandCreate>().single.workspaceId, 1);
+    final sent = commands.whereType<DesktopCommandSend>().single;
+    expect(sent.sessionId, 'created');
+    expect(sent.prompt, contains('未提交'));
+    expect(sent.prompt, contains('不修改文件'));
+  });
+
+  testWidgets('启动台打开历史搜索、工作树面板，并切入新建的隔离会话', (tester) async {
+    final commands = <DesktopCommand>[];
+    await _mount(tester, commands);
+    await tester.tap(find.text('搜索历史会话'));
+    await _settle(tester);
+    expect(find.byType(FlintSessionSearchDialog), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await _settle(tester);
+    await tester.tap(find.text('查看工作树状态'));
+    await _settle(tester);
+    expect(
+      tester.widget<FlintInspector>(find.byType(FlintInspector)).tab,
+      worktreeTab,
+    );
+    await tester.tap(find.text('新建隔离工作树任务'));
+    await _settle(tester);
+    expect(
+      commands
+          .whereType<DesktopCommandCreateWorktreeSession>()
+          .single
+          .workspaceId,
+      1,
+    );
+    expect(_composer(tester).session!.feed.cursor.sessionId, 'created');
+    expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+  });
+
+  testWidgets('长消息换行，悬停到外侧操作栏时气泡保持原位', (tester) async {
+    await _mount(tester, []);
+    final prompt = '核对网络重试次数与并发上限，保留所有检查的结果。' * 5;
+    _streamRetry(await _select(tester, 0), prompt: prompt);
+    await _settle(tester);
+    final bubble = find.byKey(const ValueKey('user-bubble-1'));
+    final before = tester.getRect(bubble);
+    expect(before.width, lessThanOrEqualTo(620));
+    expect(tester.getSize(find.text(prompt)).height, greaterThan(40));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer();
+    addTearDown(mouse.removePointer);
+    await mouse.moveTo(before.center);
+    await _settle(tester);
+    final fork = find.byKey(const ValueKey('fork-turn-1'));
+    expect(tester.getRect(fork).right, lessThan(before.left));
+    await mouse.moveTo(tester.getCenter(fork));
+    await _settle(tester);
+    expect(fork.hitTestable(), findsOneWidget);
+    expect(tester.getRect(bubble), before);
+  });
+
+  testWidgets('排队上限为 8 条，保留第 9 条草稿，取消后可继续排队', (tester) async {
+    final commands = <DesktopCommand>[];
+    await _mount(tester, commands);
+    _streamRetry(await _select(tester, 0));
+    await _settle(tester);
+    final field = find.descendant(
+      of: find.byType(FlintComposer),
+      matching: find.byType(TextField),
+    );
+    for (var n = 1; n <= 9; n++) {
+      await tester.enterText(field, '补充要求 $n');
+      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+      await _settle(tester);
+    }
+    final queued = commands.whereType<DesktopCommandQueueFollowUp>();
+    expect(queued, hasLength(8));
+    expect(find.text('队列已满'), findsOneWidget);
+    expect(find.byTooltip('加入队列 (Enter)'), findsNothing);
+    expect(_composer(tester).controller.text, '补充要求 9');
+    expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+    await tester.tap(find.byTooltip('取消第 1 条排队消息'));
+    await _settle(tester);
+    await tester.tap(find.byTooltip('加入队列 (Enter)'));
+    await _settle(tester);
+    expect(queued, hasLength(9));
+    expect(queued.last.prompt, '补充要求 9');
+    expect(_composer(tester).controller.text, isEmpty);
+    expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+  });
+
   for (final tone in Brightness.values) {
     testWidgets('Studio 工作台聚焦、排队、撤销与按轮分叉 ${tone.name}', (tester) async {
       final commands = <DesktopCommand>[];
@@ -808,8 +913,26 @@ void main() {
         expect(_composer(tester).controller.selection.isCollapsed, isTrue);
       }
 
+      void checkSearchCenter() {
+        final search = find.widgetWithText(FlintField, '搜索会话');
+        final center = tester.getCenter(search).dy;
+        for (final item in [
+          find.text('搜索会话'),
+          find.descendant(of: search, matching: find.byType(EditableText)),
+          find.descendant(of: search, matching: find.byType(FlintIcon)),
+        ]) {
+          expect(tester.getCenter(item).dy, closeTo(center, 1.5));
+        }
+      }
+
+      final bar = find.byKey(const ValueKey('workspace-top-bar'));
+      Finder inBar(Finder target) => find.descendant(of: bar, matching: target);
+      expect(tester.getSize(bar).height, 44);
+      expect(inBar(find.text('Atlas SDK')), findsOneWidget);
+      expect(inBar(find.text('feat/retry-policy')), findsOneWidget);
+      expect(inBar(find.text('Ctrl+K')), findsOneWidget);
       expect(find.text('在 Atlas SDK 中开始工作'), findsOneWidget);
-      expect(find.text('feat/retry-policy'), findsWidgets);
+      checkSearchCenter();
       expect(find.text('审查未提交改动'), findsOneWidget);
       expect(find.text('新建隔离工作树任务'), findsOneWidget);
       expect(find.text('搜索历史会话'), findsOneWidget);
@@ -823,6 +946,11 @@ void main() {
       _streamRetry(current);
       await _settle(tester);
       expect(find.text('在 Atlas SDK 中开始工作'), findsNothing);
+      checkSearchCenter();
+      final lines = tester.widget<LineDeltaLabel>(
+        inBar(find.byType(LineDeltaLabel)),
+      );
+      expect(lines.delta, (added: 18, removed: 5));
       final stages = find.textContaining('执行步骤 · ');
       expect(stages, findsOneWidget);
       final expanded = tester.getSize(find.byKey(const ValueKey('wf-group-0')));
@@ -894,7 +1022,14 @@ void main() {
       await _settle(tester);
       await tester.tap(find.byKey(const ValueKey('top-title')));
       await _settle(tester);
-      expect(find.byKey(const ValueKey('top-title-editor')), findsOneWidget);
+      final title = find.byKey(const ValueKey('top-title-editor'));
+      await tester.enterText(title, '新的分支名称');
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await _settle(tester);
+      final rename = commands.whereType<DesktopCommandRenameSession>().single;
+      expect(rename.sessionId, 'branch');
+      expect(rename.title, '新的分支名称');
+      expect(title, findsNothing);
     });
   }
 

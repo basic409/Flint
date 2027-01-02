@@ -201,10 +201,13 @@ class _FlintComposerState extends State<FlintComposer> {
   bool _focused = false;
   bool _pasting = false;
   bool get _running => widget.busy || widget.session?.generating.value != null;
-  bool get _sendBlocked =>
-      _blocked ||
-      widget.session?.compacting == true ||
-      (_running && widget.followUps == null);
+  bool get _sendBlocked {
+    final queue = widget.followUps;
+    return _blocked ||
+        widget.session?.compacting == true ||
+        (_running && (queue == null || queue.busy || queue.full));
+  }
+
   bool get _locked => _running || _sendBlocked;
   String? _lockReason(String action) {
     if (_running) return runningHint(action);
@@ -768,6 +771,8 @@ class _FlintComposerState extends State<FlintComposer> {
                             child: Actions(
                               actions: {PasteTextIntent: _pasteAction},
                               child: TextField(
+                                selectionControls:
+                                    desktopTextSelectionHandleControls,
                                 controller: widget.controller,
                                 focusNode: widget.focusNode,
                                 contextMenuBuilder: _contextMenu,
@@ -994,6 +999,7 @@ class _FlintComposerState extends State<FlintComposer> {
                             listenable: Listenable.merge([
                               widget.controller,
                               widget.session?.compactionFeedback,
+                              widget.followUps,
                             ]),
                             builder: (context, _) {
                               final value = widget.controller.value;

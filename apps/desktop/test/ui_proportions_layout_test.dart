@@ -777,6 +777,21 @@ void main() {
         await _tap(tester, find.byTooltip('关闭模板'));
         await form('添加服务', '发起审批登记');
         await section('常规与快捷键');
+        for (final field in [
+          find.widgetWithText(FlintField, '搜索设置'),
+          _key('shortcut-new_session'),
+          _key('shortcut-search'),
+          _key('shortcut-toggle_left'),
+        ]) {
+          final text = find.descendant(
+            of: field,
+            matching: find.byType(EditableText),
+          );
+          expect(
+            tester.getCenter(text).dy,
+            closeTo(tester.getCenter(field).dy, 1.5),
+          );
+        }
         _checkRow(
           tester,
           [_button('恢复默认'), _button('保存快捷键')],

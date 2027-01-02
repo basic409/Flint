@@ -418,8 +418,14 @@ void main() {
       await _tap(tester, field);
       final input = tester.widget<TextField>(field);
       expect(input.focusNode!.hasFocus, isTrue);
-      expect(input.decoration!.hoverColor, p.elevated);
-      expect(input.decoration!.focusColor, Colors.transparent);
+      expect(input.decoration!.isCollapsed, isTrue);
+      expect(input.decoration!.filled, isFalse);
+      expect(input.decoration!.hoverColor, isNull);
+      final frame = tester.widget<FlintFieldFrame>(
+        find.ancestor(of: field, matching: find.byType(FlintFieldFrame)),
+      );
+      expect(frame.color, p.elevated);
+      expect(frame.outlined, isTrue);
       expect(
         find.ancestor(of: field, matching: find.byType(ClipRRect)),
         findsWidgets,

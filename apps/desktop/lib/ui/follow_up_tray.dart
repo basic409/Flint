@@ -42,6 +42,8 @@ class FollowUps extends ChangeNotifier {
   int _epoch = 0;
   bool _busy = false;
   bool get busy => _busy;
+  static const capacity = 8;
+  bool get full => _entries.length >= capacity;
   List<QueuedFollowUp> _entries = const [];
   List<QueuedFollowUp> get entries => _entries;
   String? _aborted;
@@ -82,6 +84,10 @@ class FollowUps extends ChangeNotifier {
 
   Future<String?> submit(DesktopCommand command) async {
     if (_busy) throw const BackendErrorRejected(reason: '正在更新队列，请稍候');
+    // A poll can fill the last slot while attachments are uploading.
+    if (command is DesktopCommandQueueFollowUp && full) {
+      throw const BackendErrorRejected(reason: '队列已满，请先取消一条排队消息');
+    }
     _busy = true;
     notifyListeners();
     final epoch = ++_epoch;
@@ -183,6 +189,11 @@ class _FollowUpTrayState extends State<FollowUpTray> {
                           ),
                         ),
                       ),
+                      if (queue.full && queue.aborted == null)
+                        Text(
+                          '队列已满',
+                          style: FlintText.style(size: 12, color: p.muted),
+                        ),
                       FlintButton(
                         label: queue.aborted == null ? '清空' : '知道了',
                         size: FlintButtonSize.compact,

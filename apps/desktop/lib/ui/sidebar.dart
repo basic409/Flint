@@ -985,6 +985,7 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
+    final style = FlintText.style(size: 14, height: 1.25, color: p.fg);
     final length = _value.trim().runes.length;
     final valid =
         length <= 64 && !RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(_value);
@@ -1016,28 +1017,28 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
                     color: p.fg,
                   ),
                 ),
-                FlintFieldFrame(
-                  color: p.surface,
-                  focused: true,
-                  child: TextFormField(
-                    key: const ValueKey('workspace-alias'),
-                    autofocus: true,
-                    initialValue: _value,
-                    onChanged: (text) => setState(() => _value = text),
-                    onFieldSubmitted: (_) => save(),
-                    style: FlintText.style(size: 14, color: p.fg),
-                    textAlignVertical: TextAlignVertical.center,
-                    decoration: InputDecoration(
-                      constraints: BoxConstraints.tightFor(
-                        height: FlintButtonSize.standard.height,
+                SizedBox(
+                  height: FlintButtonSize.standard.height,
+                  child: FlintFieldFrame(
+                    color: p.surface,
+                    focused: true,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Center(
+                        child: TextFormField(
+                          key: const ValueKey('workspace-alias'),
+                          selectionControls: desktopTextSelectionHandleControls,
+                          autofocus: true,
+                          initialValue: _value,
+                          onChanged: (text) => setState(() => _value = text),
+                          onFieldSubmitted: (_) => save(),
+                          style: style,
+                          decoration: InputDecoration.collapsed(
+                            hintText: widget.workspace.name,
+                            hintStyle: style.copyWith(color: p.muted),
+                          ),
+                        ),
                       ),
-                      contentPadding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                      ),
-                      hintText: widget.workspace.name,
-                      hintStyle: FlintText.style(size: 14, color: p.muted),
-                      border: InputBorder.none,
-                      isDense: true,
                     ),
                   ),
                 ),
@@ -1766,6 +1767,7 @@ class _SessionTileState extends State<_SessionTile> {
             radius: 9,
             focused: true,
             child: TextField(
+              selectionControls: desktopTextSelectionHandleControls,
               controller: widget.renameController,
               focusNode: widget.renameFocus,
               style: FlintText.style(

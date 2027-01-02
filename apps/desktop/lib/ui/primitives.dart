@@ -1943,12 +1943,16 @@ class FlintFieldFrame extends StatefulWidget {
     this.enabled = true,
     this.radius = 12,
     this.color,
+    this.outlined = false,
+    this.keyboardFocused = false,
   });
   final Widget child;
   final bool focused;
   final bool enabled;
   final double radius;
   final Color? color;
+  final bool outlined;
+  final bool keyboardFocused;
 
   @override
   State<FlintFieldFrame> createState() => _FlintFieldFrameState();
@@ -1961,13 +1965,15 @@ class _FlintFieldFrameState extends State<FlintFieldFrame> {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final radius = BorderRadius.circular(widget.radius);
-    final alpha = !widget.enabled
-        ? 0.0
+    final edge = !widget.enabled
+        ? null
+        : widget.keyboardFocused
+        ? p.fg
         : widget.focused
-        ? .36
+        ? p.divider.withValues(alpha: .36)
         : _hover
-        ? .18
-        : 0.0;
+        ? p.divider.withValues(alpha: .18)
+        : null;
     return MouseRegion(
       onEnter: (_) => setState(() => _hover = true),
       onExit: (_) => setState(() => _hover = false),
@@ -1979,9 +1985,9 @@ class _FlintFieldFrameState extends State<FlintFieldFrame> {
           decoration: BoxDecoration(color: widget.color, borderRadius: radius),
           foregroundDecoration: BoxDecoration(
             borderRadius: radius,
-            border: alpha == 0
-                ? null
-                : Border.all(color: p.divider.withValues(alpha: alpha)),
+            border: Border.all(
+              color: edge ?? (widget.outlined ? p.divider : Colors.transparent),
+            ),
           ),
           child: widget.child,
         ),
@@ -2035,61 +2041,71 @@ class FlintField extends StatelessWidget {
     final height = toolbar
         ? FlintButtonSize.toolbar.height
         : FlintButtonSize.standard.height;
-    final listenable = clearable
-        ? Listenable.merge([focusNode, controller])
-        : focusNode;
-    final field = ListenableBuilder(
-      listenable: listenable,
+    final single = maxLines == 1;
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        focusNode,
+        if (clearable) controller,
+        FlintFocusRing._navigation,
+      ]),
       builder: (context, _) {
-        final showClear = clearable && enabled && controller.text.isNotEmpty;
-        return FlintFieldFrame(
-          focused: focusNode.hasFocus,
+        final focused = enabled && focusNode.hasFocus;
+        // Use the same line metrics for shortcuts, CJK fallback and hints.
+        final style = FlintText.style(
+          size: fontSize,
+          height: single ? 1.25 : null,
+          color: enabled ? p.fg : p.muted,
+        );
+        final hintStyle = style.copyWith(color: p.muted);
+        final editor = TextField(
+          controller: controller,
+          focusNode: focusNode,
           enabled: enabled,
+          selectionControls: desktopTextSelectionHandleControls,
+          obscureText: obscure,
+          minLines: minLines,
+          maxLines: maxLines,
+          style: style,
+          decoration: single
+              ? InputDecoration.collapsed(hintText: hint, hintStyle: hintStyle)
+              : InputDecoration(
+                  isDense: true,
+                  border: InputBorder.none,
+                  hintText: hint,
+                  hintStyle: hintStyle,
+                  contentPadding: const EdgeInsets.symmetric(vertical: 9),
+                ),
+        );
+
+        // Keep the editor at its natural line height. A tight InputDecorator
+        // aligns dense text to the top even with textAlignVertical.center.
+        final frame = FlintFieldFrame(
+          focused: focused,
+          keyboardFocused: focused && FlintFocusRing._navigation.value,
+          enabled: enabled,
+          outlined: outlined,
           radius: radius,
-          color: enabled && focusNode.hasFocus
-              ? p.elevated
-              : (onRail ? p.bg : p.surface),
-          child: TextField(
-            controller: controller,
-            focusNode: focusNode,
-            enabled: enabled,
-            textAlignVertical: maxLines == 1 ? TextAlignVertical.center : null,
-            obscureText: obscure,
-            minLines: minLines,
-            maxLines: maxLines,
-            style: FlintText.style(
-              size: fontSize,
-              color: enabled ? p.fg : p.muted,
-            ),
-            decoration: InputDecoration(
-              isDense: true,
-              constraints: BoxConstraints(
-                minWidth: minWidth,
-                minHeight: height,
-                maxHeight: maxLines == 1 ? height : double.infinity,
-              ),
-              border: InputBorder.none,
-              hintText: hint,
-              hintStyle: FlintText.style(size: fontSize, color: p.muted),
-              prefixIcon: prefix == null
-                  ? null
-                  : Padding(
-                      padding: const EdgeInsets.only(left: 10, right: 6),
-                      child: FlintIcon(
+          color: focused ? p.elevated : (onRail ? p.bg : p.surface),
+          child: TextFieldTapRegion(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: enabled ? focusNode.requestFocus : null,
+              child: Padding(
+                padding: padding ?? const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    if (prefix != null) ...[
+                      FlintIcon(
                         prefix!,
                         size: 14,
-                        color: enabled && focusNode.hasFocus
-                            ? p.accent
-                            : p.muted,
+                        color: focused ? p.accent : p.muted,
                       ),
-                    ),
-              prefixIconConstraints: prefix == null
-                  ? null
-                  : const BoxConstraints(minWidth: 30),
-              suffixIcon: showClear
-                  ? Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: FlintButton(
+                      const SizedBox(width: 6),
+                    ],
+                    Expanded(child: editor),
+                    if (clearable && enabled && controller.text.isNotEmpty)
+                      FlintButton(
                         tooltip: '清空搜索',
                         icon: FlintGlyph.close,
                         size: FlintButtonSize.compact,
@@ -2098,38 +2114,22 @@ class FlintField extends StatelessWidget {
                           focusNode.requestFocus();
                         },
                       ),
-                    )
-                  : null,
-              suffixIconConstraints: showClear
-                  ? const BoxConstraints(minWidth: 28, minHeight: 28)
-                  : null,
-              contentPadding:
-                  padding ??
-                  EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: maxLines == 1 ? 0 : 9,
-                  ),
+                  ],
+                ),
+              ),
             ),
           ),
         );
-      },
-    );
-    return FlintFocusRing(
-      radius: radius,
-      focusNode: focusNode,
-      child: outlined
-          ? ClipRRect(
-              borderRadius: BorderRadius.circular(radius),
-              child: DecoratedBox(
-                position: DecorationPosition.foreground,
-                decoration: BoxDecoration(
-                  border: p.hairline,
-                  borderRadius: BorderRadius.circular(radius),
+        return single
+            ? SizedBox(height: height, child: frame)
+            : ConstrainedBox(
+                constraints: BoxConstraints(
+                  minWidth: minWidth,
+                  minHeight: height,
                 ),
-                child: field,
-              ),
-            )
-          : field,
+                child: frame,
+              );
+      },
     );
   }
 }

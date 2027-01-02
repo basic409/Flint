@@ -2983,6 +2983,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                                       horizontal: 8,
                                     ),
                                     child: TextField(
+                                      selectionControls:
+                                          desktopTextSelectionHandleControls,
                                       key: const ValueKey('top-title-editor'),
                                       controller: _topTitleCtrl,
                                       focusNode: _topTitleFocus,

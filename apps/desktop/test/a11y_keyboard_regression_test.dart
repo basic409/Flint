@@ -123,6 +123,12 @@ void _checkSources() {
 }
 
 void _checkRendering(WidgetTester tester) {
+  for (final field in tester.widgetList<TextField>(find.byType(TextField))) {
+    expect(field.selectionControls, same(desktopTextSelectionHandleControls));
+    expect(field.showCursor, isNot(false));
+    expect(field.decoration?.hoverColor, anyOf(isNull, Colors.transparent));
+    expect(field.decoration?.focusColor, anyOf(isNull, Colors.transparent));
+  }
   final objects = tester.allRenderObjects.toList();
   final boxes = objects.whereType<RenderDecoratedBox>();
   final regions = objects.whereType<MouseTrackerAnnotation>();
