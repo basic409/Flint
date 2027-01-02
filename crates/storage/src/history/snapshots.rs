@@ -75,6 +75,7 @@ fn require_idle(tx: &Transaction<'_>, session: &str) -> Result<()> {
     let busy: bool = tx.query_row(
         "WITH project(id) AS (
              SELECT workspace_id FROM desktop_sessions WHERE 'chat-'||id=?1
+             UNION SELECT id FROM desktop_workspaces WHERE 'workspace-'||id=?1
          ), owners(session_id) AS (
              SELECT ?1 UNION SELECT 'chat-'||id FROM desktop_sessions WHERE workspace_id IN project
              UNION SELECT 'workspace-'||id FROM project

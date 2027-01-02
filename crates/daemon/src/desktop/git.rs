@@ -18,6 +18,8 @@ use std::{
 
 mod local;
 mod publish;
+#[path = "worktrees.rs"]
+mod worktrees;
 
 pub(super) type Pending = HashMap<String, Ticket>;
 
@@ -159,6 +161,15 @@ impl Desktop {
 
     fn git_plan(&mut self, command: &Cmd, cancelled: &dyn Fn() -> bool) -> Result<Plan> {
         self.reap()?;
+        if let Cmd::PruneStaleWorktrees {
+            workspace_id,
+            dry_run: Some(false),
+            branch: Some(branch),
+            after: None,
+        } = command
+        {
+            return self.prune_plan(*workspace_id, branch, cancelled);
+        }
         let (repo, tree, session, turn) = match command {
             Cmd::GitSwitchBranch { workspace_id, .. } | Cmd::GitPush { workspace_id, .. } => (
                 self.git_root(*workspace_id)?,
@@ -407,7 +418,12 @@ impl Desktop {
             return Err(stale());
         }
         db.begin_git_action(id, &plan.before).map_err(unavailable)?;
-        let result = plan.apply(&ticket.command, id, checkout, cancelled, &self.owner.store);
+        let result = if matches!(ticket.command, Cmd::PruneStaleWorktrees { .. }) {
+            plan.prune(self, checkout, cancelled)
+        } else {
+            plan.apply(&ticket.command, id, checkout, cancelled, &self.owner.store)
+        };
+        let db = &mut self.owner.history;
         db.finish_git_action(
             id,
             result.as_ref().ok().map(|(head, _)| head.as_str()),

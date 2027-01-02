@@ -1848,6 +1848,13 @@ sealed class DesktopCommand {
     'GitPush' => DesktopCommandGitPush._decode(value),
     'ResolveGit' => DesktopCommandResolveGit._decode(value),
     'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
+    'ListWorkspaceWorktrees' => DesktopCommandListWorkspaceWorktrees._decode(
+      value,
+    ),
+    'PreflightMergeWorktree' => DesktopCommandPreflightMergeWorktree._decode(
+      value,
+    ),
+    'PruneStaleWorktrees' => DesktopCommandPruneStaleWorktrees._decode(value),
     'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
     'GetWorkspaceRuntimeEnv' => DesktopCommandGetWorkspaceRuntimeEnv._decode(
       value,
@@ -2674,6 +2681,100 @@ final class DesktopCommandWorktreeSummary extends DesktopCommand {
     'type': 'WorktreeSummary',
     'session_id': _string(sessionId),
     'turn_id': _string(turnId),
+  };
+}
+
+final class DesktopCommandListWorkspaceWorktrees extends DesktopCommand {
+  final int workspaceId;
+  final String? after;
+  const DesktopCommandListWorkspaceWorktrees({
+    required this.workspaceId,
+    this.after,
+  });
+  factory DesktopCommandListWorkspaceWorktrees._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'after'});
+    return DesktopCommandListWorkspaceWorktrees(
+      workspaceId: _u32(json['workspace_id']),
+      after: _optional(json['after'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListWorkspaceWorktrees',
+    'workspace_id': _u32(workspaceId),
+    'after': _optional(after, _string),
+  };
+}
+
+final class DesktopCommandPreflightMergeWorktree extends DesktopCommand {
+  final int workspaceId;
+  final String sessionId;
+  final String turnId;
+  final String? targetBranch;
+  const DesktopCommandPreflightMergeWorktree({
+    required this.workspaceId,
+    required this.sessionId,
+    required this.turnId,
+    this.targetBranch,
+  });
+  factory DesktopCommandPreflightMergeWorktree._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'workspace_id',
+      'session_id',
+      'turn_id',
+      'target_branch',
+    });
+    return DesktopCommandPreflightMergeWorktree(
+      workspaceId: _u32(json['workspace_id']),
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      targetBranch: _optional(json['target_branch'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'PreflightMergeWorktree',
+    'workspace_id': _u32(workspaceId),
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'target_branch': _optional(targetBranch, _string),
+  };
+}
+
+final class DesktopCommandPruneStaleWorktrees extends DesktopCommand {
+  final int workspaceId;
+  final bool? dryRun;
+  final String? branch;
+  final String? after;
+  const DesktopCommandPruneStaleWorktrees({
+    required this.workspaceId,
+    this.dryRun,
+    this.branch,
+    this.after,
+  });
+  factory DesktopCommandPruneStaleWorktrees._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'workspace_id',
+      'dry_run',
+      'branch',
+      'after',
+    });
+    return DesktopCommandPruneStaleWorktrees(
+      workspaceId: _u32(json['workspace_id']),
+      dryRun: _optional(json['dry_run'], _boolean),
+      branch: _optional(json['branch'], _string),
+      after: _optional(json['after'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'PruneStaleWorktrees',
+    'workspace_id': _u32(workspaceId),
+    'dry_run': _optional(dryRun, _boolean),
+    'branch': _optional(branch, _string),
+    'after': _optional(after, _string),
   };
 }
 
@@ -3734,6 +3835,165 @@ final class TurnWorktree {
   };
 }
 
+enum MergeCheck {
+  clean('Clean'),
+  conflicts('Conflicts'),
+  unavailable('Unavailable');
+
+  const MergeCheck(this._wire);
+  final String _wire;
+  factory MergeCheck.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('MergeCheck'),
+  );
+  String toJson() => _wire;
+}
+
+enum PruneStatus {
+  eligible('Eligible'),
+  active('Active'),
+  dirty('Dirty'),
+  incomplete('Incomplete'),
+  locked('Locked'),
+  unverified('Unverified');
+
+  const PruneStatus(this._wire);
+  final String _wire;
+  factory PruneStatus.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('PruneStatus'),
+  );
+  String toJson() => _wire;
+}
+
+final class WorktreeStats {
+  final String head;
+  final int dirtyFiles;
+  final int insertions;
+  final int deletions;
+  final int ahead;
+  final int behind;
+  const WorktreeStats({
+    required this.head,
+    required this.dirtyFiles,
+    required this.insertions,
+    required this.deletions,
+    required this.ahead,
+    required this.behind,
+  });
+  factory WorktreeStats.fromJson(Object? value) {
+    final json = _object(value);
+    return WorktreeStats(
+      head: _string(json['head']),
+      dirtyFiles: _u32(json['dirty_files']),
+      insertions: _u32(json['insertions']),
+      deletions: _u32(json['deletions']),
+      ahead: _u32(json['ahead']),
+      behind: _u32(json['behind']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'head': _string(head),
+    'dirty_files': _u32(dirtyFiles),
+    'insertions': _u32(insertions),
+    'deletions': _u32(deletions),
+    'ahead': _u32(ahead),
+    'behind': _u32(behind),
+  };
+}
+
+final class WorkspaceWorktree {
+  final String branch;
+  final String baseCommit;
+  final String? sessionId;
+  final String? title;
+  final String? turnId;
+  final bool active;
+  final WorktreeStats? stats;
+  final MergeCheck mergeCheck;
+  const WorkspaceWorktree({
+    required this.branch,
+    required this.baseCommit,
+    this.sessionId,
+    this.title,
+    this.turnId,
+    required this.active,
+    this.stats,
+    required this.mergeCheck,
+  });
+  factory WorkspaceWorktree.fromJson(Object? value) {
+    final json = _object(value);
+    return WorkspaceWorktree(
+      branch: _string(json['branch']),
+      baseCommit: _string(json['base_commit']),
+      sessionId: _optional(json['session_id'], _string),
+      title: _optional(json['title'], _string),
+      turnId: _optional(json['turn_id'], _string),
+      active: _boolean(json['active']),
+      stats: _optional(json['stats'], WorktreeStats.fromJson),
+      mergeCheck: MergeCheck.fromJson(json['merge_check']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'branch': _string(branch),
+    'base_commit': _string(baseCommit),
+    'session_id': _optional(sessionId, _string),
+    'title': _optional(title, _string),
+    'turn_id': _optional(turnId, _string),
+    'active': _boolean(active),
+    'stats': stats?.toJson(),
+    'merge_check': mergeCheck.toJson(),
+  };
+}
+
+final class MergeFile {
+  final String path;
+  final int? insertions;
+  final int? deletions;
+  const MergeFile({required this.path, this.insertions, this.deletions});
+  factory MergeFile.fromJson(Object? value) {
+    final json = _object(value);
+    return MergeFile(
+      path: _string(json['path']),
+      insertions: _optional(json['insertions'], _u32),
+      deletions: _optional(json['deletions'], _u32),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'path': _string(path),
+    'insertions': _optional(insertions, _u32),
+    'deletions': _optional(deletions, _u32),
+  };
+}
+
+final class PruneCandidate {
+  final String branch;
+  final String? sessionId;
+  final String? turnId;
+  final PruneStatus status;
+  const PruneCandidate({
+    required this.branch,
+    this.sessionId,
+    this.turnId,
+    required this.status,
+  });
+  factory PruneCandidate.fromJson(Object? value) {
+    final json = _object(value);
+    return PruneCandidate(
+      branch: _string(json['branch']),
+      sessionId: _optional(json['session_id'], _string),
+      turnId: _optional(json['turn_id'], _string),
+      status: PruneStatus.fromJson(json['status']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'branch': _string(branch),
+    'session_id': _optional(sessionId, _string),
+    'turn_id': _optional(turnId, _string),
+    'status': status.toJson(),
+  };
+}
+
 final class FileChange {
   final String turnId;
   final int number;
@@ -4007,50 +4267,56 @@ final class SessionUsageTotals {
 sealed class DesktopReply {
   const DesktopReply();
   Map<String, Object?> toJson();
-  factory DesktopReply.fromJson(Object? value) =>
-      switch (_object(value)['type']) {
-        'PriceCatalog' => DesktopReplyPriceCatalog._decode(value),
-        'StopHookPresets' => DesktopReplyStopHookPresets._decode(value),
-        'StopHook' => DesktopReplyStopHook._decode(value),
-        'UpdateState' => DesktopReplyUpdateState._decode(value),
-        'McpServers' => DesktopReplyMcpServers._decode(value),
-        'McpServerHealth' => DesktopReplyMcpServerHealth._decode(value),
-        'McpApproval' => DesktopReplyMcpApproval._decode(value),
-        'PromptTemplates' => DesktopReplyPromptTemplates._decode(value),
-        'GitApproval' => DesktopReplyGitApproval._decode(value),
-        'GitResult' => DesktopReplyGitResult._decode(value),
-        'GitBranches' => DesktopReplyGitBranches._decode(value),
-        'GitRemotes' => DesktopReplyGitRemotes._decode(value),
-        'WorktreeSummary' => DesktopReplyWorktreeSummary._decode(value),
-        'ImageProgress' => DesktopReplyImageProgress._decode(value),
-        'SearchResults' => DesktopReplySearchResults._decode(value),
-        'Exported' => DesktopReplyExported._decode(value),
-        'ServerInfo' => DesktopReplyServerInfo._decode(value),
-        'ShutdownBusy' => DesktopReplyShutdownBusy._decode(value),
-        'Sessions' => DesktopReplySessions._decode(value),
-        'WorkspaceAdded' => DesktopReplyWorkspaceAdded._decode(value),
-        'WorkspaceStatus' => DesktopReplyWorkspaceStatus._decode(value),
-        'WorkspaceRuntimeEnv' => DesktopReplyWorkspaceRuntimeEnv._decode(value),
-        'Created' => DesktopReplyCreated._decode(value),
-        'Settings' => DesktopReplySettings._decode(value),
-        'ProviderStatus' => DesktopReplyProviderStatus._decode(value),
-        'Models' => DesktopReplyModels._decode(value),
-        'ArtifactPage' => DesktopReplyArtifactPage._decode(value),
-        'TerminalPage' => DesktopReplyTerminalPage._decode(value),
-        'NoTerminal' => DesktopReplyNoTerminal._decode(value),
-        'UsagePage' => DesktopReplyUsagePage._decode(value),
-        'UsageTotals' => DesktopReplyUsageTotals._decode(value),
-        'BudgetSummary' => DesktopReplyBudgetSummary._decode(value),
-        'Changes' => DesktopReplyChanges._decode(value),
-        'SessionSnapshots' => DesktopReplySessionSnapshots._decode(value),
-        'SnapshotDiff' => DesktopReplySnapshotDiff._decode(value),
-        'SnapshotRestored' => DesktopReplySnapshotRestored._decode(value),
-        'WorktreeCheck' => DesktopReplyWorktreeCheck._decode(value),
-        'ContextCompaction' => DesktopReplyContextCompaction._decode(value),
-        'Trimmed' => DesktopReplyTrimmed._decode(value),
-        'Accepted' => DesktopReplyAccepted._decode(value),
-        _ => _invalid('DesktopReply tag'),
-      };
+  factory DesktopReply.fromJson(Object? value) => switch (_object(
+    value,
+  )['type']) {
+    'PriceCatalog' => DesktopReplyPriceCatalog._decode(value),
+    'StopHookPresets' => DesktopReplyStopHookPresets._decode(value),
+    'StopHook' => DesktopReplyStopHook._decode(value),
+    'UpdateState' => DesktopReplyUpdateState._decode(value),
+    'McpServers' => DesktopReplyMcpServers._decode(value),
+    'McpServerHealth' => DesktopReplyMcpServerHealth._decode(value),
+    'McpApproval' => DesktopReplyMcpApproval._decode(value),
+    'PromptTemplates' => DesktopReplyPromptTemplates._decode(value),
+    'GitApproval' => DesktopReplyGitApproval._decode(value),
+    'GitResult' => DesktopReplyGitResult._decode(value),
+    'GitBranches' => DesktopReplyGitBranches._decode(value),
+    'GitRemotes' => DesktopReplyGitRemotes._decode(value),
+    'WorktreeSummary' => DesktopReplyWorktreeSummary._decode(value),
+    'WorkspaceWorktrees' => DesktopReplyWorkspaceWorktrees._decode(value),
+    'WorktreeMergePreflight' => DesktopReplyWorktreeMergePreflight._decode(
+      value,
+    ),
+    'WorktreePrunePreview' => DesktopReplyWorktreePrunePreview._decode(value),
+    'ImageProgress' => DesktopReplyImageProgress._decode(value),
+    'SearchResults' => DesktopReplySearchResults._decode(value),
+    'Exported' => DesktopReplyExported._decode(value),
+    'ServerInfo' => DesktopReplyServerInfo._decode(value),
+    'ShutdownBusy' => DesktopReplyShutdownBusy._decode(value),
+    'Sessions' => DesktopReplySessions._decode(value),
+    'WorkspaceAdded' => DesktopReplyWorkspaceAdded._decode(value),
+    'WorkspaceStatus' => DesktopReplyWorkspaceStatus._decode(value),
+    'WorkspaceRuntimeEnv' => DesktopReplyWorkspaceRuntimeEnv._decode(value),
+    'Created' => DesktopReplyCreated._decode(value),
+    'Settings' => DesktopReplySettings._decode(value),
+    'ProviderStatus' => DesktopReplyProviderStatus._decode(value),
+    'Models' => DesktopReplyModels._decode(value),
+    'ArtifactPage' => DesktopReplyArtifactPage._decode(value),
+    'TerminalPage' => DesktopReplyTerminalPage._decode(value),
+    'NoTerminal' => DesktopReplyNoTerminal._decode(value),
+    'UsagePage' => DesktopReplyUsagePage._decode(value),
+    'UsageTotals' => DesktopReplyUsageTotals._decode(value),
+    'BudgetSummary' => DesktopReplyBudgetSummary._decode(value),
+    'Changes' => DesktopReplyChanges._decode(value),
+    'SessionSnapshots' => DesktopReplySessionSnapshots._decode(value),
+    'SnapshotDiff' => DesktopReplySnapshotDiff._decode(value),
+    'SnapshotRestored' => DesktopReplySnapshotRestored._decode(value),
+    'WorktreeCheck' => DesktopReplyWorktreeCheck._decode(value),
+    'ContextCompaction' => DesktopReplyContextCompaction._decode(value),
+    'Trimmed' => DesktopReplyTrimmed._decode(value),
+    'Accepted' => DesktopReplyAccepted._decode(value),
+    _ => _invalid('DesktopReply tag'),
+  };
 }
 
 final class DesktopReplyPriceCatalog extends DesktopReply {
@@ -4391,6 +4657,128 @@ final class DesktopReplyWorktreeSummary extends DesktopReply {
     'untracked': _u32(untracked),
     'dirty': _boolean(dirty),
     'can_fast_forward': _boolean(canFastForward),
+  };
+}
+
+final class DesktopReplyWorkspaceWorktrees extends DesktopReply {
+  final int workspaceId;
+  final String targetBranch;
+  final String targetHead;
+  final List<WorkspaceWorktree> worktrees;
+  final String? nextAfter;
+  const DesktopReplyWorkspaceWorktrees({
+    required this.workspaceId,
+    required this.targetBranch,
+    required this.targetHead,
+    required this.worktrees,
+    this.nextAfter,
+  });
+  factory DesktopReplyWorkspaceWorktrees._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorkspaceWorktrees(
+      workspaceId: _u32(json['workspace_id']),
+      targetBranch: _string(json['target_branch']),
+      targetHead: _string(json['target_head']),
+      worktrees: _list(json['worktrees'], WorkspaceWorktree.fromJson),
+      nextAfter: _optional(json['next_after'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorkspaceWorktrees',
+    'workspace_id': _u32(workspaceId),
+    'target_branch': _string(targetBranch),
+    'target_head': _string(targetHead),
+    'worktrees': worktrees.map((v) => v.toJson()).toList(growable: false),
+    'next_after': _optional(nextAfter, _string),
+  };
+}
+
+final class DesktopReplyWorktreeMergePreflight extends DesktopReply {
+  final int workspaceId;
+  final String sessionId;
+  final String turnId;
+  final String branch;
+  final String targetBranch;
+  final String targetHead;
+  final String mergeBase;
+  final WorktreeStats stats;
+  final MergeCheck mergeCheck;
+  final List<String> conflicts;
+  final List<MergeFile> files;
+  const DesktopReplyWorktreeMergePreflight({
+    required this.workspaceId,
+    required this.sessionId,
+    required this.turnId,
+    required this.branch,
+    required this.targetBranch,
+    required this.targetHead,
+    required this.mergeBase,
+    required this.stats,
+    required this.mergeCheck,
+    required this.conflicts,
+    required this.files,
+  });
+  factory DesktopReplyWorktreeMergePreflight._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorktreeMergePreflight(
+      workspaceId: _u32(json['workspace_id']),
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      branch: _string(json['branch']),
+      targetBranch: _string(json['target_branch']),
+      targetHead: _string(json['target_head']),
+      mergeBase: _string(json['merge_base']),
+      stats: WorktreeStats.fromJson(json['stats']),
+      mergeCheck: MergeCheck.fromJson(json['merge_check']),
+      conflicts: _list(json['conflicts'], _string),
+      files: _list(json['files'], MergeFile.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorktreeMergePreflight',
+    'workspace_id': _u32(workspaceId),
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'branch': _string(branch),
+    'target_branch': _string(targetBranch),
+    'target_head': _string(targetHead),
+    'merge_base': _string(mergeBase),
+    'stats': stats.toJson(),
+    'merge_check': mergeCheck.toJson(),
+    'conflicts': conflicts.map((v) => _string(v)).toList(growable: false),
+    'files': files.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyWorktreePrunePreview extends DesktopReply {
+  final int workspaceId;
+  final bool dryRun;
+  final List<PruneCandidate> candidates;
+  final String? nextAfter;
+  const DesktopReplyWorktreePrunePreview({
+    required this.workspaceId,
+    required this.dryRun,
+    required this.candidates,
+    this.nextAfter,
+  });
+  factory DesktopReplyWorktreePrunePreview._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorktreePrunePreview(
+      workspaceId: _u32(json['workspace_id']),
+      dryRun: _boolean(json['dry_run']),
+      candidates: _list(json['candidates'], PruneCandidate.fromJson),
+      nextAfter: _optional(json['next_after'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorktreePrunePreview',
+    'workspace_id': _u32(workspaceId),
+    'dry_run': _boolean(dryRun),
+    'candidates': candidates.map((v) => v.toJson()).toList(growable: false),
+    'next_after': _optional(nextAfter, _string),
   };
 }
 
