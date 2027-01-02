@@ -18,6 +18,7 @@ import 'tokens.dart';
 import 'updates.dart';
 
 part 'mcp_workbench.dart';
+part 'settings_memory.dart';
 part 'settings_stop_hook.dart';
 
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
@@ -69,7 +70,7 @@ class FlintSettings extends StatefulWidget {
 }
 
 class _FlintSettingsState extends State<FlintSettings> {
-  static const _runtimeSection = 5;
+  static const _workspaceSection = 5;
   static const _updatesSection = 6;
   static const _budgetSection = 7;
   static const _stopHookSection = 8;
@@ -101,9 +102,10 @@ class _FlintSettingsState extends State<FlintSettings> {
       keywords: 'general theme shortcut tray 常规 主题 快捷键 托盘 后台 关闭 退出',
     ),
     (
-      label: '工作区运行环境',
-      icon: FlintGlyph.terminal,
-      keywords: 'workspace runtime native wsl2 docker 工作区 运行环境 容器 发行版',
+      label: '工作区设置',
+      icon: FlintGlyph.folder,
+      keywords:
+          'workspace runtime native wsl2 docker memory 工作区运行环境 容器 发行版 项目记忆',
     ),
     (
       label: '应用更新',
@@ -132,6 +134,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   final _searchFocus = FocusNode();
 
   int _section = 0;
+  bool _showMemories = false;
   double _sectionDir = 1.0;
   String? _banner;
   String _lastBanner = '';
@@ -1028,7 +1031,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ),
               ),
             ),
-            ColoredBox(color: p.divider, child: const SizedBox(width: 1)),
             Expanded(
               child: Align(
                 alignment: Alignment.topCenter,
@@ -1090,7 +1092,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               1 => _buildModelsSection(p),
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
-                              _runtimeSection => _buildRuntimeEnvSection(),
+                              _workspaceSection => _buildWorkspaceSection(),
                               _updatesSection => _buildUpdatesSection(
                                 p,
                                 widget.updates!,
@@ -1186,7 +1188,6 @@ class _FlintSettingsState extends State<FlintSettings> {
               decoration: BoxDecoration(
                 color: p.elevated,
                 shape: BoxShape.circle,
-                border: Border.all(color: p.divider),
               ),
               child: Padding(
                 padding: const EdgeInsets.all(11),
@@ -1355,7 +1356,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                 decoration: BoxDecoration(
                   color: p.surface,
                   borderRadius: BorderRadius.circular(12),
-                  border: Border.all(color: p.divider),
                 ),
                 child: SelectionArea(child: FlintMarkdown(text: notes)),
               ),
@@ -1497,7 +1497,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                     size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.trash,
                     tooltip: '删除厂商',
-                    danger: true,
                     onPressed: _busy
                         ? null
                         : () => unawaited(
@@ -1868,7 +1867,6 @@ class _FlintSettingsState extends State<FlintSettings> {
                     size: FlintButtonSize.toolbar,
                     icon: FlintGlyph.trash,
                     tooltip: '删除模型',
-                    danger: true,
                     onPressed: _busy
                         ? null
                         : () => unawaited(
@@ -2583,9 +2581,7 @@ class _FlintSettingsState extends State<FlintSettings> {
           elevation: 0,
           backgroundColor: p.popover,
           surfaceTintColor: Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
+          shape: p.popoverShape(16),
           constraints: const BoxConstraints(maxWidth: 520),
           insetPadding: const EdgeInsets.all(20),
           child: SingleChildScrollView(
@@ -2879,9 +2875,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
                     color: p.dangerBg,
-                    borderRadius: BorderRadius.circular(
-                      FlintButtonSize.radius + 16,
-                    ),
+                    border: p.hairline,
+                    borderRadius: BorderRadius.circular(14),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3102,7 +3097,7 @@ class _FlintSettingsState extends State<FlintSettings> {
               style: FlintText.style(
                 size: 13,
                 weight: FontWeight.w600,
-                color: p.dangerFg,
+                color: p.fg,
               ),
             ),
           ),
@@ -3252,18 +3247,53 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
-  Widget _buildRuntimeEnvSection() {
+  Widget _buildWorkspaceSection() {
     final workspace = widget.workspaces
         .where((item) => item.workspaceId == widget.activeWorkspaceId)
         .firstOrNull;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const _SectionHeader(
-          title: '工作区运行环境',
-          subtitle: '此设置只保存当前工作区的配置。工具和验证程序仍在本机运行。',
+        Padding(
+          padding: const EdgeInsets.fromLTRB(28, 24, 28, 0),
+          child: SizedBox(
+            width: 240,
+            child: FlintPillTabs(
+              labels: const ['运行环境', '项目记忆'],
+              index: _showMemories ? 1 : 0,
+              onChanged: (i) => setState(() => _showMemories = i == 1),
+            ),
+          ),
         ),
-        RuntimeEnvPanel(workspace: workspace, onCommand: widget.onCommand),
+        Expanded(
+          child: switch ((_showMemories, workspace)) {
+            (true, null) => const Padding(
+              padding: EdgeInsets.all(28),
+              child: _EmptySettingsCard(
+                title: '尚未选择工作区',
+                subtitle: '请先在当前会话中选择工作区，再管理项目记忆。',
+              ),
+            ),
+            (true, final current?) => _WorkspaceMemories(
+              key: ValueKey(current.workspaceId),
+              workspace: current,
+              onCommand: widget.onCommand,
+            ),
+            (false, _) => ListView(
+              padding: const EdgeInsets.fromLTRB(28, 20, 28, 36),
+              children: [
+                const _SectionHeader(
+                  title: '工作区运行环境',
+                  subtitle: '此设置只保存当前工作区的配置。工具和验证程序仍在本机运行。',
+                ),
+                RuntimeEnvPanel(
+                  workspace: workspace,
+                  onCommand: widget.onCommand,
+                ),
+              ],
+            ),
+          },
+        ),
       ],
     );
   }
@@ -3423,7 +3453,7 @@ class _ToggleRow extends StatelessWidget {
   final String title;
   final String subtitle;
   final bool value;
-  final VoidCallback onChanged;
+  final VoidCallback? onChanged;
 
   @override
   Widget build(BuildContext context) {

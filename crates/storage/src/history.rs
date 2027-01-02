@@ -5,6 +5,7 @@ mod desktop;
 mod git;
 mod images;
 mod mcp;
+mod memory;
 pub use mcp::mcp_binding;
 mod search;
 mod sessions;
@@ -412,6 +413,22 @@ impl History {
         self.schema_version
     }
 
+    /// Another connection may replace v11's Ask-only journal with v12 while
+    /// a reader stays open. Pin the version and owner lookup to one WAL snapshot.
+    fn turn_snapshot(&self) -> Result<(u32, Option<Transaction<'_>>)> {
+        if self.schema_version != 11 {
+            return Ok((self.schema_version, None));
+        }
+        let snapshot = self.db.unchecked_transaction()?;
+        let current = snapshot
+            .prepare_cached("PRAGMA user_version")?
+            .query_row([], |row| row.get(0))?;
+        match current {
+            11 | 12 => Ok((current, Some(snapshot))),
+            other => Err(HistoryError::Version(other)),
+        }
+    }
+
     pub fn begin(&mut self) -> Result<WriteBatch<'_>> {
         self.write_batch()
     }
@@ -453,7 +470,7 @@ impl History {
     }
 
     /// Newest first, exclusive cursor. Limit the turn set *before* joining zero or more results.
-    /// The single statement sees one WAL snapshot and never opens an external file.
+    /// Each page sees one WAL snapshot and never opens an external file.
     pub fn page(&self, session: &str, before: Option<u32>, limit: u32) -> Result<Vec<Turn>> {
         self.read_turns::<false>(session, before, limit)
     }
@@ -479,15 +496,16 @@ impl History {
             return Err(HistoryError::PageSize);
         }
         let cursor = before.map(i64::from).unwrap_or(i64::MAX);
-        let state = if self.schema_version >= 10 {
+        let (version, _snapshot) = self.turn_snapshot()?;
+        let state = if version >= 10 {
             "(SELECT state FROM ask_requests WHERE session_id=t.session_id AND turn_no=t.turn_no)"
         } else {
             "NULL"
         };
-        let identity = if self.schema_version >= 12 {
+        let identity = if version >= 12 {
             "(SELECT stream_task FROM turn_owners WHERE session_id=t.session_id AND turn_no=t.turn_no),
              (SELECT stream_turn FROM turn_owners WHERE session_id=t.session_id AND turn_no=t.turn_no)"
-        } else if self.schema_version >= 11 {
+        } else if version >= 11 {
             "(SELECT stream_task FROM ask_requests WHERE session_id=t.session_id AND turn_no=t.turn_no),
              (SELECT stream_turn FROM ask_requests WHERE session_id=t.session_id AND turn_no=t.turn_no)"
         } else {
@@ -496,18 +514,16 @@ impl History {
         // A desktop edit stores a cumulative diff against the turn's first
         // snapshot. Only the journal knows which revision is current: snapshot
         // identifiers are opaque and their lexical order is unrelated to time.
-        let current_diff = if BOUNDED
-            && self.schema_version >= 11
-            && self.db.table_exists(None, "desktop_changes")?
-        {
-            "AND (a.kind != 'diff' OR a.call_id NOT GLOB 'diff-snapshot-*'
+        let current_diff =
+            if BOUNDED && version >= 11 && self.db.table_exists(None, "desktop_changes")? {
+                "AND (a.kind != 'diff' OR a.call_id NOT GLOB 'diff-snapshot-*'
                   OR NOT EXISTS (SELECT 1 FROM desktop_changes c WHERE c.session_id=t.session_id
                                  AND c.turn_no=t.turn_no)
                   OR EXISTS (SELECT 1 FROM desktop_changes c WHERE c.session_id=t.session_id
                              AND c.turn_no=t.turn_no AND c.diff_id=a.call_id))"
-        } else {
-            ""
-        };
+            } else {
+                ""
+            };
         let mut statement = self.db.prepare_cached(&format!(
             "SELECT t.turn_no,t.user_text,t.assistant_text,
                     a.call_id,a.kind,a.byte_len,a.inline_text,a.blob_hash,a.preview,{state},{identity}

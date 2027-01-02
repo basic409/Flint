@@ -453,7 +453,6 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
     return FlintDiffView(
       key: ValueKey(preview.snapshotId),
       text: preview.unifiedDiff,
-      monochrome: true,
       includeHeaders: true,
       maxHeight: double.infinity,
     );

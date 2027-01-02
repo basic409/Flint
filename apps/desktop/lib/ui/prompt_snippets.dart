@@ -341,10 +341,7 @@ class _SnippetFormState<T> extends State<_SnippetForm<T>> {
         if (_error case final error?)
           Semantics(
             liveRegion: true,
-            child: Text(
-              error,
-              style: FlintText.style(size: 13, color: p.dangerFg),
-            ),
+            child: Text(error, style: FlintText.style(size: 13, color: p.fg)),
           ),
         Wrap(
           spacing: FlintButtonSize.actionGap,

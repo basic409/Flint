@@ -1769,6 +1769,75 @@ final class WorkspaceRuntimeEnvDocker extends WorkspaceRuntimeEnv {
   };
 }
 
+final class WorkspaceMemoryDraft {
+  final String title;
+  final String content;
+  final bool pinned;
+  final bool enabled;
+  const WorkspaceMemoryDraft({
+    required this.title,
+    required this.content,
+    required this.pinned,
+    required this.enabled,
+  });
+  factory WorkspaceMemoryDraft.fromJson(Object? value) {
+    final json = _object(value, const {
+      'title',
+      'content',
+      'pinned',
+      'enabled',
+    });
+    return WorkspaceMemoryDraft(
+      title: _string(json['title']),
+      content: _string(json['content']),
+      pinned: _boolean(json['pinned']),
+      enabled: _boolean(json['enabled']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'title': _string(title),
+    'content': _string(content),
+    'pinned': _boolean(pinned),
+    'enabled': _boolean(enabled),
+  };
+}
+
+final class WorkspaceMemory {
+  final int id;
+  final String title;
+  final String content;
+  final bool pinned;
+  final bool enabled;
+  final WireU64 updatedAt;
+  const WorkspaceMemory({
+    required this.id,
+    required this.title,
+    required this.content,
+    required this.pinned,
+    required this.enabled,
+    required this.updatedAt,
+  });
+  factory WorkspaceMemory.fromJson(Object? value) {
+    final json = _object(value);
+    return WorkspaceMemory(
+      id: _u32(json['id']),
+      title: _string(json['title']),
+      content: _string(json['content']),
+      pinned: _boolean(json['pinned']),
+      enabled: _boolean(json['enabled']),
+      updatedAt: WireU64.fromJson(json['updated_at']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'id': _u32(id),
+    'title': _string(title),
+    'content': _string(content),
+    'pinned': _boolean(pinned),
+    'enabled': _boolean(enabled),
+    'updated_at': updatedAt.toJson(),
+  };
+}
+
 enum ExportFormat {
   markdown('Markdown'),
   json('Json');
@@ -1856,6 +1925,15 @@ sealed class DesktopCommand {
     ),
     'PruneStaleWorktrees' => DesktopCommandPruneStaleWorktrees._decode(value),
     'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
+    'ListWorkspaceMemories' => DesktopCommandListWorkspaceMemories._decode(
+      value,
+    ),
+    'UpsertWorkspaceMemory' => DesktopCommandUpsertWorkspaceMemory._decode(
+      value,
+    ),
+    'DeleteWorkspaceMemory' => DesktopCommandDeleteWorkspaceMemory._decode(
+      value,
+    ),
     'GetWorkspaceRuntimeEnv' => DesktopCommandGetWorkspaceRuntimeEnv._decode(
       value,
     ),
@@ -2791,6 +2869,70 @@ final class DesktopCommandWorkspaceStatus extends DesktopCommand {
   Map<String, Object?> toJson() => {
     'type': 'WorkspaceStatus',
     'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandListWorkspaceMemories extends DesktopCommand {
+  final int workspaceId;
+  const DesktopCommandListWorkspaceMemories({required this.workspaceId});
+  factory DesktopCommandListWorkspaceMemories._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandListWorkspaceMemories(
+      workspaceId: _u32(json['workspace_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListWorkspaceMemories',
+    'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandUpsertWorkspaceMemory extends DesktopCommand {
+  final int workspaceId;
+  final int? id;
+  final WorkspaceMemoryDraft memory;
+  const DesktopCommandUpsertWorkspaceMemory({
+    required this.workspaceId,
+    this.id,
+    required this.memory,
+  });
+  factory DesktopCommandUpsertWorkspaceMemory._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'id', 'memory'});
+    return DesktopCommandUpsertWorkspaceMemory(
+      workspaceId: _u32(json['workspace_id']),
+      id: _optional(json['id'], _u32),
+      memory: WorkspaceMemoryDraft.fromJson(json['memory']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'UpsertWorkspaceMemory',
+    'workspace_id': _u32(workspaceId),
+    'id': _optional(id, _u32),
+    'memory': memory.toJson(),
+  };
+}
+
+final class DesktopCommandDeleteWorkspaceMemory extends DesktopCommand {
+  final int workspaceId;
+  final int id;
+  const DesktopCommandDeleteWorkspaceMemory({
+    required this.workspaceId,
+    required this.id,
+  });
+  factory DesktopCommandDeleteWorkspaceMemory._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'id'});
+    return DesktopCommandDeleteWorkspaceMemory(
+      workspaceId: _u32(json['workspace_id']),
+      id: _u32(json['id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'DeleteWorkspaceMemory',
+    'workspace_id': _u32(workspaceId),
+    'id': _u32(id),
   };
 }
 
@@ -4295,6 +4437,8 @@ sealed class DesktopReply {
     'ShutdownBusy' => DesktopReplyShutdownBusy._decode(value),
     'Sessions' => DesktopReplySessions._decode(value),
     'WorkspaceAdded' => DesktopReplyWorkspaceAdded._decode(value),
+    'WorkspaceMemories' => DesktopReplyWorkspaceMemories._decode(value),
+    'WorkspaceMemorySaved' => DesktopReplyWorkspaceMemorySaved._decode(value),
     'WorkspaceStatus' => DesktopReplyWorkspaceStatus._decode(value),
     'WorkspaceRuntimeEnv' => DesktopReplyWorkspaceRuntimeEnv._decode(value),
     'Created' => DesktopReplyCreated._decode(value),
@@ -4924,6 +5068,50 @@ final class DesktopReplyWorkspaceAdded extends DesktopReply {
   Map<String, Object?> toJson() => {
     'type': 'WorkspaceAdded',
     'workspace': workspace.toJson(),
+  };
+}
+
+final class DesktopReplyWorkspaceMemories extends DesktopReply {
+  final int workspaceId;
+  final List<WorkspaceMemory> memories;
+  const DesktopReplyWorkspaceMemories({
+    required this.workspaceId,
+    required this.memories,
+  });
+  factory DesktopReplyWorkspaceMemories._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorkspaceMemories(
+      workspaceId: _u32(json['workspace_id']),
+      memories: _list(json['memories'], WorkspaceMemory.fromJson),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorkspaceMemories',
+    'workspace_id': _u32(workspaceId),
+    'memories': memories.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyWorkspaceMemorySaved extends DesktopReply {
+  final int workspaceId;
+  final WorkspaceMemory memory;
+  const DesktopReplyWorkspaceMemorySaved({
+    required this.workspaceId,
+    required this.memory,
+  });
+  factory DesktopReplyWorkspaceMemorySaved._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorkspaceMemorySaved(
+      workspaceId: _u32(json['workspace_id']),
+      memory: WorkspaceMemory.fromJson(json['memory']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorkspaceMemorySaved',
+    'workspace_id': _u32(workspaceId),
+    'memory': memory.toJson(),
   };
 }
 
