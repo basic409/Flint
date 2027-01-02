@@ -5,10 +5,11 @@ use flint_daemon::byok::{AskRequest, ByokAskRunner};
 use flint_protocol::{Confidence, ModelRole, Payload, TaskState};
 use flint_storage::{AskState, History, UsageScope};
 use std::{
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
+    sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type Test = Result<(), Box<dyn std::error::Error>>;
@@ -159,65 +160,201 @@ fn truncated_stream_fails_without_publishing_partial_answer() -> Test {
     Ok(())
 }
 
+// Bound both accept and socket I/O so a missing or stuck client cannot strand join().
+fn accept_stalled_request(listener: TcpListener) -> io::Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let until = Instant::now() + Duration::from_secs(10);
+    let socket = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock && Instant::now() < until => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    socket.set_nonblocking(false)?;
+    socket.set_read_timeout(Some(Duration::from_secs(5)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok(socket)
+}
+
+// Once read_request has consumed the entire request, the next read must see closure.
+fn wait_for_disconnect(socket: &mut TcpStream, timeout: Duration) -> io::Result<()> {
+    socket.set_read_timeout(Some(timeout))?;
+    match socket.read(&mut [0]) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(io::Error::other("unexpected bytes after request body")),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn start_partial_stream(socket: &mut TcpStream, header_delay: Duration) -> io::Result<()> {
+    read_request(socket);
+    thread::sleep(header_delay);
+    // A bare CR needs lookahead to rule out CRLF. Even if TCP splits the write,
+    // decoding the first delta requires seeing the start of the unfinished frame.
+    socket.write_all(
+        concat!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"半截\"}}]}\r\r",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"unfinished",
+        )
+        .as_bytes(),
+    )
+}
+
+fn run_stalled_ask(
+    timeout: Duration,
+    expected: AskState,
+    serve: impl FnOnce(&mut TcpStream, CancellationToken) -> io::Result<()> + Send,
+    mut observe: impl FnMut(Payload) + Send,
+) -> Test {
+    let store = tempfile::tempdir()?;
+    let runner = ByokAskRunner::new(ByokClient::new()?);
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let endpoint = format!("http://{}/stream", listener.local_addr()?);
+    let mut request = request(store.path(), endpoint, "request");
+    request.timeout = timeout;
+    let cancellation = CancellationToken::new();
+    let stop = cancellation.clone();
+    thread::scope(|scope| {
+        let server = scope.spawn(move || serve(&mut accept_stalled_request(listener)?, stop));
+        let started = Instant::now();
+        let result = runner.run(request, cancellation, |event| {
+            observe(event);
+            Ok(())
+        });
+        let elapsed = started.elapsed();
+        server.join().expect("server thread")?;
+        let report = result?;
+        assert_eq!(report.state, expected);
+        assert!(report.answer.is_none());
+        assert_eq!(report.usage_updates, 0);
+        if expected == AskState::TimedOut {
+            assert!(elapsed >= timeout, "deadline fired early after {elapsed:?}");
+        }
+        let history = History::read_only(store.path())?;
+        let turn = history.page("session", None, 1)?.remove(0);
+        assert_eq!(turn.ask_state, Some(expected));
+        assert!(turn.assistant_text.is_empty());
+        Ok(())
+    })
+}
+
 #[test]
 fn connection_and_stream_share_one_deadline() -> Test {
-    let (endpoint, server) = server_after(full_body(), Duration::from_millis(200));
-    let store = tempfile::tempdir()?;
-    let mut request = request(store.path(), endpoint, "request");
-    request.timeout = Duration::from_millis(30);
-    let result =
-        ByokAskRunner::new(ByokClient::new()?).run(request, CancellationToken::new(), |_| Ok(()));
-    server.join().expect("server thread");
-    let report = result?;
-    assert_eq!(report.state, AskState::TimedOut);
-    let history = History::read_only(store.path())?;
-    let turn = history.page("session", None, 1)?.remove(0);
-    assert_eq!(turn.ask_state, Some(AskState::TimedOut));
-    assert!(turn.assistant_text.is_empty());
+    run_stalled_ask(
+        Duration::from_millis(150),
+        AskState::TimedOut,
+        |socket, _| {
+            // Only this deadline can cut the request short, even before the first header.
+            socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+            match io::copy(socket, &mut io::sink()) {
+                Ok(_) => Ok(()),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::UnexpectedEof
+                            | io::ErrorKind::BrokenPipe
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::ConnectionAborted
+                    ) =>
+                {
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        },
+        |_| {},
+    )
+}
+
+#[test]
+fn stalled_stream_uses_only_the_remaining_deadline() -> Test {
+    let mut events = Vec::new();
+    run_stalled_ask(
+        Duration::from_secs(2),
+        AskState::TimedOut,
+        |socket, _| {
+            // Spend half the budget before headers. Allow 500 ms of scheduling
+            // slack, but fail if reading the body gets a fresh two seconds.
+            start_partial_stream(socket, Duration::from_secs(1))?;
+            wait_for_disconnect(socket, Duration::from_millis(1500))
+        },
+        |event| events.push(event),
+    )?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Payload::TaskStateChanged { state: TaskState::Running },
+            Payload::TextDelta { text },
+            Payload::Error { code, .. },
+            Payload::TaskStateChanged { state: TaskState::Failed },
+        ] if text == "半截" && code == "ask_timeout"
+    ));
+    Ok(())
+}
+
+#[test]
+fn cancelling_mid_stream_closes_the_connection_without_publishing() -> Test {
+    let (received, delta) = mpsc::channel();
+    let mut events = Vec::new();
+    run_stalled_ask(
+        Duration::from_secs(10),
+        AskState::Cancelled,
+        move |socket, stop| {
+            start_partial_stream(socket, Duration::ZERO)?;
+            delta
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(io::Error::other)?;
+            stop.cancel();
+            wait_for_disconnect(socket, Duration::from_secs(2))
+        },
+        |event| {
+            if matches!(event, Payload::TextDelta { .. }) {
+                received.send(()).expect("notify server of first delta");
+            }
+            events.push(event);
+        },
+    )?;
+    assert!(matches!(
+        events.as_slice(),
+        [
+            Payload::TaskStateChanged { state: TaskState::Running },
+            Payload::TextDelta { text },
+            Payload::TaskStateChanged { state: TaskState::Cancelled },
+        ] if text == "半截"
+    ));
     Ok(())
 }
 
 #[test]
 fn cancelling_before_response_headers_is_not_a_transport_failure() -> Test {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let endpoint = format!("http://{}/stream", listener.local_addr()?);
-    let cancellation = CancellationToken::new();
-    let stop = cancellation.clone();
-    let server = thread::spawn(move || {
-        let (mut socket, _) = listener.accept().expect("accept request");
-        read_request(&mut socket);
-        stop.cancel();
-        let mut byte = [0];
-        socket
-            .set_read_timeout(Some(Duration::from_secs(4)))
-            .expect("read timeout");
-        match socket.read(&mut byte) {
-            Ok(0) => (),
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
-                ) => {}
-            _ => panic!("cancelled client did not close the connection"),
-        }
-    });
-    let dir = tempfile::tempdir()?;
-    let request = request(dir.path(), endpoint, "cancel-opening");
     let mut states = Vec::new();
-    let result = ByokAskRunner::new(ByokClient::new()?).run(request, cancellation, |event| {
-        if let Payload::TaskStateChanged { state } = event {
-            states.push(state);
-        }
-        Ok(())
-    });
-    server.join().expect("server thread");
-    let history = History::read_only(dir.path())?;
-    assert_eq!(
-        history.page("session", None, 1)?[0].ask_state,
-        Some(AskState::Cancelled)
-    );
+    run_stalled_ask(
+        Duration::from_secs(3),
+        AskState::Cancelled,
+        |socket, stop| {
+            read_request(socket);
+            stop.cancel();
+            wait_for_disconnect(socket, Duration::from_secs(4))
+        },
+        |event| {
+            if let Payload::TaskStateChanged { state } = event {
+                states.push(state);
+            }
+        },
+    )?;
     assert_eq!(states, [TaskState::Running, TaskState::Cancelled]);
-    assert_eq!(result?.state, AskState::Cancelled);
     Ok(())
 }
 
