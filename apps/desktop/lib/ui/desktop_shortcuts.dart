@@ -134,11 +134,7 @@ const shortcutHelpKey = SingleActivator(
   includeRepeats: false,
 );
 
-const shortcutHelpLabel = 'Ctrl+/';
-const _navigationChords = [
-  ('快捷键速查', shortcutHelpLabel),
-  ('侧栏操作菜单', 'Shift+F10'),
-];
+const _navigationChords = [('快捷键速查', 'Ctrl+/'), ('侧栏操作菜单', 'Shift+F10')];
 const navigationKeys = [..._navigationChords, ('关闭弹窗或设置', 'Esc')];
 const chatKeys = [
   ('快速切换会话', 'Ctrl+1 … 9'),

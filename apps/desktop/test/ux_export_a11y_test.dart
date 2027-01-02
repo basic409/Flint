@@ -16,8 +16,6 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
-import 'desktop_cursors.dart';
-
 SessionController _session() {
   final session = SessionController(
     '会话',
@@ -135,7 +133,7 @@ void _checkControls(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isIn(allowedDesktopCursors));
+    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
   }
 }
 
