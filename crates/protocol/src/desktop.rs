@@ -581,6 +581,27 @@ pub enum DesktopCommand {
         session_id: String,
         turn_id: String,
     },
+    /// Sorted by generated branch. Pass next_after verbatim until it is absent.
+    ListWorkspaceWorktrees {
+        workspace_id: u32,
+        after: Option<String>,
+    },
+    /// Project the task working copy against a committed local target.
+    /// Never include uncommitted edits from the primary checkout.
+    PreflightMergeWorktree {
+        workspace_id: u32,
+        session_id: String,
+        turn_id: String,
+        target_branch: Option<String>,
+    },
+    /// Omission (or null) is a preview. A write requires one branch from
+    /// the inventory and a subsequent same-connection ResolveGit approval.
+    PruneStaleWorktrees {
+        workspace_id: u32,
+        dry_run: Option<bool>,
+        branch: Option<String>,
+        after: Option<String>,
+    },
     WorkspaceStatus {
         workspace_id: u32,
     },
@@ -842,6 +863,67 @@ pub struct TurnWorktree {
     pub verified: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeCheck {
+    /// A conflict-free projection. WorktreeMerge still requires its own
+    /// reviewed commit, clean target, approvals and fast-forward checks.
+    Clean,
+    Conflicts,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PruneStatus {
+    Eligible,
+    Active,
+    Dirty,
+    Incomplete,
+    Locked,
+    Unverified,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorktreeStats {
+    pub head: String,
+    /// Distinct staged, unstaged and non-ignored untracked paths.
+    pub dirty_files: u32,
+    /// Counts compare the merge base to the projected working copy.
+    pub insertions: u32,
+    pub deletions: u32,
+    /// Commit counts exclude local edits.
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkspaceWorktree {
+    pub branch: String,
+    pub base_commit: String,
+    /// Absent for a retained checkout whose chat has been deleted.
+    pub session_id: Option<String>,
+    pub title: Option<String>,
+    pub turn_id: Option<String>,
+    pub active: bool,
+    pub stats: Option<WorktreeStats>,
+    pub merge_check: MergeCheck,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergeFile {
+    pub path: String,
+    /// Both counts are absent for binary blobs.
+    pub insertions: Option<u32>,
+    pub deletions: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PruneCandidate {
+    pub branch: String,
+    pub session_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub status: PruneStatus,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct FileChange {
     pub turn_id: String,
@@ -1001,6 +1083,32 @@ pub enum DesktopReply {
         untracked: u32,
         dirty: bool,
         can_fast_forward: bool,
+    },
+    WorkspaceWorktrees {
+        workspace_id: u32,
+        target_branch: String,
+        target_head: String,
+        worktrees: Vec<WorkspaceWorktree>,
+        next_after: Option<String>,
+    },
+    WorktreeMergePreflight {
+        workspace_id: u32,
+        session_id: String,
+        turn_id: String,
+        branch: String,
+        target_branch: String,
+        target_head: String,
+        merge_base: String,
+        stats: WorktreeStats,
+        merge_check: MergeCheck,
+        conflicts: Vec<String>,
+        files: Vec<MergeFile>,
+    },
+    WorktreePrunePreview {
+        workspace_id: u32,
+        dry_run: bool,
+        candidates: Vec<PruneCandidate>,
+        next_after: Option<String>,
     },
     ImageProgress {
         next_offset: u32,

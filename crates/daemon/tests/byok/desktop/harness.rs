@@ -36,6 +36,9 @@ mod resilience;
 #[path = "worktree.rs"]
 mod worktree;
 
+#[path = "worktree_cockpit.rs"]
+mod worktree_cockpit;
+
 #[path = "workspace_tools.rs"]
 mod workspace_tools;
 
