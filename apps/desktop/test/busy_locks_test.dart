@@ -337,9 +337,7 @@ void main() {
     addTearDown(mouse.removePointer);
     await tester.tap(_key('inspector-toggle'));
     await tester.pumpAndSettle();
-    await tester.tap(_key('inspector-panel-picker'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Git · 分支与远端推送'));
+    await tester.tap(_key('inspector-tab-4'));
     await tester.pumpAndSettle();
     final branch = _inside(FlintGitPanel, find.byType(FlintPopoverMenu));
     _running(session);

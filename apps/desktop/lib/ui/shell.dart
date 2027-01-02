@@ -2073,7 +2073,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                                             p,
                                             activeCtrl,
                                             activeWs,
-                                            activeBranch,
                                           ),
                                         ),
                                       ),
@@ -2123,7 +2122,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         workspaceRunning: runningWorkspaces.contains(
                           activeWs?.workspaceId,
                         ),
-                        toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
                         workspace: activeWs,
                         directWorkspace:
                             activeWs != null &&
@@ -2157,7 +2155,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           if (t != 1) _focusChangePath = null;
                           _inspectorTab = t;
                         }),
-                        onClose: () => _setRightOpen(false),
                       ),
                     ),
                   ),
@@ -2239,10 +2236,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       useCli: _activeCli,
       orchestrating: _orchestrating,
       mode: _currentApprovalMode,
-      onSelectMode: _selectionBlocked ? null : _selectApprovalMode,
-      searchShortcut: _shortcuts[FlintShortcut.search],
-      onSearch: _openSearchPalette,
-      onShortcuts: _showShortcuts,
     );
   }
 
@@ -2461,7 +2454,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         unawaited(_archiveSession(activeMeta!, false)),
                   ),
                 FlintPresence(
-                  visible: pending > 0,
+                  visible: pending > 0 && !(_rightOpen && _inspectorTab == 2),
                   collapseWidth: true,
                   child: FlintButton(
                     size: FlintButtonSize.toolbar,
@@ -2477,20 +2470,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               mainAxisSize: MainAxisSize.min,
               spacing: FlintButtonSize.toolbarGap,
               children: [
-                FlintButton(
-                  key: const ValueKey('top-theme-toggle'),
-                  size: FlintButtonSize.toolbar,
-                  icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
-                  tooltip: widget.dark ? '亮色主题' : '暗色主题',
-                  onPressed: widget.onToggleTheme,
-                ),
-                FlintButton(
-                  key: const ValueKey('top-settings-toggle'),
-                  size: FlintButtonSize.toolbar,
-                  icon: FlintGlyph.settings,
-                  tooltip: '打开设置 (${_shortcuts[FlintShortcut.openSettings]})',
-                  onPressed: _openSettings,
-                ),
+                if (!_leftOpen) ...[
+                  FlintButton(
+                    key: const ValueKey('top-theme-toggle'),
+                    size: FlintButtonSize.toolbar,
+                    icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
+                    tooltip: widget.dark ? '切换到亮色主题' : '切换到暗色主题',
+                    onPressed: widget.onToggleTheme,
+                  ),
+                  FlintButton(
+                    key: const ValueKey('top-settings-toggle'),
+                    size: FlintButtonSize.toolbar,
+                    icon: FlintGlyph.settings,
+                    tooltip: '打开设置 (${_shortcuts[FlintShortcut.openSettings]})',
+                    onPressed: _openSettings,
+                  ),
+                ],
                 FlintButton(
                   size: FlintButtonSize.toolbar,
                   key: const ValueKey('inspector-toggle'),
@@ -2833,9 +2828,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         final visible = active != null && _composerCtrl.text.isEmpty;
         return Center(
           child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 760),
+            constraints: FlintColumn.frame,
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
+              padding: const EdgeInsets.symmetric(
+                horizontal: FlintColumn.gutter,
+              ),
               child: FlintAccordion(
                 expanded: visible,
                 child: active == null
@@ -2858,8 +2855,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           );
                           _composerFocus.requestFocus();
                         },
-                        onDismiss: () =>
-                            setState(() => _dismissedChoices.add(active.key)),
+                        onDismiss: () {
+                          setState(() => _dismissedChoices.add(active.key));
+                          _restoreComposerFocus();
+                        },
                       ),
               ),
             ),
@@ -2873,7 +2872,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     FlintPalette p,
     SessionController? activeCtrl,
     Workspace? activeWs,
-    String? activeBranch,
   ) {
     final busy = activeCtrl?.generating.value != null;
     final needsSync = _needsSync.contains(_selectedSessionId);
@@ -2899,7 +2897,6 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               budgetSummary: _budgetSummary,
               workspaces: _workspaces,
               selectedWorkspace: activeWs,
-              branch: activeBranch,
               directWorkspace: direct,
               selectedModel: _activeModel,
               useCli: _activeCli,

@@ -107,6 +107,28 @@ enum FlintButtonSize {
   static const actionGap = 8.0;
 }
 
+/// Each inset is measured from the outer edge to a 6px control. The hairline
+/// paints over the surface and never consumes any of this space.
+abstract final class FlintCorners {
+  static const tightInset = 4.0;
+  static const menuInset = 6.0;
+  static const cardInset = 8.0;
+  static const toolbarInset = 10.0;
+  static const dialogInset = 12.0;
+  static const tight = FlintButtonSize.radius + tightInset;
+  static const menu = FlintButtonSize.radius + menuInset;
+  static const card = FlintButtonSize.radius + cardInset;
+  static const composer = FlintButtonSize.radius + toolbarInset;
+  static const dialog = FlintButtonSize.radius + dialogInset;
+}
+
+/// The conversation, decision prompt and editor share one reading column.
+abstract final class FlintColumn {
+  static const width = 800.0;
+  static const gutter = 16.0;
+  static const frame = BoxConstraints(maxWidth: width + 2 * gutter);
+}
+
 /// Shared motion vocabulary — zero artificial bounce, distinct timing per role.
 abstract final class FlintMotion {
   static Duration resolve(BuildContext context, Duration duration) =>
@@ -160,6 +182,8 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     required this.popover,
     required this.popoverHover,
     required this.popoverActive,
+    required this.hairline,
+    required this.hairlineFocused,
     required this.hover,
     required this.active,
     required this.pressed,
@@ -186,6 +210,8 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color popover;
   final Color popoverHover;
   final Color popoverActive;
+  final Color hairline;
+  final Color hairlineFocused;
   final Color hover;
   final Color active;
   final Color pressed;
@@ -195,6 +221,11 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color accent;
   final Color onAccent;
   final Color accentSurface;
+
+  RoundedRectangleBorder get dialogShape => RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(FlintCorners.dialog),
+    side: BorderSide(color: hairline),
+  );
 
   // The primary fill is the text tone, so mix toward its contrasting label.
   Color get accentHover => Color.lerp(accent, onAccent, 0.12)!;
@@ -218,6 +249,8 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     popover: Color(0xFFFFFFFF),
     popoverHover: Color(0xFFEBEBEB),
     popoverActive: Color(0xFFD6D6D6),
+    hairline: Color.fromRGBO(0, 0, 0, 0.07),
+    hairlineFocused: Color.fromRGBO(0, 0, 0, 0.14),
     hover: Color(0xFFC2C2C2),
     active: Color(0xFFB5B5B5),
     pressed: Color(0xFFA8A8A8),
@@ -242,6 +275,8 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     popover: Color(0xFF484848),
     popoverHover: Color(0xFF525252),
     popoverActive: Color(0xFF5B5B5B),
+    hairline: Color.fromRGBO(255, 255, 255, 0.08),
+    hairlineFocused: Color.fromRGBO(255, 255, 255, 0.16),
     hover: Color(0xFF3E3E3E),
     active: Color(0xFF4B4B4B),
     pressed: Color(0xFF585858),
@@ -273,6 +308,8 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     Color? popover,
     Color? popoverHover,
     Color? popoverActive,
+    Color? hairline,
+    Color? hairlineFocused,
     Color? hover,
     Color? active,
     Color? pressed,
@@ -297,6 +334,8 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     popover: popover ?? this.popover,
     popoverHover: popoverHover ?? this.popoverHover,
     popoverActive: popoverActive ?? this.popoverActive,
+    hairline: hairline ?? this.hairline,
+    hairlineFocused: hairlineFocused ?? this.hairlineFocused,
     hover: hover ?? this.hover,
     active: active ?? this.active,
     pressed: pressed ?? this.pressed,

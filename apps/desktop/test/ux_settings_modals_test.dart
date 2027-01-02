@@ -243,7 +243,7 @@ void main() {
       _flat(tester, find.byType(RuntimeEnvPanel));
     });
 
-    testWidgets('费用横幅与确认保留未定价提示，无装饰边框 $brightness', (tester) async {
+    testWidgets('费用横幅保留未定价提示，确认弹窗使用单层光缘 $brightness', (tester) async {
       final alert = evaluateBudgetAlert(
         budget: BudgetConfig(sessionBudgetUsdMicros: WireU64('1000000')),
         summary: BudgetSummary(
@@ -270,8 +270,8 @@ void main() {
       await tester.pumpAndSettle();
       final dialog = tester.widget<Dialog>(find.byType(Dialog));
       expect(
-        (dialog.shape! as RoundedRectangleBorder).side.style,
-        BorderStyle.none,
+        dialog.shape,
+        FlintPalette.of(tester.element(find.byType(Dialog))).dialogShape,
       );
       expect(dialog.elevation, 0);
       _mono(tester, alert.subtitle);
@@ -607,10 +607,7 @@ void main() {
         .first;
     final surface = tester.widget<Material>(modal);
     expect(surface.elevation, 0);
-    expect(
-      (surface.shape! as RoundedRectangleBorder).side.style,
-      BorderStyle.none,
-    );
+    expect(surface.shape, FlintPalette.of(tester.element(modal)).dialogShape);
     _flat(tester, modal);
     expect(tester.widget<Text>(preview).style?.fontFamily, FlintText.mono);
     _action(tester, '保存到文件夹', 36);

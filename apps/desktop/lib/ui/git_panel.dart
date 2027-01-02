@@ -258,7 +258,8 @@ class _RepositoryViewState extends State<_RepositoryView> {
       if (reply is DesktopReplyGitResult) {
         setState(() {
           _busy = false;
-          _notice = '${reply.operation} 完成（HEAD ${_shortHash(reply.head)}）';
+          _notice =
+              '${_operationLabel(reply.operation)} 完成（HEAD ${_shortHash(reply.head)}）';
           _compareUrl = reply.compareUrl;
         });
         panel.onBranchChanged?.call();
@@ -308,9 +309,10 @@ class _RepositoryViewState extends State<_RepositoryView> {
         _pendingApproval = null;
         _busy = false;
         if (!approved) {
-          _notice = '已拒绝 ${approval.operation}';
+          _notice = '已拒绝 ${_operationLabel(approval.operation)}';
         } else if (reply is DesktopReplyGitResult) {
-          _notice = '${reply.operation} 完成（HEAD ${_shortHash(reply.head)}）';
+          _notice =
+              '${_operationLabel(reply.operation)} 完成（HEAD ${_shortHash(reply.head)}）';
           _compareUrl = reply.compareUrl;
           if (reply.operation == 'worktree_commit') {
             _commitMsgCtrl.clear();
@@ -320,7 +322,7 @@ class _RepositoryViewState extends State<_RepositoryView> {
             _newBranchCtrl.clear();
           }
         } else {
-          _notice = '已完成 ${approval.operation}';
+          _notice = '已完成 ${_operationLabel(approval.operation)}';
         }
       });
       if (approved) {
@@ -865,7 +867,7 @@ class _RepositoryViewState extends State<_RepositoryView> {
     padding: const EdgeInsets.only(bottom: 12),
     child: FlintDecisionCard(
       key: ValueKey(approval.requestId),
-      title: '待审批 · ${approval.operation}',
+      title: '待审批 · ${_operationLabel(approval.operation)}',
       details: [
         ('目标', approval.target),
         if (approval.arguments.isNotEmpty)
@@ -891,6 +893,15 @@ class _RepositoryViewState extends State<_RepositoryView> {
   );
 }
 
+String _operationLabel(String operation) => switch (operation) {
+  'git_switch' || 'git_switch_branch' => '切换分支',
+  'git_commit' || 'worktree_commit' => '提交变更',
+  'git_push' => '推送分支',
+  'git_merge' => '合并分支',
+  'git_discard' => '丢弃变更',
+  _ => operation,
+};
+
 class _GitCard extends StatelessWidget {
   const _GitCard({required this.content, this.expanded = false, this.form});
   final Widget content;
@@ -902,10 +913,10 @@ class _GitCard extends StatelessWidget {
     final p = FlintPalette.of(context);
     return Container(
       margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(12),
+      padding: const EdgeInsets.all(FlintCorners.cardInset),
       decoration: BoxDecoration(
         color: p.surface,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(FlintCorners.card),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

@@ -3,8 +3,6 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import '../session_controller.dart';
 import '../usage_summary.dart';
-import 'context_menu.dart';
-import 'desktop_shortcuts.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 
@@ -23,10 +21,6 @@ class FlintStatusBar extends StatelessWidget {
     required this.useCli,
     required this.orchestrating,
     required this.mode,
-    required this.onSelectMode,
-    required this.searchShortcut,
-    required this.onSearch,
-    required this.onShortcuts,
   });
 
   static const height = 26.0;
@@ -40,34 +34,12 @@ class FlintStatusBar extends StatelessWidget {
   final bool useCli;
   final bool orchestrating;
   final AgentMode mode;
-  final ValueChanged<AgentMode>? onSelectMode;
-  final String searchShortcut;
-  final VoidCallback onSearch;
-  final VoidCallback onShortcuts;
 
   String get _modeLabel {
     if (useCli) return 'CLI · 只读';
     final engine = orchestrating ? '编排' : '执行';
     if (workspace == null) return '$engine · 对话';
     return '$engine · ${mode.label}';
-  }
-
-  void _showModes(BuildContext context) {
-    final select = onSelectMode!;
-    FlintContextMenu.show(
-      context,
-      items: [
-        for (final MapEntry(key: value, value: label)
-            in ApprovalModeLabel.options.entries)
-          FlintContextMenuItem(
-            label: label,
-            shortcut: mode == value ? '当前' : null,
-            onSelected: () {
-              if (mode != value) select(value);
-            },
-          ),
-      ],
-    );
   }
 
   @override
@@ -78,7 +50,7 @@ class FlintStatusBar extends StatelessWidget {
         connected &&
         !connecting &&
         (status == null || status == SessionStatus.online);
-    final daemon = connecting
+    final connection = connecting
         ? '连接中'
         : !connected
         ? '离线'
@@ -94,11 +66,6 @@ class FlintStatusBar extends StatelessWidget {
     final location = branch == null || branch!.isEmpty
         ? project
         : '$project  /  $branch';
-    final change =
-        !useCli &&
-        workspace != null &&
-        onSelectMode != null &&
-        ApprovalModeLabel.options.containsKey(mode);
     return SizedBox(
       height: height,
       child: Material(
@@ -109,7 +76,7 @@ class FlintStatusBar extends StatelessWidget {
           overflow: TextOverflow.ellipsis,
           child: LayoutBuilder(
             builder: (context, box) {
-              // Drop hints before squeezing core status at large text scales.
+              // Keep the full connection state in the tooltip at small widths.
               final width =
                   box.maxWidth *
                   12.5 /
@@ -120,7 +87,7 @@ class FlintStatusBar extends StatelessWidget {
                   spacing: 8,
                   children: [
                     Tooltip(
-                      message: 'Daemon $daemon',
+                      message: '服务$connection',
                       child: DecoratedBox(
                         decoration: BoxDecoration(
                           color: online ? p.fg : p.pressed,
@@ -131,7 +98,7 @@ class FlintStatusBar extends StatelessWidget {
                     ),
                     if (width >= 520)
                       Text(
-                        'Daemon $daemon',
+                        '服务$connection',
                         style: TextStyle(color: online ? p.muted : p.fg),
                       ),
                     if (width >= 420) ...[
@@ -150,25 +117,9 @@ class FlintStatusBar extends StatelessWidget {
                     ],
                     Expanded(
                       flex: 3,
-                      child: Align(
-                        alignment: Alignment.centerLeft,
-                        child: Builder(
-                          // A menu opened for a previous session must never
-                          // apply its selection in the new one.
-                          key: ValueKey((
-                            session,
-                            workspace?.workspaceId,
-                            change,
-                            mode,
-                          )),
-                          builder: (context) => _action(
-                            p,
-                            'status-mode',
-                            _modeLabel,
-                            change ? '切换协作模式' : _modeLabel,
-                            change ? () => _showModes(context) : null,
-                          ),
-                        ),
+                      child: Tooltip(
+                        message: _modeLabel,
+                        child: Text(_modeLabel, style: TextStyle(color: p.fg)),
                       ),
                     ),
                     if (width >= 320)
@@ -185,60 +136,10 @@ class FlintStatusBar extends StatelessWidget {
                           useCli: useCli,
                         ),
                       ),
-                    if (width >= 680)
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: box.maxWidth * 0.18,
-                        ),
-                        child: _action(
-                          p,
-                          'status-search',
-                          searchShortcut,
-                          '全局搜索与快捷命令 · $searchShortcut',
-                          onSearch,
-                        ),
-                      ),
-                    if (width >= 680)
-                      _action(
-                        p,
-                        'status-shortcuts',
-                        shortcutHelpLabel,
-                        '快捷键速查',
-                        onShortcuts,
-                      ),
                   ],
                 ),
               );
             },
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _action(
-    FlintPalette p,
-    String id,
-    String label,
-    String hint,
-    VoidCallback? action,
-  ) {
-    return Tooltip(
-      message: hint,
-      child: InkWell(
-        key: ValueKey(id),
-        onTap: action,
-        mouseCursor: action == null
-            ? SystemMouseCursors.basic
-            : SystemMouseCursors.click,
-        hoverColor: p.hover,
-        focusColor: p.active,
-        highlightColor: p.pressed,
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 6),
-          child: Center(
-            widthFactor: 1,
-            child: Text(label, style: TextStyle(color: p.fg)),
           ),
         ),
       ),
