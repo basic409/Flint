@@ -66,8 +66,12 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
   flint add-workspace ABS_PATH              用本地目录的绝对路径登记工作区
   flint worktrees list [--workspace ID|PATH] [--json]
                                             列出受管工作树、变更和领先/落后提交数
+  flint worktrees create [--workspace ID|PATH] [--base BRANCH] [--title TITLE] [--json]
+                                            从本地分支创建独立工作树和会话
   flint worktrees preflight WORKTREE_ID [--json]
                                             用列表中的 ID 只读预检合入默认分支的冲突
+  flint worktrees merge WORKTREE_ID [--workspace ID|PATH] [--strategy merge|squash] [--apply] [--json]
+                                            默认只读预览，--apply 单次批准合入默认分支，不再提示
   flint worktrees prune [--workspace ID|PATH] [--apply] [--json]
                                             默认只读预览，--apply 逐棵批准回收，不再提示，保留分支和提交
   flint memory list [--workspace ID|PATH] [--json]
@@ -80,6 +84,8 @@ flint · 本地诊断、统计和插件管理，其他操作连接当前用户�
   flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]
                                             查看或批量增删标签，最多 8 个，每个最多 24 字符，--clear 单独清空
   flint sessions show ID [--json]            完整 ID 或唯一前缀，含归档、最近 20 轮和变更文件
+  flint sessions fork ID [--turn N] [--title TITLE] [--json]
+                                            从指定的已完成轮次分叉会话，默认最近已完成轮
   flint search QUERY [--workspace ID] [--limit N] [--text]
                                             全文检索，最多 256 字节，默认 20 条，范围 1–100
   flint rename SESSION TITLE               修改标题
@@ -139,7 +145,7 @@ git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认�
 体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
 会话更新时间取最近事件的 UTC 时间，无事件时为 null。
 --workspace 使用 flint workspaces 中的数字 ID，sessions search 也接受已登记的根目录。
-worktrees 和 memory 也接受已登记的根目录，省略时从当前目录向上查找最近的工作区。
+worktrees 和 memory 也接受已登记的根目录，省略时按工作树 ID 或从当前目录向上查找工作区。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
 退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
 
@@ -155,6 +161,7 @@ enum Action<'a> {
     List(sessions::Filters<u32>),
     SessionSearch(sessions::Search<'a>),
     Tag(sessions::Tag<'a>),
+    Fork(sessions::Fork<'a>),
     Show {
         prefix: &'a str,
         json: bool,
@@ -272,6 +279,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
             Action::SessionSearch(sessions::parse_search(query, rest)?)
         }
         ["sessions", "tag", id, rest @ ..] => Action::Tag(sessions::parse_tag(id, rest)?),
+        ["sessions", "fork", id, rest @ ..] => Action::Fork(sessions::parse_fork(id, rest)?),
         ["sessions", "show", prefix, rest @ ..]
             if !prefix.is_empty()
                 && !prefix.starts_with('-')
@@ -847,6 +855,7 @@ fn run_with_err(
         Action::List(options) => sessions::list(&mut connect(endpoint)?, options, out)?,
         Action::SessionSearch(options) => sessions::search(&mut connect(endpoint)?, options, out)?,
         Action::Tag(options) => sessions::tag(&mut connect(endpoint)?, options, out)?,
+        Action::Fork(options) => sessions::fork(&mut connect(endpoint)?, options, out)?,
         Action::Show { prefix, json } => {
             sessions::show(&mut connect(endpoint)?, prefix, json, out)?
         }
@@ -1171,6 +1180,15 @@ fn dispatch(
     }
     let Some(action) = parse(args) else {
         let hint = match args {
+            ["sessions", "fork", ..] => {
+                "请用完整会话 ID，--turn 从 1 开始，--title 需为非空标题，最多 128 字节。"
+            }
+            ["worktrees", "create", ..] => {
+                "--base 需为有效的本地分支名，--title 需为非空标题，最多 128 字节。"
+            }
+            ["worktrees", "merge", ..] => {
+                "请用 worktrees list 中的完整 ID，--strategy 仅支持 merge 或 squash。"
+            }
             ["sessions", "tag", ..] => {
                 "请用完整会话 ID，--clear 不能与增删同用，同一标签不能同时增删。最多 8 个标签，每个 1–24 字符，不能包含敏感内容或控制字符。"
             }
@@ -1194,6 +1212,7 @@ fn dispatch(
         | Action::List(_)
         | Action::SessionSearch(_)
         | Action::Tag(_)
+        | Action::Fork(_)
         | Action::Show { .. } => report_message,
         Action::Project(_) => project::message,
         _ => |error: &(dyn std::error::Error + 'static)| error.to_string(),

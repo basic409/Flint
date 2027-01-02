@@ -51,6 +51,7 @@ flint usage --days 7 --json
 | `flint sessions search QUERY [--tag TAG] [--workspace ID\|PATH] [--archived] [--limit N] [--json]` | 用 FTS5 全文检索标题和消息。每行显示会话 ID、工作区 ID、UTC 更新时间、标签、标题和命中片段。 |
 | `flint sessions tag ID [--add TAG...] [--remove TAG...] [--clear] [--json]` | 用完整 ID 查看或编辑活跃及归档会话的标签。单独使用 `--clear` 清空标签。 |
 | `flint sessions show ID [--json]` | 查看最近 20 轮和变更文件。完整 ID 优先，前缀须在活跃与归档会话中唯一。歧义时向标准错误列出候选 ID 并返回 2。 |
+| `flint sessions fork ID [--turn N] [--title TITLE] [--json]` | 用完整会话 ID 分叉，包含指定的已完成轮次，默认取最近已完成轮。 |
 | `flint new [WORKSPACE_ID]` | 创建会话（省略工作区时为纯对话会话） |
 | `flint rename <SESSION> <TITLE>` | 重命名会话 |
 | `flint archive <SESSION> [--undo]` | 归档或恢复会话 |
@@ -61,6 +62,8 @@ flint usage --days 7 --json
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | 脱敏导出会话（默认 Markdown，运行中需等任务结束） |
 
 会话命令需要版本匹配的本地后台服务。后台服务会检查标题、消息、变更路径和标签中是否包含已配置的密钥。无法核对密钥时，列表和详情会隐藏这些字段。CLI 会遮盖可识别的凭据和私密路径，并移除命中片段中的高亮控制符。分享前请检查输出。
+
+运行 `flint sessions fork chat-1 --turn 3 --title "Alternative" --json`，即可创建包含前 3 轮的独立会话。后台服务在同一事务内确定分叉点。轮次从 1 开始，指定越界或仍在生成的轮次会失败，不会创建会话。表格与 JSON 返回 `session_id`、`parent_session_id`、`forked_from_turn` 和脱敏后的 `title`。默认沿用父会话标题，显式标题不能为空、包含控制字符或超过 128 个 UTF-8 字节。分叉不会继承运行中的任务、审批或工作树。
 
 #### 检索会话与管理标签
 
@@ -93,18 +96,33 @@ flint sessions tag chat-1 --clear
 
 ### 工作树与项目记忆
 
-以下命令默认输出表格，加 `--json` 后在成功时向标准输出写入一个 JSON 对象。`list` 和 `prune` 的 `--workspace` 接受 `flint workspaces` 中的数字 ID 或指向已登记根目录的相对或绝对路径，例如在项目根目录使用 `--workspace .`。仅省略该选项时才从当前目录向上查找最近的已登记工作区。路径不存在或未匹配时退出码为 4。
+以下命令默认输出表格，加 `--json` 后在成功时向标准输出写入一个 JSON 对象。`list`、`create` 和 `prune` 的 `--workspace` 接受 `flint workspaces` 中的数字 ID 或指向已登记根目录的相对或绝对路径，例如在项目根目录使用 `--workspace .`。仅省略该选项时才从当前目录向上查找最近的已登记工作区。路径不存在或未匹配时退出码为 4。
 
 | 命令 | 结果 |
 | --- | --- |
 | `flint worktrees list [--workspace ID\|PATH] [--json]` | `worktrees[]` 各项包含受管工作树的 `worktree_id`、分支 `branch`、活跃状态 `active` 和合入本地默认分支的预检状态 `merge_check`。`stats` 包含当前提交 `head`、脏文件数 `dirty_files`、增删行数 `insertions` 和 `deletions`、领先与落后提交数 `ahead` 和 `behind`。无法统计时 `stats` 为 `null`。 |
+| `flint worktrees create [--workspace ID\|PATH] [--base BRANCH] [--title TITLE] [--json]` | 从本地分支创建带独立工作树的会话，省略 `--base` 时使用本地默认分支。返回 `session_id`、`workspace_id`、短分支名 `branch` 和 `base_commit`。 |
 | `flint worktrees preflight <WORKTREE_ID> [--json]` | 只读预检，返回目标分支 `target_branch`、目标提交 `target_head`、合入状态 `merge_check` 和冲突文件的精确相对路径 `conflicts`。 |
+| `flint worktrees merge <WORKTREE_ID> [--workspace ID\|PATH] [--strategy merge\|squash] [--apply] [--json]` | 预览合入本地默认分支的结果，只有 `--apply` 才授权合入。默认策略为 `merge`。 |
 | `flint worktrees prune [--workspace ID\|PATH] [--apply] [--json]` | 默认预览全部候选项 `candidates` 及受保护原因。仅 `--apply` 申请清理。`pruned` 数组列出已确认回收的工作树分支名。 |
 | `flint memory list [--workspace ID\|PATH] [--json]` | 包含已停用条目。`memories[]` 仅含 `id`、脱敏标题 `title`、置顶状态 `pinned` 和启用状态 `enabled`。表格最多显示标题前 48 个 Unicode 字符，JSON 保留完整脱敏标题。两种格式均不输出正文。列表为空时返回 0，表格仅显示表头，JSON 中的 `memories` 为空数组。 |
 
-从列表复制 `worktree_id` 即可在任意目录预检，例如 `flint worktrees preflight 1:chat-2:edit --json`。ID 依次标识工作区、会话和轮次。会话已删除或轮次 ID 需脱敏时，列表中的 ID 为 `null`。列表和预检表格最多显示目标分支的前 48 个字符，JSON 保留完整脱敏分支名 `target_branch` 和完整目标提交 ID `target_head`。
+从列表复制 `worktree_id` 即可在任意目录预检，例如 `flint worktrees preflight 1:chat-2:edit --json`。ID 依次标识工作区、会话和轮次。工作树尚未绑定首轮、会话已删除或轮次 ID 需脱敏时，列表中的 ID 为 `null`。列表和预检表格最多显示目标分支的前 48 个字符，JSON 保留完整脱敏分支名 `target_branch` 和完整目标提交 ID `target_head`。
 
 预检将任务工作树中已暂存、未暂存及未被忽略的未跟踪文件纳入计算，目标为本地分支已提交的版本，不含主工作区的未提交修改。增删行数（`+N -M`）从合并基点算起，领先和落后只统计提交。即使发现冲突，预检完成也返回 0。脚本应读取 `merge_check` 的 `Clean`、`Conflicts` 或 `Unavailable` 状态。预检通过不会授权合并。
+
+先运行 `flint worktrees create --workspace . --base topic --title "Fix tests"`。后台服务先创建工作树，随后如改名或查询分支失败，请用错误信息中的会话 ID 核对结果再决定是否重试。任务完成后，从 `flint worktrees list` 复制工作树 ID。`merge` 显式指定的 `--workspace` 必须与 ID 中的工作区一致。创建时的起始分支不会改变合入目标。
+
+```sh
+flint worktrees merge 1:chat-2:edit --json
+flint git commit chat-2 edit --message "Fix tests" --approve
+flint worktrees merge 1:chat-2:edit --strategy squash --json
+flint worktrees merge 1:chat-2:edit --strategy squash --apply --json
+```
+
+省略 `--apply` 时，`merge` 仅执行只读预检，不创建审批。JSON 在预检字段之外还包含 `dry_run`、`strategy`、`file_count`、`stats` 和 `head`。源提交为 `stats.head`，合入后的目标提交为 `head`，预览时后者为 `null`。合入前请先提交任务工作树的改动，并保持主工作区干净。
+
+**传入 `--apply` 即授权本次合入，不再询问。** CLI 重新预检并锁定两端提交，向标准错误披露提案，在同一连接上仅审批一次。冲突、拒绝或引用失效均返回非零退出码。若结果未确认，请先核对分支再决定是否重试。`merge` 创建双亲合并提交，`squash` 压缩为一次单亲提交，两者都保留任务分支与工作树。
 
 先运行 `flint worktrees prune --workspace 1` 只读预览（`dry_run: true`）。**传入 `--apply` 即授权回收，脚本和交互终端均不再询问。** CLI 重新预览，向标准错误逐棵披露 `Eligible` 项并在同一后台连接上分别批准。后台服务会复核清理条件，保留分支和提交。`Active`、`Dirty`、`Incomplete`、`Locked` 和 `Unverified` 项均跳过。
 
@@ -206,7 +224,7 @@ flint plugins reset style
 | `flint git discard <SESSION> <TURN_ID> --confirm [--approve \| --deny]` | 丢弃未合并的工作树 |
 | `flint git push <WORKSPACE_ID> <REMOTE> <SRC> <DST> [--approve \| --deny]` | 推送分支到远端 |
 
-> `flint git` 下的写操作与 MCP 登记均先向 `stderr` 披露真实目标与影响，默认拒绝。仅显式传入 `--approve` 才会执行。丢弃工作树时单用 `--confirm` 不足以授权。独立的 `worktrees prune` 命令使用 `--apply` 授权清理。
+> `flint git` 下的写操作与 MCP 登记均先向 `stderr` 披露真实目标与影响，默认拒绝。仅显式传入 `--approve` 才会执行。丢弃工作树时单用 `--confirm` 不足以授权。独立的 `worktrees merge` 和 `worktrees prune` 命令使用 `--apply` 授权。
 
 ### MCP、模板与快捷键
 

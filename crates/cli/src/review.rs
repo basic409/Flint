@@ -1,6 +1,6 @@
 //! Git and MCP proposals are bound to one connection and one decision.
 use super::{Action, Command, LocalIpcError, Reply, Result, display, normalized_path, positive};
-use flint_protocol::{GitCommit, McpServer, PruneCandidate, PruneStatus};
+use flint_protocol::{GitCommit, McpServer, MergeFile, PruneCandidate, PruneStatus, WorktreeStats};
 use std::{
     io::Write,
     path::Path,
@@ -31,7 +31,7 @@ fn turn_id(value: &str) -> Option<String> {
 }
 
 // Match the owner's supported ref syntax. Only the owner checks repository state.
-fn branch_name(value: &str) -> Option<String> {
+pub(super) fn branch_name(value: &str) -> Option<String> {
     if value.len() > 200
         || value.eq_ignore_ascii_case("HEAD")
         || value.to_ascii_lowercase().starts_with("flint/")
@@ -243,13 +243,24 @@ pub(super) fn object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
+enum Preview<'a> {
+    None,
+    Prune(&'a PruneCandidate),
+    Merge {
+        root: &'a str,
+        branch: &'a str,
+        stats: &'a WorktreeStats,
+        files: &'a [MergeFile],
+    },
+}
+
 fn matches_git(
     proposal: &Command,
     operation: &str,
     target: &str,
     args: &[String],
     commits: &[GitCommit],
-    prune: Option<&PruneCandidate>,
+    preview: Preview<'_>,
 ) -> bool {
     if (!matches!(proposal, Command::GitPush { .. }) && !local_path(target))
         || commits
@@ -316,6 +327,61 @@ fn matches_git(
                 && paths_valid(files)
         }
         (
+            Command::MergeWorktreeBack {
+                session_id,
+                turn_id,
+                target_branch,
+                target_head,
+                source_head,
+                strategy,
+                ..
+            },
+            "git_merge",
+            [
+                session,
+                turn,
+                src,
+                tip,
+                dest,
+                base,
+                mode,
+                ahead,
+                count,
+                added,
+                removed,
+                paths @ ..,
+            ],
+        ) => {
+            let Preview::Merge {
+                root,
+                branch,
+                stats,
+                files,
+            } = preview
+            else {
+                return false;
+            };
+            normalized_path(root) == normalized_path(target)
+                && session_id == session
+                && turn_id == turn
+                && branch == src
+                && source_head == tip
+                && stats.head == *tip
+                && first == Some(tip)
+                && target_branch == dest
+                && target_head == base
+                && tip != base
+                && *mode == format!("{strategy:?}")
+                && commits.len() == stats.ahead as usize
+                && *ahead == stats.ahead.to_string()
+                && *count == files.len().to_string()
+                && *added == stats.insertions.to_string()
+                && *removed == stats.deletions.to_string()
+                && !paths.is_empty()
+                && paths_valid(paths)
+                && paths.iter().eq(files.iter().map(|f| &f.path))
+        }
+        (
             Command::WorktreeDiscard {
                 session_id,
                 turn_id,
@@ -341,7 +407,9 @@ fn matches_git(
             "git_discard",
             [session, turn, branch, tip],
         ) => {
-            let Some(candidate) = prune else { return false };
+            let Preview::Prune(candidate) = preview else {
+                return false;
+            };
             let owner_matches = match (&candidate.session_id, &candidate.turn_id) {
                 (Some(s), Some(t)) => session == s && turn == t,
                 // Retained checkouts no longer have a chat to bind the ticket to.
@@ -381,14 +449,19 @@ fn matches_git(
     }
 }
 
-// The commit operation creates a new object. All other operations disclose
-// their resulting tip in advance, so a different receipt is not confirmation.
+// Commit and merge-back create new objects. Other operations disclose the
+// resulting tip in advance, so a different receipt is not confirmation.
 fn matches_head(proposal: &Command, args: &[String], head: &str) -> bool {
     if !object_id(head) {
         return false;
     }
     match proposal {
         Command::WorktreeCommit { .. } => args.get(3).is_some_and(|base| base != head),
+        Command::MergeWorktreeBack {
+            source_head,
+            target_head,
+            ..
+        } => head.len() == target_head.len() && head != target_head && head != source_head,
         Command::GitPush { .. } => args.get(4).is_some_and(|tip| tip == head),
         _ => args.get(3).is_some_and(|tip| tip == head),
     }
@@ -409,7 +482,7 @@ pub(super) fn run(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<ExitCode> {
-    let Some(result) = resolve(exchange, proposal, approve, None, err)? else {
+    let Some(result) = resolve(exchange, proposal, approve, Preview::None, err)? else {
         return Ok(ExitCode::FAILURE);
     };
     display::json(out, &result)?;
@@ -428,15 +501,36 @@ pub(super) fn prune(
         branch: Some(candidate.branch.clone()),
         after: None,
     };
-    resolve(exchange, proposal, true, Some(candidate), err)?.ok_or("回收未获批准")?;
+    resolve(exchange, proposal, true, Preview::Prune(candidate), err)?.ok_or("回收未获批准")?;
     Ok(())
+}
+
+pub(super) fn merge(
+    exchange: impl FnMut(&Command) -> std::result::Result<Reply, LocalIpcError>,
+    proposal: Command,
+    root: &str,
+    branch: &str,
+    stats: &WorktreeStats,
+    files: &[MergeFile],
+    err: &mut dyn Write,
+) -> Result<String> {
+    let preview = Preview::Merge {
+        root,
+        branch,
+        stats,
+        files,
+    };
+    match resolve(exchange, proposal, true, preview, err)? {
+        Some(Reply::GitResult { head, .. }) => Ok(head),
+        _ => Err("合入未获批准".into()),
+    }
 }
 
 fn resolve(
     mut exchange: impl FnMut(&Command) -> std::result::Result<Reply, LocalIpcError>,
     proposal: Command,
     approve: bool,
-    prune: Option<&PruneCandidate>,
+    preview: Preview<'_>,
     err: &mut dyn Write,
 ) -> Result<Option<Reply>> {
     let review = exchange(&proposal)?;
@@ -453,7 +547,7 @@ fn resolve(
         } if !matches!(proposal, Command::RegisterMcp { .. }) => (
             request_id,
             expires_at_ms,
-            matches_git(&proposal, operation, target, arguments, commits, prune)
+            matches_git(&proposal, operation, target, arguments, commits, preview)
                 && !impact.trim().is_empty()
                 && !risk.trim().is_empty(),
         ),
@@ -541,6 +635,9 @@ fn resolve(
                 operation, head, ..
             },
         ) if *operation == expected && matches_head(&proposal, &args, head) => Ok(Some(result)),
+        (true, _, _) if matches!(proposal, Command::MergeWorktreeBack { .. }) => {
+            Err("合入结果未确认，请核对目标分支，勿重复提交".into())
+        }
         _ => Err(LocalIpcError::InvalidFrame.into()),
     }
 }
