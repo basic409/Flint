@@ -446,12 +446,22 @@ fn local_ipc_bounds_active_connections_and_recovers_a_slot() -> Test {
 #[cfg(windows)]
 #[test]
 fn shutdown_retires_the_listener_with_an_unread_reply() -> Test {
+    use windows_sys::Win32::Foundation::ERROR_PIPE_BUSY;
+
     let temp = tempfile::tempdir()?;
     seed(temp.path())?;
     let ipc_dir = temp.path().join("h");
     let server = LocalHistoryServer::bind(temp.path(), "会话", &ipc_dir)?;
     let endpoint = server.endpoint().clone();
-    let mut raw = raw_stream(&endpoint)?;
+    // Use a synchronous handle so dropping the client doesn't schedule a
+    // second background flush while the server is retiring its last reply.
+    let open_pipe = || {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(endpoint.path())
+    };
+    let mut raw = open_pipe()?;
     let query = request("会话", None, 1);
     raw.write_all(&(query.len() as u32).to_be_bytes())?;
     raw.write_all(&query)?;
@@ -466,17 +476,13 @@ fn shutdown_retires_the_listener_with_an_unread_reply() -> Test {
     server.shutdown()?;
     assert!(started.elapsed() < Duration::from_secs(2));
     // Probe immediately, without the client runtime or a wait for availability.
-    assert!(
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(endpoint.path())
-            .is_err()
-    );
+    open_pipe().expect_err("listener accepted a connection after shutdown");
     // A busy pipe can still exist while this client holds the last reply.
     // Bound the test independently of the client's five-second native wait.
     let (tx, rx) = mpsc::sync_channel(1);
-    let probe = thread::spawn(move || tx.send(LocalHistoryClient::connect(&endpoint).is_err()));
+    let probe_endpoint = endpoint.clone();
+    let probe =
+        thread::spawn(move || tx.send(LocalHistoryClient::connect(&probe_endpoint).is_err()));
     assert!(rx.recv_timeout(Duration::from_secs(7))?);
     probe.join().expect("connection probe")?;
     let mut body = vec![0; u32::from_be_bytes(header) as usize - 1];
@@ -484,6 +490,19 @@ fn shutdown_retires_the_listener_with_an_unread_reply() -> Test {
     let page: HistoryPage = serde_json::from_slice(&body)?;
     assert_eq!(page.turns[0].number, 3);
     drop(raw);
+    // The server's linger worker can still be releasing the drained pipe.
+    // Wait for the name to disappear before attempting an exclusive bind.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let error = open_pipe().expect_err("retired listener accepted a connection");
+        if error.kind() == io::ErrorKind::NotFound {
+            break;
+        }
+        if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) || Instant::now() >= deadline {
+            return Err(error.into());
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
     let restarted = LocalHistoryServer::bind(temp.path(), "会话", &ipc_dir)?;
     let mut client = LocalHistoryClient::connect(restarted.endpoint())?;
     assert_eq!(client.query(&query)?, body);
