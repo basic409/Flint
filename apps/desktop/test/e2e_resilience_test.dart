@@ -73,10 +73,20 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
   await tester.pumpAndSettle();
 }
 
-Future<void> _frame(WidgetTester tester) async {
+// An active turn keeps animating. Advance the widget clock until the specific
+// transition happens, without waiting for every animation to settle.
+Future<void> _pumpUntil(
+  WidgetTester tester,
+  String description,
+  bool Function() ready,
+) async {
+  final clock = tester.binding.clock;
+  final deadline = clock.fromNowBy(const Duration(seconds: 2));
   await tester.pump();
-  await tester.pump(const Duration(milliseconds: 300));
-  await tester.pump();
+  while (!ready()) {
+    if (!clock.now().isBefore(deadline)) fail('等待超时：$description');
+    await tester.pump(const Duration(milliseconds: 20));
+  }
 }
 
 // No pipe or system clipboard. Events enter the controller owned by the shell,
@@ -86,11 +96,19 @@ class _Desktop {
   DesktopSettings settings;
   String? rejectModelOnce;
   final commands = <DesktopCommand>[];
+  final unexpected = <Type>[];
   final status = Completer<DesktopReply>();
 
   Future<DesktopReply> command(DesktopCommand cmd) async {
     commands.add(cmd);
     switch (cmd) {
+      case DesktopCommandCheckUpdate():
+        return const DesktopReplyUpdateState(
+          phase: UpdatePhase.current,
+          currentVersion: '0.1.0',
+          downloaded: 0,
+          total: 0,
+        );
       case DesktopCommandSessions():
         return DesktopReplySessions(
           settings: settings,
@@ -165,11 +183,14 @@ class _Desktop {
           DesktopCommandSendWithImages():
         return const DesktopReplyAccepted();
       default:
+        unexpected.add(cmd.runtimeType);
         throw UnsupportedError(cmd.runtimeType.toString());
     }
   }
 
   Future<void> open(WidgetTester tester, {bool select = true}) async {
+    // The shell can handle a failed command internally. Keep the test strict.
+    addTearDown(() => expect(unexpected, isEmpty));
     await tester.binding.setSurfaceSize(const Size(1360, 900));
     addTearDown(() => tester.binding.setSurfaceSize(null));
     await tester.pumpWidget(
@@ -243,15 +264,25 @@ void _checkTree(WidgetTester tester) {
     };
     expect(shadows, anyOf(isNull, isEmpty), reason: box.toStringShort());
   }
+  const cursors = [
+    MouseCursor.defer,
+    SystemMouseCursors.basic,
+    SystemMouseCursors.click,
+    SystemMouseCursors.text,
+    SystemMouseCursors.resizeColumn,
+  ];
   for (final region in regions) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isIn(cursors));
   }
   for (final button in widgets.whereType<ButtonStyleButton>()) {
     final states = button.enabled ? <WidgetState>{} : {WidgetState.disabled};
-    expect(
-      button.style?.mouseCursor?.resolve(states),
-      isNot(SystemMouseCursors.forbidden),
-    );
+    final cursor = button.style?.mouseCursor?.resolve(states);
+    if (cursor != null) {
+      expect(
+        cursor,
+        button.enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+      );
+    }
   }
 }
 
@@ -272,20 +303,23 @@ Future<void> _hoverLock(
   expect(color.r, color.g);
   expect(color.g, color.b);
   final hint = '本轮正在执行，停止或等待本轮完成后可$action';
-  expect(
-    find.descendant(of: root, matching: find.byTooltip(hint)),
-    findsOneWidget,
+  final tooltip = tester.widget<Tooltip>(
+    find.descendant(of: root, matching: find.byType(Tooltip)),
   );
+  expect(tooltip.message, hint);
+  expect(tooltip.waitDuration, Duration.zero);
+  final visible = find.text(hint, findRichText: true);
+  expect(visible, findsNothing);
   await mouse.moveTo(tester.getCenter(root));
-  await tester.pump();
-  await tester.pump(const Duration(milliseconds: 180));
-  expect(find.text(hint, findRichText: true), findsOneWidget);
+  await _pumpUntil(tester, hint, () => visible.evaluate().isNotEmpty);
+  expect(visible, findsOneWidget);
   _checkTree(tester);
   await mouse.moveTo(Offset.zero);
-  await _frame(tester);
+  await _pumpUntil(tester, '关闭悬浮提示', () => visible.evaluate().isEmpty);
 }
 
 void main() {
+  final platforms = TargetPlatformVariant.desktop();
   testWidgets('连续切回编排和单独模型，生成时冻结旧菜单并解释原因，完成后解锁', (tester) async {
     final desktop = _Desktop();
     await desktop.open(tester);
@@ -317,7 +351,11 @@ void main() {
     final before = _composer(tester);
     await _tap(tester, menu);
     _history(session, AskState.streaming);
-    await _frame(tester);
+    await _pumpUntil(
+      tester,
+      '关闭模型菜单',
+      () => find.text('单独模型').evaluate().isEmpty,
+    );
     expect(find.text('单独模型'), findsNothing);
     expect(find.byTooltip('停止任务'), findsOneWidget);
     await _hoverLock(tester, mouse, menu, '切换模型');
@@ -325,7 +363,8 @@ void main() {
     await tester.tap(menu);
     before.onSelectModel(_planner);
     before.onToggleOrchestration(false);
-    await _frame(tester);
+    await tester.pump();
+    await tester.pump(FlintMotion.menuOpen);
     expect(find.text('单独模型'), findsNothing);
     expect(_composer(tester).orchestrating, isTrue);
 
@@ -337,17 +376,10 @@ void main() {
     const enable = DesktopCommandSelectPlanner(sessionId: 'a', enabled: true);
     const disable = DesktopCommandSelectPlanner(sessionId: 'a', enabled: false);
     const select = DesktopCommandSelectModel(sessionId: 'a', model: _worker);
+    const prior = [enable, select, disable, enable, select, disable, enable];
     expect(
       changes.map((cmd) => cmd.toJson()),
-      [
-        enable,
-        select,
-        disable,
-        enable,
-        select,
-        disable,
-        enable,
-      ].map((cmd) => cmd.toJson()),
+      prior.map((cmd) => cmd.toJson()),
     );
 
     _emit(
@@ -359,10 +391,20 @@ void main() {
     await choose('本地回放 · 规划模型');
     expect(_composer(tester).selectedModel!.modelId, 'plan');
     expect(_composer(tester).orchestrating, isFalse);
-    expect(changes.last.toJson(), disable.toJson());
-    expect(changes, hasLength(9));
+    const plan = DesktopCommandSelectModel(
+      sessionId: 'a',
+      model: ModelRef(
+        providerId: 'local',
+        modelId: 'plan',
+        reasoningEffort: ReasoningEffort.medium,
+      ),
+    );
+    expect(
+      changes.map((cmd) => cmd.toJson()),
+      [...prior, plan, disable].map((cmd) => cmd.toJson()),
+    );
     _checkTree(tester);
-  });
+  }, variant: platforms);
 
   for (final entry in ['立即压缩', '/compact']) {
     testWidgets('达到 80% 水位后执行 $entry，后台完成只更新所属会话的内联提示', (tester) async {
@@ -407,7 +449,7 @@ void main() {
       } else {
         await tester.tap(_inside(FlintBudgetBanner, find.text(entry)));
       }
-      await _frame(tester);
+      await _pumpUntil(tester, '显示压缩进度', () => running.evaluate().isNotEmpty);
       expect(_composer(tester).controller.text, slash ? '' : '甲的草稿');
       expect(running, findsOneWidget);
       expect(session.compacting, isTrue);
@@ -424,25 +466,31 @@ void main() {
         isNull,
       );
       await tester.tap(_row('项目乙'));
-      await _frame(tester);
+      await _pumpUntil(
+        tester,
+        '切至项目乙',
+        () => _composer(tester).session?.feed.cursor.sessionId == 'b',
+      );
       final other = _composer(tester).session!;
       expect(other, isNot(same(session)));
       expect(running, findsNothing);
       expect(banner, findsNothing);
       expect(_composer(tester).controller.text, isEmpty);
       await tester.enterText(_field, '乙的草稿');
-      await tester.pump(const Duration(milliseconds: 500));
-      expect(
-        desktop.commands
-            .whereType<DesktopCommandCompactionStatus>()
-            .single
-            .sessionId,
-        'a',
-      );
+      final polls = desktop.commands
+          .whereType<DesktopCommandCompactionStatus>();
+      await _pumpUntil(tester, '后台压缩状态查询', () => polls.isNotEmpty);
+      expect(polls.single.sessionId, 'a');
+      expect(session.compacting, isTrue);
       desktop.status.complete(
         const DesktopReplyContextCompaction(state: CompactionState.completed),
       );
       await tester.pumpAndSettle();
+      expect(polls, hasLength(1));
+      expect(
+        session.compactionFeedback.value?.state,
+        CompactionState.completed,
+      );
       expect(other.compactionFeedback.value, isNull);
       expect(done, findsNothing);
       expect(_composer(tester).controller.text, '乙的草稿');
@@ -464,8 +512,12 @@ void main() {
         'a',
       );
       expect(desktop.commands.whereType<DesktopCommandSend>(), isEmpty);
+      expect(
+        desktop.commands.whereType<DesktopCommandSendWithImages>(),
+        isEmpty,
+      );
       _checkTree(tester);
-    });
+    }, variant: platforms);
   }
 
   testWidgets('预算超额时取消保留选区、引用和图片，确认后才上传并发送一次', (tester) async {
@@ -507,9 +559,16 @@ void main() {
     );
     _composer(tester).controller.value = draft;
     await tester.pump();
-    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
-    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    final modifier =
+        Theme.of(tester.element(_field)).platform == TargetPlatform.macOS
+        ? LogicalKeyboardKey.metaLeft
+        : LogicalKeyboardKey.controlLeft;
+    await tester.sendKeyDownEvent(modifier);
+    try {
+      await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    } finally {
+      await tester.sendKeyUpEvent(modifier);
+    }
     await tester.pumpAndSettle();
     final image = _composer(tester).attachedImages.single;
     expect(image.bytes, png);
@@ -551,9 +610,16 @@ void main() {
     expect(desktop.commands.whereType<DesktopCommandSend>(), isEmpty);
     final upload = uploads.single;
     final send = sends.single;
+    expect(
+      desktop.commands.indexOf(upload),
+      lessThan(desktop.commands.indexOf(send)),
+    );
     expect(upload.imageId, image.id);
     expect(upload.sessionId, 'a');
     expect(upload.turnId, send.turnId);
+    expect(upload.mimeType, 'image/png');
+    expect(upload.offset, 0);
+    expect(upload.totalBytes, png.length);
     expect(base64Decode(upload.dataBase64), png);
     expect(send.sessionId, 'a');
     expect(send.imageIds, [image.id]);
@@ -562,7 +628,7 @@ void main() {
     expect(_composer(tester).controller.text, isEmpty);
     expect(_composer(tester).attachedImages, isEmpty);
     expect(_composer(tester).attachedQuotes, isEmpty);
-  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
+  }, variant: platforms);
 
   testWidgets('MCP 草稿不自动登记，缺失厂商补填后续接模板并刷新会话模型菜单', (tester) async {
     final desktop = _Desktop(
@@ -665,5 +731,5 @@ void main() {
     expect(find.text('本地回放 · 规划模型'), findsOneWidget);
     expect(desktop.commands.whereType<DesktopCommandRegisterMcp>(), isEmpty);
     expect(desktop.commands.whereType<DesktopCommandResolveMcp>(), isEmpty);
-  });
+  }, variant: platforms);
 }
