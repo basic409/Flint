@@ -2,6 +2,7 @@
 
 mod accounting;
 mod conversation;
+pub mod hooks;
 mod http;
 pub mod mcp;
 mod native_tools;
