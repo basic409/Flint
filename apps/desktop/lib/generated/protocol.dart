@@ -1769,30 +1769,13 @@ final class WorkspaceRuntimeEnvDocker extends WorkspaceRuntimeEnv {
   };
 }
 
-enum WorkspaceMemoryCategory {
-  preference('preference'),
-  architecture('architecture'),
-  pitfall('pitfall'),
-  workflow('workflow');
-
-  const WorkspaceMemoryCategory(this._wire);
-  final String _wire;
-  factory WorkspaceMemoryCategory.fromJson(Object? value) => values.firstWhere(
-    (item) => item._wire == value,
-    orElse: () => _invalid('WorkspaceMemoryCategory'),
-  );
-  String toJson() => _wire;
-}
-
 final class WorkspaceMemoryDraft {
   final String title;
-  final WorkspaceMemoryCategory category;
   final String content;
   final bool pinned;
   final bool enabled;
   const WorkspaceMemoryDraft({
     required this.title,
-    required this.category,
     required this.content,
     required this.pinned,
     required this.enabled,
@@ -1800,14 +1783,12 @@ final class WorkspaceMemoryDraft {
   factory WorkspaceMemoryDraft.fromJson(Object? value) {
     final json = _object(value, const {
       'title',
-      'category',
       'content',
       'pinned',
       'enabled',
     });
     return WorkspaceMemoryDraft(
       title: _string(json['title']),
-      category: WorkspaceMemoryCategory.fromJson(json['category']),
       content: _string(json['content']),
       pinned: _boolean(json['pinned']),
       enabled: _boolean(json['enabled']),
@@ -1815,7 +1796,6 @@ final class WorkspaceMemoryDraft {
   }
   Map<String, Object?> toJson() => {
     'title': _string(title),
-    'category': category.toJson(),
     'content': _string(content),
     'pinned': _boolean(pinned),
     'enabled': _boolean(enabled),
@@ -1825,7 +1805,6 @@ final class WorkspaceMemoryDraft {
 final class WorkspaceMemory {
   final int id;
   final String title;
-  final WorkspaceMemoryCategory category;
   final String content;
   final bool pinned;
   final bool enabled;
@@ -1833,7 +1812,6 @@ final class WorkspaceMemory {
   const WorkspaceMemory({
     required this.id,
     required this.title,
-    required this.category,
     required this.content,
     required this.pinned,
     required this.enabled,
@@ -1844,7 +1822,6 @@ final class WorkspaceMemory {
     return WorkspaceMemory(
       id: _u32(json['id']),
       title: _string(json['title']),
-      category: WorkspaceMemoryCategory.fromJson(json['category']),
       content: _string(json['content']),
       pinned: _boolean(json['pinned']),
       enabled: _boolean(json['enabled']),
@@ -1854,7 +1831,6 @@ final class WorkspaceMemory {
   Map<String, Object?> toJson() => {
     'id': _u32(id),
     'title': _string(title),
-    'category': category.toJson(),
     'content': _string(content),
     'pinned': _boolean(pinned),
     'enabled': _boolean(enabled),

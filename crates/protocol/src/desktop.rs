@@ -345,31 +345,10 @@ pub enum WorkspaceRuntimeEnv {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WorkspaceMemoryCategory {
-    Preference,
-    Architecture,
-    Pitfall,
-    Workflow,
-}
-
-impl WorkspaceMemoryCategory {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Preference => "preference",
-            Self::Architecture => "architecture",
-            Self::Pitfall => "pitfall",
-            Self::Workflow => "workflow",
-        }
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceMemoryDraft {
     pub title: String,
-    pub category: WorkspaceMemoryCategory,
     pub content: String,
     pub pinned: bool,
     pub enabled: bool,
@@ -379,7 +358,6 @@ pub struct WorkspaceMemoryDraft {
 pub struct WorkspaceMemory {
     pub id: u32,
     pub title: String,
-    pub category: WorkspaceMemoryCategory,
     pub content: String,
     pub pinned: bool,
     pub enabled: bool,

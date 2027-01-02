@@ -2915,7 +2915,7 @@ void main() {
       final navigation = tester.widget<FlintPillTabs>(tabs);
       final labels = navigation.labels;
       expect(labels, contains('常用提示模板'));
-      expect(labels, containsAll(['工作区运行环境', '预算与上下文', '项目验证']));
+      expect(labels, containsAll(['工作区设置', '预算与上下文', '项目验证']));
       expect(navigation.itemHeight, FlintButtonSize.compact.height);
       expect(
         tester.getSize(tabs).height,

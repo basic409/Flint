@@ -19,6 +19,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 class _TestStore extends PromptSnippetStore {
   @override
   Future<PromptSnippets> load() async => PromptSnippets.defaults;
@@ -184,7 +186,7 @@ void _checkSurfaces(WidgetTester tester) {
     final style = (element.widget as TextButton).style;
     expect(
       style?.mouseCursor?.resolve({WidgetState.disabled}),
-      isNot(SystemMouseCursors.forbidden),
+      anyOf(isNull, SystemMouseCursors.basic, SystemMouseCursors.click),
     );
     expect(
       box.size.height,
@@ -234,7 +236,7 @@ void _checkSurfaces(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isDesktopCursor);
   }
 }
 

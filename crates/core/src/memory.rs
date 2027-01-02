@@ -103,7 +103,7 @@ pub fn reference(
             continue;
         }
         let (title, _) = field(&entry.title, MAX_BYTES);
-        let label = format!("{} | {title} | ", entry.category.as_str());
+        let label = format!("{title} | ");
         let Some(available) = room.checked_sub(wire_len(&label) + wire_len("\n")) else {
             continue;
         };
@@ -131,7 +131,7 @@ pub fn reference(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flint_protocol::{WireU64, WorkspaceMemoryCategory};
+    use flint_protocol::WireU64;
 
     fn cost(block: &str) -> usize {
         let encoded = |s: &str| serde_json::to_vec(s).expect("JSON string").len() - 2;
@@ -143,7 +143,6 @@ mod tests {
         let entry = WorkspaceMemory {
             id: 3,
             title: concat!("As", "ia | project").into(),
-            category: WorkspaceMemoryCategory::Workflow,
             content: "𠮷<".repeat(800),
             pinned: true,
             enabled: true,
@@ -167,7 +166,6 @@ mod tests {
         let entry = |id, content: String| WorkspaceMemory {
             id,
             title: "界\"|".into(),
-            category: WorkspaceMemoryCategory::Pitfall,
             content,
             pinned: false,
             enabled: true,
@@ -197,7 +195,6 @@ mod tests {
         let entry = WorkspaceMemory {
             id: 1,
             title: "notice".into(),
-            category: WorkspaceMemoryCategory::Preference,
             content: format!("{}{}", "界".repeat(2000), "blocked"),
             pinned: true,
             enabled: true,

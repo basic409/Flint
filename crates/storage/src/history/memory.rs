@@ -1,6 +1,6 @@
 //! Desktop catalog data. Never append memory bodies to session events or summaries.
 use super::{History, HistoryError, Result, SummaryBatch};
-use flint_protocol::{WireU64, WorkspaceMemory, WorkspaceMemoryCategory, WorkspaceMemoryDraft};
+use flint_protocol::{WireU64, WorkspaceMemory, WorkspaceMemoryDraft};
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 
 const MAX_ENTRIES: u32 = 32;
@@ -27,22 +27,14 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn memory(row: &Row<'_>) -> rusqlite::Result<WorkspaceMemory> {
-    let category: String = row.get(2)?;
     Ok(WorkspaceMemory {
         id: row.get(0)?,
         title: row.get(1)?,
-        category: match category.as_str() {
-            "preference" => WorkspaceMemoryCategory::Preference,
-            "architecture" => WorkspaceMemoryCategory::Architecture,
-            "pitfall" => WorkspaceMemoryCategory::Pitfall,
-            "workflow" => WorkspaceMemoryCategory::Workflow,
-            _ => return Err(rusqlite::Error::InvalidQuery),
-        },
-        content: row.get(3)?,
-        pinned: row.get(4)?,
-        enabled: row.get(5)?,
+        content: row.get(2)?,
+        pinned: row.get(3)?,
+        enabled: row.get(4)?,
         updated_at: WireU64(
-            row.get::<_, i64>(6)?
+            row.get::<_, i64>(5)?
                 .try_into()
                 .map_err(|_| rusqlite::Error::InvalidQuery)?,
         ),
@@ -134,7 +126,7 @@ impl History {
             return Ok(Vec::new());
         }
         let mut query = self.db.prepare_cached(
-            "SELECT id,title,category,content,pinned,enabled,updated_at
+            "SELECT id,title,content,pinned,enabled,updated_at
              FROM workspace_memories WHERE workspace_id=?1
              ORDER BY pinned DESC,updated_at DESC,id DESC LIMIT ?2",
         )?;
@@ -158,16 +150,18 @@ impl History {
         // Updating at capacity remains possible and never falls back to insertion.
         let (sql, last) = if let Some(id) = id {
             (
-                "UPDATE workspace_memories SET title=?2,category=?3,content=?4,pinned=?5,
-                 enabled=?6,updated_at=?7 WHERE workspace_id=?1 AND id=?8
-              RETURNING id,title,category,content,pinned,enabled,updated_at",
+                "UPDATE workspace_memories SET title=?2,content=?3,pinned=?4,
+                 enabled=?5,updated_at=?6 WHERE workspace_id=?1 AND id=?7
+              RETURNING id,title,content,pinned,enabled,updated_at",
                 id,
             )
         } else {
+            // Legacy catalogs require a category without a default. Supply it
+            // only on insert so edits preserve existing values for older clients.
             ("INSERT INTO workspace_memories(workspace_id,title,category,content,pinned,enabled,updated_at)
-              SELECT ?1,?2,?3,?4,?5,?6,?7
-              WHERE (SELECT count(*) FROM workspace_memories WHERE workspace_id=?1) < ?8
-              RETURNING id,title,category,content,pinned,enabled,updated_at", MAX_ENTRIES)
+              SELECT ?1,?2,'preference',?3,?4,?5,?6
+              WHERE (SELECT count(*) FROM workspace_memories WHERE workspace_id=?1) < ?7
+              RETURNING id,title,content,pinned,enabled,updated_at", MAX_ENTRIES)
         };
         self.db
             .query_row(
@@ -175,7 +169,6 @@ impl History {
                 params![
                     workspace,
                     draft.title,
-                    draft.category.as_str(),
                     draft.content,
                     draft.pinned,
                     draft.enabled,
@@ -223,7 +216,6 @@ mod tests {
         ] {
             let draft = WorkspaceMemoryDraft {
                 title: title.into(),
-                category: WorkspaceMemoryCategory::Workflow,
                 content: content.into(),
                 pinned: false,
                 enabled: false,
@@ -234,6 +226,38 @@ mod tests {
             ));
         }
         assert!(db.workspace_memories(workspace)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_categories_survive_edits_without_becoming_required_input() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let db = History::open(root.path())?;
+        db.init_desktop()?;
+        let workspace = db.add_workspace("project", "project")?.workspace_id;
+        db.db.execute(
+            "INSERT INTO workspace_memories VALUES(42,?1,'old','pitfall','detail',1,0,123)",
+            [workspace],
+        )?;
+        db.init_desktop()?;
+        let notes = db.workspace_memories(workspace)?;
+        assert_eq!(notes[0].content, "detail");
+        assert!(notes[0].pinned && !notes[0].enabled);
+        let draft = WorkspaceMemoryDraft {
+            title: "edited".into(),
+            content: "updated detail".into(),
+            pinned: false,
+            enabled: true,
+        };
+        let edited = db.upsert_workspace_memory(workspace, Some(42), &draft, 124)?;
+        assert_eq!(edited.content, draft.content);
+        let category: String = db.db.query_row(
+            "SELECT category FROM workspace_memories WHERE id=42",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(category, "pitfall");
+        assert!(db.upsert_workspace_memory(workspace, None, &draft, 125)?.id > 42);
         Ok(())
     }
 
@@ -259,7 +283,6 @@ mod tests {
         db.init_desktop()?;
         let mut draft = WorkspaceMemoryDraft {
             title: "使用事务".into(),
-            category: WorkspaceMemoryCategory::Pitfall,
             content: "不要分开提交".into(),
             pinned: false,
             enabled: true,

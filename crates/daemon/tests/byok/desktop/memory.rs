@@ -1,9 +1,7 @@
 //! Offline regression fixtures. Inspect actual provider requests, persisted
 //! usage and host effects instead of assuming the model obeys a prompt.
 use super::*;
-use flint_protocol::{
-    CompressionConfig, WorkspaceMemory, WorkspaceMemoryCategory as Category, WorkspaceMemoryDraft,
-};
+use flint_protocol::{CompressionConfig, WorkspaceMemory, WorkspaceMemoryDraft};
 
 type Outcome<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -43,7 +41,6 @@ fn setup(
 fn draft(content: &str) -> WorkspaceMemoryDraft {
     WorkspaceMemoryDraft {
         title: "项目约定".into(),
-        category: Category::Architecture,
         content: content.into(),
         pinned: false,
         enabled: true,
@@ -132,14 +129,12 @@ fn editing_and_removal_are_scoped_and_persist_across_sessions_and_restart() -> T
     let first = save(&mut client, a, None, draft("old-design"))?;
     let mut edit = draft("alpha-anchor");
     edit.pinned = true;
-    edit.category = Category::Preference;
     let saved = save(&mut client, a, Some(first.id), edit)?;
     assert_eq!(first.id, saved.id);
     assert!(saved.pinned && saved.enabled && saved.updated_at >= first.updated_at);
     let disabled = save(&mut client, a, None, draft("disabled-note"))?;
     let mut off = draft("disabled-note");
     off.enabled = false;
-    off.category = Category::Pitfall;
     save(&mut client, a, Some(disabled.id), off)?;
     let beta = save(&mut client, b, None, draft("beta-anchor"))?;
     assert!(save(&mut client, b, Some(saved.id), draft("cross-edit")).is_err());
@@ -163,7 +158,7 @@ fn editing_and_removal_are_scoped_and_persist_across_sessions_and_restart() -> T
     let notes = list(&mut client, a)?;
     assert_eq!(notes.len(), 2);
     assert_eq!(notes[0].id, saved.id);
-    assert_eq!(notes[0].category, Category::Preference);
+    assert_eq!(notes[0].content, saved.content);
     assert_eq!(notes[0].updated_at, saved.updated_at);
     assert!(notes[0].pinned && !notes[1].enabled);
     for workspace in [Some(a), Some(b), None] {
@@ -240,7 +235,6 @@ fn bounds_include_disabled_notes_and_preserve_the_pinned_utf8_prefix() -> Test {
     assert!(save(&mut client, id, None, draft("overflow")).is_err());
     let mut changed = draft(&"𠮷".repeat(2048));
     changed.pinned = true;
-    changed.category = Category::Workflow;
     save(&mut client, id, Some(first.id), changed)?;
     let notes = list(&mut client, id)?;
     assert_eq!(notes.len(), 32);
@@ -252,7 +246,8 @@ fn bounds_include_disabled_notes_and_preserve_the_pinned_utf8_prefix() -> Test {
     let bytes = serde_json::to_vec(system(&request))?.len() + serde_json::to_vec(block)?.len() - 4;
     let limit = (4096 - "检查项目".len()) / 4;
     assert!(bytes <= limit && bytes > limit - 4);
-    assert!(block.contains("workflow") && !block.contains("lower-priority"));
+    assert!(block.starts_with("<workspace_memory>\n项目约定 | 𠮷"));
+    assert!(!block.contains("lower-priority"));
     assert!(block.ends_with("𠮷…\n</workspace_memory>\n"));
     client.command(&Command::DeleteWorkspaceMemory {
         workspace_id: id,
