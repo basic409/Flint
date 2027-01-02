@@ -9,6 +9,165 @@ import 'markdown.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 
+const _edgeMotion = Duration(milliseconds: 140);
+
+/// Keep the shared button's sizing, keyboard handling and menu anchor intact.
+/// The extra paint is inside the hit target and never changes its padding.
+class InspectorControls extends StatelessWidget {
+  const InspectorControls({super.key, required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => TextButtonTheme(
+    data: const TextButtonThemeData(
+      style: ButtonStyle(
+        splashFactory: NoSplash.splashFactory,
+        overlayColor: WidgetStatePropertyAll(Colors.transparent),
+        surfaceTintColor: WidgetStatePropertyAll(Colors.transparent),
+        shadowColor: WidgetStatePropertyAll(Colors.transparent),
+        elevation: WidgetStatePropertyAll(0),
+        backgroundBuilder: _buttonLayer,
+      ),
+    ),
+    child: child,
+  );
+
+  static Widget _buttonLayer(
+    BuildContext context,
+    Set<WidgetState> states,
+    Widget? child,
+  ) {
+    final enabled = !states.contains(WidgetState.disabled);
+    return _edge(
+      context,
+      focused: enabled && states.contains(WidgetState.focused),
+      hovered: enabled && states.contains(WidgetState.hovered),
+      child: child!,
+    );
+  }
+}
+
+Widget _edge(
+  BuildContext context, {
+  required bool focused,
+  required bool hovered,
+  required Widget child,
+  Color? cardColor,
+}) {
+  final p = FlintPalette.of(context);
+  final card = cardColor != null;
+  final radius = BorderRadius.circular(card ? 10 : FlintButtonSize.radius);
+  final base = Theme.of(context).brightness == Brightness.dark
+      ? Colors.white
+      : Colors.black;
+  final stroke = focused
+      ? base.withValues(alpha: 0.48)
+      : hovered
+      ? base.withValues(alpha: 0.19)
+      : card
+      ? p.divider
+      : Colors.transparent;
+  final decoration = BoxDecoration(
+    color: cardColor,
+    borderRadius: radius,
+    border: Border.all(color: stroke),
+  );
+  return ClipRRect(
+    borderRadius: radius,
+    child: AnimatedContainer(
+      duration: FlintMotion.resolve(context, _edgeMotion),
+      curve: FlintMotion.easeOut,
+      decoration: card ? decoration : null,
+      foregroundDecoration: card ? null : decoration,
+      child: child,
+    ),
+  );
+}
+
+/// Fields and cards have no Material button state. Observe their descendants
+/// without inserting an extra stop in the keyboard traversal order.
+class InspectorFrame extends StatefulWidget {
+  const InspectorFrame({super.key, this.cardColor, required this.child});
+
+  final Color? cardColor;
+  final Widget child;
+
+  @override
+  State<InspectorFrame> createState() => _InspectorFrameState();
+}
+
+class _InspectorFrameState extends State<InspectorFrame> {
+  bool _hovered = false;
+  bool _focused = false;
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+    onEnter: (_) => setState(() => _hovered = true),
+    onExit: (_) => setState(() => _hovered = false),
+    child: Focus(
+      canRequestFocus: false,
+      includeSemantics: false,
+      onFocusChange: (value) => setState(() => _focused = value),
+      child: _edge(
+        context,
+        focused: _focused && widget.cardColor == null,
+        hovered: _hovered,
+        cardColor: widget.cardColor,
+        child: widget.child,
+      ),
+    ),
+  );
+}
+
+/// Full-width, keyboard-operable hit area for file names and diffs.
+class InspectorRow extends StatelessWidget {
+  const InspectorRow({
+    super.key,
+    required this.onPressed,
+    required this.child,
+    this.tonal = false,
+  });
+
+  final VoidCallback? onPressed;
+  final Widget child;
+  final bool tonal;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return TextButton(
+      style:
+          TextButton.styleFrom(
+            alignment: Alignment.centerLeft,
+            enabledMouseCursor: SystemMouseCursors.click,
+            disabledMouseCursor: SystemMouseCursors.basic,
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(0, 30),
+            tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            animationDuration: FlintMotion.resolve(context, _edgeMotion),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+            ),
+          ).copyWith(
+            backgroundColor: WidgetStateProperty.resolveWith((states) {
+              if (states.contains(WidgetState.disabled)) {
+                return Colors.transparent;
+              }
+              if (states.contains(WidgetState.pressed)) return p.pressed;
+              if (states.contains(WidgetState.hovered) ||
+                  states.contains(WidgetState.focused)) {
+                return p.hover;
+              }
+              return tonal ? p.elevated : Colors.transparent;
+            }),
+          ),
+      onPressed: onPressed,
+      child: child,
+    );
+  }
+}
+
 typedef WorktreeSessionOpener = Future<void> Function(
   String sessionId,
   ChatSession? created,
@@ -45,28 +204,46 @@ typedef _PruneRow = ({
 });
 
 class _WorktreeCockpitState extends State<WorktreeCockpit> {
+  static const _searchThreshold = 4;
   final _resultHeading = GlobalKey();
+  final _search = TextEditingController();
+  final _searchFocus = FocusNode();
+  String _query = '';
+  String? _copied;
+  Timer? _copyTimer;
+  static final _taskRef = RegExp(r'^flint/task-([0-9a-f]{6})[0-9a-f]{18}$');
   final _latest = <String, (WorktreeStats, MergeCheck)>{};
   List<WorkspaceWorktree> _trees = const [];
   (String, String)? _target;
   DesktopReplyWorktreeMergePreflight? _check;
+  bool _expanded = false;
   List<_PruneRow>? _preview;
   DesktopReviewSession? _pipe;
   DesktopReplyGitApproval? _approval;
   DesktopReplyWorktreeFileDiff? _diff;
   MergeStrategy _strategy = MergeStrategy.merge;
   String? _progress;
+  static const _creating = '正在创建';
   String? _error;
   String? _notice;
 
   @override
   void initState() {
     super.initState();
+    _search.addListener(_filter);
     _refresh();
+  }
+
+  void _filter() {
+    final next = _search.text.trim().toLowerCase();
+    if (next != _query) setState(() => _query = next);
   }
 
   @override
   void dispose() {
+    _copyTimer?.cancel();
+    _search.dispose();
+    _searchFocus.dispose();
     unawaited(_closePipe());
     super.dispose();
   }
@@ -157,6 +334,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
       return (page.worktrees, page.nextAfter);
     });
     _target = target;
+    if (mounted && _trees.length < _searchThreshold) _search.clear();
   }
 
   Future<void> _create() async {
@@ -228,6 +406,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
       return;
     }
     _check = reply;
+    _expanded = true;
     _latest[tree.branch] = (reply.stats, reply.mergeCheck);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final heading = _resultHeading.currentContext;
@@ -415,7 +594,9 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
   }
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => InspectorControls(child: _content());
+
+  Widget _content() {
     final p = FlintPalette.of(context);
     final preview = _preview;
     final approval = _approval;
@@ -511,7 +692,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
                   spacing: 6,
                   children: [
                     Expanded(
-                      child: !idle
+                      child: !idle && _progress != _creating
                           ? _busy()
                           : Text(
                               _target == null ? '' : '默认分支  ${_target!.$1}',
@@ -519,14 +700,17 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
                               overflow: TextOverflow.ellipsis,
                             ),
                     ),
-                    FlintButton(
-                      size: FlintButtonSize.compact,
-                      primary: true,
-                      icon: FlintGlyph.plus,
-                      label: '新建隔离任务',
-                      onPressed: idle && _target != null
-                          ? () => _run('正在创建', _create)
-                          : null,
+                    _action(
+                      pending: _progress == _creating,
+                      button: FlintButton(
+                        size: FlintButtonSize.compact,
+                        primary: true,
+                        icon: FlintGlyph.plus,
+                        label: '新建隔离任务',
+                        onPressed: idle && _target != null
+                            ? () => _run(_creating, _create)
+                            : null,
+                      ),
                     ),
                   ],
                 ),
@@ -535,6 +719,10 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
               else
                 Text('可清理 $eligible · 已跳过 ${preview.length - eligible}'),
               const SizedBox(height: 12),
+              if (preview == null && _trees.length >= _searchThreshold) ...[
+                _searchField(),
+                const SizedBox(height: 10),
+              ],
             ],
             if ((_error ?? _notice) case final message?)
               Padding(
@@ -557,11 +745,48 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     );
   }
 
+  Widget _searchField() {
+    // Dense inputs lay out the prefix and hint against the content height.
+    // Fill the toolbar symmetrically, including before the clear button appears.
+    const size = 13.0;
+    final scaled = MediaQuery.textScalerOf(context).scale(size);
+    final lineHeight = (scaled * 1.5).round();
+    final space = FlintButtonSize.toolbar.height - lineHeight;
+    return InspectorFrame(
+      child: FlintField(
+        controller: _search,
+        focusNode: _searchFocus,
+        prefix: FlintGlyph.search,
+        hint: '搜索任务或分支',
+        clearable: true,
+        onRail: true,
+        toolbar: true,
+        fontSize: size,
+        padding: EdgeInsets.symmetric(
+          horizontal: 12,
+          vertical: space > 0 ? space / 2 : 0,
+        ),
+      ),
+    );
+  }
+
   Widget _list(bool idle) {
     final preview = _preview;
-    final trees = _trees;
+    final trees = preview != null || _query.isEmpty
+        ? _trees
+        : _trees
+              .where(
+                (tree) =>
+                    (tree.title ?? '').toLowerCase().contains(_query) ||
+                    tree.branch.toLowerCase().contains(_query) ||
+                    (_shortBranch(tree.branch)?.contains(_query) ?? false),
+              )
+              .toList();
     final count = preview?.length ?? trees.length;
     if (count == 0 && idle && _error == null) {
+      if (preview == null && _query.isNotEmpty) {
+        return const Center(child: Text('没有匹配的任务或分支'));
+      }
       return Center(
         child: Text(preview == null ? '当前工作区暂无受管工作树' : '暂无可清理的工作树'),
       );
@@ -573,9 +798,12 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
         padding: const EdgeInsets.only(bottom: 12),
         itemCount: count,
         separatorBuilder: (_, _) => const SizedBox(height: 8),
-        itemBuilder: (_, i) => preview == null
-            ? _tree(trees[i], idle)
-            : _candidate(preview[i], idle),
+        itemBuilder: (_, i) => KeyedSubtree(
+          key: ValueKey(preview == null ? trees[i].branch : preview[i].branch),
+          child: preview == null
+              ? _tree(trees[i], idle)
+              : _candidate(preview[i], idle),
+        ),
       ),
     );
   }
@@ -590,17 +818,43 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     ),
   );
 
-  Widget _busy() => Row(
-    spacing: 8,
-    children: [
-      const FlintSpinner(),
-      Expanded(child: Text(_progress!)),
-    ],
+  // Keep the original footprint while an operation owns its single flight.
+  Widget _action({required bool pending, required Widget button}) {
+    if (!pending) return button;
+    return Stack(
+      children: [
+        Visibility.maintain(visible: false, child: button),
+        Positioned.fill(
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+            child: ColoredBox(
+              color: FlintPalette.of(context).active,
+              child: Center(child: _busy()),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _busy() => Semantics(
+    liveRegion: true,
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      spacing: 6,
+      children: [
+        const FlintSpinner(size: 12),
+        Flexible(
+          child: Text(_progress!, maxLines: 2, overflow: TextOverflow.ellipsis),
+        ),
+      ],
+    ),
   );
 
   Widget _tree(WorkspaceWorktree tree, bool idle) {
     final p = FlintPalette.of(context);
     final check = _check?.branch == tree.branch ? _check : null;
+    final expanded = check != null && _expanded;
     final (stats, status) =
         _latest[tree.branch] ?? (tree.stats, tree.mergeCheck);
     final canCheck = tree.sessionId != null && tree.turnId != null;
@@ -672,7 +926,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
           runSpacing: 4,
           children: [
             if (stats != null) _delta(stats.insertions, stats.deletions),
-            if (check == null && status == MergeCheck.conflicts)
+            if (!expanded && status == MergeCheck.conflicts)
               Text('有冲突', style: TextStyle(color: p.diffDelFg)),
             if (!canCheck)
               Text(session == null ? '缺少会话，无法预检' : '等待首轮任务')
@@ -680,25 +934,26 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
               FlintButton(
                 size: FlintButtonSize.compact,
                 tonal: true,
-                label: check == null ? '合并预检' : '收起预检',
+                label: expanded ? '收起预检' : '合并预检',
                 tooltip: '只读检查与默认分支的合并冲突',
                 onPressed: !idle
                     ? null
-                    : check != null
-                    ? () => setState(() => _check = null)
+                    : expanded
+                    ? () => setState(() => _expanded = false)
                     : () => _run('正在预检合并', () => _preflight(tree)),
               ),
           ],
         ),
       ),
-      if (check != null)
-        FlintFadeIn(
-          child: SelectionArea(child: _details(check, tree.active, idle)),
-        ),
+      FlintAccordion(
+        expanded: expanded,
+        child: check == null
+            ? const SizedBox.shrink()
+            : SelectionArea(child: _details(check, tree.active, idle)),
+      ),
     ]);
-    if (open == null) return card;
     return MouseRegion(
-      cursor: SystemMouseCursors.click,
+      cursor: open == null ? MouseCursor.defer : SystemMouseCursors.click,
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: open,
@@ -707,25 +962,88 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     );
   }
 
+  String? _shortBranch(String name) {
+    final match = _taskRef.firstMatch(name);
+    return match == null ? null : 'task/${match[1]}';
+  }
+
+  Future<void> _copy(String name) async {
+    try {
+      await Clipboard.setData(ClipboardData(text: name));
+    } on PlatformException {
+      if (mounted) setState(() => _error = '复制分支名失败，请重试。');
+      return;
+    }
+    if (!mounted) return;
+    _copyTimer?.cancel();
+    setState(() => _copied = name);
+    _copyTimer = Timer(const Duration(milliseconds: 1400), () {
+      setState(() => _copied = null);
+    });
+  }
+
   Widget _branch(String name) {
-    final match = RegExp(r'^flint/task-([0-9a-f]{6})[0-9a-f]{18}$')
-        .firstMatch(name);
-    if (match == null) {
+    final short = _shortBranch(name);
+    if (short == null) {
       return Text(name, style: FlintText.style(size: 12, monospace: true));
     }
-    return FlintButton(
-      size: FlintButtonSize.compact,
-      tonal: true,
-      icon: FlintGlyph.branch,
-      label: 'task/${match[1]}',
-      tooltip: name,
-      trailingIcon: FlintGlyph.copy,
-      onPressed: _progress != null
-          ? null
-          : () => _run('正在复制', () async {
-              await Clipboard.setData(ClipboardData(text: name));
-              _notice = '已复制完整分支名';
-            }),
+    final copied = _copied == name;
+    final duration = FlintMotion.resolve(context, FlintMotion.close);
+    final p = FlintPalette.of(context);
+    return Tooltip(
+      message: name,
+      child: InspectorRow(
+        tonal: true,
+        onPressed: _progress == null ? () => _copy(name) : null,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 6,
+            children: [
+              FlintIcon(FlintGlyph.branch, size: 14, color: p.muted),
+              Flexible(
+                child: Stack(
+                  alignment: Alignment.center,
+                  children: [
+                    AnimatedOpacity(
+                      opacity: copied ? 0 : 1,
+                      duration: duration,
+                      child: Text(
+                        short,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 12,
+                          monospace: true,
+                          color: p.fg,
+                        ),
+                      ),
+                    ),
+                    AnimatedSwitcher(
+                      duration: duration,
+                      child: copied
+                          ? Text(
+                              '已复制',
+                              style: FlintText.style(
+                                size: 12,
+                                color: p.diffAddFg,
+                              ),
+                            )
+                          : null,
+                    ),
+                  ],
+                ),
+              ),
+              FlintIcon(
+                copied ? FlintGlyph.check : FlintGlyph.copy,
+                size: 13,
+                color: copied ? p.diffAddFg : p.muted,
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 
@@ -828,44 +1146,37 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     );
   }
 
-  Widget _file(String path, MergeFile? file, Color color) => TextButton(
-    style: TextButton.styleFrom(
-      alignment: Alignment.centerLeft,
-      enabledMouseCursor: SystemMouseCursors.click,
-      disabledMouseCursor: SystemMouseCursors.basic,
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      minimumSize: const Size(0, 30),
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      animationDuration: FlintMotion.fast,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
-    ),
+  Widget _file(String path, MergeFile? file, Color color) => InspectorRow(
     onPressed: _progress != null
         ? null
         : () => _run('正在读取文件差异', () => _showDiff(path)),
-    child: Row(
-      spacing: 6,
-      children: [
-        FlintIcon(FlintGlyph.diff, size: 14, color: color),
-        Expanded(
-          child: Text(
-            path,
-            style: FlintText.style(size: 12, color: color, monospace: true),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      child: Row(
+        spacing: 6,
+        children: [
+          FlintIcon(FlintGlyph.diff, size: 14, color: color),
+          Expanded(
+            child: Text(
+              path,
+              style: FlintText.style(size: 12, color: color, monospace: true),
+            ),
           ),
-        ),
-        if (file != null)
-          if (file.insertions != null && file.deletions != null)
-            ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 80),
-              child: _delta(file.insertions!, file.deletions!),
-            )
-          else
-            const Text('二进制文件'),
-        FlintIcon(
-          FlintGlyph.chevronRight,
-          size: 12,
-          color: FlintPalette.of(context).muted,
-        ),
-      ],
+          if (file != null)
+            if (file.insertions != null && file.deletions != null)
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 80),
+                child: _delta(file.insertions!, file.deletions!),
+              )
+            else
+              const Text('二进制文件'),
+          FlintIcon(
+            FlintGlyph.chevronRight,
+            size: 12,
+            color: FlintPalette.of(context).muted,
+          ),
+        ],
+      ),
     ),
   );
 
@@ -932,27 +1243,33 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
             ),
             Text(approval.impact),
             Text(approval.risk, style: TextStyle(color: p.dangerFg)),
-            if (!idle)
-              _busy()
-            else
-              Wrap(
+            _action(
+              pending: !idle,
+              button: Wrap(
                 spacing: 8,
                 runSpacing: 8,
                 children: [
                   FlintButton(
                     label: '取消',
                     tonal: true,
-                    onPressed: () => _run('正在取消', () => _resolve(false)),
+                    onPressed: idle
+                        ? () => _run('正在取消', () => _resolve(false))
+                        : null,
                   ),
                   FlintButton(
                     label: merge ? '批准并合入' : '确认清理',
                     primary: merge,
                     danger: !merge,
-                    onPressed: () =>
-                        _run(merge ? '正在合入' : '正在清理工作树', () => _resolve(true)),
+                    onPressed: idle
+                        ? () => _run(
+                            merge ? '正在合入' : '正在清理工作树',
+                            () => _resolve(true),
+                          )
+                        : null,
                   ),
                 ],
               ),
+            ),
           ], spacing: 12),
         ],
       ),
@@ -961,19 +1278,17 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
 
   Widget _card(List<Widget> children, {double spacing = 6}) {
     final p = FlintPalette.of(context);
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: Theme.of(context).brightness == Brightness.dark
-            ? p.surface
-            : p.bg,
-        borderRadius: BorderRadius.circular(12),
-        border: p.hairline,
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        spacing: spacing,
-        children: children,
+    return InspectorFrame(
+      cardColor: Theme.of(context).brightness == Brightness.dark
+          ? p.surface
+          : p.bg,
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          spacing: spacing,
+          children: children,
+        ),
       ),
     );
   }

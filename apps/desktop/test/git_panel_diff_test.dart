@@ -354,7 +354,7 @@ void main() {
     testWidgets('Git controls stay flat and unified at $width px', (
       tester,
     ) async {
-      await _openGit(tester, tone, width: width, undone: true);
+      await _openReview(tester, tone, width: width, undone: true);
       final p = tone == Brightness.dark
           ? FlintPalette.dark
           : FlintPalette.light;
@@ -433,37 +433,99 @@ void main() {
     });
   }
 
-  testWidgets('Git inspector attaches the selected hunk to the active draft', (
+  for (final fromCard in [false, true]) {
+    final panel = fromCard ? 'Changes' : 'Git';
+    testWidgets(
+      '$panel inspector attaches the selected hunk to the active draft',
+      (tester) async {
+        final prompts = <String>[];
+        await _openReview(
+          tester,
+          Brightness.light,
+          prompts: prompts,
+          fromCard: fromCard,
+        );
+        FlintComposer composer() =>
+            tester.widget<FlintComposer>(find.byType(FlintComposer));
+        composer().controller.text = '检查这段代码';
+        await tester.pumpAndSettle();
+        expect(_code('  const RetryPolicy();'), findsOneWidget);
+        await _tap(tester, find.text('并排'));
+        expect(_code('  const RetryPolicy();'), findsNWidgets(2));
+        await _tap(tester, find.text(_first));
+        expect(_code('  const RetryPolicy();'), findsNothing);
+        await _tap(tester, find.text('引用').last);
+        final quotes = composer().attachedQuotes;
+        expect(composer().controller.text, '检查这段代码');
+        expect(composer().focusNode.hasFocus, isTrue);
+        expect(quotes.single.label, 'retry_policy.dart:L23-L27');
+        expect(quotes.single.isFile, isFalse);
+        expect(
+          quotes.single.text,
+          '$_path:L23-L27\n${_patch.substring(_patch.indexOf(_second)).trimRight()}',
+        );
+        expect(quotes.single.text, isNot(contains('limit')));
+        expect(find.text('并排'), findsOneWidget);
+        await _tap(tester, find.byKey(const ValueKey('composer-send')));
+        expect(prompts.single, '[引用]\n${quotes.single.text}\n\n检查这段代码');
+      },
+    );
+  }
+
+  testWidgets('Changes resumes a partial hunk after a failed page at 260 px', (
     tester,
   ) async {
-    final prompts = <String>[];
-    await _openGit(tester, Brightness.light, prompts: prompts);
-    FlintComposer composer() =>
-        tester.widget<FlintComposer>(find.byType(FlintComposer));
-    composer().controller.text = '检查这段代码';
-    await tester.pumpAndSettle();
-    await _tap(tester, find.text('并排'));
-    await _tap(tester, find.text('引用').last);
-    final quotes = composer().attachedQuotes;
-    expect(composer().controller.text, '检查这段代码');
-    expect(composer().focusNode.hasFocus, isTrue);
-    expect(quotes.single.label, 'retry_policy.dart:L23-L27');
-    expect(quotes.single.isFile, isFalse);
-    expect(
-      quotes.single.text,
-      '$_path:L23-L27\n${_patch.substring(_patch.indexOf(_second)).trimRight()}',
+    final offsets = <int>[];
+    await _openReview(
+      tester,
+      Brightness.dark,
+      fromCard: true,
+      width: 260,
+      offsets: offsets,
+      failOnce: true,
     );
-    expect(quotes.single.text, isNot(contains('limit')));
-    expect(find.text('并排'), findsOneWidget);
-    await _tap(tester, find.byKey(const ValueKey('composer-send')));
-    expect(prompts.single, '[引用]\n${quotes.single.text}\n\n检查这段代码');
+    expect(
+      tester
+          .widget<FlintButton>(find.widgetWithText(FlintButton, '并排'))
+          .onPressed,
+      isNull,
+    );
+    await _tap(tester, find.text('retry_policy.dart'));
+    await _tap(tester, find.text('retry_policy_test.dart'));
+    expect(offsets, [0]);
+    expect(_code('const label = "旧";'), findsOneWidget);
+    expect(_code('const lab'), findsNothing);
+    await _tap(tester, find.text('引用'));
+    expect(
+      tester
+          .widget<FlintComposer>(find.byType(FlintComposer))
+          .attachedQuotes
+          .single
+          .text,
+      '$_other:L4\n@@ -4 +4 @@\n-const label = "旧";\n…',
+    );
+    final readMore = tester
+        .widget<FlintButton>(find.widgetWithText(FlintButton, '继续读取'))
+        .onPressed!;
+    // Two clicks before the next frame must share the same byte request.
+    readMore();
+    readMore();
+    await tester.pumpAndSettle();
+    await _tap(tester, find.text('读取失败，重试'));
+    // A stale callback must not restart the completed blob at offset zero.
+    readMore();
+    await tester.pumpAndSettle();
+    final next = utf8.encode(_page).length;
+    expect(offsets, [0, next, next]);
+    expect(_code('const label = "新";'), findsOneWidget);
+    expect(find.text('继续读取'), findsNothing);
   });
 
   testWidgets(
     'external files load on selection, paginating at UTF-8 byte offsets',
     (tester) async {
       final offsets = <int>[];
-      await _openGit(tester, Brightness.dark, offsets: offsets);
+      await _openReview(tester, Brightness.dark, offsets: offsets);
       expect(offsets, isEmpty);
       await _tap(tester, find.text('并排'));
       await _tap(tester, _inGit(find.text(_path)));
@@ -515,9 +577,12 @@ void main() {
         )..addFont(file.readAsBytes().then(ByteData.sublistView))).load();
       }
     });
-    for (final tone in Brightness.values) {
-      testWidgets('Git diff preview ${tone.name}', (tester) async {
-        await _openGit(tester, tone);
+    for (final (name, tone) in [
+      for (final tone in Brightness.values) ('diff_review_${tone.name}', tone),
+      ('changes_split_dark', Brightness.dark),
+    ]) {
+      testWidgets('Diff preview $name', (tester) async {
+        await _openReview(tester, tone, fromCard: name == 'changes_split_dark');
         await _tap(tester, find.text('并排'));
         expect(_code('  const RetryPolicy();'), findsNWidgets(2));
         final boundary = tester.renderObject<RenderRepaintBoundary>(
@@ -529,9 +594,7 @@ void main() {
           expect(image.height, 900);
           final data = await image.toByteData(format: ui.ImageByteFormat.png);
           image.dispose();
-          final file = File(
-            '../../TMP/ui_preview_shots/diff_review_${tone.name}.png',
-          );
+          final file = File('../../TMP/ui_preview_shots/$name.png');
           await file.parent.create(recursive: true);
           await file.writeAsBytes(data!.buffer.asUint8List());
         });
@@ -577,13 +640,15 @@ class _Snippets extends PromptSnippetStore {
   Future<PromptSnippets> load() async => PromptSnippets.defaults;
 }
 
-Future<void> _openGit(
+Future<void> _openReview(
   WidgetTester tester,
   Brightness tone, {
   List<int>? offsets,
   List<String>? prompts,
   int width = 520,
   bool undone = false,
+  bool fromCard = false,
+  bool failOnce = false,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1440, 900);
@@ -680,6 +745,10 @@ Future<void> _openGit(
             ),
             DesktopCommandReadArtifact(:final offset) => () {
               offsets?.add(offset);
+              if (failOnce && offset > 0) {
+                failOnce = false;
+                return const DesktopReplyAccepted();
+              }
               return offset == 0
                   ? DesktopReplyArtifactPage(
                       text: _page,
@@ -720,6 +789,12 @@ Future<void> _openGit(
   );
   session.setCaughtUp(true);
   await tester.pumpAndSettle();
+  if (fromCard) {
+    await _tap(tester, find.text(_path));
+    expect(tester.widget<FlintGitDiff>(find.byType(FlintGitDiff)).path, _path);
+    expect(find.byType(FlintGitPanel), findsNothing);
+    return;
+  }
   await _tap(tester, find.byKey(const ValueKey('inspector-toggle')));
   await _tap(tester, find.byKey(const ValueKey('inspector-panel-picker')));
   await _tap(tester, find.text('Git · 分支与远端推送'));
