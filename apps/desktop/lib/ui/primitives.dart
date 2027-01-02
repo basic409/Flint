@@ -104,6 +104,7 @@ enum FlintGlyph {
   plan,
   diff,
   shield,
+  lock,
   terminal,
   download,
   spark,
@@ -476,6 +477,17 @@ class _FlintIconPainter extends CustomPainter {
         canvas.drawLine(sp(4, 6), sp(12, 6), stroke);
         canvas.drawLine(sp(8, 2.5), sp(8, 9.5), stroke);
         canvas.drawLine(sp(4, 12.5), sp(12, 12.5), stroke);
+      case FlintGlyph.lock:
+        canvas.drawRRect(box(3, 7, 13, 14, 1.8), stroke);
+        canvas.drawPath(
+          Path()
+            ..moveTo(snap(5), snap(7))
+            ..lineTo(snap(5), snap(5))
+            ..cubicTo(snap(5), 1 * s, snap(11), 1 * s, snap(11), snap(5))
+            ..lineTo(snap(11), snap(7)),
+          stroke,
+        );
+        canvas.drawLine(sp(8, 10), sp(8, 11), stroke);
       case FlintGlyph.shield:
         canvas.drawPath(
           Path()
@@ -644,6 +656,8 @@ class _FlintIconPainter extends CustomPainter {
       old.progress != progress;
 }
 
+String runningHint(String action) => '本轮正在执行，停止或等待本轮完成后可$action';
+
 // Flutter's traditional highlight mode includes mouse clicks on desktop.
 // Observe navigation before traversal and clear it even on a click elsewhere.
 class _NavigationMode extends ValueNotifier<bool> {
@@ -749,6 +763,8 @@ class FlintButton extends StatefulWidget {
     required this.onPressed,
     this.label,
     this.tooltip,
+    this.disabledTooltip,
+    this.showLockBadge = false,
     this.icon,
     this.trailingIcon,
     this.focusNode,
@@ -768,6 +784,8 @@ class FlintButton extends StatefulWidget {
   final VoidCallback? onPressed;
   final String? label;
   final String? tooltip;
+  final String? disabledTooltip;
+  final bool showLockBadge;
   final FlintGlyph? icon;
   final FlintGlyph? trailingIcon;
   final FocusNode? focusNode;
@@ -955,6 +973,8 @@ class _FlintButtonState extends State<FlintButton>
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final enabled = widget.onPressed != null;
+    final reason = enabled ? null : widget.disabledTooltip;
+    final locked = !enabled && widget.showLockBadge;
     final iconOnly = widget.label == null && widget.icon != null;
     final OutlinedBorder shape = widget.circular
         ? const CircleBorder()
@@ -985,7 +1005,9 @@ class _FlintButtonState extends State<FlintButton>
     }
 
     Color fg(Set<WidgetState> states) {
-      if (!enabled) return p.muted;
+      if (!enabled) {
+        return reason == null ? p.muted : p.muted.withValues(alpha: 0.78);
+      }
       if (widget.danger) return p.dangerFg;
       if (widget.primary) return p.onAccent;
       if (states.contains(WidgetState.pressed)) return p.fg;
@@ -1004,7 +1026,10 @@ class _FlintButtonState extends State<FlintButton>
             : EdgeInsets.symmetric(horizontal: widget.height > 32 ? 12 : 9));
 
     final child = iconOnly
-        ? Semantics(label: widget.tooltip, child: _animatedGlyph(widget.icon!))
+        ? Semantics(
+            label: widget.tooltip,
+            child: _animatedGlyph(locked ? FlintGlyph.lock : widget.icon!),
+          )
         : Row(
             mainAxisSize: widget.expand ? MainAxisSize.max : MainAxisSize.min,
             mainAxisAlignment: widget.alignment == Alignment.centerLeft
@@ -1027,7 +1052,9 @@ class _FlintButtonState extends State<FlintButton>
                     ),
                   ),
                 ),
-              if (widget.trailingIcon case final g?)
+              if (locked)
+                const FlintIcon(FlintGlyph.lock, size: 13)
+              else if (widget.trailingIcon case final g?)
                 FlintIcon(g, size: math.max(12, widget.iconSize - 2)),
             ],
           );
@@ -1061,8 +1088,13 @@ class _FlintButtonState extends State<FlintButton>
       child: child,
     );
 
-    if (widget.tooltip case final message?) {
-      button = Tooltip(message: message, child: button);
+    final hint = reason ?? widget.tooltip;
+    if (hint != null) {
+      button = Tooltip(
+        message: hint,
+        waitDuration: reason == null ? null : Duration.zero,
+        child: button,
+      );
     }
 
     return AnimatedBuilder(
@@ -1990,6 +2022,10 @@ class FlintPopoverMenu extends StatefulWidget {
     this.icon,
     this.above = false,
     this.footer,
+    this.sectionLabels = const {},
+    this.subtitles = const {},
+    this.disabledTooltip,
+    this.showLockBadge = false,
     this.compact = false,
     this.expand = false,
   });
@@ -2001,6 +2037,12 @@ class FlintPopoverMenu extends StatefulWidget {
   final FlintGlyph? icon;
   final bool above;
   final ({String label, FlintGlyph icon, VoidCallback action})? footer;
+
+  /// Decorations belong to their option and never consume a keyboard index.
+  final Map<int, String> sectionLabels;
+  final Map<int, String> subtitles;
+  final String? disabledTooltip;
+  final bool showLockBadge;
   final bool compact;
   final bool expand;
 
@@ -2036,6 +2078,16 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 
   int get _entryCount =>
       widget.options.length + (widget.footer == null ? 0 : 1);
+
+  @override
+  void didUpdateWidget(FlintPopoverMenu oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (_open && (widget.onSelected == null || widget.options.isEmpty)) {
+      _open = false;
+      _menu.unfocus();
+      _launchMotion(false);
+    }
+  }
 
   void _launchMotion(bool show) {
     final target = show ? 1.0 : 0.0;
@@ -2139,7 +2191,12 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final bottom = origin.dy + triggerSize.height;
     final footer = widget.footer;
     final footerH = footer == null ? 0.0 : _rowHeight + 6;
-    final contentH = widget.options.length * _rowHeight;
+    const sectionHeight = 28.0;
+    const subtitleHeight = 20.0;
+    final contentH =
+        widget.options.length * _rowHeight +
+        widget.sectionLabels.length * sectionHeight +
+        widget.subtitles.length * subtitleHeight;
     final desiredH = math.min(288.0, contentH + _inset * 2 + footerH);
     final aboveRoom = origin.dy - 14.0;
     final belowRoom = size.height - bottom - 14.0;
@@ -2156,6 +2213,8 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
     final scaler = MediaQuery.textScalerOf(context);
     final widthKey = Object.hashAll([
       ...widget.options,
+      ...widget.sectionLabels.values,
+      ...widget.subtitles.values,
       widget.footer?.label,
       scaler.scale(14),
     ]);
@@ -2174,7 +2233,11 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       }
 
       var widest = 108.0;
-      for (final opt in widget.options) {
+      for (final opt in [
+        ...widget.options,
+        ...widget.sectionLabels.values,
+        ...widget.subtitles.values,
+      ]) {
         widest = math.max(widest, measure(opt));
       }
       if (footer != null) {
@@ -2246,14 +2309,22 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                                   child: ListView.builder(
                                     padding: EdgeInsets.zero,
                                     primary: false,
-                                    itemExtent: _rowHeight,
+                                    itemExtentBuilder: (i, _) =>
+                                        _rowHeight +
+                                        (widget.sectionLabels.containsKey(i)
+                                            ? sectionHeight
+                                            : 0) +
+                                        (widget.subtitles.containsKey(i)
+                                            ? subtitleHeight
+                                            : 0),
                                     itemCount: showFooter
                                         ? widget.options.length
                                         : _entryCount,
                                     itemBuilder: (context, i) {
                                       final isFooter =
                                           i == widget.options.length;
-                                      return _MenuRow(
+                                      final row = _MenuRow(
+                                        subtitle: widget.subtitles[i],
                                         label: isFooter
                                             ? footer!.label
                                             : widget.options[i],
@@ -2266,6 +2337,30 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
                                           }
                                         },
                                         onTap: () => _choose(i),
+                                      );
+                                      final heading = widget.sectionLabels[i];
+                                      if (heading == null) return row;
+                                      return Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.stretch,
+                                        children: [
+                                          Container(
+                                            height: sectionHeight,
+                                            alignment: Alignment.centerLeft,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 10,
+                                            ),
+                                            child: Text(
+                                              heading,
+                                              style: FlintText.style(
+                                                size: 12,
+                                                color: p.muted,
+                                                weight: FontWeight.w600,
+                                              ),
+                                            ),
+                                          ),
+                                          Expanded(child: row),
+                                        ],
                                       );
                                     },
                                   ),
@@ -2328,6 +2423,8 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
       child: FlintButton(
         focusNode: _trigger,
         label: widget.label,
+        disabledTooltip: widget.disabledTooltip,
+        showLockBadge: widget.showLockBadge,
         icon: widget.icon,
         trailingIcon: widget.above
             ? FlintGlyph.chevronsUpDown
@@ -2350,6 +2447,7 @@ class _FlintPopoverMenuState extends State<FlintPopoverMenu>
 class _MenuRow extends StatefulWidget {
   const _MenuRow({
     required this.label,
+    this.subtitle,
     required this.checked,
     required this.highlighted,
     required this.onHover,
@@ -2358,6 +2456,7 @@ class _MenuRow extends StatefulWidget {
   });
 
   final String label;
+  final String? subtitle;
   final FlintGlyph? icon;
   final bool checked;
   final bool highlighted;
@@ -2440,15 +2539,33 @@ class _MenuRowState extends State<_MenuRow>
               if (widget.icon case final g?)
                 FlintIcon(g, size: 14, color: p.muted),
               Expanded(
-                child: Text(
-                  widget.label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: FlintText.style(
-                    size: 14,
-                    weight: widget.checked ? FontWeight.w600 : FontWeight.w500,
-                    color: widget.checked ? p.accent : p.fg,
-                  ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(
+                        size: 14,
+                        weight: widget.checked
+                            ? FontWeight.w600
+                            : FontWeight.w500,
+                        color: widget.checked ? p.accent : p.fg,
+                      ),
+                    ),
+                    if (widget.subtitle case final detail?)
+                      Tooltip(
+                        message: detail,
+                        child: Text(
+                          detail,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: FlintText.style(size: 12, color: p.muted),
+                        ),
+                      ),
+                  ],
                 ),
               ),
               SizedBox(
@@ -2487,11 +2604,13 @@ class EffortPicker extends StatelessWidget {
     super.key,
     required this.model,
     required this.onChanged,
+    this.disabledTooltip,
     this.above = false,
   });
 
   final ModelRef model;
   final ValueChanged<ModelRef>? onChanged;
+  final String? disabledTooltip;
   final bool above;
 
   static const _labels = ['关闭', '低', '中', '高', '极高'];
@@ -2502,6 +2621,7 @@ class EffortPicker extends StatelessWidget {
     return FlintPopoverMenu(
       label: _labels[effort.index],
       options: _labels,
+      disabledTooltip: disabledTooltip,
       index: effort.index,
       above: above,
       compact: true,

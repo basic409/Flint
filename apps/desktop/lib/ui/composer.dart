@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../generated/protocol.dart';
 import '../session_controller.dart';
 import '../usage_summary.dart';
+import 'budget_banner.dart';
 import 'primitives.dart';
 import 'tokens.dart';
 
@@ -104,12 +105,15 @@ class FlintComposer extends StatefulWidget {
     required this.onSend,
     required this.onStop,
     required this.onSelectModel,
+    this.onSelectEffort,
     required this.onSelectCli,
     required this.onToggleOrchestration,
     required this.onOpenSettings,
+    this.onOpenRouting,
     this.onSelectWorkspace,
     this.onAddWorkspace,
     this.attachedImages = const [],
+    this.onAddImage,
     this.onRemoveImage,
     this.onPasteImage,
     this.attachedQuotes = const [],
@@ -138,12 +142,15 @@ class FlintComposer extends StatefulWidget {
   final VoidCallback onSend;
   final VoidCallback? onStop;
   final ValueChanged<ModelRef> onSelectModel;
+  final ValueChanged<ModelRef>? onSelectEffort;
   final VoidCallback onSelectCli;
   final ValueChanged<bool> onToggleOrchestration;
   final VoidCallback onOpenSettings;
+  final VoidCallback? onOpenRouting;
   final ValueChanged<Workspace?>? onSelectWorkspace;
   final VoidCallback? onAddWorkspace;
   final List<PendingImage> attachedImages;
+  final VoidCallback? onAddImage;
   final ValueChanged<String>? onRemoveImage;
 
   /// True consumes the paste, including rejected images. False delegates text
@@ -176,6 +183,26 @@ class _PasteAction extends Action<PasteTextIntent> {
 class _FlintComposerState extends State<FlintComposer> {
   bool _focused = false;
   bool _pasting = false;
+  int _slashIndex = 0;
+  bool _slashDismissed = false;
+  String _lastText = '';
+  bool get _running => widget.busy || widget.session?.generating.value != null;
+  bool get _locked =>
+      _running || _blocked || widget.session?.compacting == true;
+  String? _lockReason(String action) {
+    if (_running) return runningHint(action);
+    if (widget.session?.compacting == true) return '正在压缩上下文，请稍候';
+    if (widget.sending) return '正在发送消息，请稍候';
+    if (widget.syncing) return '正在确认会话设置，请稍候';
+    if (widget.onResync != null) return '请先重新同步引擎';
+    return null;
+  }
+
+  bool get _compactBlocked =>
+      _locked || widget.useCli || widget.session?.canCompact != true;
+  String? get _compactReason =>
+      _lockReason('压缩上下文') ??
+      (widget.useCli || widget.session?.command == null ? '请先打开模型会话' : null);
   List<PendingQuote> _lastQuotes = const [];
   List<PendingImage> _lastImages = const [];
   late final _pasteAction = _PasteAction(_paste);
@@ -186,6 +213,7 @@ class _FlintComposerState extends State<FlintComposer> {
   void initState() {
     super.initState();
     _syncCachedAttachments();
+    widget.controller.addListener(_resetSlash);
     widget.focusNode.addListener(_syncFocus);
   }
 
@@ -201,6 +229,15 @@ class _FlintComposerState extends State<FlintComposer> {
   @override
   void didUpdateWidget(FlintComposer oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_resetSlash);
+      widget.controller.addListener(_resetSlash);
+    }
+    if (oldWidget.session != widget.session ||
+        oldWidget.controller != widget.controller) {
+      _slashIndex = 0;
+      _slashDismissed = false;
+    }
     _syncCachedAttachments();
     if (oldWidget.focusNode != widget.focusNode) {
       oldWidget.focusNode.removeListener(_syncFocus);
@@ -215,6 +252,7 @@ class _FlintComposerState extends State<FlintComposer> {
 
   @override
   void dispose() {
+    widget.controller.removeListener(_resetSlash);
     widget.focusNode.removeListener(_syncFocus);
     super.dispose();
   }
@@ -278,49 +316,239 @@ class _FlintComposerState extends State<FlintComposer> {
     );
   }
 
+  void _send() {
+    if (_locked) return;
+    if (widget.controller.text.trim() != '/compact') {
+      widget.onSend();
+      return;
+    }
+    _compact();
+  }
+
+  void _compact() {
+    if (_compactBlocked || isComposingText(widget.controller.value)) return;
+    final session = widget.session!;
+    widget.controller.clear();
+    unawaited(session.compactContext());
+    widget.focusNode.requestFocus();
+  }
+
+  void _resetSlash() {
+    final text = widget.controller.text;
+    if (text == _lastText) return;
+    _lastText = text;
+    _slashIndex = 0;
+    _slashDismissed = false;
+  }
+
+  // The built-in command has no prompt body. Both key and pointer dispatch
+  // use the same filtered order, including the six-row menu limit.
+  List<PromptTemplate?> _slashOptions() {
+    final raw = widget.controller.text;
+    if (_slashDismissed ||
+        !raw.startsWith('/') ||
+        raw.contains(RegExp(r'\s'))) {
+      return const [];
+    }
+    final query = raw.substring(1).toLowerCase();
+    return [
+      if ('compact'.startsWith(query)) null,
+      for (final template in widget.promptTemplates)
+        if (template.name.toLowerCase() != 'compact' &&
+            template.name.toLowerCase().contains(query))
+          template,
+    ].take(6).toList();
+  }
+
+  void _selectSlash(PromptTemplate? template, {bool complete = false}) {
+    if (isComposingText(widget.controller.value)) return;
+    if (template == null && _locked) return;
+    if (template == null && !complete) return _compact();
+    final content = template?.content ?? '/compact';
+    widget.controller.value = TextEditingValue(
+      text: content,
+      selection: TextSelection.collapsed(offset: content.length),
+    );
+    widget.focusNode.requestFocus();
+  }
+
   KeyEventResult _handleKey(FocusNode _, KeyEvent event) {
-    if (event is KeyUpEvent) return KeyEventResult.ignored;
-    // Never steal keys while Windows Chinese IME is composing!
+    if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     if (isComposingText(widget.controller.value)) {
-      return KeyEventResult.ignored;
+      return KeyEventResult.skipRemainingHandlers;
     }
     final hw = HardwareKeyboard.instance;
-    final key = event.logicalKey;
-    if (key != LogicalKeyboardKey.enter &&
-        key != LogicalKeyboardKey.numpadEnter) {
+    if (hw.isShiftPressed ||
+        hw.isAltPressed ||
+        hw.isControlPressed ||
+        hw.isMetaPressed) {
       return KeyEventResult.ignored;
     }
-    final shift = hw.isShiftPressed;
-    if (shift) return KeyEventResult.ignored;
-    if (!widget.busy && !_blocked && widget.controller.text.trim().isNotEmpty) {
-      widget.onSend();
+    final key = event.logicalKey;
+    final enter =
+        key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter;
+    final options = _slashOptions();
+    if (options.isNotEmpty) {
+      if (key == LogicalKeyboardKey.escape) {
+        setState(() => _slashDismissed = true);
+      } else if (key == LogicalKeyboardKey.arrowUp ||
+          key == LogicalKeyboardKey.arrowDown) {
+        final step = key == LogicalKeyboardKey.arrowUp ? -1 : 1;
+        setState(() => _slashIndex = (_slashIndex + step) % options.length);
+      } else if (enter || key == LogicalKeyboardKey.tab) {
+        if (event is KeyDownEvent) {
+          _selectSlash(options[_slashIndex % options.length], complete: !enter);
+        }
+      } else {
+        return KeyEventResult.ignored;
+      }
+      return KeyEventResult.handled;
+    }
+    if (!enter) return KeyEventResult.ignored;
+    if (event is KeyDownEvent &&
+        !_locked &&
+        widget.controller.text.trim().isNotEmpty) {
+      _send();
     }
     return KeyEventResult.handled;
   }
 
+  Widget _slashMenu(FlintPalette p) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.controller,
+      widget.session?.compactionFeedback,
+      widget.session?.generating,
+    ]),
+    builder: (context, _) {
+      final options = _slashOptions();
+      final composing = isComposingText(widget.controller.value);
+      return FlintAccordion(
+        expanded: options.isNotEmpty,
+        child: Container(
+          margin: const EdgeInsets.only(bottom: 4),
+          padding: const EdgeInsets.all(6),
+          decoration: BoxDecoration(
+            color: p.popover,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (i, template) in options.indexed)
+                FlintButton(
+                  key: ValueKey(
+                    template == null
+                        ? 'slash-compact'
+                        : 'slash-tpl-${template.name}',
+                  ),
+                  label: template != null
+                      ? '/${template.name}'
+                      : widget.useCli || widget.session?.command == null
+                      ? '/compact  请先打开模型会话'
+                      : '/compact  压缩上下文',
+                  selected: !composing && i == _slashIndex % options.length,
+                  expand: true,
+                  alignment: Alignment.centerLeft,
+                  height: 32,
+                  fontSize: 13,
+                  disabledTooltip: composing
+                      ? '请先完成文字输入'
+                      : template == null
+                      ? _compactReason
+                      : null,
+                  showLockBadge: template == null && _running,
+                  onPressed: composing || (template == null && _compactBlocked)
+                      ? null
+                      : () => _selectSlash(template),
+                ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
+
+  Widget _budgetSlot(SessionController session, FlintUsageButton usage) {
+    return ListenableBuilder(
+      listenable: session.meterRevision,
+      builder: (context, _) {
+        final primary = usage._meter;
+        final secondary = usage._secondaryMeter;
+        final executorHigher =
+            secondary != null && (secondary.ratio ?? 0) > (primary.ratio ?? 0);
+        final alert = session.budgetAlert(
+          executorHigher ? secondary : primary,
+          contextRole: secondary == null
+              ? null
+              : executorHigher
+              ? '执行模型'
+              : '规划模型',
+        );
+        return AnimatedSize(
+          alignment: Alignment.bottomCenter,
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : FlintMotion.fast,
+          child: alert == null
+              ? const SizedBox.shrink()
+              : FlintBudgetBanner(
+                  alert: alert,
+                  onDismiss: session.dismissBudgetAlert,
+                  onCompact: _compactBlocked ? null : session.compactContext,
+                  compactDisabledTooltip: _compactReason,
+                ),
+        );
+      },
+    );
+  }
+
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: Listenable.merge([
+      widget.session?.generating,
+      widget.session?.compactionFeedback,
+    ]),
+    builder: (context, _) => _buildComposer(context),
+  );
+
+  Widget _buildComposer(BuildContext context) {
     final p = FlintPalette.of(context);
     final models = widget.settings.availableModels.toList();
     final activePlanner = widget.settings.resolveModel(
       widget.settings.routing.planner,
     );
+    final executor = widget.selectedModel ?? widget.settings.routing.executor;
+    final currentConfig = widget.settings.resolveModel(executor);
+    final executorLabel = currentConfig?.displayName ?? '未选执行模型';
+    final hasPlannerOption = activePlanner != null || models.isNotEmpty;
 
     final options = <String>[];
     final actions = <VoidCallback>[];
     var selectedIdx = -1;
 
-    if (activePlanner != null) {
+    if (hasPlannerOption) {
       final idx = options.length;
-      options.add('编排 · ${activePlanner.displayName}');
-      actions.add(() => widget.onToggleOrchestration(!widget.orchestrating));
+      options.add('双模型编排');
+      actions.add(
+        activePlanner == null
+            ? widget.onOpenRouting ?? widget.onOpenSettings
+            : () => widget.onToggleOrchestration(true),
+      );
       if (widget.orchestrating && !widget.useCli) selectedIdx = idx;
     }
 
     for (final m in models) {
       final idx = options.length;
       options.add(widget.settings.displayModel(m));
-      actions.add(() => widget.onSelectModel(m.modelRef));
+      actions.add(
+        () => widget.onSelectModel(
+          m.matchesRef(widget.selectedModel)
+              ? widget.selectedModel!
+              : m.modelRef,
+        ),
+      );
       if (!widget.useCli &&
           !widget.orchestrating &&
           m.matchesRef(widget.selectedModel)) {
@@ -335,7 +563,6 @@ class _FlintComposerState extends State<FlintComposer> {
       if (widget.useCli) selectedIdx = idx;
     }
 
-    final currentConfig = widget.settings.resolveModel(widget.selectedModel);
     final modelLabel = widget.syncing
         ? '正在确认引擎…'
         : widget.useCli
@@ -353,6 +580,30 @@ class _FlintComposerState extends State<FlintComposer> {
         widget.selectedModel != null &&
         currentConfig?.supportsReasoning != false;
 
+    final usage = FlintUsageButton(
+      key: ObjectKey(widget.session),
+      compression: widget.settings.compression,
+      session: widget.session,
+      compactBlocked: _locked,
+      compactDisabledTooltip: _compactReason,
+      useCli: widget.useCli,
+      role: widget.orchestrating ? ModelRole.planner : ModelRole.executor,
+      primaryLabel: widget.useCli
+          ? '只读 CLI'
+          : widget.orchestrating
+          ? activePlanner?.displayName
+          : currentConfig?.displayName,
+      model: widget.orchestrating ? widget.settings.routing.planner : executor,
+      configuredLimit: widget.orchestrating
+          ? activePlanner?.contextLimit
+          : currentConfig?.contextLimit,
+      secondaryModel: widget.orchestrating ? executor : null,
+      secondaryLabel: widget.orchestrating ? currentConfig?.displayName : null,
+      secondaryConfiguredLimit: widget.orchestrating
+          ? currentConfig?.contextLimit
+          : null,
+    );
+
     final showWorkspaceStrip =
         widget.onSelectWorkspace != null || widget.selectedWorkspace != null;
     final approvalLabel = switch (widget.approvalMode) {
@@ -362,8 +613,7 @@ class _FlintComposerState extends State<FlintComposer> {
       AgentMode.fullAuto => '自主执行',
     };
     final canChangeMode =
-        !widget.busy &&
-        !_blocked &&
+        !_locked &&
         (widget.approvalMode == AgentMode.sandboxAuto ||
             widget.approvalMode == AgentMode.fullAuto);
 
@@ -379,61 +629,9 @@ class _FlintComposerState extends State<FlintComposer> {
               spacing: 7,
               children: [
                 if (showWorkspaceStrip) _buildWorkspaceStrip(p),
-                ValueListenableBuilder<TextEditingValue>(
-                  valueListenable: widget.controller,
-                  builder: (context, val, _) {
-                    final raw = val.text;
-                    final showSlash =
-                        widget.promptTemplates.isNotEmpty &&
-                        raw.startsWith('/') &&
-                        !raw.contains(RegExp(r'\s'));
-                    final query = showSlash
-                        ? raw.substring(1).toLowerCase()
-                        : '';
-                    final matched = showSlash
-                        ? [
-                            for (final t in widget.promptTemplates)
-                              if (query.isEmpty ||
-                                  t.name.toLowerCase().contains(query))
-                                t,
-                          ]
-                        : const <PromptTemplate>[];
-                    return FlintAccordion(
-                      expanded: matched.isNotEmpty,
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 4),
-                        padding: const EdgeInsets.all(6),
-                        decoration: BoxDecoration(
-                          color: p.popover,
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            for (final t in matched.take(6))
-                              FlintButton(
-                                key: ValueKey('slash-tpl-${t.name}'),
-                                label: '/${t.name}',
-                                expand: true,
-                                alignment: Alignment.centerLeft,
-                                height: 32,
-                                fontSize: 13,
-                                onPressed: () {
-                                  widget.controller.text = t.content;
-                                  widget.controller.selection =
-                                      TextSelection.collapsed(
-                                        offset: t.content.length,
-                                      );
-                                  widget.focusNode.requestFocus();
-                                },
-                              ),
-                          ],
-                        ),
-                      ),
-                    );
-                  },
-                ),
+                if (widget.session case final session? when !widget.useCli)
+                  _budgetSlot(session, usage),
+                _slashMenu(p),
                 Container(
                   key: const ValueKey('composer-card'),
                   decoration: BoxDecoration(
@@ -519,7 +717,9 @@ class _FlintComposerState extends State<FlintComposer> {
                               decoration: InputDecoration(
                                 isDense: true,
                                 border: InputBorder.none,
-                                hintText: '描述任务或提出问题',
+                                hintText: _running
+                                    ? '正在执行中… 点击右侧停止，或等待本轮完成'
+                                    : '描述任务或提出问题',
                                 hintStyle: FlintText.body.copyWith(
                                   color: p.muted.withValues(alpha: 0.72),
                                   fontSize: 15,
@@ -546,6 +746,23 @@ class _FlintComposerState extends State<FlintComposer> {
                               runSpacing: 4,
                               crossAxisAlignment: WrapCrossAlignment.center,
                               children: [
+                                if (!widget.useCli && widget.onAddImage != null)
+                                  FlintButton(
+                                    key: const ValueKey('composer-add-image'),
+                                    icon: FlintGlyph.image,
+                                    height: 30,
+                                    iconSize: 15,
+                                    tooltip: '添加图片',
+                                    disabledTooltip:
+                                        _lockReason('添加图片') ??
+                                        '每轮最多添加 $kMaxVisionImagesPerTurn 张图片',
+                                    onPressed:
+                                        _locked ||
+                                            widget.attachedImages.length >=
+                                                kMaxVisionImagesPerTurn
+                                        ? null
+                                        : widget.onAddImage,
+                                  ),
                                 if (widget.onResync != null && !widget.syncing)
                                   FlintButton(
                                     label: '重新同步引擎',
@@ -560,11 +777,29 @@ class _FlintComposerState extends State<FlintComposer> {
                                     height: 30,
                                     fontSize: 12.5,
                                     iconSize: 14,
-                                    onPressed: widget.onOpenSettings,
+                                    disabledTooltip: _lockReason('配置模型'),
+                                    showLockBadge: _running,
+                                    onPressed: _locked
+                                        ? null
+                                        : widget.onOpenSettings,
                                   )
                                 else
                                   FlintPopoverMenu(
+                                    key: const ValueKey('composer-model'),
                                     label: modelLabel,
+                                    sectionLabels: {
+                                      if (models.isNotEmpty) 1: '单独模型',
+                                      if (widget.canUseCli && models.isNotEmpty)
+                                        options.length - 1: '其他',
+                                    },
+                                    subtitles: {
+                                      if (hasPlannerOption)
+                                        0: activePlanner == null
+                                            ? '前往设置选择规划模型'
+                                            : '${activePlanner.displayName} → $executorLabel',
+                                    },
+                                    disabledTooltip: _lockReason('切换模型'),
+                                    showLockBadge: _running,
                                     icon: widget.orchestrating
                                         ? FlintGlyph.spark
                                         : widget.useCli
@@ -579,7 +814,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                       icon: FlintGlyph.settings,
                                       action: widget.onOpenSettings,
                                     ),
-                                    onSelected: _blocked
+                                    onSelected: _locked
                                         ? null
                                         : (i) {
                                             if (i >= 0 && i < actions.length) {
@@ -590,39 +825,41 @@ class _FlintComposerState extends State<FlintComposer> {
                                 if (widget.orchestrating &&
                                     !widget.useCli &&
                                     activePlanner != null)
-                                  Tooltip(
-                                    message:
-                                        '主编排模型「${activePlanner.displayName}」拆解与轻量复核，子任务派发给执行模型「${(currentConfig ?? widget.settings.resolveModel(widget.settings.routing.executor))?.displayName ?? '未指定'}」执行（点击调整路由）',
-                                    waitDuration: const Duration(
-                                      milliseconds: 400,
+                                  ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      maxWidth: 148,
                                     ),
-                                    child: ConstrainedBox(
-                                      constraints: const BoxConstraints(
-                                        maxWidth: 148,
+                                    child: FlintButton(
+                                      key: const ValueKey(
+                                        'orchestrator-executor-badge',
                                       ),
-                                      child: FlintButton(
-                                        key: const ValueKey(
-                                          'orchestrator-executor-badge',
-                                        ),
-                                        label:
-                                            '→ ${(currentConfig ?? widget.settings.resolveModel(widget.settings.routing.executor))?.displayName ?? '未选执行模型'}',
-                                        height: 28,
-                                        fontSize: 11.5,
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 7,
-                                        ),
-                                        onPressed: widget.onOpenSettings,
+                                      label: '→ $executorLabel',
+                                      tooltip:
+                                          '规划模型「${activePlanner.displayName}」分配任务，执行模型「$executorLabel」负责执行。点击调整路由',
+                                      disabledTooltip: _lockReason('调整模型路由'),
+                                      height: 28,
+                                      fontSize: 11.5,
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 7,
                                       ),
+                                      onPressed: _locked
+                                          ? null
+                                          : widget.onOpenRouting ??
+                                                widget.onOpenSettings,
                                     ),
                                   ),
-                                if (widget.selectedModel != null && !_blocked)
+                                if (widget.selectedModel != null)
                                   FlintPresence(
                                     visible: showEffort,
                                     collapseWidth: true,
                                     child: EffortPicker(
                                       model: widget.selectedModel!,
                                       above: true,
-                                      onChanged: widget.onSelectModel,
+                                      disabledTooltip: _lockReason('调整思考强度'),
+                                      onChanged: _locked
+                                          ? null
+                                          : widget.onSelectEffort ??
+                                                widget.onSelectModel,
                                     ),
                                   ),
                                 if (!widget.useCli &&
@@ -637,6 +874,9 @@ class _FlintComposerState extends State<FlintComposer> {
                                         'approval-mode-picker',
                                       ),
                                       label: approvalLabel,
+                                      disabledTooltip:
+                                          _lockReason('切换协作模式') ??
+                                          '当前会话不支持切换协作模式',
                                       icon:
                                           widget.approvalMode ==
                                               AgentMode.fullAuto
@@ -668,79 +908,30 @@ class _FlintComposerState extends State<FlintComposer> {
                           const SizedBox(width: 10),
                           Padding(
                             padding: const EdgeInsets.only(right: 6),
-                            child: FlintUsageButton(
-                              key: ValueKey(
-                                widget.session?.feed.cursor.sessionId,
-                              ),
-                              session: widget.session,
-                              useCli: widget.useCli,
-                              role: widget.orchestrating
-                                  ? ModelRole.planner
-                                  : ModelRole.executor,
-                              primaryLabel: widget.useCli
-                                  ? '只读 CLI'
-                                  : widget.orchestrating
-                                  ? activePlanner?.displayName
-                                  : (currentConfig?.displayName ??
-                                        widget.settings
-                                            .resolveModel(
-                                              widget.settings.routing.executor,
-                                            )
-                                            ?.displayName),
-                              model: widget.orchestrating
-                                  ? widget.settings.routing.planner
-                                  : widget.selectedModel ??
-                                        widget.settings.routing.executor,
-                              configuredLimit: widget.orchestrating
-                                  ? activePlanner?.contextLimit
-                                  : widget.selectedModel != null
-                                  ? currentConfig?.contextLimit
-                                  : widget.settings
-                                        .resolveModel(
-                                          widget.settings.routing.executor,
-                                        )
-                                        ?.contextLimit,
-                              secondaryModel: widget.orchestrating
-                                  ? (widget.selectedModel ??
-                                        widget.settings.routing.executor)
-                                  : null,
-                              secondaryRole: ModelRole.executor,
-                              secondaryLabel: widget.orchestrating
-                                  ? (currentConfig?.displayName ??
-                                        widget.settings
-                                            .resolveModel(
-                                              widget.settings.routing.executor,
-                                            )
-                                            ?.displayName)
-                                  : null,
-                              secondaryConfiguredLimit: widget.orchestrating
-                                  ? (widget.selectedModel != null
-                                        ? currentConfig?.contextLimit
-                                        : widget.settings
-                                              .resolveModel(
-                                                widget
-                                                    .settings
-                                                    .routing
-                                                    .executor,
-                                              )
-                                              ?.contextLimit)
-                                  : null,
-                            ),
+                            child: usage,
                           ),
-                          ValueListenableBuilder<TextEditingValue>(
-                            valueListenable: widget.controller,
-                            builder: (context, value, _) {
+                          ListenableBuilder(
+                            listenable: Listenable.merge([
+                              widget.controller,
+                              widget.session?.compactionFeedback,
+                            ]),
+                            builder: (context, _) {
+                              final value = widget.controller.value;
                               final canSend =
                                   !_blocked &&
+                                  widget.session?.compacting != true &&
                                   !isComposingText(value) &&
                                   value.text.trim().isNotEmpty;
-                              final running = widget.busy;
+                              final running = _running;
                               return FlintButton(
                                 key: const ValueKey('composer-send'),
                                 icon: running
                                     ? FlintGlyph.stop
                                     : FlintGlyph.arrowUp,
                                 tooltip: running ? '停止任务' : '发送 (Enter)',
+                                disabledTooltip: running
+                                    ? null
+                                    : _lockReason('发送消息'),
                                 primary: running || canSend,
                                 tonal: !running && !canSend,
                                 circular: true,
@@ -748,7 +939,7 @@ class _FlintComposerState extends State<FlintComposer> {
                                 iconSize: 15,
                                 onPressed: running
                                     ? widget.onStop
-                                    : (canSend ? widget.onSend : null),
+                                    : (canSend ? _send : null),
                               );
                             },
                           ),
@@ -791,6 +982,7 @@ class _FlintComposerState extends State<FlintComposer> {
                 index: currentIdx,
                 above: true,
                 compact: true,
+                disabledTooltip: _lockReason('切换工作区'),
                 footer: widget.onAddWorkspace == null
                     ? null
                     : (
@@ -798,14 +990,15 @@ class _FlintComposerState extends State<FlintComposer> {
                         icon: FlintGlyph.plus,
                         action: widget.onAddWorkspace!,
                       ),
-                onSelected: (i) {
-                  if (_blocked) return;
-                  if (i == 0) {
-                    widget.onSelectWorkspace!(null);
-                  } else if (i - 1 < widget.workspaces.length) {
-                    widget.onSelectWorkspace!(widget.workspaces[i - 1]);
-                  }
-                },
+                onSelected: _locked
+                    ? null
+                    : (i) {
+                        if (i == 0) {
+                          widget.onSelectWorkspace!(null);
+                        } else if (i - 1 < widget.workspaces.length) {
+                          widget.onSelectWorkspace!(widget.workspaces[i - 1]);
+                        }
+                      },
               ),
             )
           else if (ws != null)
@@ -867,6 +1060,9 @@ class FlintUsageButton extends StatefulWidget {
   const FlintUsageButton({
     super.key,
     required this.session,
+    this.compactBlocked = false,
+    this.compactDisabledTooltip,
+    this.compression = const CompressionConfig(),
     this.useCli = false,
     this.model,
     this.role = ModelRole.executor,
@@ -879,6 +1075,9 @@ class FlintUsageButton extends StatefulWidget {
   });
 
   final SessionController? session;
+  final bool compactBlocked;
+  final String? compactDisabledTooltip;
+  final CompressionConfig compression;
   final bool useCli;
   final ModelRef? model;
   final ModelRole role;
@@ -888,6 +1087,32 @@ class FlintUsageButton extends StatefulWidget {
   final ModelRole secondaryRole;
   final String? secondaryLabel;
   final int? secondaryConfiguredLimit;
+
+  ContextMeter get _meter {
+    if (useCli) return const ContextMeter();
+    final limit = configuredLimit;
+    return session?.contextMeter(
+          model: model,
+          role: role,
+          configuredLimit: limit,
+        ) ??
+        (limit != null && limit > 0
+            ? ContextMeter(limit: limit, configured: true)
+            : const ContextMeter());
+  }
+
+  ContextMeter? get _secondaryMeter {
+    if (useCli || secondaryModel == null) return null;
+    final limit = secondaryConfiguredLimit;
+    return session?.contextMeter(
+          model: secondaryModel,
+          role: secondaryRole,
+          configuredLimit: limit,
+        ) ??
+        (limit != null && limit > 0
+            ? ContextMeter(limit: limit, configured: true)
+            : const ContextMeter());
+  }
 
   @override
   State<FlintUsageButton> createState() => _FlintUsageButtonState();
@@ -909,40 +1134,30 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
   late final Animation<double> _opacity = ClampedAnimation(_motion);
 
   bool _open = false;
+  ContextMeter get _meter => widget._meter;
+  ContextMeter? get _secondaryMeter => widget._secondaryMeter;
 
-  ContextMeter get _meter {
-    if (widget.useCli) return const ContextMeter();
-    final limit = widget.configuredLimit;
-    return widget.session?.contextMeter(
-          model: widget.model,
-          role: widget.role,
-          configuredLimit: limit,
-        ) ??
-        (limit != null && limit > 0
-            ? ContextMeter(limit: limit, configured: true)
-            : const ContextMeter());
-  }
-
-  ContextMeter? get _secondaryMeter {
-    if (widget.useCli || widget.secondaryModel == null) return null;
-    final limit = widget.secondaryConfiguredLimit;
-    return widget.session?.contextMeter(
-          model: widget.secondaryModel,
-          role: widget.secondaryRole,
-          configuredLimit: limit,
-        ) ??
-        (limit != null && limit > 0
-            ? ContextMeter(limit: limit, configured: true)
-            : const ContextMeter());
+  Future<void> _editCostLimit(SessionController session) async {
+    _toggle(false);
+    final limit = await showDialog<double>(
+      context: context,
+      builder: (_) => FlintCostReminderDialog(limit: session.costLimitUsd),
+    );
+    if (mounted && widget.session == session && limit != null) {
+      session.setCostLimit(limit > 0 ? limit : null);
+    }
   }
 
   Widget _listenPopover(WidgetBuilder builder) {
     final session = widget.session;
     if (session == null) return builder(context);
     final live = session.head;
-    final listenable = live == null
-        ? session.meterRevision
-        : Listenable.merge([session.meterRevision, live.metaRevision]);
+    final listenable = Listenable.merge([
+      session.meterRevision,
+      session.compactionFeedback,
+      session.generating,
+      live?.metaRevision,
+    ]);
     return ListenableBuilder(
       listenable: listenable,
       builder: (context, _) => builder(context),
@@ -1331,6 +1546,39 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
           _CompactUsageRow(label: '本轮请求', value: '$requestCount 次'),
         _CompactUsageRow(label: '缓存命中率', value: hitRate),
         _CompactUsageRow(label: '本轮费用', value: costLabel),
+        if (!widget.useCli)
+          Text(
+            '自动压缩：${widget.compression.autoEnabled ? widget.compression.ruleLabel : '已关闭'}',
+            style: FlintText.style(size: 12, color: p.muted),
+          ),
+        if (!widget.useCli && session != null && session.command != null)
+          FlintButton(
+            key: const ValueKey('compact-context'),
+            label: session.compacting ? '正在压缩…' : '立即压缩上下文',
+            disabledTooltip:
+                widget.compactDisabledTooltip ??
+                (session.compacting ? '正在压缩上下文，请稍候' : runningHint('压缩上下文')),
+            showLockBadge: !session.compacting,
+            primary: true,
+            expand: true,
+            height: 32,
+            fontSize: 12,
+            onPressed: widget.compactBlocked || !session.canCompact
+                ? null
+                : () {
+                    _toggle(false);
+                    unawaited(session.compactContext());
+                  },
+          ),
+        if (!widget.useCli && session != null && session.command != null)
+          FlintButton(
+            label: session.costLimitUsd == null
+                ? '设置会话费用提醒'
+                : '费用提醒 · ${session.costLimitUsd} 美元',
+            fontSize: 12,
+            height: 28,
+            onPressed: () => _editCostLimit(session),
+          ),
         if (trimNotice != null)
           Text(trimNotice, style: FlintText.style(size: 12, color: p.muted)),
         if (!widget.useCli &&
@@ -1339,9 +1587,7 @@ class _FlintUsageButtonState extends State<FlintUsageButton>
             session.canTrimTools(live))
           FlintButton(
             label: '裁剪工具输出释放上下文',
-            tonal: true,
-            expand: true,
-            height: 32,
+            height: 26,
             fontSize: 12,
             onPressed: () => unawaited(session.trimTools(live)),
           ),
