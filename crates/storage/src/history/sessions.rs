@@ -480,14 +480,14 @@ impl History {
     pub(super) fn collect_session_blobs(&self) -> Result<()> {
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         {
-            let mut has_reference = super::maintenance::owner_lookup(&tx);
+            let mut may_remove = super::maintenance::removal_lookup(&tx, &self.blobs);
             let mut stmt = tx.prepare("SELECT hash FROM desktop_blob_gc")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let key: String = row.get(0)?;
                 let hash = blake3::Hash::from_hex(&key)
                     .map_err(|_| HistoryError::Invalid("invalid blob id"))?;
-                if has_reference(hash)? || self.blobs.remove_unreferenced(hash)? {
+                if !may_remove(hash)? || self.blobs.remove_unreferenced(hash)? {
                     tx.execute("DELETE FROM desktop_blob_gc WHERE hash=?1", [key])?;
                 }
             }

@@ -1,8 +1,8 @@
 //! Explicit maintenance only. Opening a report reader never schedules a sweep.
 use super::{History, HistoryError, Result, checked_version};
-use crate::blob::{marker_hash_from_name, regular_file};
+use crate::blob::{BlobStore, marker_hash_from_name, regular_file};
 use blake3::Hash;
-use rusqlite::{Connection, Transaction, TransactionBehavior};
+use rusqlite::{Connection, Transaction, TransactionBehavior, types::ValueRef};
 use std::{
     collections::HashSet,
     fs, io,
@@ -24,7 +24,8 @@ pub struct IntegrityReport {
     pub wal_bytes: u64,
     pub session_count: u64,
     pub event_count: u64,
-    /// Distinct hashes, including references shared by multiple sessions.
+    /// Distinct catalog, event and summary references, plus on-disk IDs
+    /// conservatively retained because they also occur in other records.
     pub referenced_blobs: u64,
     /// Unowned files without publication markers, irrespective of age.
     pub orphan_blobs: u64,
@@ -47,10 +48,10 @@ impl History {
     pub fn verify_integrity(&self) -> Result<IntegrityReport> {
         let tx = self.db.unchecked_transaction()?;
         let version = check_database(&tx)?;
-        let references = referenced_hashes(&tx, version)?;
         let dir = self.blobs.directory()?;
+        let scan = scan_blobs(&tx, version, dir)?;
         let mut orphan_blobs = 0;
-        visit_orphans(dir, &references, |_, _| {
+        scan.visit_orphans(dir, |_, _| {
             orphan_blobs += 1;
             Ok(())
         })?;
@@ -68,7 +69,7 @@ impl History {
             } else {
                 0
             },
-            referenced_blobs: references.len() as u64,
+            referenced_blobs: scan.references.len() as u64,
             orphan_blobs,
         })
     }
@@ -93,18 +94,19 @@ impl History {
             Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?
         };
         let version = check_database(&tx)?;
-        let references = referenced_hashes(&tx, version)?;
         let _lock = if dry_run {
             None
         } else {
             Some(self.blobs.lock_publications()?)
         };
         let now = SystemTime::now();
+        let dir = self.blobs.directory()?;
+        let scan = scan_blobs(&tx, version, dir)?;
         let mut report = BlobPruneReport {
             dry_run,
             ..BlobPruneReport::default()
         };
-        visit_orphans(self.blobs.directory()?, &references, |path, meta| {
+        scan.visit_orphans(dir, |path, meta| {
             if !now
                 .duration_since(meta.modified()?)
                 .is_ok_and(|age| age >= min_age)
@@ -116,6 +118,8 @@ impl History {
                 .checked_add(meta.len())
                 .ok_or(HistoryError::Invalid("Blob size overflow"))?;
             if !dry_run {
+                // Revalidate after the potentially long database scan.
+                self.blobs.directory()?;
                 fs::remove_file(path)?;
                 report.removed_files += 1;
                 report.bytes_freed = total;
@@ -169,16 +173,55 @@ fn row_count(db: &Connection, sql: &str) -> Result<u64> {
 }
 
 // Recovery runs before writes. Only pay for the snapshot if an abandoned
-// publication or queued deletion actually needs an ownership decision.
-pub(super) fn owner_lookup(tx: &Transaction<'_>) -> impl FnMut(Hash) -> Result<bool> {
+// publication or queued deletion actually needs an ownership decision. Require
+// the exact on-disk spelling even on case-insensitive filesystems. Both callers
+// check for live publication markers separately under the publication lock.
+pub(super) fn removal_lookup(
+    tx: &Transaction<'_>,
+    blobs: &BlobStore,
+) -> impl FnMut(Hash) -> Result<bool> {
     let mut cache = None;
     move |hash| {
-        let owners = match &cache {
-            Some(owners) => owners,
-            None => cache.insert(referenced_hashes(tx, check_database(tx)?)?),
+        let candidates = match &cache {
+            Some(candidates) => candidates,
+            None => {
+                cache.insert(scan_blobs(tx, check_database(tx)?, blobs.directory()?)?.candidates)
+            }
         };
-        Ok(owners.contains(&hash))
+        Ok(candidates.contains(&hash))
     }
+}
+
+struct BlobScan {
+    references: HashSet<Hash>,
+    candidates: HashSet<Hash>,
+    pending: HashSet<Hash>,
+}
+
+fn scan_blobs(db: &Connection, version: u32, dir: &Path) -> Result<BlobScan> {
+    // Take a single inventory. Never unlink a name first seen after the owner
+    // scan, and never depend on markers sorting before their publications.
+    let mut candidates = HashSet::new();
+    let mut pending = HashSet::new();
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(hash) = marker_hash_from_name(name) {
+            pending.insert(hash);
+        } else if let Ok(hash) = Hash::from_hex(name)
+            && name == hash.to_hex().as_str()
+        {
+            candidates.insert(hash);
+        }
+    }
+    let mut references = referenced_hashes(db, version)?;
+    collect_embedded(db, &candidates, &mut references)?;
+    candidates.retain(|hash| !references.contains(hash));
+    Ok(BlobScan {
+        references,
+        candidates,
+        pending,
+    })
 }
 
 fn referenced_hashes(db: &Connection, version: u32) -> Result<HashSet<Hash>> {
@@ -222,7 +265,7 @@ fn referenced_hashes(db: &Connection, version: u32) -> Result<HashSet<Hash>> {
                     OR json_type(payload_json,'$.blob.hash') IS NOT NULL",
         )?;
     }
-    // Summary text and in-progress drafts can quote a Blob ID inline.
+    // Count IDs in summaries and drafts even when the file itself is missing.
     for table in ["desktop_summaries", "desktop_summary_parts"] {
         if db.table_exists(None, table)? {
             let mut stmt = db.prepare(&format!("SELECT body FROM {table}"))?;
@@ -243,6 +286,88 @@ fn referenced_hashes(db: &Connection, version: u32) -> Result<HashSet<Hash>> {
     Ok(hashes)
 }
 
+// Text in turns, tool output, events, summaries, memories and extensions can
+// quote an ID without a blob_refs row. Desktop tables can be added without a
+// user_version bump. Inspect ordinary main tables, excluding derived indexes,
+// encrypted secrets, length metadata and the deletion queue. Only retain
+// ambiguous matches that name actual files, bounding memory even for hex dumps.
+fn collect_embedded(
+    db: &Connection,
+    candidates: &HashSet<Hash>,
+    hashes: &mut HashSet<Hash>,
+) -> Result<()> {
+    if candidates.is_subset(hashes) {
+        return Ok(());
+    }
+    let mut tables = db.prepare("PRAGMA main.table_list")?;
+    let mut tables = tables.query([])?;
+    let mut decoded =
+        db.prepare("SELECT key, atom FROM json_tree(CASE WHEN json_valid(?1) THEN ?1 END)")?;
+    while let Some(table) = tables.next()? {
+        let name: String = table.get(1)?;
+        if table.get_ref(2)? != ValueRef::Text(b"table")
+            || name.starts_with("sqlite_")
+            || matches!(
+                name.as_str(),
+                "blobs" | "desktop_blob_gc" | "desktop_secrets"
+            )
+        {
+            continue;
+        }
+        let quoted = name.replace('"', "\"\"");
+        let mut stmt = db.prepare(&format!("SELECT * FROM main.\"{quoted}\" NOT INDEXED"))?;
+        let count = stmt.column_count();
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            for i in 0..count {
+                let bytes = match row.get_ref(i)? {
+                    ValueRef::Blob(b) => {
+                        if let Ok(raw) = <[u8; 32]>::try_from(b) {
+                            let hash = Hash::from_bytes(raw);
+                            if candidates.contains(&hash) {
+                                hashes.insert(hash);
+                            }
+                            continue;
+                        }
+                        b
+                    }
+                    ValueRef::Text(b) if b.len() >= 64 => b,
+                    _ => continue,
+                };
+                collect_hex(bytes, candidates, hashes);
+                // An escaped character can split a hash inside JSON, including
+                // nested attachment records and inline tool results.
+                if bytes.contains(&b'\\') && bytes.windows(2).any(|w| w == br"\u") {
+                    let mut fields = decoded.query([ValueRef::Text(bytes)])?;
+                    while let Some(field) = fields.next()? {
+                        for col in 0..2 {
+                            if let ValueRef::Text(text) = field.get_ref(col)? {
+                                collect_hex(text, candidates, hashes);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_hex(bytes: &[u8], candidates: &HashSet<Hash>, hashes: &mut HashSet<Hash>) {
+    if bytes.len() < 64 {
+        return;
+    }
+    for run in bytes.split(|byte| !byte.is_ascii_hexdigit()) {
+        for token in run.windows(64) {
+            if let Ok(hash) = Hash::from_hex(token)
+                && candidates.contains(&hash)
+            {
+                hashes.insert(hash);
+            }
+        }
+    }
+}
+
 fn file_size(path: &Path) -> io::Result<u64> {
     let meta = path.symlink_metadata()?;
     if !regular_file(&meta) {
@@ -251,37 +376,23 @@ fn file_size(path: &Path) -> io::Result<u64> {
     Ok(meta.len())
 }
 
-fn visit_orphans(
-    dir: &Path,
-    references: &HashSet<Hash>,
-    mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
-) -> Result<()> {
-    // A marker can sort after its Blob. Never rely on directory iteration order.
-    let mut pending = HashSet::new();
-    for entry in fs::read_dir(dir)? {
-        if let Some(hash) = entry?.file_name().to_str().and_then(marker_hash_from_name) {
-            pending.insert(hash);
+impl BlobScan {
+    fn visit_orphans(
+        &self,
+        dir: &Path,
+        mut visit: impl FnMut(&Path, &fs::Metadata) -> Result<()>,
+    ) -> Result<()> {
+        for hash in self.candidates.difference(&self.pending) {
+            let path = dir.join(hash.to_hex().as_str());
+            let meta = match path.symlink_metadata() {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if regular_file(&meta) {
+                visit(&path, &meta)?;
+            }
         }
+        Ok(())
     }
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        let Ok(hash) = Hash::from_hex(name) else {
-            continue;
-        };
-        if name != hash.to_hex().as_str() || references.contains(&hash) || pending.contains(&hash) {
-            continue;
-        }
-        let path = entry.path();
-        let meta = match path.symlink_metadata() {
-            Ok(meta) => meta,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e.into()),
-        };
-        if regular_file(&meta) {
-            visit(&path, &meta)?;
-        }
-    }
-    Ok(())
 }

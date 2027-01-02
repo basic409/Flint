@@ -150,6 +150,121 @@ fn pending_reuse_of_old_content_is_protected_before_and_after_commit() -> Test {
 }
 
 #[test]
+fn rolling_back_one_publication_does_not_release_a_staged_fork() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut writer = History::open(root.path())?;
+    let text = "p".repeat(5000);
+    let first = writer.blobs().put_text([Ok(&text)])?;
+    let second = writer.blobs().put_text([Ok(&text)])?;
+    let path = file_path(root.path(), text.as_bytes());
+    age(&path)?;
+    let stage = |batch: &crate::WriteBatch<'_>, body| -> Test {
+        batch.add_turn("fork", 1, "q", "a")?;
+        batch.add_artifact(
+            "fork",
+            1,
+            &Artifact {
+                kind: ArtifactKind::Tool,
+                call_id: "tool".into(),
+                body,
+            },
+        )?;
+        Ok(())
+    };
+    let batch = writer.begin()?;
+    stage(&batch, first)?;
+    drop(batch);
+    let sweeper = History::open(root.path())?;
+    assert_eq!(sweeper.prune_orphan_blobs(false)?.removed_files, 0);
+    assert!(path.exists());
+    let batch = writer.begin()?;
+    stage(&batch, second)?;
+    batch.commit()?;
+    assert_eq!(fs::read_dir(root.path().join("blobs"))?.count(), 1);
+    sweeper
+        .blobs()
+        .open_verified(blake3::hash(text.as_bytes()))?;
+    Ok(())
+}
+
+#[test]
+fn quoted_and_extension_references_survive_every_deletion_path() -> Test {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let mut history = History::open(root)?;
+    history.init_desktop()?;
+    history.enable_code_tasks()?;
+    history.add_workspace("workspace", "root")?;
+    let data = [
+        "user",
+        "answer",
+        "tool",
+        "event",
+        "memory",
+        "fork",
+        "attachment",
+    ];
+    for value in data {
+        orphan(root, value.as_bytes())?;
+    }
+    let [user, answer, tool, event, memory, fork, attachment] =
+        data.map(|s| blake3::hash(s.as_bytes()).to_hex().to_string());
+    let batch = history.begin()?;
+    batch.add_turn("fork", 1, &format!("blob:{user}"), &answer)?;
+    batch.add_artifact(
+        "fork",
+        1,
+        &Artifact {
+            kind: ArtifactKind::Tool,
+            call_id: "call".into(),
+            body: StoredText::Inline(format!("output [{tool}]").try_into()?),
+        },
+    )?;
+    batch.commit()?;
+    let db = &history.db;
+    // JSON escapes and nested fields must not hide an ID from the collector.
+    let payload = format!(
+        r#"{{"type":"ToolCompleted","output":"blob:\u00{:02x}{}"}}"#,
+        event.as_bytes()[0],
+        &event[1..]
+    );
+    db.execute(
+        "INSERT INTO session_events VALUES ('fork',1,1,1,?1)",
+        [payload],
+    )?;
+    db.execute(
+        "INSERT INTO workspace_memories VALUES (1,1,'memo','workflow',?1,0,1,1)",
+        [format!("see blob:{memory}")],
+    )?;
+    // Desktop extensions don't necessarily bump SQLite's user_version.
+    db.execute_batch(
+        "CREATE TABLE session_forks(parent_blob_hash TEXT);
+         CREATE TABLE attachments(digest BLOB);",
+    )?;
+    db.execute("INSERT INTO session_forks VALUES (?1)", [fork])?;
+    db.execute(
+        "INSERT INTO attachments VALUES (?1)",
+        [blake3::Hash::from_hex(&attachment)?.as_bytes()],
+    )?;
+    db.execute("INSERT INTO desktop_blob_gc VALUES (?1)", [memory])?;
+    history.collect_session_blobs()?;
+    History::open(root)?.blobs().put_image(b"tool")?;
+    drop(History::open(root)?);
+    let stale = orphan(root, b"obsolete")?;
+    let report = History::report_reader(root)?.verify_integrity()?;
+    assert_eq!(report.referenced_blobs, data.len() as u64);
+    assert_eq!(report.orphan_blobs, 1);
+    assert_eq!(history.prune_orphan_blobs(false)?.removed_files, 1);
+    assert!(!stale.exists());
+    for value in data {
+        history
+            .blobs()
+            .open_verified(blake3::hash(value.as_bytes()))?;
+    }
+    Ok(())
+}
+
+#[test]
 fn journal_summaries_images_and_shared_snapshots_keep_independent_references() -> Test {
     let root = tempfile::tempdir()?;
     let root = root.path();
@@ -217,9 +332,10 @@ fn journal_summaries_images_and_shared_snapshots_keep_independent_references() -
         "INSERT INTO usage_snapshots
         (request_id,session_id,task_id,turn_no,snapshot_json) VALUES ('request','fork','t',1,'{}')",
     )?;
+    let missing = blake3::hash(b"missing summary reference").to_hex();
     db.execute(
         "INSERT INTO desktop_summaries VALUES ('fork',1,'request',?1)",
-        [format!("blob:{summary}")],
+        [format!("blob:{summary} blob:{missing}")],
     )?;
     db.execute(
         "INSERT INTO desktop_summary_parts VALUES ('fork',1,1,'request',?1)",
@@ -235,7 +351,7 @@ fn journal_summaries_images_and_shared_snapshots_keep_independent_references() -
     let report = History::report_reader(root)?.verify_integrity()?;
     assert_eq!(report.session_count, 3);
     assert_eq!(report.event_count, 1);
-    assert_eq!(report.referenced_blobs, 5);
+    assert_eq!(report.referenced_blobs, 6);
     assert_eq!(report.orphan_blobs, 1);
     assert_eq!(history.prune_orphan_blobs(false)?.removed_files, 1);
     assert!(!stale.exists());
@@ -245,6 +361,57 @@ fn journal_summaries_images_and_shared_snapshots_keep_independent_references() -
     history
         .blobs()
         .open_verified(blake3::hash(shared.as_bytes()))?;
+    Ok(())
+}
+
+#[test]
+fn finished_redo_releases_its_publication_without_reopening() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut history = History::open(root.path())?;
+    history.init_desktop()?;
+    let batch = history.begin()?;
+    batch.add_turn("fork", 1, "q", "a")?;
+    batch.commit()?;
+    let image = crate::RedoImage {
+        path: "file".into(),
+        existed: true,
+        read_only: false,
+        bytes: vec![21; 5000],
+    };
+    let path = file_path(root.path(), &image.bytes);
+    history.record_undo("fork", 1, false)?;
+    history.save_redo_images("fork", 1, &[image])?;
+    history.complete_undo("fork", 1, &[])?;
+    age(&path)?;
+    assert_eq!(history.prune_orphan_blobs(false)?.removed_files, 0);
+    assert!(path.exists());
+    history.finish_redo("fork", 1, &[])?;
+    assert_eq!(history.prune_orphan_blobs(false)?.removed_files, 1);
+    assert!(!path.exists());
+    Ok(())
+}
+
+#[test]
+fn recovery_and_queued_deletion_ignore_noncanonical_names() -> Test {
+    let root = tempfile::tempdir()?;
+    let history = History::open(root.path())?;
+    history.init_desktop()?;
+    let dir = root.path().join("blobs");
+    let hash = blake3::hash(b"protected").to_hex();
+    let upper = dir.join(hash.to_ascii_uppercase());
+    fs::write(&upper, b"protected")?;
+    age(&upper)?;
+    history
+        .db
+        .execute("INSERT INTO desktop_blob_gc VALUES (?1)", [hash.as_str()])?;
+    history.collect_session_blobs()?;
+    assert!(upper.exists());
+    fs::write(
+        dir.join(format!(".pending-{hash}-abandoned")),
+        hash.as_bytes(),
+    )?;
+    drop(History::open(root.path())?);
+    assert_eq!(fs::read(upper)?, b"protected");
     Ok(())
 }
 
@@ -303,8 +470,15 @@ fn sweep_cannot_race_an_uncommitted_owner() -> Test {
     )?;
     assert_eq!(history.prune_orphan_blobs(true)?.eligible_files, 1);
     assert!(history.prune_orphan_blobs(false).is_err());
+    assert!(matches!(
+        history.checkpoint_wal(),
+        Err(HistoryError::Invalid("WAL checkpoint busy"))
+    ));
+    assert_eq!(history.verify_integrity()?.referenced_blobs, 0);
     assert!(path.exists());
     tx.commit()?;
+    history.checkpoint_wal()?;
+    assert_eq!(history.verify_integrity()?.referenced_blobs, 1);
     assert_eq!(history.prune_orphan_blobs(false)?.removed_files, 0);
     assert_eq!(fs::read(path)?, data);
     Ok(())
@@ -392,13 +566,75 @@ fn closed_report_reader_does_not_create_a_wal_or_modify_blobs() -> Test {
     let root = tempfile::tempdir()?;
     let root = root.path();
     History::open(root)?.checkpoint_wal()?;
+    let lock = root.join("history.sqlite3-blobs.lock");
+    fs::remove_file(&lock)?;
     let path = orphan(root, b"old")?;
     let reader = History::report_reader(root)?;
     assert_eq!(reader.verify_integrity()?.wal_bytes, 0);
     assert_eq!(reader.prune_orphan_blobs(true)?.eligible_files, 1);
     assert!(!root.join("history.sqlite3-wal").exists());
     assert!(!root.join("history.sqlite3-shm").exists());
+    assert!(!lock.exists());
     assert!(path.exists());
+    Ok(())
+}
+
+#[test]
+fn incomplete_reference_or_unknown_schema_blocks_sweeping() -> Test {
+    let root = tempfile::tempdir()?;
+    let mut history = History::open(root.path())?;
+    history.enable_code_tasks()?;
+    let stale = orphan(root.path(), b"unclaimed")?;
+    history.db.execute_batch(
+        r#"INSERT INTO turns VALUES ('fork',1,'q','a');
+           INSERT INTO session_events VALUES ('fork',1,1,1,'{"type":"BlobRef","blob":{}}');"#,
+    )?;
+    assert!(history.verify_integrity().is_err());
+    assert!(history.prune_orphan_blobs(false).is_err());
+    history
+        .db
+        .execute_batch("DELETE FROM session_events; PRAGMA user_version=13;")?;
+    assert!(matches!(
+        history.prune_orphan_blobs(false),
+        Err(HistoryError::Version(13))
+    ));
+    assert!(stale.exists());
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn junctions_cannot_redirect_a_sweep() -> Test {
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    let history = History::open(root)?;
+    let dir = root.join("blobs");
+    let outside = root.join("other");
+    fs::create_dir_all(outside.join("blobs"))?;
+    let file = orphan(&outside, b"unrelated")?;
+    let junction = |link: &Path| -> Test {
+        let out = std::process::Command::new("cmd")
+            .current_dir(root)
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(link.strip_prefix(root)?)
+            .arg(r"other\blobs")
+            .output()?;
+        assert!(out.status.success());
+        Ok(())
+    };
+    let nested = file_path(root, b"junction");
+    junction(&nested)?;
+    assert_eq!(history.prune_orphan_blobs(false)?.removed_files, 0);
+    fs::remove_dir(nested)?;
+    let guard = history.blobs().lock_publications()?;
+    assert!(fs::rename(&dir, root.join("moved")).is_err());
+    drop(guard);
+    fs::remove_dir(&dir)?;
+    junction(&dir)?;
+    assert!(history.verify_integrity().is_err());
+    assert!(history.prune_orphan_blobs(true).is_err());
+    assert!(history.prune_orphan_blobs(false).is_err());
+    assert_eq!(fs::read(file)?, b"unrelated");
     Ok(())
 }
 

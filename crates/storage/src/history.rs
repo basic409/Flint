@@ -459,14 +459,14 @@ impl History {
         Ok(WriteBatch {
             tx: Some(tx),
             blobs: &self.blobs,
-            pending_hashes: RefCell::new(HashSet::new()),
+            pending_hashes: RefCell::new(Vec::new()),
         })
     }
 
     fn recover_blobs(&self, tx: &Transaction<'_>) -> Result<()> {
-        let mut has_reference = maintenance::owner_lookup(tx);
+        let mut may_remove = maintenance::removal_lookup(tx, &self.blobs);
         self.blobs
-            .recover(|hash| has_reference(hash).map_err(io::Error::other))
+            .recover(|hash| may_remove(hash).map_err(io::Error::other))
             .map_err(HistoryError::Io)
     }
 
@@ -1651,7 +1651,8 @@ fn decode_body(row: &rusqlite::Row<'_>, start: usize) -> Result<StoredText> {
 pub struct WriteBatch<'a> {
     tx: Option<Transaction<'a>>,
     blobs: &'a BlobStore,
-    pending_hashes: RefCell<HashSet<Hash>>,
+    // Preserve multiplicity so one batch can finish several identical puts.
+    pending_hashes: RefCell<Vec<Hash>>,
 }
 
 impl<'a> WriteBatch<'a> {
@@ -1721,7 +1722,7 @@ impl<'a> WriteBatch<'a> {
                     "INSERT INTO blob_refs (blob_hash,owner_kind,owner_key) VALUES (?1,'artifact',?2)",
                     params![hash_text.as_str(), artifact_owner_key(session, number, &artifact.call_id)],
                 )?;
-                self.pending_hashes.borrow_mut().insert(*hash);
+                self.pending_hashes.borrow_mut().push(*hash);
                 (size, None, Some(hash_text), Some(preview.as_str()))
             }
         };
@@ -1976,16 +1977,9 @@ impl<'a> WriteBatch<'a> {
             .take()
             .ok_or(HistoryError::Invalid("batch is already finished"))?;
         tx.commit()?;
-        let hashes = self
-            .pending_hashes
-            .borrow()
-            .iter()
-            .copied()
-            .collect::<Vec<_>>();
-        for hash in hashes {
+        while let Some(hash) = self.pending_hashes.get_mut().pop() {
             self.blobs.release_pending(hash)?;
         }
-        self.pending_hashes.borrow_mut().clear();
         Ok(())
     }
 }
@@ -1995,7 +1989,7 @@ impl Drop for WriteBatch<'_> {
         // Explicitly drop the transaction first so recovery never observes its
         // uncommitted refs as ownership.
         drop(self.tx.take());
-        for hash in self.pending_hashes.get_mut().drain() {
+        for hash in self.pending_hashes.get_mut().drain(..) {
             let _ = self.blobs.unlock_pending(hash);
         }
     }

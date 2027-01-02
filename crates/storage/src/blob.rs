@@ -79,10 +79,36 @@ struct PendingMarker {
     file: File,
 }
 
+pub(crate) struct PublicationLock {
+    _file: File,
+    #[cfg(windows)]
+    _directory: File,
+}
+
+#[cfg(windows)]
+fn pin_directory(dir: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 0x3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    // Don't share DELETE access. A junction cannot replace the directory
+    // between collecting names and unlinking after the SQLite scan.
+    let file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(dir)?;
+    let meta = file.metadata()?;
+    if !meta.is_dir() || is_reparse_point(&meta) {
+        return Err(invalid("expected a real Blob directory"));
+    }
+    Ok(file)
+}
+
 pub struct BlobStore {
     dir: PathBuf,
     pub(crate) writable: bool,
-    pending: Mutex<HashMap<PathBuf, File>>,
+    pending: Mutex<HashMap<Hash, Vec<PendingMarker>>>,
 }
 
 impl BlobStore {
@@ -114,7 +140,7 @@ impl BlobStore {
     // writer transaction. Keep its marker creation + publish atomic with respect
     // to a sweep, even when reusing an old file whose mtime doesn't change.
     // Never wait for a SQLite writer while holding this file lock.
-    pub(crate) fn lock_publications(&self) -> io::Result<File> {
+    pub(crate) fn lock_publications(&self) -> io::Result<PublicationLock> {
         let dir = self.directory()?;
         if !regular_file(&dir.with_file_name("history.sqlite3").symlink_metadata()?) {
             return Err(invalid("expected a regular history database"));
@@ -131,7 +157,13 @@ impl BlobStore {
             Err(e) => return Err(e),
         };
         file.lock_exclusive()?;
-        Ok(file)
+        let lock = PublicationLock {
+            _file: file,
+            #[cfg(windows)]
+            _directory: pin_directory(dir)?,
+        };
+        self.directory()?;
+        Ok(lock)
     }
 
     /// UTF-8 tool output / diff chunks. Small results never touch disk. For large results
@@ -266,7 +298,7 @@ impl BlobStore {
     pub fn open_verified_blob(&self, hash: Hash) -> io::Result<VerifiedBlob> {
         let path = self.path(hash);
         let meta = fs::symlink_metadata(&path)?;
-        if !meta.is_file() {
+        if !regular_file(&meta) {
             return Err(invalid("expected a regular Blob file"));
         }
         let mut file = File::open(&path)?;
@@ -293,7 +325,7 @@ impl BlobStore {
 
     pub(crate) fn file_len(&self, hash: Hash) -> io::Result<u64> {
         let meta = fs::symlink_metadata(self.path(hash))?;
-        if !meta.is_file() {
+        if !regular_file(&meta) {
             return Err(invalid("expected a regular Blob file"));
         }
         Ok(meta.len())
@@ -301,7 +333,7 @@ impl BlobStore {
 
     /// Remove only markers which are no longer referenced by the ownership catalog.
     /// Unknown files are deliberately not scanned or deleted.
-    pub(crate) fn recover<F>(&self, mut has_reference: F) -> io::Result<()>
+    pub(crate) fn recover<F>(&self, mut may_remove: F) -> io::Result<()>
     where
         F: FnMut(Hash) -> io::Result<bool>,
     {
@@ -322,7 +354,7 @@ impl BlobStore {
             markers.push((entry.path(), hash));
         }
         for (path, expected_hash) in markers {
-            if self.is_owned(&path)? {
+            if self.is_owned(expected_hash, &path)? {
                 continue;
             }
             let meta = match fs::symlink_metadata(&path) {
@@ -360,7 +392,7 @@ impl BlobStore {
                 .get_mut(&hash)
                 .ok_or_else(|| invalid("missing Blob marker"))?;
             *count -= 1;
-            if *count > 0 || has_reference(hash)? {
+            if *count > 0 || !may_remove(hash)? {
                 drop(marker);
                 remove_if_present(&path)?;
                 continue;
@@ -368,7 +400,7 @@ impl BlobStore {
 
             // The marker was created before this exact content-addressed publication.
             // Never unlink links or descend into directories.
-            let blob = self.path(hash);
+            let blob = self.directory()?.join(hash.to_hex().as_str());
             match fs::symlink_metadata(&blob) {
                 Ok(meta) if regular_file(&meta) => {
                     fs::remove_file(&blob)?;
@@ -389,12 +421,12 @@ impl BlobStore {
         Ok(())
     }
 
-    /// A successful SQL commit makes the content owned. Remove only this store's
-    /// publication markers; other concurrent writers retain their own leases.
+    /// Each put owns one lease. Other puts of the same content, even on this
+    /// store, may still be waiting for a different transaction.
     pub(crate) fn release_pending(&self, hash: Hash) -> io::Result<()> {
-        let paths = self.owned_paths(hash)?;
-        for path in paths {
-            self.drop_owned_marker(&path, true)?;
+        if let Some(marker) = self.take_marker(hash)? {
+            drop(marker.file);
+            remove_if_present(&marker.path)?;
         }
         Ok(())
     }
@@ -402,10 +434,7 @@ impl BlobStore {
     /// A dropped transaction unlocks its markers but leaves them for the next
     /// recovery pass to decide using the committed ownership catalog.
     pub(crate) fn unlock_pending(&self, hash: Hash) -> io::Result<()> {
-        let paths = self.owned_paths(hash)?;
-        for path in paths {
-            self.drop_owned_marker(&path, false)?;
-        }
+        drop(self.take_marker(hash)?);
         Ok(())
     }
 
@@ -447,14 +476,12 @@ impl BlobStore {
             self.discard_marker(marker);
             return Err(error);
         }
-        self.track_marker(marker)
-    }
-
-    fn track_marker(&self, marker: PendingMarker) -> io::Result<()> {
         self.pending
             .lock()
             .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
-            .insert(marker.path, marker.file);
+            .entry(hash)
+            .or_default()
+            .push(marker);
         Ok(())
     }
 
@@ -463,41 +490,28 @@ impl BlobStore {
         let _ = remove_if_present(&marker.path);
     }
 
-    fn is_owned(&self, path: &Path) -> io::Result<bool> {
+    fn is_owned(&self, hash: Hash, path: &Path) -> io::Result<bool> {
         Ok(self
             .pending
             .lock()
             .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
-            .contains_key(path))
+            .get(&hash)
+            .is_some_and(|markers| markers.iter().any(|marker| marker.path == path)))
     }
 
-    fn owned_paths(&self, hash: Hash) -> io::Result<Vec<PathBuf>> {
-        let prefix = format!("{PENDING_PREFIX}{}-", hash.to_hex());
-        Ok(self
+    fn take_marker(&self, hash: Hash) -> io::Result<Option<PendingMarker>> {
+        let mut pending = self
             .pending
             .lock()
-            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
-            .keys()
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with(&prefix))
-            })
-            .cloned()
-            .collect())
-    }
-
-    fn drop_owned_marker(&self, path: &Path, delete: bool) -> io::Result<()> {
-        let marker = self
-            .pending
-            .lock()
-            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?
-            .remove(path);
-        drop(marker);
-        if delete {
-            remove_if_present(path)?;
+            .map_err(|_| io::Error::other("Blob marker lock poisoned"))?;
+        let Some(markers) = pending.get_mut(&hash) else {
+            return Ok(None);
+        };
+        let marker = markers.pop();
+        if markers.is_empty() {
+            pending.remove(&hash);
         }
-        Ok(())
+        Ok(marker)
     }
 
     /// Called under the catalog writer lock after the last reference was
@@ -509,7 +523,7 @@ impl BlobStore {
                 return Ok(false);
             }
         }
-        let path = self.path(hash);
+        let path = self.directory()?.join(hash.to_hex().as_str());
         match path.symlink_metadata() {
             Ok(meta) if regular_file(&meta) => remove_if_present(&path)?,
             Ok(_) => return Ok(false),
