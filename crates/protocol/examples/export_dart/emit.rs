@@ -219,6 +219,9 @@ fn record(
                 .to_string(),
         );
         let codec = match (name, key) {
+            ("DesktopCommandSetPluginEnabled" | "PluginInfo", "dir_name") => {
+                Codec::Primitive("String", "_pluginDirName")
+            }
             // #[serde(with = "optional_micros")] uses the canonical string codec.
             ("BudgetConfig", "session_budget_usd_micros" | "daily_budget_usd_micros") => {
                 Codec::Optional(Box::new(Codec::Model("WireU64".into())))
@@ -227,7 +230,12 @@ fn record(
         };
         writeln!(out, "final {} {ident};", codec.dart_type())?;
         write!(keys, "'{key}',")?;
-        let decoded = codec.decode(&format!("json['{key}']"));
+        let mut decoded = codec.decode(&format!("json['{key}']"));
+        // Serde's explicit Option::deserialize requires the key even for a null reset.
+        let required_nullable = (name, key) == ("DesktopCommandSetPluginEnabled", "enabled");
+        if required_nullable {
+            decoded = format!("json.containsKey('{key}') ? {decoded} : _invalid('{key}')");
+        }
         let constructor_default = match (name, key) {
             ("DesktopSettings", "budget") => Some("const BudgetConfig()"),
             ("BudgetConfig", "context_warn_percent") => Some("80"),
@@ -249,7 +257,7 @@ fn record(
         if let Some(value) = constructor_default {
             write!(params, "this.{ident} = {value},")?;
         } else {
-            if !matches!(codec, Codec::Optional(_)) {
+            if required_nullable || !matches!(codec, Codec::Optional(_)) {
                 params.push_str("required ");
             }
             write!(params, "this.{ident},")?;
