@@ -63,16 +63,22 @@ fn invalid_command_lines_fail_before_resolving_a_service() -> Result {
         &["sessions", "list", "--tag", "x", "--tag", "y"],
         &["sessions", "search"],
         &["sessions", "search", "--json"],
+        &["sessions", "search", ""],
         &["sessions", "search", " \t "],
         &["sessions", "search", "*():\""],
+        &["sessions", "search", "（），。！？"],
         &["sessions", "search", "x", "--limit", "101"],
         &["sessions", "search", "x", "--limit", "0"],
+        &["sessions", "search", "x", "--limit", "18446744073709551616"],
         &["sessions", "search", "x", "--workspace", "--json"],
         &["sessions", "search", "x", "--tag", "--archived"],
         &["sessions", "search", "x", "--json", "--json"],
         &["sessions", "tag", "chat-", "--clear"],
         &["sessions", "tag", "chat-1", "--remove"],
         &["sessions", "tag", "chat-1", "--add", "--json"],
+        &["sessions", "tag", "chat-1", "--add", "one", "-h"],
+        &["sessions", "tag", "chat-1", "--clear", "--clear"],
+        &["sessions", "tag", "chat-1", "--remove", " "],
         &["sessions", "tag", "chat-1", "--add", "one", "--clear"],
         &["sessions", "tag", "chat-1", "--clear", "--remove", "one"],
         &["sessions", "tag", "chat-1", "--add", "a", "--remove", "A"],
@@ -382,6 +388,28 @@ fn session_tags_edit_once_preserve_spelling_and_validate_before_writing() -> Res
         added,
         json!({"ok":true,"session_id":"chat-1","tags":["Café A","Next","项目"]})
     );
+    let noop = [
+        "sessions", "tag", "chat-1", "--add", "NEXT", "--remove", "other",
+    ];
+    assert!(invoke(endpoint, &noop, 0).contains("标签未变"));
+    assert_eq!(
+        report(endpoint, &[&noop[..], &["--json"]].concat(), 0),
+        added
+    );
+    for args in [
+        &[
+            "sessions", "tag", "chat-1", "--add", "valid", "密钥", "--json",
+        ][..],
+        &["sessions", "list", "--tag", "密钥", "--json"],
+        &["sessions", "search", "test", "--tag", "密钥", "--json"],
+    ] {
+        let error = invoke(endpoint, args, 2);
+        assert!(error.contains("标签") && !error.contains("密钥"));
+    }
+    assert_eq!(
+        report(endpoint, &["sessions", "tag", "chat-1", "--json"], 0),
+        added
+    );
     let edited = report(
         endpoint,
         &[
@@ -509,6 +537,12 @@ fn session_search_uses_fts_with_workspace_tags_and_archive_filters() -> Result {
     assert_eq!(one["results"].as_array().expect("limited").len(), 1);
     assert_eq!(one["results"][0]["archived"], false);
     assert_eq!(one["truncated"], true);
+    let note = invoke(
+        endpoint,
+        &["sessions", "search", "Flint", "--limit", "1"],
+        0,
+    );
+    assert!(note.contains("前 1 条") && note.contains("--limit"));
     let archived = report(
         endpoint,
         &["sessions", "search", "Flint", "--archived", "--json"],
@@ -516,18 +550,78 @@ fn session_search_uses_fts_with_workspace_tags_and_archive_filters() -> Result {
     );
     assert_eq!(archived["results"][0]["session_id"], "chat-3");
     assert_eq!(archived["results"][0]["archived"], true);
-    for query in ["nohits", "flint\" OR (missing*)", "title:missing"] {
+    for query in [
+        "nohits",
+        "flint\" OR (missing*)",
+        "Flint NOT roadmap",
+        "OR",
+        "NOT",
+        "title:missing",
+        &"x".repeat(256),
+    ] {
         assert_eq!(
             report(endpoint, &["sessions", "search", query, "--json"], 0),
             json!({"ok":true,"results":[],"truncated":false})
         );
     }
-    assert!(invoke(endpoint, &["sessions", "search", "nohits"], 0).contains("未找到"));
+    for query in ["\"Flint\"", "(Flint*)", "（中文，检索）"] {
+        let result = report(
+            endpoint,
+            &["sessions", "search", query, "--limit", "100", "--json"],
+            0,
+        );
+        assert!(!result["results"].as_array().expect("matches").is_empty());
+    }
+    let empty = invoke(endpoint, &["sessions", "search", "nohits"], 0);
+    assert!(empty.contains("未找到") && empty.contains("--archived"));
+    let child = root.join("child");
+    fs::create_dir(&child)?;
+    for selector in [
+        "99",
+        child.to_str().expect("child"),
+        root.join("missing").to_str().expect("missing"),
+    ] {
+        let error = invoke(
+            endpoint,
+            &[
+                "sessions",
+                "search",
+                "Flint",
+                "--workspace",
+                selector,
+                "--json",
+            ],
+            4,
+        );
+        assert!(error.contains("flint workspaces") && !error.contains(path));
+    }
+    let relative = tempfile::tempdir_in(".")?;
+    let registered = relative.path().canonicalize()?;
     invoke(
         endpoint,
-        &["sessions", "search", "Flint", "--workspace", "99"],
-        4,
+        &[
+            "add-workspace",
+            registered.to_str().expect("registered root"),
+        ],
+        0,
     );
+    let relative_path = registered
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("relative root");
+    let scoped = report(
+        endpoint,
+        &[
+            "sessions",
+            "search",
+            "Flint",
+            "--workspace",
+            relative_path,
+            "--json",
+        ],
+        0,
+    );
+    assert_eq!(scoped["results"], json!([]));
     server.shutdown()?;
     Ok(())
 }

@@ -1160,6 +1160,29 @@ mod windows {
         assert_eq!(summary["session"]["title"], "[redacted]");
         assert_eq!(summary["turns"][1]["user"], "[redacted]");
         assert_eq!(summary["turns"][0]["user"], "second");
+        for args in [
+            &["sessions", "search", "second"][..],
+            &["sessions", "search", "second", "--json"],
+        ] {
+            let view = String::from_utf8(invoke(&server, args, "")?)?;
+            assert!(view.contains("chat-1") && !view.contains("fixture-"));
+        }
+        // The CLI cannot identify a configured value locally. A rejected
+        // filter must still be an argument error, with no partial report.
+        let private_tag = split.replace('\u{200b}', "");
+        assert_error_code(
+            server.endpoint(),
+            &[
+                "sessions",
+                "search",
+                "second",
+                "--tag",
+                &private_tag,
+                "--json",
+            ],
+            "搜索词或标签无效",
+            ExitCode::from(ARGUMENT),
+        );
         let value = query(&server, &["usage", "--days", "1", "--json"])?;
         assert_eq!(value["sessions"], 1);
         assert_eq!(value["messages"], 4);

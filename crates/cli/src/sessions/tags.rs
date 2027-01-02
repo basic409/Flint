@@ -23,9 +23,19 @@ pub(super) fn normalize(value: &str) -> Option<String> {
     }) {
         return None;
     }
-    let tag = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut tag = String::new();
+    for word in value.split_whitespace() {
+        if !tag.is_empty() {
+            tag.push(' ');
+        }
+        if tag.len() + word.len() > 24 * 4 {
+            return None;
+        }
+        tag.push_str(word);
+    }
     (!tag.is_empty()
         && !tag.starts_with("--")
+        && tag != "-h"
         && tag.chars().count() <= 24
         && field(tag.clone()) == tag)
         .then_some(tag)
@@ -110,6 +120,8 @@ fn current(client: &mut LocalHistoryClient, id: &str) -> Result<Vec<String>> {
 impl Tag<'_> {
     fn apply(self, previous: Vec<String>) -> Result<(Vec<String>, bool)> {
         if self.clear {
+            // The catalog may hide tags that have since become sensitive.
+            // An explicit clear must remove these even if none are visible.
             return Ok((Vec::new(), true));
         }
         let mut changed = false;
@@ -142,6 +154,8 @@ pub(crate) fn tag(
 ) -> Result<()> {
     let id = options.id;
     let json = options.json;
+    let editing = !options.add.is_empty() || !options.remove.is_empty();
+    let clear = options.clear;
     let (tags, changed) = options.apply(current(client, id)?)?;
     if changed {
         match client.command(&Command::SetSessionTags {
@@ -165,7 +179,13 @@ pub(crate) fn tag(
             &serde_json::json!({"ok":true, "session_id":id, "tags":tags}),
         );
     }
-    writeln!(out, "{id}  标签 {}", label(&tags))?;
+    if clear {
+        writeln!(out, "{id}  标签已清空")?;
+    } else if editing && !changed {
+        writeln!(out, "{id}  标签未变 {}", label(&tags))?;
+    } else {
+        writeln!(out, "{id}  标签 {}", label(&tags))?;
+    }
     Ok(out.flush()?)
 }
 
@@ -183,6 +203,11 @@ mod tests {
             "a\tb",
             "a\u{200b}b",
             "a\u{2069}b",
+            "密 码",
+            "令牌",
+            "access-key",
+            "-h",
+            &"x".repeat(32_768),
             &"界".repeat(25),
         ] {
             assert!(normalize(invalid).is_none());
@@ -203,6 +228,18 @@ mod tests {
             )
             .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn batch_no_ops_are_distinct_from_an_explicit_clear() -> Result<()> {
+        let edit = parse_tag("chat-1", &["--add", "alpha", "ALPHA", "--remove", "other"])
+            .expect("valid idempotent edit");
+        let (tags, changed) = edit.apply(vec!["Alpha".into()])?;
+        assert!(!changed);
+        assert_eq!(tags, ["Alpha"]);
+        let clear = parse_tag("chat-1", &["--clear"]).expect("explicit clear");
+        assert_eq!(clear.apply(Vec::new())?, (Vec::new(), true));
         Ok(())
     }
 }

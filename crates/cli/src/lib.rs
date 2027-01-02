@@ -1159,7 +1159,19 @@ fn dispatch(
         };
     }
     let Some(action) = parse(args) else {
-        let _ = writeln!(err, "参数无效。请运行 flint --help");
+        let hint = match args {
+            ["sessions", "tag", ..] => {
+                "请用完整会话 ID，--clear 不能与增删同用，同一标签不能同时增删。最多 8 个标签，每个 1–24 字符，不能包含敏感内容或控制字符。"
+            }
+            ["sessions", "list", rest @ ..] if rest.contains(&"--tag") => {
+                "--tag 需要一个非空标签，最多 24 字符，不能包含敏感内容或控制字符。"
+            }
+            ["sessions", "search", ..] => {
+                "查询需包含字母、汉字或数字，最多 256 个 UTF-8 字节。--limit 范围为 1–100，--tag 需要 1–24 字符的非敏感标签。"
+            }
+            _ => "",
+        };
+        let _ = writeln!(err, "参数无效。{hint}请运行 flint --help");
         return ExitCode::from(ARGUMENT);
     };
     let message = match action {
