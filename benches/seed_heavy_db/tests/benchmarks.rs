@@ -5,7 +5,7 @@ use std::{error::Error, fs, path::Path, process::Command};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-fn cargo(action: &str, package: &str, name: &str) -> Command {
+fn cargo_package(action: &str, package: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO"));
     cmd.current_dir(env!("CARGO_MANIFEST_DIR")).args([
         action,
@@ -20,9 +20,13 @@ fn cargo(action: &str, package: &str, name: &str) -> Command {
         },
         "-p",
         package,
-        "--example",
-        name,
     ]);
+    cmd
+}
+
+fn cargo(action: &str, package: &str, name: &str) -> Command {
+    let mut cmd = cargo_package(action, package);
+    cmd.args(["--example", name]);
     cmd
 }
 
@@ -66,32 +70,113 @@ fn heavy_gate_reports_percentiles_and_removes_the_temporary_database() -> Result
         .env("TMP", dir.path())
         .env("TEMP", dir.path())
         .env("TMPDIR", dir.path())
-        .args(["check", "--markdown", "--p99-us", "60000000"])
+        .args(["--check", "--p99-us", "60000000"])
         .output()?;
-    assert_eq!(
-        output.status.code(),
-        Some(0),
+    assert!(fs::read_dir(dir.path())?.next().is_none());
+    let table = String::from_utf8(output.stdout)?;
+    assert!(
+        table.contains("HeavyDB-v1") && table.contains("recent 50 of 2000"),
         "{}",
         String::from_utf8(output.stderr)?
     );
-    assert!(fs::read_dir(dir.path())?.next().is_none());
-    let table = String::from_utf8(output.stdout)?;
-    assert!(table.contains("HeavyDB-v1") && table.contains("recent 50 of 2000"));
     assert!(table.contains("| P50 µs | P95 µs | P99 µs |"));
-    let row = table
-        .trim_end()
-        .lines()
-        .last()
-        .ok_or("missing latency summary")?;
-    let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
-    assert_eq!(cells.len(), 6);
-    assert_eq!(cells[0], "1000");
-    let times = cells[1..=3]
+    let mut rows = table.lines().filter(|line| line.starts_with('|')).skip(2);
+    let mut failed = false;
+    for (name, samples, limit) in [
+        ("cold_reopen", "100", 50_000),
+        ("recent_50", "1000", 60_000_000),
+        ("session_page", "1000", 8_333),
+        ("budget_summary", "100", 50_000),
+    ] {
+        let row = rows.next().ok_or("missing latency summary")?;
+        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(cells.len(), 7);
+        assert_eq!(&cells[..2], [name, samples]);
+        let times = cells[2..=4]
+            .iter()
+            .map(|s| s.parse::<f64>())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert!(times[0] > 0.0 && times.is_sorted());
+        assert_eq!(cells[5].parse::<u32>()?, limit);
+        let over = times[2] > f64::from(limit);
+        assert_eq!(cells[6], if over { "FAIL" } else { "PASS" });
+        failed |= over;
+    }
+    assert!(rows.next().is_none());
+    // A debug build under concurrent tests can exceed release budgets.
+    assert_eq!(output.status.code(), Some(if failed { 2 } else { 0 }));
+    Ok(())
+}
+
+#[test]
+fn heavy_gate_json_reports_all_metrics_on_regression() -> Result<()> {
+    let output = Command::new(env!("CARGO_BIN_EXE_seed_heavy_db"))
+        .args(["--check", "--json", "--p99-us", "1"])
+        .output()?;
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8(output.stderr)?
+    );
+    let data: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(data["result"], "FAIL");
+    assert_eq!(data["turns"], 2000);
+    assert_eq!(data["sessions"], 150);
+    assert_eq!(data["usage_records"], 2000);
+    let metrics = data["metrics"].as_array().ok_or("missing metrics")?;
+    assert_eq!(metrics.len(), 4);
+    for row in metrics {
+        let p99 = row["p99_us"].as_f64().ok_or("missing P99")?;
+        let limit = row["max_p99_us"].as_f64().ok_or("missing budget")?;
+        assert_eq!(row["passed"], p99 <= limit);
+    }
+    let recent = metrics
         .iter()
-        .map(|s| s.parse::<f64>())
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    assert!(times[0] > 0.0 && times.is_sorted());
-    assert_eq!(&cells[4..], ["60000000", "PASS"]);
+        .find(|m| m["name"] == "recent_50")
+        .ok_or("missing history")?;
+    assert_eq!(recent["max_p99_us"], 1);
+    assert_eq!(recent["passed"], false);
+    Ok(())
+}
+
+#[test]
+fn heavy_gate_rejects_ambiguous_output_and_invalid_limits() -> Result<()> {
+    for args in [
+        ["check", "--json", "--markdown"],
+        ["--check", "--json", "--json"],
+        ["--check", "--p99-us", "0"],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_seed_heavy_db"))
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn pty_gate_json_accounts_for_the_entire_capture() -> Result<()> {
+    let (data, _) = report(cargo_package("run", "pty_flood").args([
+        "--",
+        "check",
+        "--min-lines-per-sec",
+        "1",
+        "--json",
+    ]))?;
+    assert_eq!(data["result"], "PASS");
+    assert_eq!(data["lines"], 100_000);
+    assert_eq!(data["frame_ms"], 33);
+    assert_eq!(data["retained"], 5_000_000);
+    assert_eq!(data["drain_bytes"], data["retained"]);
+    let dropped = data["dropped"].as_u64().ok_or("missing drop count")?;
+    assert!(dropped > 0);
+    assert_eq!(data["bytes"], 5_000_000 + dropped);
+    for key in ["lines_per_sec", "mb_per_sec", "ms", "frames", "drain_pages"] {
+        assert!(data[key].as_f64().is_some_and(|n| n > 0.0), "{key}");
+    }
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! A single bounded turn per response. No routing metadata, raw events,
 //! workspace paths, snapshots or approval arguments enter the export.
-use super::{ApiKey, Desktop, DesktopReply, Result, mcp, rejected, unavailable};
+use super::{ApiKey, Desktop, DesktopReply, History, Result, mcp, rejected, unavailable};
 use flint_protocol::ExportFormat;
 use flint_storage::StoredText;
 use serde_json::json;
@@ -91,6 +91,17 @@ fn block(content: &mut String, text: &str) {
     content.push('\n');
 }
 
+// Search and export must apply the same configured-value check to full text.
+pub(super) fn redactor(db: &History) -> Result<impl Fn(&str) -> String + use<>> {
+    let keys = mcp::keys(db)?;
+    Ok(move |text: &str| {
+        if contains_key(text, &keys) {
+            return "[redacted sensitive output]".to_owned();
+        }
+        redact(text, &keys)
+    })
+}
+
 impl Desktop {
     pub(crate) fn export_session(
         &self,
@@ -114,13 +125,7 @@ impl Desktop {
             Some((n, end)) if n > 0 && n < through && end == through => n,
             _ => return Err(rejected("导出游标无效或会话已更新，请重新导出")),
         };
-        let keys = mcp::keys(db)?;
-        let clean = |text: &str| {
-            if contains_key(text, &keys) {
-                return "[redacted sensitive output]".to_owned();
-            }
-            redact(text, &keys)
-        };
+        let clean = redactor(db)?;
         let mut content = String::new();
         if after == 0 {
             let title = clean(&db.chat_title(id).map_err(unavailable)?);
@@ -132,11 +137,28 @@ impl Desktop {
             match format {
                 ExportFormat::Json => {
                     content = format!(
-                        r#"{{"session_id":{},"title":{},"usage":{},"turns":["#,
+                        r#"{{"session_id":{},"title":{},"usage":{}"#,
                         json!(session),
                         json!(title),
                         json!(totals)
                     );
+                    // Capture the saved goal once, alongside the title. Never
+                    // export internal criterion IDs or unredacted editor data.
+                    if let Some(goal) = db.session_goal(id).map_err(super::workbench::goal_error)? {
+                        let criteria: Vec<_> = goal
+                            .criteria
+                            .iter()
+                            .map(|item| json!({"text": clean(&item.text), "done": item.done}))
+                            .collect();
+                        let public = json!({
+                            "objective": clean(&goal.objective),
+                            "status": serde_json::Value::from(&goal.status),
+                            "criteria": criteria,
+                        });
+                        content.push_str(r#","goal":"#);
+                        content.push_str(&public.to_string());
+                    }
+                    content.push_str(r#","turns":["#);
                 }
                 ExportFormat::Markdown => {
                     content.push_str("# Flint\n\n");

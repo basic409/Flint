@@ -22,11 +22,16 @@ import 'package:material_ui/material_ui.dart';
 final _input = find.byKey(const ValueKey('search-palette-input'));
 final _palette = find.byType(FlintSearchPalette);
 const _workspace = Workspace(workspaceId: 1, name: 'Alpha', rootPath: 'alpha');
-const _hit = SearchHit(
+final _hit = SessionSearchHit(
   sessionId: 'h',
   title: '历史命中',
   turnNo: 1,
   snippet: '片段\u0002命中\u0003',
+  matchOffset: 2,
+  updatedAt: WireU64('42'),
+  tags: const [],
+  pinned: false,
+  archived: false,
 );
 
 Future<void> _mount(
@@ -77,9 +82,8 @@ Future<DisplayPrefs> _shell(
             ),
           ],
         ),
-        DesktopCommandSearchHistory() => const DesktopReplySearchResults(
-          results: [],
-        ),
+        DesktopCommandSearchSessions() =>
+          const DesktopReplySessionSearchResults(results: []),
         _ => const DesktopReplyAccepted(),
       },
     ),
@@ -99,9 +103,10 @@ Future<void> _ctrl(WidgetTester tester, LogicalKeyboardKey key) async {
 FlintSearchPalette _fixture({
   required ValueChanged<String> run,
   VoidCallback? close,
-  Future<List<SearchHit>> Function(String, int?)? search,
+  Future<List<SessionSearchHit>> Function(String, int?, String?, bool)? search,
 }) => FlintSearchPalette(
   activeWorkspace: _workspace,
+  tags: const [],
   commands: [
     for (final label in ['新建会话', '打开设置', '项目会话', '其他会话'])
       QuickPaletteCommand(
@@ -113,7 +118,7 @@ FlintSearchPalette _fixture({
         onRun: () => run(label),
       ),
   ],
-  onSearch: search ?? (_, _) async => const [],
+  onSearch: search ?? (_, _, _, _) async => const [],
   onSelectHit: (hit) => run(hit.title),
   onClose: close ?? () {},
 );
@@ -586,7 +591,7 @@ void main() {
         tester,
         _fixture(
           run: ran.add,
-          search: (query, _) async {
+          search: (query, _, _, _) async {
             queries.add(query);
             return const [];
           },
@@ -628,7 +633,7 @@ void main() {
       tester,
       _fixture(
         run: (v) => ran = v,
-        search: (_, _) async =>
+        search: (_, _, _, _) async =>
             throw const BackendErrorRejected(reason: 'invalid desktop search'),
       ),
     );
@@ -649,7 +654,7 @@ void main() {
         tester,
         _fixture(
           run: (_) {},
-          search: (query, _) async {
+          search: (query, _, _, _) async {
             queries.add(query);
             return const [];
           },
@@ -695,10 +700,10 @@ void main() {
   });
 
   testWidgets('late history cannot overwrite a cleared query', (tester) async {
-    final pending = Completer<List<SearchHit>>();
+    final pending = Completer<List<SessionSearchHit>>();
     await _mount(
       tester,
-      _fixture(run: (_) {}, search: (_, _) => pending.future),
+      _fixture(run: (_) {}, search: (_, _, _, _) => pending.future),
     );
     await tester.enterText(_input, '旧查询');
     await tester.pump(const Duration(milliseconds: 180));
@@ -712,11 +717,11 @@ void main() {
   testWidgets(
     'history arrival leaves the keyboard selection on the same command',
     (tester) async {
-      final pending = Completer<List<SearchHit>>();
+      final pending = Completer<List<SessionSearchHit>>();
       String? ran;
       await _mount(
         tester,
-        _fixture(run: (v) => ran = v, search: (_, _) => pending.future),
+        _fixture(run: (v) => ran = v, search: (_, _, _, _) => pending.future),
       );
       await tester.enterText(_input, '会话');
       await tester.pump(const Duration(milliseconds: 180));

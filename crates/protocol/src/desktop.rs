@@ -436,10 +436,90 @@ pub enum UpdatePhase {
     Failed,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SkillSource {
+    Workspace,
+    User,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SkillMeta {
+    pub name: String,
+    pub description: String,
+    pub source: SkillSource,
+    pub relative_path: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub triggers: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceFileEntry {
+    pub relative_path: String,
+    pub is_dir: bool,
+    /// Higher is better. Ties use the index's deterministic ordering.
+    pub score: u32,
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    Completed,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCriterion {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGoal {
+    pub objective: String,
+    #[serde(default)]
+    pub criteria: Vec<GoalCriterion>,
+    #[serde(default)]
+    pub status: GoalStatus,
+}
+
 /// Deliberately no Debug. The credential only travels toward the daemon.
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum DesktopCommand {
+    ListWorkspaceFiles {
+        workspace_id: u32,
+        #[serde(default)]
+        query: String,
+        limit: u32,
+    },
+    ListSkills {
+        #[serde(default)]
+        workspace_id: Option<u32>,
+    },
+    GetSessionGoal {
+        chat_id: String,
+    },
+    SetSessionGoal {
+        chat_id: String,
+        #[serde(default)]
+        goal: Option<SessionGoal>,
+    },
+    ToggleGoalCriterion {
+        chat_id: String,
+        criterion_id: String,
+        done: bool,
+    },
     GetPriceCatalog {},
     DetectStopHookPresets {
         workspace_id: u32,
@@ -501,6 +581,20 @@ pub enum DesktopCommand {
         query: String,
         workspace_id: Option<u32>,
         limit: u32,
+    },
+    SearchSessions {
+        query: String,
+        workspace_id: Option<u32>,
+        tag: Option<String>,
+        pinned_only: bool,
+        limit: u32,
+    },
+    SetSessionTags {
+        session_id: String,
+        tags: Vec<String>,
+    },
+    ListSessionTags {
+        workspace_id: Option<u32>,
     },
     RenameSession {
         session_id: String,
@@ -818,6 +912,8 @@ pub struct ChatSession {
     pub label: String,
     pub after: WireU64,
     pub model: Option<ModelRef>,
+    #[serde(default)]
+    pub tags: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -828,6 +924,23 @@ pub struct SearchHit {
     pub title: String,
     /// Plain text. U+0002 / U+0003 surround matches, never interpret as HTML.
     pub snippet: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct SessionSearchHit {
+    pub session_id: String,
+    pub title: String,
+    /// Plain text. U+0002 / U+0003 surround matches, never interpret as HTML.
+    pub snippet: String,
+    /// Zero identifies a title hit. Body hits use one-based turn numbers.
+    pub turn_no: u32,
+    /// Character offset in the unmarked source text returned by the index.
+    pub match_offset: u32,
+    pub updated_at: WireU64,
+    pub workspace_id: Option<u32>,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub archived: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1010,6 +1123,17 @@ pub struct SessionUsageTotals {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum DesktopReply {
+    WorkspaceFiles {
+        entries: Vec<WorkspaceFileEntry>,
+    },
+    Skills {
+        skills: Vec<SkillMeta>,
+    },
+    SessionGoal {
+        chat_id: String,
+        #[serde(default)]
+        goal: Option<SessionGoal>,
+    },
     DetectedCliEngines {
         engines: Vec<DetectedCliEngine>,
     },
@@ -1115,6 +1239,14 @@ pub enum DesktopReply {
     },
     SearchResults {
         results: Vec<SearchHit>,
+    },
+    SessionSearchResults {
+        results: Vec<SessionSearchHit>,
+    },
+    /// The desktop is still checking or restoring its search index.
+    SearchIndexing {},
+    SessionTags {
+        tags: Vec<String>,
     },
     /// Concatenate in cursor order. A successful last page closes the document.
     Exported {

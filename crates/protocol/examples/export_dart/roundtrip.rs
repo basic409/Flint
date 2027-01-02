@@ -84,6 +84,33 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         events.push(envelope);
     }
     cases.valid::<EventPage>(json!({"head":u64::MAX.to_string(), "events":events}))?;
+    let goal = json!({"objective":"发布","criteria":[{"id":"a","text":"验收","done":true}],"status":"completed"});
+    for command in [
+        json!({"type":"ListWorkspaceFiles","workspace_id":1,"query":"src","limit":12}),
+        json!({"type":"ListWorkspaceFiles","workspace_id":1,"limit":10}),
+        json!({"type":"ListSkills","workspace_id":1}),
+        json!({"type":"ListSkills"}),
+        json!({"type":"GetSessionGoal","chat_id":"chat-1"}),
+        json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":goal}),
+        json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":null}),
+        json!({"type":"ToggleGoalCriterion","chat_id":"chat-1","criterion_id":"a","done":true}),
+    ] {
+        cases.valid::<DesktopCommand>(command)?;
+    }
+    cases.invalid::<DesktopCommand>(json!({"type":"ListSkills","workspace_id":1,"path":"."}));
+    cases.invalid::<DesktopCommand>(json!({"type":"SetSessionGoal","chat_id":"chat-1","goal":{"objective":"x","status":"unknown"}}));
+    cases.valid::<DesktopReply>(json!({"type":"WorkspaceFiles","entries":[{"relative_path":"src","is_dir":true,"score":6}]}))?;
+    for source in ["workspace", "user"] {
+        cases.valid::<DesktopReply>(json!({"type":"Skills","skills":[{"name":"review","description":"审查","source":source,"relative_path":"review/SKILL.md","enabled":true}]}))?;
+    }
+    for value in [
+        goal,
+        json!({"objective":"测试","criteria":[{"id":"b","text":"检查"}]}),
+        json!(null),
+    ] {
+        cases
+            .valid::<DesktopReply>(json!({"type":"SessionGoal","chat_id":"chat-1","goal":value}))?;
+    }
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
     let mut note = json!({"title":"构建","content":"本地验证","pinned":true,"enabled":false});
     let mut save_note = json!({"type":"UpsertWorkspaceMemory","workspace_id":7,"memory":note});
@@ -191,9 +218,24 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(
         json!({"type":"SearchHistory","query":"检索","workspace_id":7,"limit":20}),
     )?;
+    cases.valid::<DesktopCommand>(json!({
+        "type":"SearchSessions","query":"代码","workspace_id":7,
+        "tag":"项目","pinned_only":true,"limit":20
+    }))?;
+    cases.valid::<DesktopCommand>(json!({
+        "type":"SetSessionTags","session_id":"chat-1","tags":["项目","中文"]
+    }))?;
+    cases.valid::<DesktopCommand>(json!({"type":"ListSessionTags","workspace_id":7}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SearchHistory","query":"检索","limit":20}))?;
     cases.invalid::<DesktopCommand>(json!({"type":"SearchHistory","query":"a","limit":-1}));
     cases.valid::<DesktopReply>(json!({"type":"SearchResults","results":[{"session_id":"chat-1","turn_no":1,"title":"测试","snippet":"全文\u{2}检索\u{3}"}]}))?;
+    cases.valid::<DesktopReply>(json!({"type":"SessionSearchResults","results":[{
+        "session_id":"chat-1","title":"测试","snippet":"全文\u{2}检索\u{3}",
+        "turn_no":1,"match_offset":3,"updated_at":"42","workspace_id":7,
+        "tags":["项目"],"pinned":true,"archived":false
+    }]}))?;
+    cases.valid::<DesktopReply>(json!({"type":"SearchIndexing"}))?;
+    cases.valid::<DesktopReply>(json!({"type":"SessionTags","tags":["项目","中文"]}))?;
     for format in ["OpenAiCompatible", "Anthropic", "OpenAiResponses", "Gemini"] {
         cases.valid::<DesktopCommand>(json!({"type":"SaveProvider","provider":{
             "format":format,"id":"p","name":"回环","base_url":"https://example.invalid","enabled":true

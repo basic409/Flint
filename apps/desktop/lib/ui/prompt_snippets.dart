@@ -168,8 +168,8 @@ class PromptSnippets {
   }
 }
 
-/// Separate from project-provided slash commands. Nothing is read until the
-/// picker or the settings page opens. A bad file is never rewritten on load.
+/// Loaded locally when the slash menu or settings opens. A bad file is
+/// never rewritten on load.
 class PromptSnippetStore {
   const PromptSnippetStore([this._file]);
   final File? _file;
@@ -364,20 +364,12 @@ class _SnippetFormState<T> extends State<_SnippetForm<T>> {
   }
 }
 
-Future<String?> pickPromptSnippet(
+Future<String?> expandPromptSnippet(
   BuildContext context, {
-  required PromptSnippetStore store,
+  required PromptSnippet snippet,
   required String selection,
   String? file,
 }) async {
-  final library = await store.load();
-  if (!context.mounted) return null;
-  final snippet = await showFlintPanel<PromptSnippet>(
-    context,
-    title: '插入提示模板',
-    body: _SnippetPicker(library: library),
-  );
-  if (snippet == null || !context.mounted) return null;
   final known = {
     if (selection.isNotEmpty) 'selection': selection,
     if (file != null && file.isNotEmpty) 'file': file,
@@ -402,132 +394,6 @@ Future<String?> pickPromptSnippet(
       submit: (values) => snippet.expand({...known, ...values}),
     ),
   );
-}
-
-class _SnippetPicker extends StatefulWidget {
-  const _SnippetPicker({required this.library});
-  final PromptSnippets library;
-
-  @override
-  State<_SnippetPicker> createState() => _SnippetPickerState();
-}
-
-class _SnippetPickerState extends State<_SnippetPicker> {
-  String? _category;
-  final _search = TextEditingController();
-  final _focus = FocusNode();
-
-  @override
-  void dispose() {
-    _search.dispose();
-    _focus.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    final categories = widget.library.items
-        .map((item) => item.category)
-        .toSet()
-        .toList();
-    return Column(
-      mainAxisSize: MainAxisSize.min,
-      spacing: 12,
-      children: [
-        Row(
-          spacing: FlintButtonSize.toolbarGap,
-          children: [
-            Expanded(
-              child: FlintField(
-                controller: _search,
-                focusNode: _focus,
-                toolbar: true,
-                clearable: true,
-                prefix: FlintGlyph.search,
-                hint: '搜索名称、分类或正文',
-              ),
-            ),
-            if (categories.length > 1)
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 160),
-                child: FlintPopoverMenu(
-                  key: const ValueKey('snippet-category'),
-                  label: _category ?? '全部分类',
-                  options: ['全部分类', ...categories],
-                  index: _category == null
-                      ? 0
-                      : categories.indexOf(_category!) + 1,
-                  compact: true,
-                  onSelected: (index) => setState(
-                    () => _category = index == 0 ? null : categories[index - 1],
-                  ),
-                ),
-              ),
-          ],
-        ),
-        Flexible(
-          child: ValueListenableBuilder(
-            valueListenable: _search,
-            builder: (context, value, _) {
-              final query = value.text.trim().toLowerCase();
-              final items = widget.library.items
-                  .where(
-                    (item) =>
-                        (_category == null || item.category == _category) &&
-                        [
-                          item.title,
-                          item.category,
-                          item.body,
-                        ].any((s) => s.toLowerCase().contains(query)),
-                  )
-                  .toList();
-              if (items.isEmpty) {
-                return Text(
-                  query.isEmpty ? '请在设置的「常用提示模板」中添加模板。' : '没有匹配的模板',
-                  style: FlintText.style(color: p.muted),
-                );
-              }
-              return ListView.separated(
-                shrinkWrap: true,
-                itemCount: items.length,
-                separatorBuilder: (_, _) => const SizedBox(height: 8),
-                itemBuilder: (context, i) {
-                  final item = items[i];
-                  return Row(
-                    spacing: 12,
-                    children: [
-                      Expanded(
-                        child: FlintButton(
-                          label: item.title,
-                          tooltip: item.body.length > 200
-                              ? '${item.body.substring(0, 200)}…'
-                              : item.body,
-                          expand: true,
-                          alignment: Alignment.centerLeft,
-                          tonal: true,
-                          onPressed: () => Navigator.of(context).pop(item),
-                        ),
-                      ),
-                      SizedBox(
-                        width: 112,
-                        child: Text(
-                          item.category,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(size: 13, color: p.muted),
-                        ),
-                      ),
-                    ],
-                  );
-                },
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 class PromptSnippetSettings extends StatefulWidget {
@@ -660,7 +526,7 @@ class _PromptSnippetSettingsState extends State<PromptSnippetSettings> {
         ),
         const SizedBox(height: 6),
         Text(
-          '模板仅保存在本机。可从对话输入框插入，也可通过剪贴板导入或导出 JSON。',
+          '模板仅保存在本机。在输入框键入 / 搜索名称、分类或正文。可通过剪贴板导入或导出 JSON。',
           style: FlintText.style(size: 14, color: p.muted, height: 1.55),
         ),
         const SizedBox(height: 18),
