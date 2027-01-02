@@ -1240,6 +1240,7 @@ impl Turn<'_> {
                 let stored = self.writer.record_tool_result(&id, success, &output)?;
                 let (mut model_output, brief) = replay_output(
                     call,
+                    success,
                     output,
                     stored,
                     excerpt_bytes,
@@ -1252,7 +1253,7 @@ impl Turn<'_> {
                     }
                     let from_end = batch_size - results.len() - 1;
                     let path = match call.name.as_str() {
-                        "read_file" | "read_lines" => {
+                        "read_file" | "read_lines" if success => {
                             call.arguments["path"].as_str().map(str::to_owned)
                         }
                         _ => None,
@@ -1667,45 +1668,56 @@ impl Inbox {
 // enter the model transcript, and neither can replace the stored artifact.
 fn replay_output(
     call: &ModelCall,
+    success: bool,
     output: String,
     stored: StoredText,
     excerpt_bytes: usize,
     expansion_left: &mut usize,
     planner: bool,
 ) -> (String, Option<String>) {
-    let digest = flint_core::stale_tool_summary(call, &output);
+    // A failed read contains an error, not a range of file contents.
+    let locations = matches!(call.name.as_str(), "read_file" | "read_lines" | "grep");
+    let digest = || {
+        if locations && !success {
+            None
+        } else {
+            flint_core::stale_tool_summary(call, &output)
+        }
+    };
     let StoredText::External {
         hash,
         bytes,
         preview,
     } = stored
     else {
-        return (output, digest);
+        let summary = digest();
+        return (output, summary);
     };
     let header =
         format!("[Output stored: {hash}, {bytes} bytes. Use smaller read ranges if needed.]\n");
     let large = output.len() > output::FULL_RESULT_LIMIT;
-    let brief = digest.unwrap_or_else(|| {
+    let preview = || {
         if large {
             output::excerpt(&output, 768)
         } else {
             let preview = preview.as_str();
             preview[..preview.floor_char_boundary(1024)].to_owned()
         }
-    });
-    let brief = format!("{header}{brief}");
-    let expanded = if large {
-        format!("{header}{}", output::excerpt(&output, excerpt_bytes))
-    } else {
-        output
     };
-    if planner || expanded.len() > *expansion_left {
-        (brief, None)
-    } else {
-        *expansion_left -= expanded.len();
-        let smaller = brief.len() < expanded.len();
-        (expanded, smaller.then_some(brief))
+    let excerpt = large.then(|| format!("{header}{}", output::excerpt(&output, excerpt_bytes)));
+    let size = excerpt.as_ref().map_or(output.len(), String::len);
+    // First-use limits retain the original preview, including search text.
+    if planner || size > *expansion_left {
+        return (format!("{header}{}", preview()), None);
     }
+    *expansion_left -= size;
+    // When all locations cannot fit, keep the expanded result. A generic
+    // preview would silently lose paths or ranges on the next request.
+    let brief = digest()
+        .or_else(|| (!locations).then(preview))
+        .map(|text| format!("{header}{text}"))
+        .filter(|text| text.len() < size);
+    (excerpt.unwrap_or(output), brief)
 }
 
 fn brief(text: &str) -> String {
@@ -1958,6 +1970,37 @@ mod guard_tests {
     };
 
     type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn failed_reads_and_oversized_location_lists_keep_their_replay() -> TestResult {
+        let mut call = ModelCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            arguments: json!({"path":"src/a.rs"}),
+        };
+        let output = "Error: ".repeat(500);
+        let inline = StoredText::Inline(flint_protocol::InlineText::try_from(output.clone())?);
+        let mut left = 32 * 1024;
+        let (error, digest) =
+            replay_output(&call, false, output.clone(), inline, 2048, &mut left, false);
+        assert_eq!(error, output);
+        assert!(digest.is_none());
+
+        call.name = "grep".into();
+        let hits = (0..300)
+            .map(|n| format!("src/file{n}.rs:12: match\n"))
+            .collect::<String>();
+        let stored = StoredText::External {
+            hash: blake3::hash(hits.as_bytes()),
+            bytes: hits.len() as u64,
+            preview: flint_protocol::InlineText::try_from("first match".to_owned())?,
+        };
+        let (expanded, digest) =
+            replay_output(&call, true, hits.clone(), stored, 2048, &mut left, false);
+        assert_eq!(expanded, hits);
+        assert!(digest.is_none());
+        Ok(())
+    }
 
     // Loopback only. Capture the actual provider-native request bodies.
     async fn respond(

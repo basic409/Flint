@@ -156,6 +156,7 @@ impl ToolConversation {
             (ProviderFormat::OpenAiResponses, _) => return Err(invalid()),
             (_, item) => vec![item],
         };
+        let result_bytes = results.iter().map(|(_, text)| text.len()).sum::<usize>();
         let pairs = round.calls.into_iter().zip(results);
         match self.format {
             ProviderFormat::OpenAiResponses => messages.extend(pairs.map(|(call,(ok,output))|{
@@ -184,7 +185,11 @@ impl ToolConversation {
                 messages.push(json!({"role":"user","content":content}));
             }
         }
-        self.extend(messages)
+        self.extend(messages)?;
+        if let Some(last) = &mut self.last_request {
+            last.result_bytes = last.result_bytes.saturating_add(result_bytes);
+        }
+        Ok(())
     }
 
     /// Continue the same assignment without replacing the original user message
@@ -198,6 +203,13 @@ impl ToolConversation {
         // every result was trimmed. Restart from the original scoped brief and
         // the review pair instead of replaying oversized patches on each retry.
         self.compact(self.warm_limit)?;
+        if self.bytes > self.warm_limit && !self.recent_edits.is_empty() {
+            // Prefer references to edited files over discarding every turn.
+            let edits = std::mem::take(&mut self.recent_edits);
+            let result = self.compact(self.warm_limit);
+            self.recent_edits = edits;
+            result?;
+        }
         if self.bytes > self.warm_limit {
             self.messages.clear();
             self.summaries.clear();
@@ -240,6 +252,8 @@ impl ToolConversation {
         self.remember_tool_summary(from_end, text, requested, None)
     }
 
+    /// Supply a path only for successful file reads. A file's contents can
+    /// themselves begin with the provider's failure marker.
     pub fn remember_tool_summary(
         &mut self,
         from_end: usize,
@@ -284,7 +298,8 @@ impl ToolConversation {
         } else {
             "content"
         };
-        let replacement = if block.is_none()
+        let replacement = if read_path.is_none()
+            && block.is_none()
             && self.messages[message][key]
                 .as_str()
                 .is_some_and(|t| t.starts_with("Error: "))
@@ -346,10 +361,11 @@ impl ToolConversation {
         let mut index = 0;
         while index < self.summaries.len() {
             let entry = &self.summaries[index];
+            let requested = entry.requested.load(Ordering::Acquire);
             if (self.bytes <= limit
                 || entry.message >= sent
                 || protected.contains(&(entry.message, entry.block)))
-                && !entry.requested.load(Ordering::Acquire)
+                && !requested
             {
                 index += 1;
                 continue;
@@ -372,8 +388,15 @@ impl ToolConversation {
                 _ => return Err(invalid()),
             };
             let old = serde_json::to_vec(value).map_err(|_| invalid())?.len();
+            let new = serde_json::to_vec(&entry.replacement)
+                .map_err(|_| invalid())?
+                .len();
+            // Escapes can make a shorter excerpt larger on the wire. Keep
+            // the cached prefix intact when an automatic trim saves nothing.
+            if !requested && new >= old {
+                continue;
+            }
             *value = Value::String(entry.replacement);
-            let new = serde_json::to_vec(value).map_err(|_| invalid())?.len();
             self.bytes = self.bytes - old + new;
         }
         if self.bytes > MAX_TRANSCRIPT_BYTES {

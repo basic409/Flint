@@ -316,6 +316,22 @@ impl ExactSum {
     }
 }
 
+// Ledger amounts have a stricter grammar than configuration inputs. Do not
+// round an imported amount up to a budget threshold while parsing it.
+fn ledger_amount(amount: &str) -> Result<Decimal, AccountingError> {
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let valid = match amount.split_once('.') {
+        Some((whole, fraction)) => {
+            digits(whole) && digits(fraction) && fraction.len() <= MAX_EXACT_SCALE as usize
+        }
+        None => digits(amount),
+    };
+    if !valid {
+        return Err(AccountingError::InvalidDecimal("cost"));
+    }
+    Decimal::from_str_exact(amount).map_err(|_| AccountingError::InvalidDecimal("cost"))
+}
+
 /// Session reporting keeps estimates separate from reported charges, even
 /// when both use the same currency. Missing amounts are counted per side.
 #[derive(Default)]
@@ -344,20 +360,7 @@ impl ChargeGroups {
         if currency.len() > 64 || currency.chars().any(char::is_control) {
             return Err(AccountingError::InconsistentCostSnapshot);
         }
-        // Decimal also accepts separators and signs. The ledger stores only
-        // unsigned base-ten digits and an optional nonempty fraction.
-        let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-        let valid = match amount.split_once('.') {
-            Some((whole, fraction)) => {
-                digits(whole) && digits(fraction) && fraction.len() <= MAX_EXACT_SCALE as usize
-            }
-            None => digits(amount),
-        };
-        if !valid {
-            return Err(AccountingError::InvalidDecimal("cost"));
-        }
-        let value =
-            Decimal::from_str_exact(amount).map_err(|_| AccountingError::InvalidDecimal("cost"))?;
+        let value = ledger_amount(amount)?;
         let key = (*confidence == Confidence::Estimated, currency.to_owned());
         if self.groups.len() >= 512 && !self.groups.contains_key(&key) {
             return Err(AccountingError::InconsistentCostSnapshot);

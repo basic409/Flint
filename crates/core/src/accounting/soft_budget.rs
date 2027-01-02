@@ -1,5 +1,5 @@
 //! Advisory limits use settled USD amounts, never the reservation or a quote.
-use super::{ExactSum, MAX_EXACT_SCALE, parse_decimal};
+use super::{ExactSum, MAX_EXACT_SCALE, ledger_amount};
 use flint_protocol::{BudgetConfig, Confidence, CostSnapshot};
 use flint_storage::HistoryError;
 use rusqlite::{Connection, OpenFlags, params};
@@ -38,8 +38,10 @@ fn usd(cost: &CostSnapshot) -> Option<&str> {
     if cost.confidence == Confidence::Unknown {
         return None;
     }
-    if cost.display_currency == "USD" && cost.display_cost.is_some() {
-        return cost.display_cost.as_deref();
+    if cost.display_currency == "USD"
+        && let Some(amount) = &cost.display_cost
+    {
+        return Some(amount);
     }
     if cost.currency == "USD" {
         return cost.original_cost.as_deref();
@@ -53,7 +55,7 @@ impl Spend {
             self.unknown = true;
             return Ok(());
         };
-        parse_decimal("cost", amount)
+        ledger_amount(amount)
             .and_then(|value| self.priced.add(value))
             .map_err(|_| HistoryError::Invalid("invalid USD charge"))
     }
@@ -186,6 +188,45 @@ mod tests {
             spend.include(usage("a", Some("0.0000004"))?.cost.as_ref())?;
             spend.include(usage("b", Some(tail))?.cost.as_ref())?;
             assert_eq!(spend.finish(1).reached, reached);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_charges_cannot_round_up_to_one_microdollar() -> Test {
+        for amount in ["0.00000099999999999999999999999", "0.000_001", "+1", "-1"] {
+            let mut spend = Spend::default();
+            assert!(
+                spend
+                    .include(usage("bad", Some(amount))?.cost.as_ref())
+                    .is_err()
+            );
+            assert!(!spend.finish(1).reached);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unpriced_workspace_and_session_have_no_known_subtotal() -> Test {
+        let dir = tempfile::tempdir()?;
+        let mut db = History::open(dir.path())?;
+        db.init_desktop()?;
+        let workspace = db.add_workspace("project", "project")?.workspace_id;
+        let session = db.create_chat_in(Some(workspace))?.session_id;
+        let tx = db.begin()?;
+        tx.add_turn(&session, 1, "q", "a")?;
+        tx.upsert_usage(&session, "task", 1, &usage("unlisted", None)?)?;
+        tx.commit()?;
+        let limits = BudgetConfig {
+            session_budget_usd_micros: Some(1),
+            daily_budget_usd_micros: Some(1),
+            ..Default::default()
+        };
+        let levels = BudgetWatermarks::read(dir.path(), &session, limits)?;
+        for scope in [levels.session, levels.workspace_day] {
+            let level = scope.ok_or("missing scope")?;
+            assert!(level.has_unknown && !level.reached);
+            assert_eq!(level.known_usd, None);
         }
         Ok(())
     }
