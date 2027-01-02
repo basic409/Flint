@@ -142,6 +142,10 @@ impl History {
                 restored_stamp BLOB,
                 PRIMARY KEY(session_id,turn_no,path),
                 FOREIGN KEY(session_id,turn_no) REFERENCES turns(session_id,turn_no)) STRICT;
+             CREATE TABLE IF NOT EXISTS desktop_session_checkouts (
+                session_id TEXT PRIMARY KEY, claimed_turn TEXT,
+                repository TEXT NOT NULL, checkout TEXT NOT NULL UNIQUE,
+                branch TEXT NOT NULL UNIQUE, base_commit TEXT NOT NULL) STRICT;
              CREATE TABLE IF NOT EXISTS desktop_worktrees (
                 session_id TEXT NOT NULL, turn_no INTEGER NOT NULL,
                 repository TEXT NOT NULL, checkout TEXT NOT NULL UNIQUE,
@@ -219,6 +223,68 @@ impl History {
         tx.commit()?;
         self.collect_session_blobs()?;
         Ok(())
+    }
+
+    /// An empty chat has no Ask journal entry yet. Keep the reservation
+    /// separate until its first task owns a real turn number.
+    pub fn reserve_session_checkout(&self, session: &str, tree: &WorktreeRecord) -> Result<()> {
+        if self.db.execute(
+            "INSERT INTO desktop_session_checkouts(session_id,repository,checkout,branch,base_commit)
+             SELECT ?1,?2,?3,?4,?5 FROM desktop_sessions WHERE 'chat-'||id=?1
+             AND NOT EXISTS(SELECT 1 FROM ask_requests WHERE session_id=?1)",
+            params![session, tree.repository, tree.checkout, tree.branch, tree.base_commit],
+        )? != 1 {
+            return Err(HistoryError::Invalid("invalid empty chat"));
+        }
+        Ok(())
+    }
+
+    pub fn pending_checkout(&self, session: &str) -> Result<Option<WorktreeRecord>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT repository,checkout,branch,base_commit FROM desktop_session_checkouts
+             WHERE session_id=?1 AND claimed_turn IS NULL",
+                [session],
+                |row| {
+                    Ok(WorktreeRecord {
+                        repository: row.get(0)?,
+                        checkout: row.get(1)?,
+                        branch: row.get(2)?,
+                        base_commit: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn claim_checkout(&self, session: &str, turn: &str, record: &WorktreeRecord) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        if tx.execute(
+            "UPDATE desktop_session_checkouts SET claimed_turn=?2
+             WHERE session_id=?1 AND claimed_turn IS NULL AND repository=?3 AND checkout=?4
+             AND branch=?5 AND base_commit=?6",
+            params![
+                session,
+                turn,
+                record.repository,
+                record.checkout,
+                record.branch,
+                record.base_commit
+            ],
+        )? != 1
+        {
+            return Err(HistoryError::Invalid("checkout already claimed"));
+        }
+        self.reserve_desktop_worktree(session, turn, record)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn owns_session_checkout(&self, session: &str, turn: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM desktop_session_checkouts WHERE session_id=?1 AND claimed_turn=?2)",
+            params![session, turn], |row| row.get(0))?)
     }
 
     /// Reserve the exact checkout before spawning Git. An interrupted creation

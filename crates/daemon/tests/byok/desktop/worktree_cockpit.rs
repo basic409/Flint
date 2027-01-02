@@ -164,6 +164,25 @@ fn projects_staged_unstaged_and_new_files_without_writing_indexes_objects_or_ref
     assert_eq!(item["stats"]["behind"], 1);
     assert_eq!(item["merge_check"], "Conflicts");
     let result = f.request(preflight(&tree))?;
+    let mut file = preflight(&tree);
+    file["type"] = json!("WorktreeFileDiff");
+    file["target_head"] = result["target_head"].clone();
+    file["source_head"] = result["stats"]["head"].clone();
+    file["path"] = json!("src.txt");
+    let diff = f.request(file.clone())?;
+    assert!(
+        diff["diff"]
+            .as_str()
+            .is_some_and(|s| s.contains("-target") && s.contains("+working"))
+    );
+    file["path"] = json!("-新增 file");
+    assert!(
+        f.request(file.clone())?["diff"]
+            .as_str()
+            .is_some_and(|s| s.contains("+new"))
+    );
+    file["path"] = json!("../src.txt");
+    assert!(f.request(file).is_err());
     assert_eq!(result["conflicts"], json!(["src.txt"]));
     assert_eq!(result["stats"], item["stats"]);
     assert_eq!(result["stats"]["insertions"], 3);

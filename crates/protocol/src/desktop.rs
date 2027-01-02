@@ -537,6 +537,11 @@ pub enum DesktopCommand {
     Create {
         workspace_id: Option<u32>,
     },
+    /// Provision the checkout before returning the new chat.
+    CreateWorktreeSession {
+        workspace_id: u32,
+        base_branch: Option<String>,
+    },
     AddWorkspace {
         root_path: String,
     },
@@ -561,6 +566,16 @@ pub enum DesktopCommand {
         session_id: String,
         turn_id: String,
         target_branch: String,
+    },
+    /// Pin both sides of the projection. ResolveGit is still required.
+    MergeWorktreeBack {
+        workspace_id: u32,
+        session_id: String,
+        turn_id: String,
+        target_branch: String,
+        target_head: String,
+        source_head: String,
+        strategy: MergeStrategy,
     },
     WorktreeDiscard {
         session_id: String,
@@ -593,6 +608,16 @@ pub enum DesktopCommand {
         session_id: String,
         turn_id: String,
         target_branch: Option<String>,
+    },
+    /// Only paths from a freshly recomputed projection are eligible.
+    WorktreeFileDiff {
+        workspace_id: u32,
+        session_id: String,
+        turn_id: String,
+        target_branch: String,
+        target_head: String,
+        source_head: String,
+        path: String,
     },
     /// Omission (or null) is a preview. A write requires one branch from
     /// the inventory and a subsequent same-connection ResolveGit approval.
@@ -864,6 +889,12 @@ pub struct TurnWorktree {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MergeStrategy {
+    Squash,
+    Merge,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MergeCheck {
     /// A conflict-free projection. WorktreeMerge still requires its own
     /// reviewed commit, clean target, approvals and fast-forward checks.
@@ -1090,6 +1121,12 @@ pub enum DesktopReply {
         target_head: String,
         worktrees: Vec<WorkspaceWorktree>,
         next_after: Option<String>,
+    },
+    WorktreeFileDiff {
+        session_id: String,
+        turn_id: String,
+        path: String,
+        diff: String,
     },
     WorktreeMergePreflight {
         workspace_id: u32,

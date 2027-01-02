@@ -13,6 +13,9 @@ fn conflict() -> flint_protocol::BackendError {
     rejected("工作区有变更、未完成的 Git 操作或分支冲突，已停止，请先人工处理")
 }
 
+#[path = "merge_back.rs"]
+mod merge_back;
+
 impl Plan {
     fn current(&self) -> Result<String> {
         let reference = self.read(&self.repo, &["symbolic-ref", "HEAD"])?;
@@ -232,24 +235,8 @@ impl Plan {
         Ok(())
     }
 
-    pub(super) fn merge(
-        &mut self,
-        desktop: &Desktop,
-        target: &str,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<()> {
-        validate_branch(target)?;
-        self.clean_main()?;
+    fn reviewed_paths(&self, desktop: &Desktop, cancelled: &dyn Fn() -> bool) -> Result<String> {
         let tree = self.tree()?;
-        if self.current()? != target
-            || self.git.head(&self.repo).map_err(|_| conflict())? != tree.base()
-            || self.before == tree.base()
-            || !self.changes(false)?.is_empty()
-        {
-            return Err(rejected(
-                "目标分支、基准提交或工作树状态不匹配，不能快进合并",
-            ));
-        }
         let native = NativeTools::open(
             tree.root(),
             History::read_only(&desktop.owner.store).map_err(unavailable)?,
@@ -286,6 +273,28 @@ impl Plan {
         {
             return Err(stale());
         }
+        Ok(changed)
+    }
+
+    pub(super) fn merge(
+        &mut self,
+        desktop: &Desktop,
+        target: &str,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<()> {
+        validate_branch(target)?;
+        self.clean_main()?;
+        let tree = self.tree()?;
+        if self.current()? != target
+            || self.git.head(&self.repo).map_err(|_| conflict())? != tree.base()
+            || self.before == tree.base()
+            || !self.changes(false)?.is_empty()
+        {
+            return Err(rejected(
+                "目标分支、基准提交或工作树状态不匹配，不能快进合并",
+            ));
+        }
+        let changed = self.reviewed_paths(desktop, cancelled)?;
         let args = vec![
             self.session.to_owned(),
             self.turn.to_owned(),
@@ -402,6 +411,11 @@ impl Plan {
                 }
                 new
             }
+            Cmd::MergeWorktreeBack {
+                target_branch,
+                strategy,
+                ..
+            } => self.publish_merge(target_branch, *strategy, cancelled)?,
             Cmd::WorktreeMerge { target_branch, .. } => {
                 let tip = self.tree()?.tip();
                 if self.current()? != *target_branch

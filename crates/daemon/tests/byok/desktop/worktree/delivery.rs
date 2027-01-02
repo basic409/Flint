@@ -362,3 +362,118 @@ fn local_catalog_and_denied_publication_never_contact_an_endpoint() -> Test {
     );
     Ok(())
 }
+
+#[test]
+fn isolated_chat_claims_its_original_checkout_and_merges_only_after_review() -> Test {
+    for strategy in ["Squash", "Merge"] {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        fixture(&repo)?;
+        git(&repo, &["restore", "--", "src.txt", "AGENTS.md"])?;
+        fs::remove_file(repo.join(".gitignore"))?;
+        git(&repo, &["branch", "topic"])?;
+        let store = temp.path().join("store");
+        let server = LocalHistoryServer::desktop(&store)?;
+        let mut client = LocalHistoryClient::connect(server.endpoint())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        workspace(&mut client, &repo, &listener)?;
+        let list = json!({"type":"ListWorkspaceWorktrees","workspace_id":1});
+        assert!(
+            request(
+                &mut client,
+                json!({"type":"CreateWorktreeSession","workspace_id":1,"base_branch":"--no-track"})
+            )
+            .is_err()
+        );
+        let base = if strategy == "Squash" {
+            Some("topic")
+        } else {
+            None
+        };
+        let created = request(
+            &mut client,
+            json!({"type":"CreateWorktreeSession","workspace_id":1,"base_branch":base}),
+        )?;
+        let id = created["session"]["session_id"].as_str().ok_or("no chat")?;
+        let before = request(&mut client, list.clone())?;
+        assert_eq!(before["worktrees"][0]["session_id"], id);
+        assert!(before["worktrees"][0]["turn_id"].is_null());
+        let worker = thread::spawn(move || {
+            respond(
+                &listener,
+                &calls(&[(
+                    "create_file",
+                    json!({"path":"新增.txt","text":"隔离变更\n"}),
+                )]),
+            );
+            respond(&listener, &full_body());
+        });
+        client.command(&send(id, "first", "新增文件"))?;
+        let mut cursor = SessionCursor {
+            session_id: id.to_owned(),
+            after: None,
+        };
+        workflow(&mut client, &mut cursor, completed)?;
+        worker.join().expect("provider");
+        let after = request(&mut client, list)?;
+        assert_eq!(
+            after["worktrees"]
+                .as_array()
+                .ok_or("missing checkout")?
+                .len(),
+            1
+        );
+        let task = &after["worktrees"][0];
+        assert_eq!(before["worktrees"][0]["branch"], task["branch"]);
+        assert_eq!(task["turn_id"], "first");
+        assert!(!repo.join("新增.txt").exists());
+        let prompt = request(
+            &mut client,
+            json!({"type":"WorktreeCommit","session_id":id,"turn_id":"first","message":"增加文件"}),
+        )?;
+        let head = decide(&mut client, &prompt, true)?["head"].clone();
+        fs::write(repo.join("src.txt"), "diverged\n")?;
+        git(&repo, &["commit", "-a", "--no-gpg-sign", "-qm", "diverge"])?;
+        let target = git(&repo, &["rev-parse", "HEAD"])?;
+        let merge = json!({"type":"MergeWorktreeBack","workspace_id":1,"session_id":id,"turn_id":"first",
+            "target_branch":"main","target_head":target,"source_head":head,"strategy":strategy});
+        let prompt = request(&mut client, merge.clone())?;
+        assert_eq!(prompt["operation"], "git_merge");
+        assert_eq!(prompt["arguments"][2], task["branch"]);
+        assert_eq!(prompt["arguments"][6], strategy);
+        assert_eq!(prompt["arguments"][7], "1");
+        assert_eq!(prompt["arguments"][8], "1");
+        assert_eq!(prompt["arguments"][11], "新增.txt");
+        decide(&mut client, &prompt, false)?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert!(!repo.join("新增.txt").exists());
+        let prompt = request(&mut client, merge.clone())?;
+        fs::write(repo.join("新增.txt"), "external")?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert_eq!(fs::read_to_string(repo.join("新增.txt"))?, "external");
+        fs::remove_file(repo.join("新增.txt"))?;
+        let prompt = request(&mut client, merge.clone())?;
+        let lock = repo.join(".git/refs/heads/main.lock");
+        fs::write(&lock, "locked")?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        fs::remove_file(lock)?;
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, target);
+        assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
+        let prompt = request(&mut client, merge.clone())?;
+        let result = decide(&mut client, &prompt, true)?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert!(request(&mut client, merge).is_err());
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, result["head"]);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD^"])?, target);
+        let parents = git(&repo, &["show", "-s", "--format=%P", "HEAD"])?;
+        assert_eq!(
+            parents.split_whitespace().count(),
+            if strategy == "Merge" { 2 } else { 1 }
+        );
+        assert_eq!(fs::read_to_string(repo.join("新增.txt"))?, "隔离变更\n");
+        assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
+        drop(client);
+        server.shutdown()?;
+    }
+    Ok(())
+}

@@ -2037,12 +2037,16 @@ sealed class DesktopCommand {
     'ExportSession' => DesktopCommandExportSession._decode(value),
     'ContinueExport' => DesktopCommandContinueExport._decode(value),
     'Create' => DesktopCommandCreate._decode(value),
+    'CreateWorktreeSession' => DesktopCommandCreateWorktreeSession._decode(
+      value,
+    ),
     'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
     'GitBranches' => DesktopCommandGitBranches._decode(value),
     'GitRemotes' => DesktopCommandGitRemotes._decode(value),
     'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
     'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
     'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
+    'MergeWorktreeBack' => DesktopCommandMergeWorktreeBack._decode(value),
     'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
     'GitPush' => DesktopCommandGitPush._decode(value),
     'ResolveGit' => DesktopCommandResolveGit._decode(value),
@@ -2053,6 +2057,7 @@ sealed class DesktopCommand {
     'PreflightMergeWorktree' => DesktopCommandPreflightMergeWorktree._decode(
       value,
     ),
+    'WorktreeFileDiff' => DesktopCommandWorktreeFileDiff._decode(value),
     'PruneStaleWorktrees' => DesktopCommandPruneStaleWorktrees._decode(value),
     'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
     'ListWorkspaceMemories' => DesktopCommandListWorkspaceMemories._decode(
@@ -2654,6 +2659,28 @@ final class DesktopCommandCreate extends DesktopCommand {
   };
 }
 
+final class DesktopCommandCreateWorktreeSession extends DesktopCommand {
+  final int workspaceId;
+  final String? baseBranch;
+  const DesktopCommandCreateWorktreeSession({
+    required this.workspaceId,
+    this.baseBranch,
+  });
+  factory DesktopCommandCreateWorktreeSession._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'base_branch'});
+    return DesktopCommandCreateWorktreeSession(
+      workspaceId: _u32(json['workspace_id']),
+      baseBranch: _optional(json['base_branch'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'CreateWorktreeSession',
+    'workspace_id': _u32(workspaceId),
+    'base_branch': _optional(baseBranch, _string),
+  };
+}
+
 final class DesktopCommandAddWorkspace extends DesktopCommand {
   final String rootPath;
   const DesktopCommandAddWorkspace({required this.rootPath});
@@ -2786,6 +2813,57 @@ final class DesktopCommandWorktreeMerge extends DesktopCommand {
     'session_id': _string(sessionId),
     'turn_id': _string(turnId),
     'target_branch': _string(targetBranch),
+  };
+}
+
+final class DesktopCommandMergeWorktreeBack extends DesktopCommand {
+  final int workspaceId;
+  final String sessionId;
+  final String turnId;
+  final String targetBranch;
+  final String targetHead;
+  final String sourceHead;
+  final MergeStrategy strategy;
+  const DesktopCommandMergeWorktreeBack({
+    required this.workspaceId,
+    required this.sessionId,
+    required this.turnId,
+    required this.targetBranch,
+    required this.targetHead,
+    required this.sourceHead,
+    required this.strategy,
+  });
+  factory DesktopCommandMergeWorktreeBack._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'workspace_id',
+      'session_id',
+      'turn_id',
+      'target_branch',
+      'target_head',
+      'source_head',
+      'strategy',
+    });
+    return DesktopCommandMergeWorktreeBack(
+      workspaceId: _u32(json['workspace_id']),
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      targetBranch: _string(json['target_branch']),
+      targetHead: _string(json['target_head']),
+      sourceHead: _string(json['source_head']),
+      strategy: MergeStrategy.fromJson(json['strategy']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'MergeWorktreeBack',
+    'workspace_id': _u32(workspaceId),
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'target_branch': _string(targetBranch),
+    'target_head': _string(targetHead),
+    'source_head': _string(sourceHead),
+    'strategy': strategy.toJson(),
   };
 }
 
@@ -2955,6 +3033,57 @@ final class DesktopCommandPreflightMergeWorktree extends DesktopCommand {
     'session_id': _string(sessionId),
     'turn_id': _string(turnId),
     'target_branch': _optional(targetBranch, _string),
+  };
+}
+
+final class DesktopCommandWorktreeFileDiff extends DesktopCommand {
+  final int workspaceId;
+  final String sessionId;
+  final String turnId;
+  final String targetBranch;
+  final String targetHead;
+  final String sourceHead;
+  final String path;
+  const DesktopCommandWorktreeFileDiff({
+    required this.workspaceId,
+    required this.sessionId,
+    required this.turnId,
+    required this.targetBranch,
+    required this.targetHead,
+    required this.sourceHead,
+    required this.path,
+  });
+  factory DesktopCommandWorktreeFileDiff._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'workspace_id',
+      'session_id',
+      'turn_id',
+      'target_branch',
+      'target_head',
+      'source_head',
+      'path',
+    });
+    return DesktopCommandWorktreeFileDiff(
+      workspaceId: _u32(json['workspace_id']),
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      targetBranch: _string(json['target_branch']),
+      targetHead: _string(json['target_head']),
+      sourceHead: _string(json['source_head']),
+      path: _string(json['path']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorktreeFileDiff',
+    'workspace_id': _u32(workspaceId),
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'target_branch': _string(targetBranch),
+    'target_head': _string(targetHead),
+    'source_head': _string(sourceHead),
+    'path': _string(path),
   };
 }
 
@@ -4181,6 +4310,19 @@ final class TurnWorktree {
   };
 }
 
+enum MergeStrategy {
+  squash('Squash'),
+  merge('Merge');
+
+  const MergeStrategy(this._wire);
+  final String _wire;
+  factory MergeStrategy.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('MergeStrategy'),
+  );
+  String toJson() => _wire;
+}
+
 enum MergeCheck {
   clean('Clean'),
   conflicts('Conflicts'),
@@ -4631,6 +4773,7 @@ sealed class DesktopReply {
     'GitRemotes' => DesktopReplyGitRemotes._decode(value),
     'WorktreeSummary' => DesktopReplyWorktreeSummary._decode(value),
     'WorkspaceWorktrees' => DesktopReplyWorkspaceWorktrees._decode(value),
+    'WorktreeFileDiff' => DesktopReplyWorktreeFileDiff._decode(value),
     'WorktreeMergePreflight' => DesktopReplyWorktreeMergePreflight._decode(
       value,
     ),
@@ -5056,6 +5199,36 @@ final class DesktopReplyWorkspaceWorktrees extends DesktopReply {
     'target_head': _string(targetHead),
     'worktrees': worktrees.map((v) => v.toJson()).toList(growable: false),
     'next_after': _optional(nextAfter, _string),
+  };
+}
+
+final class DesktopReplyWorktreeFileDiff extends DesktopReply {
+  final String sessionId;
+  final String turnId;
+  final String path;
+  final String diff;
+  const DesktopReplyWorktreeFileDiff({
+    required this.sessionId,
+    required this.turnId,
+    required this.path,
+    required this.diff,
+  });
+  factory DesktopReplyWorktreeFileDiff._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorktreeFileDiff(
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      path: _string(json['path']),
+      diff: _string(json['diff']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorktreeFileDiff',
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'path': _string(path),
+    'diff': _string(diff),
   };
 }
 

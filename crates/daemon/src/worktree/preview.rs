@@ -18,6 +18,8 @@ pub(crate) struct Forecast {
     pub files: Vec<MergeFile>,
     pub merge_check: MergeCheck,
     pub conflicts: Vec<String>,
+    pub diff: Option<String>,
+    pub merged_tree: String,
 }
 
 struct Preview<'a> {
@@ -268,6 +270,7 @@ impl Worktree {
     pub(crate) fn forecast(
         &self,
         target: &str,
+        path: Option<&str>,
         store: &Path,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
@@ -327,6 +330,29 @@ impl Worktree {
         args.extend(["--", target, &source]);
         let (code, result) = preview.run(&args)?;
         let (merge_check, conflicts) = cockpit::merge_result(code, &result).ok_or(Workspace)?;
+        let merged_tree = result.split('\0').next().ok_or(Workspace)?.to_owned();
+        let diff = if let Some(path) = path {
+            let conflict = conflicts.iter().any(|p| p == path);
+            if !conflict && !changes.files.iter().any(|file| file.path == path) {
+                return Err(Workspace);
+            }
+            // For conflicts show the two competing versions, including
+            // target-only paths. Never interpret a file name as a pathspec.
+            Some(preview.checked(&[
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-color",
+                if conflict { target } else { &merge_base },
+                &source,
+                "--",
+                path,
+            ])?)
+        } else {
+            None
+        };
         if dirty_files != 0 {
             preview.checked(&[
                 "diff-files",
@@ -354,6 +380,8 @@ impl Worktree {
             files: changes.files,
             merge_check,
             conflicts,
+            diff,
+            merged_tree,
         })
     }
 }

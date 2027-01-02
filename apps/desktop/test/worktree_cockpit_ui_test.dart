@@ -5,6 +5,8 @@ import 'package:flint/ipc/history_pipe.dart';
 import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
 import 'package:flint/ui/inspector.dart';
+import 'package:flint/ui/markdown.dart';
+import 'package:flutter/services.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/worktree_cockpit.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -88,6 +90,7 @@ typedef _Command = Future<DesktopReply> Function(DesktopCommand);
 Future<void> _mount(
   WidgetTester tester,
   _Command command, {
+  WorktreeSessionOpener? onSession,
   HistoryPipeOpener? openPipe,
   SessionController? session,
   int workspaceId = 4,
@@ -122,6 +125,7 @@ Future<void> _mount(
                 onClose: () {},
                 command: command,
                 openPipe: openPipe,
+                onOpenWorktreeSession: onSession,
               ),
             ),
           ),
@@ -217,7 +221,197 @@ class _Inventory {
   }
 }
 
+const _clean = WorkspaceWorktree(
+  sessionId: 'chat-4',
+  turnId: 'first',
+  title: '搜索关键词高亮',
+  branch: 'flint/task-14cfbb657ee127091cc34765',
+  baseCommit: 'base',
+  active: false,
+  stats: WorktreeStats(
+    head: 'tip2',
+    dirtyFiles: 0,
+    insertions: 7,
+    deletions: 2,
+    ahead: 1,
+    behind: 0,
+  ),
+  mergeCheck: MergeCheck.clean,
+);
+DesktopReplyWorktreeMergePreflight _cleanReview() =>
+    DesktopReplyWorktreeMergePreflight(
+      workspaceId: 4,
+      sessionId: _clean.sessionId!,
+      turnId: 'first',
+      branch: _clean.branch,
+      targetBranch: 'main',
+      targetHead: 'tip',
+      mergeBase: 'tip',
+      stats: _clean.stats!,
+      mergeCheck: MergeCheck.clean,
+      conflicts: const [],
+      files: const [
+        MergeFile(path: 'lib/search.dart', insertions: 7, deletions: 2),
+      ],
+    );
+
 void main() {
+  testWidgets(
+    'open a bound chat, copy the full ref and switch on isolated creation',
+    (tester) async {
+      final opened = <String>[];
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String;
+          }
+          return null;
+        },
+      );
+      await _mount(
+        tester,
+        (cmd) async {
+          if (cmd is DesktopCommandListWorkspaceWorktrees) {
+            return _list([_clean]);
+          }
+          final create = cmd as DesktopCommandCreateWorktreeSession;
+          expect(create.workspaceId, 4);
+          expect(create.baseBranch, 'main');
+          return DesktopReplyCreated(
+            session: ChatSession(
+              sessionId: 'chat-5',
+              workspaceId: 4,
+              label: '新对话',
+              after: WireU64('0'),
+            ),
+          );
+        },
+        onSession: (id, created, git) async {
+          expect(git, isFalse);
+          if (created != null) expect(created.sessionId, id);
+          opened.add(id);
+        },
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(_clean.branch), findsNothing);
+      await _tap(tester, 'task/14cfbb');
+      expect(copied, _clean.branch);
+      expect(opened, isEmpty);
+      await _tap(tester, _clean.title!);
+      await _tap(tester, '打开会话');
+      await _tap(tester, '新建隔离任务');
+      expect(opened, ['chat-4', 'chat-4', 'chat-5']);
+    },
+  );
+
+  testWidgets(
+    'conflict opens its exact Git diff and returns to the projection',
+    (tester) async {
+      await _mount(tester, (cmd) async {
+        if (cmd is DesktopCommandListWorkspaceWorktrees) return _list([_task]);
+        if (cmd is DesktopCommandPreflightMergeWorktree) {
+          return _result(MergeCheck.conflicts);
+        }
+        final file = cmd as DesktopCommandWorktreeFileDiff;
+        expect(
+          [
+            file.sessionId,
+            file.turnId,
+            file.path,
+            file.sourceHead,
+            file.targetHead,
+          ],
+          ['s-1', 'turn-7', 'docs/合并说明.md', 'new', 'tip'],
+        );
+        return DesktopReplyWorktreeFileDiff(
+          sessionId: file.sessionId,
+          turnId: file.turnId,
+          path: file.path,
+          diff: '@@ -1 +1 @@\n-a\n+b',
+        );
+      });
+      await _tap(tester, '合并预检');
+      expect(find.text('合入 main'), findsNothing);
+      await _tap(tester, 'docs/合并说明.md');
+      expect(find.byType(FlintDiffView), findsOneWidget);
+      await tester.tap(find.byTooltip('返回合并预检'));
+      await tester.pumpAndSettle();
+      expect(find.text('2 个冲突文件 · main'), findsOneWidget);
+    },
+  );
+
+  for (final scenario in ['approve', 'deny', 'stale', 'busy']) {
+    testWidgets('merge proposal checks refs and exact disclosure · $scenario', (
+      tester,
+    ) async {
+      var reads = 0;
+      final resolutions = <bool>[];
+      await _mount(tester, (cmd) async {
+        if (cmd is DesktopCommandListWorkspaceWorktrees) {
+          reads++;
+          return _list([_clean]);
+        }
+        if (cmd is DesktopCommandPreflightMergeWorktree) return _cleanReview();
+        if (cmd is DesktopCommandMergeWorktreeBack) {
+          expect(cmd.sourceHead, 'tip2');
+          expect(cmd.targetHead, 'tip');
+          expect(cmd.strategy, MergeStrategy.merge);
+          return DesktopReplyGitApproval(
+            requestId: 'merge-1',
+            operation: 'git_merge',
+            target: 'repo',
+            arguments: [
+              'chat-4',
+              'first',
+              _clean.branch,
+              'tip2',
+              'main',
+              scenario == 'stale' ? 'moved' : 'tip',
+              'Merge',
+              '1',
+              '1',
+              '7',
+              '2',
+              'lib/search.dart',
+            ],
+            impact: '保留任务分支',
+            risk: '修改目标分支',
+            expiresAtMs: WireU64('9999999999999'),
+            commits: const [GitCommit(hash: 'tip2', subject: '新增高亮')],
+          );
+        }
+        final resolve = cmd as DesktopCommandResolveGit;
+        expect(resolve.requestId, 'merge-1');
+        resolutions.add(resolve.approved);
+        return resolve.approved
+            ? const DesktopReplyGitResult(
+                operation: 'git_merge',
+                head: 'new-head',
+              )
+            : const DesktopReplyAccepted();
+      }, running: scenario == 'busy');
+      await _tap(tester, '合并预检');
+      if (scenario == 'busy') {
+        expect(find.text('合入 main'), findsNothing);
+        return;
+      }
+      await _tap(tester, '合入 main');
+      expect(resolutions, isEmpty);
+      if (scenario == 'stale') {
+        expect(find.text('批准并合入'), findsNothing);
+        return;
+      }
+      expect(find.text('Merge · 1 个提交 · 1 个文件'), findsOneWidget);
+      final approve = scenario == 'approve';
+      await _tap(tester, approve ? '批准并合入' : '取消');
+      expect(resolutions, [approve]);
+      expect(reads, approve ? 2 : 1);
+      if (approve) expect(find.textContaining('已合入 main'), findsOneWidget);
+    });
+  }
+
   testWidgets(
     'inspector appends a workspace panel, loads all pages only when open',
     (tester) async {
@@ -248,7 +442,7 @@ void main() {
       for (final label in [
         '受管工作树 · 2',
         '默认分支  main',
-        _task.branch,
+        'task/14cfbb',
         _task.title!,
         '运行中',
         '未提交 3 个文件',
@@ -285,7 +479,7 @@ void main() {
       await _tap(tester, '清理预览');
       expect(find.text('暂无可清理的工作树'), findsOneWidget);
       await _tap(tester, '返回');
-      expect(find.text(_task.branch), findsOneWidget);
+      expect(find.text('task/14cfbb'), findsOneWidget);
     },
   );
 
@@ -310,7 +504,7 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(reads, 2);
-      expect(find.text(_task.branch), findsNothing);
+      expect(find.text('task/14cfbb'), findsNothing);
       expect(find.textContaining('请刷新'), findsOneWidget);
     });
   }
@@ -426,7 +620,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(reads, 2);
       expect(find.text(_orphan.branch), findsNothing);
-      expect(find.text(_task.branch), findsOneWidget);
+      expect(find.text('task/14cfbb'), findsOneWidget);
     },
   );
 
@@ -584,7 +778,7 @@ void main() {
         hasLength(2),
       );
       expect(find.text(_orphan.branch), findsNothing);
-      expect(find.text(_task.branch), findsOneWidget);
+      expect(find.text('task/14cfbb'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },
   );
@@ -723,7 +917,7 @@ void main() {
       );
       delayed.complete(_list([_task]));
       await tester.pumpAndSettle();
-      expect(find.text(_task.branch), findsNothing);
+      expect(find.text('task/14cfbb'), findsNothing);
       expect(find.text('当前工作区暂无受管工作树'), findsOneWidget);
       expect(tester.takeException(), isNull);
     },

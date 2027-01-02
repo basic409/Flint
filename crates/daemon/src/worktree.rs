@@ -154,6 +154,9 @@ impl Worktree {
         task: &StartTask,
         stop: &NativeToolCancellationToken,
     ) -> Result<Self> {
+        if let Some(record) = History::read_only(store)?.pending_checkout(&task.session_id)? {
+            return Self::pending(repository, store, &task.session_id, &record, stop);
+        }
         let name = desktop_name(store, &task.session_id, &task.turn_id);
         let pool = desktop_pool(store);
         let root = pool.join(format!("flint-{name}"));
@@ -190,6 +193,45 @@ impl Worktree {
         stop: &NativeToolCancellationToken,
         expected: Option<&Self>,
     ) -> Result<Self> {
+        if let Some(record) = audit.pending_checkout(&task.session_id)? {
+            let tree = Self::pending(repository, store, &task.session_id, &record, stop)?;
+            if expected.is_some_and(|plan| plan != &tree) || stop.is_cancelled() {
+                return Err(ExecutionError::Workspace);
+            }
+            audit.claim_checkout(&task.session_id, &task.turn_id, &record)?;
+            return Ok(tree);
+        }
+        Self::provision_desktop(
+            repository,
+            store,
+            audit,
+            (&task.session_id, &task.turn_id),
+            stop,
+            expected,
+            None,
+        )
+    }
+
+    fn pending(
+        repository: &Path,
+        store: &Path,
+        session: &str,
+        record: &WorktreeRecord,
+        stop: &NativeToolCancellationToken,
+    ) -> Result<Self> {
+        verify_binding(repository, store, session, "", record)?;
+        Self::inspect_record(repository, store, record, Some(&record.base_commit), stop)
+    }
+
+    pub(crate) fn provision_desktop(
+        repository: &Path,
+        store: &Path,
+        audit: &History,
+        (session, turn): (&str, &str),
+        stop: &NativeToolCancellationToken,
+        expected: Option<&Self>,
+        base: Option<&str>,
+    ) -> Result<Self> {
         let pool = desktop_pool(store);
         if overlaps_pool(store, store) || overlaps_pool(store, repository) {
             return Err(ExecutionError::Workspace);
@@ -219,16 +261,16 @@ impl Worktree {
         if fs::canonicalize(&pool)? != pool || fs::canonicalize(repository)? != repository {
             return Err(ExecutionError::Workspace);
         }
-        let name = desktop_name(store, &task.session_id, &task.turn_id);
+        let name = desktop_name(store, session, turn);
         // Rule synchronization has its own audited identity. It must not
         // contribute to the model's file changes or its undo baseline.
         let id = StopHookRunIdentity {
-            session_id: task.session_id.to_owned(),
+            session_id: session.to_owned(),
             run_id: format!("prepare:{name}"),
             turn_id: format!("prepare:{name}"),
             task_id: name,
         };
-        Self::provision(repository, &pool, store, &id, stop, |tree| {
+        Self::provision(repository, &pool, store, &id, stop, base, |tree| {
             if expected.is_some_and(|approved| approved != tree) || stop.is_cancelled() {
                 return Err(ExecutionError::Workspace);
             }
@@ -237,16 +279,17 @@ impl Worktree {
                     .map(str::to_owned)
                     .ok_or(ExecutionError::Workspace)
             };
-            audit.reserve_desktop_worktree(
-                &task.session_id,
-                &task.turn_id,
-                &WorktreeRecord {
-                    repository: path(&tree.repository)?,
-                    checkout: path(&tree.root)?,
-                    branch: tree.branch.to_owned(),
-                    base_commit: tree.base.to_owned(),
-                },
-            )?;
+            let record = WorktreeRecord {
+                repository: path(&tree.repository)?,
+                checkout: path(&tree.root)?,
+                branch: tree.branch.to_owned(),
+                base_commit: tree.base.to_owned(),
+            };
+            if turn.is_empty() {
+                audit.reserve_session_checkout(session, &record)?;
+            } else {
+                audit.reserve_desktop_worktree(session, turn, &record)?;
+            }
             Ok(())
         })
     }
@@ -354,6 +397,18 @@ pub(crate) fn verify_binding(
     turn: &str,
     record: &WorktreeRecord,
 ) -> Result<()> {
+    // Empty turn is reserved for a checkout provisioned before the first
+    // prompt. Only its journaled claiming turn may reopen that identity.
+    let turn = if !turn.is_empty()
+        && Path::new(&record.checkout) == desktop_checkout(store, session, "")
+    {
+        if !History::read_only(store)?.owns_session_checkout(session, turn)? {
+            return Err(ExecutionError::Workspace);
+        }
+        ""
+    } else {
+        turn
+    };
     if Path::new(&record.repository) != repository
         || Path::new(&record.checkout) != desktop_checkout(store, session, turn)
         || record.branch != format!("flint/{}", desktop_name(store, session, turn))
@@ -577,7 +632,7 @@ impl ExecutionWorker {
         if self.state(&id.run_id)?.is_some() {
             return Err(ExecutionError::Workspace);
         }
-        Worktree::provision(repository, parent, &self.store, id, stop, |_| Ok(()))
+        Worktree::provision(repository, parent, &self.store, id, stop, None, |_| Ok(()))
     }
 }
 
@@ -588,6 +643,7 @@ impl Worktree {
         store: &Path,
         id: &StopHookRunIdentity,
         stop: &NativeToolCancellationToken,
+        selected_base: Option<&str>,
         reserve: impl FnOnce(&Self) -> Result<()>,
     ) -> Result<Self> {
         let repository = fs::canonicalize(repository)?;
@@ -613,7 +669,12 @@ impl Worktree {
         {
             return Err(ExecutionError::Workspace);
         }
-        let base = repository_base(&repository, stop)?;
+        let head = repository_base(&repository, stop)?;
+        let base = match selected_base {
+            None => head,
+            Some(oid) if catalog::valid_hash(oid) => oid.to_owned(),
+            _ => return Err(ExecutionError::Workspace),
+        };
         let tree = Self {
             repository,
             root,

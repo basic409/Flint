@@ -32,6 +32,7 @@ class FlintInspector extends StatefulWidget {
     this.command,
     this.openPipe,
     this.onBranchChanged,
+    this.onOpenWorktreeSession,
     this.onRequestFileChange,
     this.openedFiles = const [],
     this.activeFileIndex = 0,
@@ -53,6 +54,7 @@ class FlintInspector extends StatefulWidget {
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
+  final WorktreeSessionOpener? onOpenWorktreeSession;
   final ValueChanged<String>? onRequestFileChange;
   final List<InspectorFilePreview> openedFiles;
   final int activeFileIndex;
@@ -262,6 +264,9 @@ class _FlintInspectorState extends State<FlintInspector> {
         _activityRevision,
       )),
       workspaceId: workspace.workspaceId,
+      workspaceRunning: widget.workspaceRunning,
+      onSession: widget.onOpenWorktreeSession,
+      onMerged: widget.onBranchChanged,
       command: widget.command,
       openPipe: widget.openPipe,
     );

@@ -585,6 +585,9 @@ impl Turn<'_> {
         review: &mut Option<orchestration::Review>,
     ) -> Result<String> {
         let mut audit = History::open(self.store)?;
+        if audit.pending_checkout(&self.task.session_id)?.is_some() {
+            self.bind_workspace(&audit, native)?;
+        }
         let compression = audit.desktop_settings()?.compression;
         let deadline = self.allowance.deadline;
         let mut hooks = hooks::Lifecycle::freeze(self);

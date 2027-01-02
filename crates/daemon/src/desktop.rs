@@ -1177,6 +1177,7 @@ impl Desktop {
             DesktopCommand::ServerInfo {}
                 | DesktopCommand::ListWorkspaceWorktrees { .. }
                 | DesktopCommand::PreflightMergeWorktree { .. }
+                | DesktopCommand::WorktreeFileDiff { .. }
                 | DesktopCommand::PruneStaleWorktrees {
                     dry_run: None | Some(true),
                     ..
@@ -1619,6 +1620,7 @@ impl Desktop {
                 ..
             }
             | DesktopCommand::WorktreeCommit { .. }
+            | DesktopCommand::MergeWorktreeBack { .. }
             | DesktopCommand::WorktreeMerge { .. }
             | DesktopCommand::WorktreeDiscard { .. }
             | DesktopCommand::GitPush { .. } => self.propose_git(command, connection, &cancelled),
@@ -1648,6 +1650,22 @@ impl Desktop {
                 workspace_id,
                 after,
             } => self.list_worktrees(workspace_id, after, &cancelled),
+            DesktopCommand::WorktreeFileDiff {
+                workspace_id,
+                session_id,
+                turn_id,
+                target_branch,
+                target_head,
+                source_head,
+                path,
+            } => self.preflight_worktree(
+                workspace_id,
+                session_id,
+                turn_id,
+                Some(target_branch),
+                Some((path, source_head, target_head)),
+                &cancelled,
+            ),
             DesktopCommand::PreflightMergeWorktree {
                 workspace_id,
                 session_id,
@@ -1658,6 +1676,7 @@ impl Desktop {
                 session_id,
                 turn_id,
                 target_branch,
+                None,
                 &cancelled,
             ),
             DesktopCommand::PruneStaleWorktrees {
@@ -1715,6 +1734,10 @@ impl Desktop {
                     .map_err(unavailable)?;
                 Ok(DesktopReply::WorkspaceRuntimeEnv { workspace_id, env })
             }
+            DesktopCommand::CreateWorktreeSession {
+                workspace_id,
+                base_branch,
+            } => self.create_worktree_session(workspace_id, base_branch, &cancelled),
             DesktopCommand::Create { workspace_id } => {
                 if let Some(id) = workspace_id {
                     workspace::root(db, id)?;

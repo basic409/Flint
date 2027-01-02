@@ -1,11 +1,19 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
+import 'markdown.dart';
 import 'primitives.dart';
 import 'tokens.dart';
+
+typedef WorktreeSessionOpener = Future<void> Function(
+  String sessionId,
+  ChatSession? created,
+  bool openGit,
+);
 
 /// The inspector scopes each instance to a visible workspace and session.
 class WorktreeCockpit extends StatefulWidget {
@@ -14,11 +22,17 @@ class WorktreeCockpit extends StatefulWidget {
     required this.workspaceId,
     this.command,
     this.openPipe,
+    this.onSession,
+    this.onMerged,
+    this.workspaceRunning = false,
   });
 
   final int workspaceId;
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final HistoryPipeOpener? openPipe;
+  final WorktreeSessionOpener? onSession;
+  final VoidCallback? onMerged;
+  final bool workspaceRunning;
 
   @override
   State<WorktreeCockpit> createState() => _WorktreeCockpitState();
@@ -39,6 +53,8 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
   List<_PruneRow>? _preview;
   DesktopReviewSession? _pipe;
   DesktopReplyGitApproval? _approval;
+  DesktopReplyWorktreeFileDiff? _diff;
+  MergeStrategy _strategy = MergeStrategy.merge;
   String? _progress;
   String? _error;
   String? _notice;
@@ -143,7 +159,55 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     _target = target;
   }
 
+  Future<void> _create() async {
+    final result = await _read(
+      DesktopCommandCreateWorktreeSession(
+        workspaceId: widget.workspaceId,
+        baseBranch: _target?.$1,
+      ),
+    );
+    if (result is! DesktopReplyCreated ||
+        result.session.workspaceId != widget.workspaceId ||
+        result.session.sessionId.trim().isEmpty) {
+      throw const FormatException();
+    }
+    await widget.onSession?.call(
+      result.session.sessionId,
+      result.session,
+      false,
+    );
+    if (mounted && widget.onSession == null) await _load();
+  }
+
+  void _open(String id, {bool git = false}) {
+    final open = widget.onSession;
+    if (open != null) unawaited(_run('正在打开会话', () => open(id, null, git)));
+  }
+
+  Future<void> _showDiff(String path) async {
+    final check = _check!;
+    final reply = await _read(
+      DesktopCommandWorktreeFileDiff(
+        workspaceId: widget.workspaceId,
+        sessionId: check.sessionId,
+        turnId: check.turnId,
+        sourceHead: check.stats.head,
+        targetBranch: check.targetBranch,
+        targetHead: check.targetHead,
+        path: path,
+      ),
+    );
+    if (reply is! DesktopReplyWorktreeFileDiff ||
+        reply.sessionId != check.sessionId ||
+        reply.turnId != check.turnId ||
+        reply.path != path) {
+      throw const FormatException();
+    }
+    _diff = reply;
+  }
+
   Future<void> _preflight(WorkspaceWorktree tree) async {
+    _strategy = MergeStrategy.merge;
     _check = null;
     final reply = await _read(
       DesktopCommandPreflightMergeWorktree(
@@ -261,6 +325,62 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     }
   }
 
+  Future<void> _merge(DesktopReplyWorktreeMergePreflight check) async {
+    final pipe = await DesktopReviewSession.open(
+      command: widget.command,
+      openPipe: widget.openPipe,
+    );
+    if (!mounted) return pipe.close();
+    _pipe = pipe;
+    try {
+      final stats = check.stats;
+      final reply = await pipe.send(
+        DesktopCommandMergeWorktreeBack(
+          workspaceId: widget.workspaceId,
+          sessionId: check.sessionId,
+          turnId: check.turnId,
+          targetBranch: check.targetBranch,
+          targetHead: check.targetHead,
+          sourceHead: stats.head,
+          strategy: _strategy,
+        ),
+      );
+      if (!mounted) return;
+      final expected = [
+        check.sessionId,
+        check.turnId,
+        check.branch,
+        stats.head,
+        check.targetBranch,
+        check.targetHead,
+        _strategy == MergeStrategy.squash ? 'Squash' : 'Merge',
+        '${stats.ahead}',
+        '${check.files.length}',
+        '${stats.insertions}',
+        '${stats.deletions}',
+        for (final file in check.files) file.path,
+      ];
+      if (reply is! DesktopReplyGitApproval ||
+          reply.operation != 'git_merge' ||
+          reply.requestId.trim().isEmpty ||
+          reply.target.trim().isEmpty ||
+          reply.arguments.length != expected.length ||
+          expected.asMap().entries.any(
+            (e) => reply.arguments[e.key] != e.value,
+          ) ||
+          reply.commits.length != stats.ahead ||
+          !reply.commits.any((c) => c.hash == stats.head)) {
+        throw const FormatException();
+      }
+      _approval = reply;
+    } finally {
+      if (_approval == null) {
+        _check = null;
+        await _closePipe();
+      }
+    }
+  }
+
   Future<void> _resolve(bool approved) async {
     final approval = _approval!;
     try {
@@ -271,12 +391,20 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
         ),
       );
       if (!approved || !mounted) return;
+      final merge = approval.operation == 'git_merge';
       if (result is! DesktopReplyGitResult ||
           result.operation != approval.operation ||
-          result.head != approval.arguments[3]) {
+          (merge
+              ? result.head.isEmpty || result.head == approval.arguments[5]
+              : result.head != approval.arguments[3])) {
         throw const FormatException();
       }
-      _notice = '已清理工作树，分支和提交已保留。';
+      if (merge) {
+        _notice = '已合入 ${approval.arguments[4]}，任务分支已保留。';
+        widget.onMerged?.call();
+      } else {
+        _notice = '已清理工作树，分支和提交已保留。';
+      }
     } finally {
       await _closePipe();
       if (approved && mounted) {
@@ -292,6 +420,45 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     final preview = _preview;
     final approval = _approval;
     final idle = _progress == null;
+    if (_diff case final file?) {
+      return FlintFadeIn(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            spacing: 10,
+            children: [
+              Row(
+                children: [
+                  FlintButton(
+                    size: FlintButtonSize.compact,
+                    icon: FlintGlyph.arrowLeft,
+                    tooltip: '返回合并预检',
+                    onPressed: () => setState(() => _diff = null),
+                  ),
+                  Expanded(child: _title('Git Diff · ${file.path}')),
+                ],
+              ),
+              Text(
+                _check!.conflicts.contains(file.path)
+                    ? '${_check!.targetBranch} 与任务文件对比'
+                    : '合并基准与任务文件对比',
+                style: FlintText.style(size: 12, color: p.muted),
+              ),
+              Expanded(
+                child: file.diff.isEmpty
+                    ? const Center(child: Text('文件内容相同'))
+                    : FlintDiffView(
+                        text: file.diff,
+                        includeHeaders: true,
+                        maxHeight: double.infinity,
+                      ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
     final eligible =
         preview?.where((c) => c.status == PruneStatus.eligible).length ?? 0;
     return DefaultTextStyle(
@@ -338,16 +505,35 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
                     ),
                 ],
               ),
-              if (!idle)
-                _busy()
-              else if (preview != null)
-                Text('可清理 $eligible · 已跳过 ${preview.length - eligible}')
-              else if (_target != null)
-                Text(
-                  '默认分支  ${_target!.$1}',
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
+              if (preview == null) ...[
+                const SizedBox(height: 6),
+                Row(
+                  spacing: 6,
+                  children: [
+                    Expanded(
+                      child: !idle
+                          ? _busy()
+                          : Text(
+                              _target == null ? '' : '默认分支  ${_target!.$1}',
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                    ),
+                    FlintButton(
+                      size: FlintButtonSize.compact,
+                      primary: true,
+                      icon: FlintGlyph.plus,
+                      label: '新建隔离任务',
+                      onPressed: idle && _target != null
+                          ? () => _run('正在创建', _create)
+                          : null,
+                    ),
+                  ],
                 ),
+              ] else if (!idle)
+                _busy()
+              else
+                Text('可清理 $eligible · 已跳过 ${preview.length - eligible}'),
               const SizedBox(height: 12),
             ],
             if ((_error ?? _notice) case final message?)
@@ -419,15 +605,21 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
         _latest[tree.branch] ?? (tree.stats, tree.mergeCheck);
     final canCheck = tree.sessionId != null && tree.turnId != null;
     final title = tree.title?.trim();
-    return _card([
+    final session = tree.sessionId;
+    final open = idle && session != null && widget.onSession != null
+        ? () => _open(session)
+        : null;
+    final card = _card([
       Row(
         spacing: 6,
         children: [
           Expanded(
             child: _title(
-              title != null && title.isNotEmpty
+              title != null && title.isNotEmpty && title != '新对话'
                   ? title
-                  : tree.sessionId ?? '会话已删除',
+                  : session == null
+                  ? '会话已删除'
+                  : '新隔离任务',
             ),
           ),
           if (tree.active)
@@ -444,7 +636,21 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
           ),
         ],
       ),
-      _branch(tree.branch),
+      Wrap(
+        spacing: 6,
+        runSpacing: 4,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          _branch(tree.branch),
+          if (session != null && widget.onSession != null)
+            FlintButton(
+              size: FlintButtonSize.compact,
+              label: '打开会话',
+              trailingIcon: FlintGlyph.chevronRight,
+              onPressed: open,
+            ),
+        ],
+      ),
       if (stats != null)
         Wrap(
           spacing: 12,
@@ -469,7 +675,7 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
             if (check == null && status == MergeCheck.conflicts)
               Text('有冲突', style: TextStyle(color: p.diffDelFg)),
             if (!canCheck)
-              const Text('缺少会话，无法预检')
+              Text(session == null ? '缺少会话，无法预检' : '等待首轮任务')
             else
               FlintButton(
                 size: FlintButtonSize.compact,
@@ -486,23 +692,42 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
         ),
       ),
       if (check != null)
-        FlintFadeIn(child: SelectionArea(child: _details(check))),
+        FlintFadeIn(
+          child: SelectionArea(child: _details(check, tree.active, idle)),
+        ),
     ]);
+    if (open == null) return card;
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: open,
+        child: card,
+      ),
+    );
   }
 
-  Widget _branch(String name) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    spacing: 6,
-    children: [
-      const Padding(
-        padding: EdgeInsets.only(top: 2),
-        child: FlintIcon(FlintGlyph.branch, size: 14),
-      ),
-      Expanded(
-        child: Text(name, style: FlintText.style(size: 12, monospace: true)),
-      ),
-    ],
-  );
+  Widget _branch(String name) {
+    final match = RegExp(r'^flint/task-([0-9a-f]{6})[0-9a-f]{18}$')
+        .firstMatch(name);
+    if (match == null) {
+      return Text(name, style: FlintText.style(size: 12, monospace: true));
+    }
+    return FlintButton(
+      size: FlintButtonSize.compact,
+      tonal: true,
+      icon: FlintGlyph.branch,
+      label: 'task/${match[1]}',
+      tooltip: name,
+      trailingIcon: FlintGlyph.copy,
+      onPressed: _progress != null
+          ? null
+          : () => _run('正在复制', () async {
+              await Clipboard.setData(ClipboardData(text: name));
+              _notice = '已复制完整分支名';
+            }),
+    );
+  }
 
   Widget _delta(int added, int removed) {
     final p = FlintPalette.of(context);
@@ -520,7 +745,11 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     );
   }
 
-  Widget _details(DesktopReplyWorktreeMergePreflight check) {
+  Widget _details(
+    DesktopReplyWorktreeMergePreflight check,
+    bool active,
+    bool idle,
+  ) {
     final p = FlintPalette.of(context);
     final conflicts = check.conflicts.toSet();
     final changes = {for (final file in check.files) file.path: file};
@@ -542,6 +771,53 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
             color: color,
           ),
         ),
+        if (check.mergeCheck == MergeCheck.clean &&
+            conflicts.isEmpty &&
+            !active &&
+            !widget.workspaceRunning) ...[
+          if (check.stats.dirtyFiles > 0)
+            FlintButton(
+              size: FlintButtonSize.compact,
+              tonal: true,
+              label: '前往 Git 提交变更',
+              onPressed: idle && widget.onSession != null
+                  ? () => _open(check.sessionId, git: true)
+                  : null,
+            )
+          else if (check.stats.ahead > 0 && changes.isNotEmpty)
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                FlintPopoverMenu(
+                  label: _strategy == MergeStrategy.merge ? 'Merge' : 'Squash',
+                  options: const ['保留历史 · Merge', '压缩提交 · Squash'],
+                  index: _strategy == MergeStrategy.merge ? 0 : 1,
+                  compact: true,
+                  onSelected: !idle
+                      ? null
+                      : (i) => setState(
+                          () => _strategy = i == 0
+                              ? MergeStrategy.merge
+                              : MergeStrategy.squash,
+                        ),
+                ),
+                FlintButton(
+                  size: FlintButtonSize.compact,
+                  primary: true,
+                  icon: FlintGlyph.shield,
+                  label: '合入 ${check.targetBranch}',
+                  tooltip: '核对合入内容并申请一次性审批',
+                  onPressed: idle
+                      ? () => _run('正在核验合入条件', () => _merge(check))
+                      : null,
+                ),
+              ],
+            )
+          else
+            const Text('没有需要合入的新变更'),
+        ],
         for (final path in conflicts) _file(path, changes[path], p.diffDelFg),
         if (changes.keys.any((path) => !conflicts.contains(path))) ...[
           Text(conflicts.isEmpty ? '变更文件' : '其他变更'),
@@ -552,22 +828,41 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
     );
   }
 
-  Widget _file(String path, MergeFile? file, Color color) => SizedBox(
-    width: double.infinity,
-    child: Wrap(
-      alignment: WrapAlignment.spaceBetween,
-      crossAxisAlignment: WrapCrossAlignment.center,
+  Widget _file(String path, MergeFile? file, Color color) => TextButton(
+    style: TextButton.styleFrom(
+      alignment: Alignment.centerLeft,
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      minimumSize: const Size(0, 30),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      animationDuration: FlintMotion.fast,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(6)),
+    ),
+    onPressed: _progress != null
+        ? null
+        : () => _run('正在读取文件差异', () => _showDiff(path)),
+    child: Row(
       spacing: 6,
       children: [
-        Text(
-          path,
-          style: FlintText.style(size: 12, color: color, monospace: true),
+        FlintIcon(FlintGlyph.diff, size: 14, color: color),
+        Expanded(
+          child: Text(
+            path,
+            style: FlintText.style(size: 12, color: color, monospace: true),
+          ),
         ),
         if (file != null)
           if (file.insertions != null && file.deletions != null)
-            _delta(file.insertions!, file.deletions!)
+            Flexible(
+              fit: FlexFit.loose,
+              child: _delta(file.insertions!, file.deletions!),
+            )
           else
-            const Text('二进制文件'),
+            const Flexible(child: Text('二进制文件')),
+        FlintIcon(
+          FlintGlyph.chevronRight,
+          size: 12,
+          color: FlintPalette.of(context).muted,
+        ),
       ],
     ),
   );
@@ -607,13 +902,27 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
   }
 
   Widget _review(DesktopReplyGitApproval approval, bool idle) {
+    final merge = approval.operation == 'git_merge';
+    final args = approval.arguments;
     final p = FlintPalette.of(context);
     return FlintFadeIn(
       child: ListView(
         children: [
           _card([
-            _title('确认清理工作树？'),
-            _branch(approval.arguments[2]),
+            _title(merge ? '审批合入 · ${args[4]}' : '确认清理工作树？'),
+            if (merge) ...[
+              Text(
+                '${args[2]} → ${args[4]}',
+                style: FlintText.style(size: 12, monospace: true, color: p.fg),
+              ),
+              Text('${args[6]} · ${args[7]} 个提交 · ${args[8]} 个文件'),
+              _delta(int.parse(args[9]), int.parse(args[10])),
+              Text('目标提交  ${args[5]}'),
+              for (final commit in approval.commits)
+                Text('${commit.hash}  ${commit.subject}'),
+              for (final path in args.skip(11)) Text(path),
+            ] else
+              _branch(args[2]),
             Text(
               approval.target,
               style: FlintText.style(size: 12, monospace: true, color: p.fg),
@@ -633,9 +942,11 @@ class _WorktreeCockpitState extends State<WorktreeCockpit> {
                     onPressed: () => _run('正在取消', () => _resolve(false)),
                   ),
                   FlintButton(
-                    label: '确认清理',
-                    danger: true,
-                    onPressed: () => _run('正在清理工作树', () => _resolve(true)),
+                    label: merge ? '批准并合入' : '确认清理',
+                    primary: merge,
+                    danger: !merge,
+                    onPressed: () =>
+                        _run(merge ? '正在合入' : '正在清理工作树', () => _resolve(true)),
                   ),
                 ],
               ),
