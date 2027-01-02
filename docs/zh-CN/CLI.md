@@ -2,7 +2,9 @@
 
 [首页](../../README.zh-CN.md) · [English](../CLI.md) · **简体中文**
 
-[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [发送](#发送流式订阅与计量) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
+[快速上手](#快速上手) · [服务](#服务管理) · [工作区](#工作区与会话) · [发送](#发送流式订阅与计量) · [用量](#用量汇总) · [审批](#审批变更审查与回滚) · [Git](#git-工作树交付) · [设置](#mcp模板与快捷键) · [退出码](#退出码)
+
+`flint` 连接本地后台服务 `flint-daemon`，与桌面端共享会话、工作区、审批、用量统计和运行中的任务。脚本可用 `--json` 读取诊断结果和用量汇总。
 
 ## 快速上手
 
@@ -11,9 +13,12 @@
 3. 将返回的工作区 ID 代入 `flint new 1`。纯对话可用 `flint new`。将下方的 `chat-1` 替换为新会话 ID。发送模型请求前需[配置厂商和执行模型](USER_GUIDE.md#模型与上下文)。CLI 本身没有配置厂商的命令。
 
 ```sh
+flint doctor --json
 echo "Explain the project layout" | flint send chat-1 --mode ask --text
 flint history chat-1
 flint usage chat-1
+flint sessions export chat-1 --format txt
+flint usage --days 7 --json
 ```
 
 `send` 交互时读取一行，管道输入最多接受 65,536 字节的 UTF-8 文本。若列表返回 `next_before`，将其值传给 `--before` 可翻页。用 `flint --help`（或 `flint -h`）核对当前安装版本的语法，用 `flint --version` 查看 CLI 包版本。
@@ -24,9 +29,12 @@ flint usage chat-1
 
 | 命令 | 说明 |
 | --- | --- |
+| `flint doctor [--json]` | 检查本地存储、SQLite、后台服务连接、Git 版本，以及已配置的厂商、模型和 MCP 服务数量。出现警告或错误时退出码为 1。 |
 | `flint status` | 检查后台服务连通性、CLI 包版本、未归档会话数与工作区数 |
 | `flint server-info` | 查看运行中服务的包版本、可执行路径与 PID |
 | `flint daemon-stop [--force]` | 停止后台服务。有任务运行时拒绝停服，加 `--force` 可取消任务并停服。 |
+
+`doctor` 和用量汇总只读本地历史记录，不会启动后台服务或迁移数据库。后台服务停止时，连接检查会失败，仍可查询用量汇总。
 
 ### 工作区与会话
 
@@ -42,7 +50,12 @@ flint usage chat-1
 | `flint pin <SESSION> [--undo]` | 置顶或取消置顶会话 |
 | `flint delete <SESSION> --confirm` | 永久删除本地会话记录（保留磁盘源码） |
 | `flint search <QUERY> [--workspace ID] [--limit N] [--text]` | FTS5 全文检索会话标题与内容 |
+| `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | 按时间顺序脱敏导出会话记录。默认将 Markdown 写入标准输出，省略工具摘要和已记录的思考内容。 |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | 脱敏导出会话（默认 Markdown，运行中需等任务结束） |
+
+两个导出命令都要求本地后台服务正在运行且会话空闲。导出时不会连接模型厂商。后台服务会将文本与已配置的密钥比对，CLI 会遮盖含有可识别凭据或私密路径的字段。分享前请检查文本，尤其是选择导出的工具摘要和已记录的思考内容。
+
+使用 `sessions export` 时，加上 `--output FILE` 可将会话记录保存到文件。CLI 先在目标目录写入临时文件，写完后才会在目标路径显示完整文件。覆盖已有普通文件需要 `--force`。请使用本地路径，Windows 下不接受 UNC 路径。旧命令 `export` 默认覆盖已有文件并包含工具摘要。
 
 ### 发送、流式订阅与计量
 
@@ -52,7 +65,8 @@ flint usage chat-1
 | `flint history <SESSION> [--before N]` | 分页查看历史轮次 |
 | `flint events <SESSION> [--after N] [--follow]` | 读取一页 JSON，加 `--follow` 后每行输出一个事件 |
 | `flint terminal <SESSION> <TURN_ID> [--follow]` | 读取或持续查看托管终端输出 |
-| `flint usage <SESSION>` | 查看会话累计 Token 与费用汇总 |
+| `flint usage [--days N] [--json]` | 汇总本地会话、消息、请求、Token 和费用。别名 `flint stats` 接受相同选项。 |
+| `flint usage <SESSION>` | 查看会话累计 Token 与费用汇总。需要后台服务运行。 |
 | `flint cancel <SESSION> <TASK_ID>` | 请求停止指定任务 |
 
 执行方式与权限分别选择。
@@ -71,6 +85,14 @@ flint usage chat-1
 使用 `--text` 时，回复正文写入标准输出，进度和审批提示写入标准错误。`--detach` 返回含 `session_id`、`task_id`、`after` 的 JSON 回执，与 `--text` 合用时回执写入标准错误。提交后按 `Ctrl+C` 断开跟随，任务仍继续执行。需要取消时用 `flint cancel`。
 
 若未确认提交结果，先核对事件再决定是否重发。用 `flint events SESSION --after N --follow` 从已读的最后一个序号继续订阅。审批时请使用同一待处理事件中的任务和请求 ID。
+
+#### 用量汇总
+
+`flint usage` 和 `flint stats` 默认统计全部历史记录，包含空会话。为 `--days N` 指定正整数后，只统计最近 N × 24 小时内开始的轮次及其所属会话，排除开始时间缺失或在未来的轮次。
+
+用户和助手的每条非空消息各计一次。每个请求只计最新的用量快照。任一请求缺少某类 Token 计数时，JSON 中该类合计为 `null`。
+
+`costs.known` 按原币种汇总费用，分别列出上报金额和估算金额。金额为十进制字符串，费用为零的组显示 `"0"`。CLI 只显示由三个 ASCII 字母组成的币种代码，其余标签均会遮盖。缺少金额的请求单独计入 `costs.unknown_pricing_requests`。
 
 ### 审批、变更审查与回滚
 
@@ -115,6 +137,6 @@ flint usage chat-1
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 命令执行成功（同步 `send` 已完成，或 `--detach` 已成功受理） |
-| `1` | 运行时错误（无法连接 Daemon、输入为空或超限、服务拒绝、停服时存在活跃任务等） |
+| `1` | `doctor` 发现警告或错误，或命令发生运行时错误，例如无法连接后台服务、输入为空或超限、请求被拒绝或运行中的任务阻止停服 |
 | `2` | 参数或选项组合错误 |
 | `3` | 同步 `send` 的任务状态为失败（`Failed`）、取消（`Cancelled`）或超出预算（`BudgetExceeded`） |
