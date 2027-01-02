@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -57,6 +59,41 @@ final _hunkHeaderPattern = RegExp(
   return null;
 }
 
+// The streaming buffer freezes at line boundaries to bound parsing work.
+// A single table or fence still needs one layout, scroll position and copy
+// target. Source offsets distinguish those cuts from paragraph breaks.
+Iterable<ContentBlock> _readingBlocks(String text) sync* {
+  final source = text.replaceAll('\r\n', '\n');
+  final blocks = parseContentBlocks(source);
+  for (var i = 0; i < blocks.length; i++) {
+    final first = blocks[i];
+    var last = first;
+    while (last.text.length >= IncrementalBlockBuffer.maxActiveChars &&
+        i + 1 < blocks.length) {
+      final next = blocks[i + 1];
+      if (next.kind != first.kind) break;
+      if (first.kind == BlockKind.code) {
+        if (next.languageStart != first.languageStart) break;
+      } else if (next.sourceStart != last.sourceStart + last.text.length + 1 ||
+          !last.text.trimRight().endsWith('|') ||
+          !next.text.trimLeft().startsWith('|')) {
+        break;
+      }
+      last = blocks[++i];
+    }
+    yield identical(first, last)
+        ? first
+        : ContentBlock(
+            kind: first.kind,
+            language: first.language,
+            text: source.substring(
+              first.sourceStart,
+              last.sourceStart + last.text.length,
+            ),
+          );
+  }
+}
+
 /// Crisp monochrome Markdown renderer with bordered fenced code blocks,
 /// line numbers, tables, lists, quotes, selection-safe inline code pills,
 /// and animated copy buttons.
@@ -68,12 +105,7 @@ class FlintMarkdown extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final buffer = IncrementalBlockBuffer()..push('$text\n');
-    final blocks = [...buffer.frozen];
-    final tail = buffer.currentActive();
-    if (tail != null && tail.text.trim().isNotEmpty) {
-      blocks.add(tail);
-    }
+    final blocks = _readingBlocks(text).toList();
     if (blocks.isEmpty) {
       return Text(
         text,
@@ -100,6 +132,72 @@ class FlintMarkdown extends StatelessWidget {
   }
 }
 
+// Keep the theme's contrast without carrying the chrome's blue tint into
+// syntax tokens, the line-number gutter or the table header.
+FlintPalette _readingPalette(BuildContext context) {
+  final p = FlintPalette.of(context);
+  Color gray(Color c) => c.withValues(green: c.r, blue: c.r);
+  return p.copyWith(
+    bg: gray(p.bg),
+    sidebar: gray(p.sidebar),
+    surface: gray(p.surface),
+    hover: gray(p.hover),
+    fg: gray(p.fg),
+    muted: gray(p.muted),
+  );
+}
+
+Widget _blockFrame(FlintPalette p, Color color, Widget child) => Container(
+  decoration: BoxDecoration(
+    color: color,
+    borderRadius: BorderRadius.circular(10),
+    border: p.hairline,
+  ),
+  child: ClipRRect(borderRadius: BorderRadius.circular(9), child: child),
+);
+
+/// A single draggable thumb, independent of the transcript's vertical scroll.
+class _HorizontalScroll extends StatefulWidget {
+  const _HorizontalScroll({required this.child, this.padding});
+
+  final Widget child;
+  final EdgeInsets? padding;
+
+  @override
+  State<_HorizontalScroll> createState() => _HorizontalScrollState();
+}
+
+class _HorizontalScrollState extends State<_HorizontalScroll> {
+  final _controller = ScrollController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ScrollConfiguration(
+    behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+    child: RawScrollbar(
+      controller: _controller,
+      thumbVisibility: true,
+      interactive: true,
+      thumbColor: const Color(0x73808080),
+      thickness: 4,
+      radius: const Radius.circular(2),
+      crossAxisMargin: 3,
+      mainAxisMargin: 6,
+      child: SingleChildScrollView(
+        controller: _controller,
+        scrollDirection: Axis.horizontal,
+        padding: widget.padding,
+        child: widget.child,
+      ),
+    ),
+  );
+}
+
 class _CodeBlock extends StatelessWidget {
   const _CodeBlock({
     required this.language,
@@ -113,125 +211,116 @@ class _CodeBlock extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
+    final p = _readingPalette(context);
     final dark = Theme.of(context).brightness == Brightness.dark;
     final cleanCode = code.endsWith('\n')
         ? code.substring(0, code.length - 1)
         : code;
-    final lines = cleanCode.isEmpty ? const [''] : cleanCode.split('\n');
-    final lineCount = lines.length;
-    final scale = FlintDisplay.scaleOf(context);
-    final fontSize = (compact ? 12.0 : 13.5) * scale;
-    final gutterDigits = lineCount.toString().length.clamp(2, 5);
+    final lineCount = '\n'.allMatches(cleanCode).length + 1;
+    final fontSize = (compact ? 12.0 : 13.5) * FlintDisplay.scaleOf(context);
+    final numberStyle = FlintText.code.copyWith(
+      fontSize: fontSize,
+      color: p.muted,
+    );
+    // CJK fallback glyphs and bold tokens must not shift the next line
+    // relative to its number.
+    final strut = StrutStyle.fromTextStyle(numberStyle, forceStrutHeight: true);
     final gutterWidth =
         FlintDisplay.lineNumberWidth(
           context,
-          gutterDigits,
+          lineCount.toString().length.clamp(2, 5),
           fontSize,
-          digitWidth: 8,
+          digitWidth: MediaQuery.textScalerOf(context).scale(fontSize * 0.65),
         ) +
-        18;
-    final label = language.trim().isEmpty ? 'code' : language.trim();
+        24;
 
-    final content = ClipRRect(
-      borderRadius: BorderRadius.circular(10),
-      child: Container(
-        decoration: BoxDecoration(
-          color: p.sidebar,
-          borderRadius: BorderRadius.circular(10),
-          border: p.hairline,
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: const BorderRadius.vertical(
-                  top: Radius.circular(9),
-                ),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
-                child: Row(
-                  spacing: 8,
-                  children: [
-                    Expanded(
-                      child: Row(
-                        spacing: 8,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FlintText.style(
-                                size: 12,
-                                weight: FontWeight.w500,
-                                color: p.fg,
-                                monospace: true,
-                              ),
-                            ),
-                          ),
-                          Text(
-                            '$lineCount 行',
+    final content = _blockFrame(
+      p,
+      p.sidebar,
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: p.surface,
+              border: Border(bottom: BorderSide(color: p.divider)),
+            ),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(14, 5, 6, 5),
+              child: Row(
+                spacing: 10,
+                children: [
+                  Expanded(
+                    child: Row(
+                      spacing: 10,
+                      children: [
+                        Flexible(
+                          child: Text(
+                            language.trim().isEmpty ? 'code' : language.trim(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
                             style: FlintText.style(
-                              size: 11,
-                              color: p.muted,
+                              size: 12,
+                              weight: FontWeight.w600,
+                              color: p.fg,
                               monospace: true,
                             ),
                           ),
-                        ],
-                      ),
-                    ),
-                    _CopyChip(text: cleanCode),
-                  ],
-                ),
-              ),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 10),
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  SelectionContainer.disabled(
-                    child: Container(
-                      width: gutterWidth,
-                      padding: const EdgeInsets.only(right: 10),
-                      child: Text(
-                        [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
-                        textAlign: TextAlign.right,
-                        softWrap: false,
-                        style: FlintText.code.copyWith(
-                          fontSize: fontSize,
-                          height: 1.55,
-                          color: p.muted,
                         ),
-                      ),
+                        Text(
+                          '$lineCount 行',
+                          maxLines: 1,
+                          style: FlintText.style(size: 11.5, color: p.muted),
+                        ),
+                      ],
                     ),
                   ),
-                  Expanded(
-                    child: SingleChildScrollView(
-                      scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.symmetric(horizontal: 12),
-                      child: Text.rich(
-                        buildHighlightedCodeSpan(
-                          cleanCode,
-                          language: language,
-                          dark: dark,
-                          palette: p,
-                          fontSize: fontSize,
-                          height: 1.55,
-                        ),
-                        softWrap: false,
-                      ),
-                    ),
-                  ),
+                  _CopyChip(text: cleanCode, palette: p),
                 ],
               ),
             ),
-          ],
-        ),
+          ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SelectionContainer.disabled(
+                child: Container(
+                  width: gutterWidth,
+                  margin: const EdgeInsets.symmetric(vertical: 12),
+                  padding: const EdgeInsets.only(right: 11),
+                  decoration: BoxDecoration(
+                    border: Border(right: BorderSide(color: p.divider)),
+                  ),
+                  child: Text(
+                    [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
+                    textAlign: TextAlign.right,
+                    softWrap: false,
+                    strutStyle: strut,
+                    style: numberStyle,
+                  ),
+                ),
+              ),
+              Expanded(
+                child: _HorizontalScroll(
+                  // Reserve room inside the viewport for the thumb.
+                  padding: const EdgeInsets.fromLTRB(14, 12, 14, 16),
+                  child: Text.rich(
+                    buildHighlightedCodeSpan(
+                      cleanCode,
+                      language: language,
+                      dark: dark,
+                      palette: p,
+                      fontSize: fontSize,
+                      height: numberStyle.height!,
+                    ),
+                    softWrap: false,
+                    strutStyle: strut,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
     return FlintMessageTarget(
@@ -243,8 +332,9 @@ class _CodeBlock extends StatelessWidget {
 }
 
 class _CopyChip extends StatefulWidget {
-  const _CopyChip({required this.text});
+  const _CopyChip({required this.text, required this.palette});
   final String text;
+  final FlintPalette palette;
 
   @override
   State<_CopyChip> createState() => _CopyChipState();
@@ -254,55 +344,81 @@ class _CopyChipState extends State<_CopyChip> {
   bool _copied = false;
   bool _hovered = false;
 
+  Timer? _reset;
+
+  @override
+  void didUpdateWidget(_CopyChip oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.text != oldWidget.text) {
+      _reset?.cancel();
+      _copied = false;
+    }
+  }
+
+  @override
+  void dispose() {
+    _reset?.cancel();
+    super.dispose();
+  }
+
   Future<void> _copy() async {
-    await Clipboard.setData(ClipboardData(text: widget.text));
-    if (!mounted) return;
+    final text = widget.text;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted || widget.text != text) return;
+    _reset?.cancel();
     setState(() => _copied = true);
-    await Future<void>.delayed(const Duration(milliseconds: 1200));
-    if (mounted) setState(() => _copied = false);
+    _reset = Timer(const Duration(milliseconds: 1200), () {
+      setState(() => _copied = false);
+    });
   }
 
   @override
   Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
+    final p = widget.palette;
+    final color = _copied || _hovered ? p.fg : p.muted;
+    final duration = FlintMotion.resolve(
+      context,
+      const Duration(milliseconds: 160),
+    );
     return SelectionContainer.disabled(
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _copy,
-          child: AnimatedContainer(
-            duration: FlintMotion.fast,
-            height: FlintButtonSize.compact.height,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
-              borderRadius: BorderRadius.circular(7),
-            ),
-            child: AnimatedSwitcher(
-              duration: FlintMotion.fast,
-              transitionBuilder: (child, anim) =>
-                  FadeTransition(opacity: anim, child: child),
-              child: Row(
-                key: ValueKey(_copied),
-                mainAxisSize: MainAxisSize.min,
-                spacing: 5,
-                children: [
-                  FlintIcon(
-                    _copied ? FlintGlyph.check : FlintGlyph.copy,
-                    size: 13,
-                    color: _copied || _hovered ? p.fg : p.muted,
-                  ),
-                  Text(
-                    _copied ? '已复制' : '复制',
-                    style: FlintText.style(
-                      size: 12,
-                      color: _copied || _hovered ? p.fg : p.muted,
+      child: Semantics(
+        button: true,
+        liveRegion: _copied,
+        child: MouseRegion(
+          cursor: SystemMouseCursors.click,
+          onEnter: (_) => setState(() => _hovered = true),
+          onExit: (_) => setState(() => _hovered = false),
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _copy,
+            child: AnimatedContainer(
+              duration: duration,
+              height: FlintButtonSize.compact.height,
+              // Reserve the longer label's width so the header stays still.
+              width: 38 + MediaQuery.textScalerOf(context).scale(12) * 3,
+              decoration: BoxDecoration(
+                color: _hovered ? p.hover : p.hover.withValues(alpha: 0),
+                borderRadius: BorderRadius.circular(7),
+              ),
+              child: AnimatedSwitcher(
+                duration: duration,
+                child: Row(
+                  key: ValueKey(_copied),
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 5,
+                  children: [
+                    FlintIcon(
+                      _copied ? FlintGlyph.check : FlintGlyph.copy,
+                      size: 13,
+                      color: color,
                     ),
-                  ),
-                ],
+                    Text(
+                      _copied ? '已复制' : '复制',
+                      maxLines: 1,
+                      style: FlintText.style(size: 12, color: color),
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -505,65 +621,61 @@ class _MarkdownTable extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    final scale = FlintDisplay.scaleOf(context);
-    final cell = base.copyWith(fontSize: 13 * scale);
-    final table = ClipRRect(
-      borderRadius: BorderRadius.circular(8),
-      child: Table(
-        defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-        border: TableBorder(horizontalInside: BorderSide(color: p.divider)),
-        children: [
-          TableRow(
-            decoration: BoxDecoration(color: p.surface),
-            children: [
-              for (final h in header)
-                Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 7,
-                  ),
-                  child: _inlineText(
-                    context,
-                    h,
-                    cell.copyWith(fontWeight: FontWeight.w500),
-                    p,
-                  ),
-                ),
-            ],
-          ),
-          for (final row in rows)
-            TableRow(
-              children: [
-                for (var c = 0; c < header.length; c++)
-                  Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 7,
-                    ),
-                    child: _inlineText(
-                      context,
-                      c < row.length ? row[c] : '',
-                      cell,
-                      p,
-                    ),
-                  ),
-              ],
-            ),
-        ],
-      ),
+    final p = _readingPalette(context);
+    final size = 13 * FlintDisplay.scaleOf(context);
+    final glyph = MediaQuery.textScalerOf(context).scale(size);
+    final cell = base.copyWith(fontSize: size, color: p.fg);
+    final heading = FlintText.style(
+      size: size,
+      weight: FontWeight.w600,
+      height: base.height,
+      color: p.fg,
     );
-    if (scale == 1) return table;
-    // Keep at least three glyphs and the horizontal padding in each cell.
-    final glyph = MediaQuery.textScalerOf(context).scale(cell.fontSize!);
-    final minWidth = header.length * (20 + 3 * glyph);
-    return LayoutBuilder(
-      builder: (context, bounds) => bounds.maxWidth >= minWidth
-          ? table
-          : SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: SizedBox(width: minWidth, child: table),
+
+    TableRow buildRow(List<String> cells, {bool isHeader = false}) => TableRow(
+      decoration: isHeader ? BoxDecoration(color: p.surface) : null,
+      children: [
+        for (var c = 0; c < header.length; c++)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: _inlineText(
+              context,
+              c < cells.length ? cells[c] : '',
+              isHeader ? heading : cell,
+              p,
             ),
+          ),
+      ],
+    );
+
+    final table = Table(
+      // Size to content, but wrap long identifiers and leave room for at
+      // least seven full-width glyphs even at the smallest reading width.
+      defaultColumnWidth: MaxColumnWidth(
+        FixedColumnWidth(24 + 7.5 * glyph),
+        MinColumnWidth(
+          FixedColumnWidth(24 + 22 * glyph),
+          const IntrinsicColumnWidth(),
+        ),
+      ),
+      defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+      border: TableBorder(horizontalInside: BorderSide(color: p.divider)),
+      children: [
+        buildRow(header, isHeader: true),
+        for (final row in rows) buildRow(row),
+      ],
+    );
+    return _blockFrame(
+      p,
+      p.bg,
+      LayoutBuilder(
+        builder: (context, bounds) => _HorizontalScroll(
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minWidth: bounds.maxWidth),
+            child: table,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -742,9 +854,23 @@ bool _isTableSep(String line) {
       );
 }
 
-List<String> _splitRow(String line) => [
-  for (final s in line.substring(1, line.length - 1).split('|')) s.trim(),
-];
+List<String> _splitRow(String line) {
+  final cells = <String>[];
+  var start = 1;
+  // Skip escaped separators and pipes inside paired inline code markers.
+  for (var i = 1; i < line.length; i++) {
+    if (line[i] == '`') {
+      final end = line.indexOf('`', i + 1);
+      if (end != -1) i = end;
+    } else if (line[i] == '\\' && i + 1 < line.length - 1) {
+      i++;
+    } else if (line[i] == '|') {
+      cells.add(line.substring(start, i).trim().replaceAll(r'\|', '|'));
+      start = i + 1;
+    }
+  }
+  return cells;
+}
 
 enum _DiffRowKind { context, added, removed, hunk, meta }
 
