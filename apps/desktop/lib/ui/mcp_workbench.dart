@@ -128,86 +128,107 @@ class _McpWorkbenchState extends State<_McpWorkbench>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Row(
-            spacing: 8,
+            spacing: 12,
             children: [
-              Flexible(
-                child: Text(
-                  server.id,
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                  style: FlintText.style(
-                    size: 15,
-                    weight: FontWeight.w600,
-                    color: p.fg,
-                  ),
-                ),
-              ),
               Expanded(
-                child: Text(
-                  widget.scope,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: muted,
+                child: Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    Text(
+                      server.id,
+                      style: FlintText.style(
+                        size: 15,
+                        weight: FontWeight.w600,
+                        color: p.fg,
+                      ),
+                    ),
+                    Tooltip(
+                      message: widget.scope,
+                      child: Text(
+                        widget.scope,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: muted,
+                      ),
+                    ),
+                    Text(
+                      server.endpoint != null ? 'SSE' : 'stdio',
+                      style: muted,
+                    ),
+                    if (server.readOnly) Text('只读', style: muted),
+                  ],
                 ),
               ),
-              Text(server.endpoint != null ? 'SSE' : 'stdio', style: muted),
-              if (server.readOnly) Text('只读', style: muted),
               FlintButton(
                 icon: FlintGlyph.trash,
                 tooltip: '解绑 MCP 服务',
-                iconSize: 15,
+                danger: true,
                 onPressed: _busy ? null : widget.onRemove,
               ),
             ],
           ),
+          const SizedBox(height: 8),
           Text(
             server.endpoint ?? [server.program, ...server.arguments].join(' '),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: FlintText.style(size: 12, color: p.muted, monospace: true),
+            style: FlintText.style(
+              size: 12,
+              color: p.muted,
+              monospace: true,
+              height: 1.5,
+            ),
           ),
           const SizedBox(height: 12),
           Wrap(
             crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 10,
+            spacing: 8,
             runSpacing: 8,
             children: [
               DecoratedBox(
                 decoration: BoxDecoration(
-                  color: online ? p.fg : p.elevated,
-                  borderRadius: BorderRadius.circular(20),
+                  color: online ? p.accentSurface : p.bg,
+                  borderRadius: BorderRadius.circular(8),
                 ),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
+                    horizontal: 8,
                     vertical: 4,
                   ),
                   child: Text(
                     status,
                     style: FlintText.style(
                       size: 12,
-                      color: online ? p.bg : p.fg,
+                      color: p.fg,
+                      monospace: true,
                     ),
                   ),
                 ),
               ),
               if (health?.latencyMs case final ms?)
-                Text('$ms 毫秒', style: muted),
+                Text(
+                  '$ms 毫秒',
+                  style: FlintText.style(
+                    size: 12,
+                    monospace: true,
+                    color: p.muted,
+                  ),
+                ),
               FlintButton(
                 label: _testing ? '测试中…' : '测试连接',
                 size: FlintButtonSize.toolbar,
                 tonal: true,
-                fontSize: 13,
                 onPressed: _busy ? null : _inspect,
               ),
               if (online && tools.isNotEmpty)
                 FlintButton(
                   label: '工具列表',
+                  tonal: true,
+                  selected: _expanded,
                   size: FlintButtonSize.toolbar,
                   trailingIcon: _expanded
                       ? FlintGlyph.chevronDown
                       : FlintGlyph.chevronRight,
-                  fontSize: 13,
                   onPressed: () => setState(() => _expanded = !_expanded),
                 ),
             ],
@@ -215,24 +236,26 @@ class _McpWorkbenchState extends State<_McpWorkbench>
           if (_saveError ?? health?.lastError case final error?)
             Padding(
               padding: const EdgeInsets.only(top: 8),
-              child: Text(error, style: muted),
+              child: Semantics(
+                liveRegion: true,
+                child: Text(error, style: muted),
+              ),
             ),
           FlintAccordion(
             expanded: _expanded,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 12,
-              children: [
-                const SizedBox.shrink(),
-                Text(
-                  _saving ? '正在保存…' : '已启用 $enabled 个工具。关闭后，模型无法调用该工具。',
-                  style: muted,
-                ),
-                for (final tool in tools) ...[
-                  ColoredBox(color: p.active, child: const SizedBox(height: 1)),
-                  _toolRow(tool, p),
+            child: Padding(
+              padding: const EdgeInsets.only(top: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 12,
+                children: [
+                  Text(
+                    _saving ? '正在保存…' : '已启用 $enabled 个工具。关闭后，模型无法调用该工具。',
+                    style: muted,
+                  ),
+                  for (final tool in tools) _toolRow(tool, p),
                 ],
-              ],
+              ),
             ),
           ),
         ],
