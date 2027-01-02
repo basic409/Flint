@@ -159,7 +159,6 @@ void main() {
         'setHideToTray',
         'readClipboardImage',
       };
-      // pickImages is available on all hosts but is not invoked by the shell.
       const native = {...common, 'pickImages'};
       const unix = {...native, 'startDaemon'};
       expect(names(windows, r'method\s*[!=]=\s*"(\w+)"'), native);
@@ -169,9 +168,9 @@ void main() {
       expect(
         names(
           '$main\n$shell',
-          r"_windowChannel\s*\.invokeMethod<[^>]+>\(\s*'(\w+)'",
+          r"_windowChannel\s*\.invoke(?:List)?Method<[^>]+>\(\s*'(\w+)'",
         ),
-        {...common, 'startDaemon'},
+        unix,
       );
       for (final host in [windows, gtk, cocoa]) {
         expect(host, contains('"$channel"'));

@@ -1,6 +1,6 @@
 use flint_protocol::{Confidence, CostSnapshot, Usage, UsageAmount, UsageAmounts, WireU64};
 use rust_decimal::Decimal;
-use std::{collections::BTreeMap, str::FromStr};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 const TOKENS_PER_MILLION: u32 = 1_000_000;
@@ -76,13 +76,7 @@ impl Rates {
         let (Some(input), Some(read), Some(write)) = (self.input, self.read, self.write) else {
             return Ok(false);
         };
-        Ok(read < input
-            && write
-                .checked_add(read)
-                .ok_or(AccountingError::ArithmeticOverflow)?
-                < input
-                    .checked_add(input)
-                    .ok_or(AccountingError::ArithmeticOverflow)?)
+        Ok(read < input && exact_add(write, read)? < exact_add(input, input)?)
     }
 }
 
@@ -150,14 +144,9 @@ impl TurnBudget {
         let multiplier = parse_decimal("multiplier", &quote.multiplier)?;
         let mut known = Decimal::ZERO;
         for amount in amounts.into_iter().flatten() {
-            known = known
-                .checked_add(amount)
-                .ok_or(AccountingError::ArithmeticOverflow)?;
+            known = exact_add(known, amount)?;
         }
-        let total = known
-            .checked_mul(exchange)
-            .and_then(|v| v.checked_mul(multiplier))
-            .ok_or(AccountingError::ArithmeticOverflow)?;
+        let total = exact_mul(exact_mul(known, exchange)?, multiplier)?;
         self.reserved = Some(total);
         Ok(total <= self.remaining)
     }
@@ -251,10 +240,7 @@ struct CurrencyAccumulator {
 impl CurrencyAccumulator {
     fn include(&mut self, amount: &str, confidence: &Confidence) -> Result<(), AccountingError> {
         let amount = parse_decimal("cost", amount)?;
-        self.amount = self
-            .amount
-            .checked_add(amount)
-            .ok_or(AccountingError::ArithmeticOverflow)?;
+        self.amount = exact_add(self.amount, amount)?;
         self.priced_requests = self
             .priced_requests
             .checked_add(1)
@@ -568,10 +554,7 @@ pub fn calculate_cost_snapshot(
             billable_cost(output, rates.output)?,
         ])?
     {
-        let converted = cost
-            .checked_mul(exchange_rate)
-            .and_then(|value| value.checked_mul(multiplier))
-            .ok_or(AccountingError::ArithmeticOverflow)?;
+        let converted = exact_mul(exact_mul(cost, exchange_rate)?, multiplier)?;
         original_cost = Some(cost.to_string());
         display_cost = Some(converted.to_string());
         confidence = Confidence::Estimated;
@@ -616,6 +599,38 @@ fn normalized_counts(usage: &Usage) -> Result<Option<(u32, u32, u32, u32)>, Acco
     Ok(Some((uncached, cache_read, cache_write, output)))
 }
 
+// Decimal's checked operations can still drop fractional digits to fit the
+// mantissa. Never publish a rounded charge or use one for budget admission.
+fn exact_add(left: Decimal, right: Decimal) -> Result<Decimal, AccountingError> {
+    let sum = left
+        .checked_add(right)
+        .ok_or(AccountingError::ArithmeticOverflow)?;
+    if sum.scale() < left.scale().max(right.scale())
+        && sum.checked_sub(left.max(right)) != Some(left.min(right))
+    {
+        return Err(AccountingError::PrecisionLimit);
+    }
+    Ok(sum)
+}
+
+fn exact_mul(left: Decimal, right: Decimal) -> Result<Decimal, AccountingError> {
+    let product = left
+        .checked_mul(right)
+        .ok_or(AccountingError::ArithmeticOverflow)?;
+    let scale = left.scale() + right.scale();
+    if product.scale() < scale && !left.is_zero() && !right.is_zero() {
+        // A shorter scale is exact only if the discarded digits were zero.
+        let units = left.mantissa().checked_mul(right.mantissa());
+        let restored = 10_i128
+            .checked_pow(scale - product.scale())
+            .and_then(|factor| product.mantissa().checked_mul(factor));
+        if units.is_none() || units != restored {
+            return Err(AccountingError::PrecisionLimit);
+        }
+    }
+    Ok(product)
+}
+
 fn billable_cost(tokens: u32, price: Option<Decimal>) -> Result<Option<Decimal>, AccountingError> {
     if tokens == 0 {
         return Ok(Some(Decimal::ZERO));
@@ -623,9 +638,11 @@ fn billable_cost(tokens: u32, price: Option<Decimal>) -> Result<Option<Decimal>,
     let Some(price) = price else {
         return Ok(None);
     };
-    price
-        .checked_mul(Decimal::from(tokens))
-        .and_then(|value| value.checked_div(Decimal::from(TOKENS_PER_MILLION)))
+    if price.scale() + 6 > MAX_EXACT_SCALE {
+        return Err(AccountingError::PrecisionLimit);
+    }
+    exact_mul(price, Decimal::from(tokens))?
+        .checked_div(Decimal::from(TOKENS_PER_MILLION))
         .map(Some)
         .ok_or(AccountingError::ArithmeticOverflow)
 }
@@ -636,9 +653,7 @@ fn sum_cost(costs: [Option<Decimal>; 4]) -> Result<Option<Decimal>, AccountingEr
         let Some(cost) = cost else {
             return Ok(None);
         };
-        total = total
-            .checked_add(cost)
-            .ok_or(AccountingError::ArithmeticOverflow)?;
+        total = exact_add(total, cost)?;
     }
     Ok(Some(total))
 }
@@ -651,7 +666,8 @@ fn parse_optional_price(
 }
 
 fn parse_decimal(field: &'static str, value: &str) -> Result<Decimal, AccountingError> {
-    let decimal = Decimal::from_str(value).map_err(|_| AccountingError::InvalidDecimal(field))?;
+    let decimal =
+        Decimal::from_str_exact(value).map_err(|_| AccountingError::InvalidDecimal(field))?;
     if decimal < Decimal::ZERO {
         return Err(AccountingError::NegativeValue(field));
     }
@@ -782,10 +798,10 @@ mod tests {
                 quote
                     .original_cost
                     .as_deref()
-                    .map(Decimal::from_str)
+                    .map(Decimal::from_str_exact)
                     .transpose()
                     .expect("amount"),
-                Some(Decimal::from_str(expected).expect("expected"))
+                Some(Decimal::from_str_exact(expected).expect("expected"))
             );
         }
         let mut budget = TurnBudget::new(1123);

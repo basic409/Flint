@@ -118,7 +118,8 @@ function Test-ReleaseArchive {
     $reader = [IO.File]::OpenText($SumsPath)
     try {
         while ($null -ne ($line = $reader.ReadLine())) {
-            if ($line -cnotmatch '\A([a-f0-9]{64})  (.+)\z' -or $hashes.ContainsKey($Matches[2])) {
+            if (!$line.Length) { continue }
+            if ($line -cnotmatch '\A([a-fA-F0-9]{64}) [ *](?:\./)?(.+)\z' -or $hashes.ContainsKey($Matches[2])) {
                 throw 'Invalid or duplicate entry in SHA256SUMS.txt'
             }
             $hashes.Add($Matches[2], $Matches[1])

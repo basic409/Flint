@@ -448,8 +448,11 @@ void main() {
             .map((box) => box.decoration)
             .whereType<BoxDecoration>()
             .singleWhere(
-              (box) => box.shape == BoxShape.circle && box.border != null,
+              (box) =>
+                  box.borderRadius == BorderRadius.circular(18) &&
+                  box.border != null,
             );
+        expect(find.text('回到最新'), findsOneWidget);
         expect(ring.border!.top.width, 1);
         final color = ring.border!.top.color;
         expect(color, FlintPalette.of(tester.element(jump)).divider);

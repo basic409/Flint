@@ -44,6 +44,20 @@ sha256sum -c SHA256SUMS.txt      # Linux
 shasum -a 256 -c SHA256SUMS.txt  # macOS
 ```
 
+On Windows, use the five-file Python verification command below for the
+complete release. To check one file, replace the sample name with its exact
+release filename and run either command in PowerShell.
+
+```powershell
+$file = 'Flint-v1.2.3-rc.1-windows-x64.zip'
+(Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+certutil -hashfile $file SHA256
+```
+
+Compare the hexadecimal digest with the line for that exact filename in the
+published list. Ignore letter case and spaces between bytes. Neither command
+checks the list itself. Keep the original list for full verification.
+
 If a file is missing or a checksum differs, check the version and rerun the
 affected build before publishing.
 
@@ -61,28 +75,49 @@ The documentation check verifies local anchors, language links and matching guid
 
 ## Render and verify manifests locally
 
-Run these commands from the repository root with verified files in `dist/`. The last command requires Ruby.
+For a local build, copy the four verified Windows and Unix artifacts into a
+clean `dist/` directory. Run from the repository root and replace `1.2.3-rc.1`
+with the version without a leading `v`. The last command requires Ruby.
 
 ```bash
 python -m unittest packaging/test_packaging.py -v
 python packaging/render-manifests.py --dry-run
+python packaging/release-checksums.py --version 1.2.3-rc.1
+python packaging/release-checksums.py --version 1.2.3-rc.1 --verify
 python packaging/render-manifests.py --version 1.2.3-rc.1 \
   --checksums-file dist/SHA256SUMS.txt --output-dir dist/manifests --verify-output
 ruby -c dist/manifests/homebrew/flint.rb
 ```
 
-The `--dry-run` option checks the manifests without writing files. For the example above, use the combined checksums
-for `1.2.3-rc.1`. Each line contains 64 hexadecimal digits, two spaces and a
-top-level filename. The renderer also accepts the binary marker (a space and
-`*`) and an optional `./` prefix. It reads the digests from the list, so verify
-the downloads first.
+Package the generated files, add the fifth checksum and verify all five files.
+
+```bash
+(cd dist/manifests && python -m zipfile -c ../Flint-v1.2.3-rc.1-manifests.zip winget scoop homebrew)
+python packaging/release-checksums.py --version 1.2.3-rc.1 --include-manifests
+python packaging/release-checksums.py --version 1.2.3-rc.1 --include-manifests --verify
+```
+
+For downloaded releases, use the published `SHA256SUMS.txt` and run only the
+last verification command. Use `--artifact-dir` to select another directory.
+Verification compares the exact filename set in the list and hashes each file.
+Generation sorts by filename, rejects missing, empty or linked files and
+refuses to replace a conflicting list. Use a fresh directory for a new build.
+
+The `--dry-run` option checks the manifests without writing files.
+Each checksum line contains 64 hexadecimal digits, two spaces and a
+top-level filename. The generator writes lowercase ASCII with LF endings.
+The Python verifier and renderer also accept uppercase digests, CRLF, a binary
+marker (a space and `*`), an optional `./` prefix, and UTF-8 or UTF-16LE with a BOM.
+Use direct local paths without linked directories or parent traversal.
+The renderer reads the digests from the list, so verify the downloads first.
 
 The renderer checks syntax, versions, download URLs, hashes and unresolved
 placeholders. With `--verify-output`, it rejects extra files in the three
 manifest subdirectories and reads back each generated file. The workflow also
-runs Ruby's syntax checker. The Winget file contains three YAML documents for
-review. Split them into separate files before submitting to Winget. The workflow
-does not publish to package registries.
+runs Ruby's syntax checker. The workflow keeps three Winget YAML documents in
+one file for review. To generate separate version, locale and installer files,
+add `--split-winget` to the rendering command and use a fresh output directory.
+The workflow does not publish to package registries.
 
 `--checksums` remains an alias for `--checksums-file`. To override an entry,
 supply its independently verified digest with `--windows-installer-sha256`,

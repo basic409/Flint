@@ -130,7 +130,7 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"GetPriceCatalog"}))?;
     cases.valid::<DesktopReply>(json!({"type":"PriceCatalog","entries":[{
         "provider":"openai","model_id":"gpt-4o","input_price":"2.5","output_price":"10",
-        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2026-12"
+        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2027-01"
     }]}))?;
     for command in ["DetectStopHookPresets", "GetStopHook", "ClearStopHook"] {
         cases.valid::<DesktopCommand>(json!({"type":command,"workspace_id":7}))?;
