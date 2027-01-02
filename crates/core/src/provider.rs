@@ -59,9 +59,9 @@ pub enum ByokError {
     Transport,
     #[error("provider request timed out")]
     TimedOut,
-    #[error("provider returned HTTP status {status}")]
+    #[error("HTTP {status}，{}", crate::retry::status_diagnostic(*.status))]
     HttpStatus { status: u16, retryable: bool },
-    #[error("provider returned error {code}")]
+    #[error("{}", provider_diagnostic(.code).1)]
     ProviderError { code: String, retryable: bool },
     #[error("provider emitted too many events in one network chunk")]
     EventBurst,
@@ -183,7 +183,10 @@ impl ByokSseDecoder {
         if self.terminal {
             return Ok(Vec::new());
         }
-        let frames = self.framing.push(chunk)?;
+        let frames = self
+            .framing
+            .push(chunk)
+            .inspect_err(|_| self.output_started = true)?;
         self.decode_frames(frames)
     }
 
@@ -206,7 +209,10 @@ impl ByokSseDecoder {
         if self.terminal {
             return Ok(Vec::new());
         }
-        let frames = self.framing.finish()?;
+        let frames = self
+            .framing
+            .finish()
+            .inspect_err(|_| self.output_started = true)?;
         self.decode_frames(frames)
     }
 
@@ -224,12 +230,16 @@ impl ByokSseDecoder {
 
     fn decode_frames(&mut self, frames: Vec<SseFrame>) -> Result<Vec<ProviderEvent>, ByokError> {
         let mut events = Vec::new();
-        for frame in frames {
+        let mut frames = frames.into_iter();
+        while let Some(frame) = frames.next() {
             events.extend(self.decode_frame(frame)?);
             if matches!(
                 events.last(),
                 Some(ProviderEvent::Finished { .. } | ProviderEvent::Error { .. })
             ) {
+                // Framing already consumed the entire chunk. Never replay if
+                // a terminal error would hide a subsequent complete frame.
+                self.output_started |= !frames.as_slice().is_empty();
                 self.terminal = true;
                 break;
             }
@@ -254,13 +264,20 @@ impl ByokSseDecoder {
 
     fn decode_frame(&mut self, frame: SseFrame) -> Result<Vec<ProviderEvent>, ByokError> {
         if self.format == ProviderFormat::OpenAiCompatible && frame.data.trim() == "[DONE]" {
+            self.output_started = true;
             return self.terminal_events();
         }
         if frame.data.trim().is_empty() {
+            // At EOF even a truncated field name can dispatch an empty
+            // frame. Keep the replay barrier after framing drains its buffer.
+            self.output_started = true;
             return Ok(Vec::new());
         }
-        let value: Value = serde_json::from_str(&frame.data)
-            .map_err(|error| ByokError::Json(error.to_string()))?;
+        let value: Value = serde_json::from_str(&frame.data).map_err(|error| {
+            // A truncated JSON value at EOF may already contain output.
+            self.output_started = true;
+            ByokError::Json(error.to_string())
+        })?;
         if HEALTH.get().is_some() {
             self.health
                 .observe(self.format, &self.metadata.model, &value);
@@ -277,16 +294,19 @@ impl ByokSseDecoder {
         // long before a public event exists. Only a standalone error or a
         // heartbeat can still precede a safe replay.
         if !self.output_started {
-            let error_only = matches!(decoded.as_deref(), Ok([ProviderEvent::Error { .. }]))
-                && value["usage"].is_null()
-                && value["delta"].is_null()
-                && value["choices"].as_array().is_none_or(Vec::is_empty)
-                && value["response"]["usage"].is_null()
-                && value["response"]["output"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty);
-            let heartbeat = self.format == ProviderFormat::Anthropic && value["type"] == "ping";
-            self.output_started = !error_only && !heartbeat;
+            let event = frame.event.as_deref();
+            let control_only = match decoded.as_deref() {
+                Ok([ProviderEvent::Error { .. }]) => {
+                    event.is_none_or(error_kind) && error_fields_only(&value)
+                }
+                Ok([]) if self.format == ProviderFormat::Anthropic => {
+                    matches!(event, None | Some("ping"))
+                        && value["type"] == "ping"
+                        && value.as_object().is_some_and(|fields| fields.len() == 1)
+                }
+                _ => false,
+            };
+            self.output_started = !control_only;
         }
         decoded
     }
@@ -473,21 +493,64 @@ fn optional_u32(value: &Value, key: &str) -> Result<Option<u32>, ByokError> {
         .map_err(|_| ByokError::InvalidField(key.into()))
 }
 
+fn error_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "error" | "response.failed" | "response.incomplete" | "response.cancelled"
+    )
+}
+
+// Decoders can prioritize an error over tool fragments, usage or text in
+// the same frame. Only known control metadata is safe to replay.
+fn error_fields_only(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else {
+        return false;
+    };
+    let scalar = |v: &Value| !v.is_object() && !v.is_array();
+    fields.iter().all(|(key, field)| {
+        field.is_null()
+            || match key.as_str() {
+                "type" => field.as_str().is_some_and(error_kind),
+                "response" => error_fields_only(field),
+                "error" => field.as_object().is_some_and(|error| {
+                    error.iter().all(|(key, value)| {
+                        matches!(
+                            key.as_str(),
+                            "type" | "code" | "message" | "param" | "retryable"
+                        ) && scalar(value)
+                    })
+                }),
+                "choices" | "output" => field.as_array().is_some_and(Vec::is_empty),
+                "code" | "message" | "param" | "retryable" | "model" | "top_p" | "id"
+                | "object" | "status" | "created_at" | "sequence_number" => scalar(field),
+                _ => false,
+            }
+    })
+}
+
+// Gateways can echo private headers in either the message or the code.
+fn provider_diagnostic(raw: &str) -> (&str, &'static str) {
+    if let Some(status) = crate::retry::provider_status(raw) {
+        return (raw, crate::retry::status_diagnostic(status));
+    }
+    match raw {
+        "context_length_exceeded" => (raw, "请求超出上下文窗口，请缩短输入。"),
+        "insufficient_quota" => (raw, "账户额度不足，请检查余额和配额。"),
+        "invalid_request_error" | "not_found_error" => {
+            (raw, "模型请求失败，请检查模型和请求参数。")
+        }
+        _ => ("provider_error", "模型服务返回错误，请检查模型和协议配置。"),
+    }
+}
+
 fn provider_error(value: &Value) -> Option<ProviderEvent> {
     let error = value.get("error")?;
-    let code = error_code(error).unwrap_or("provider_error").to_owned();
-    let message = error
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("provider returned an error")
-        .to_owned();
-    let retryable = error
-        .get("retryable")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (code, message) = provider_diagnostic(error_code(error).unwrap_or_default());
+    let retryable = error["retryable"] == true
+        && crate::retry::provider_status(code).is_some_and(crate::retry::transient_status);
     Some(ProviderEvent::Error {
-        code,
-        message,
+        code: code.into(),
+        message: message.into(),
         retryable,
     })
 }
@@ -512,4 +575,107 @@ fn error_code(error: &Value) -> Option<&str> {
         })
         .or(code)
         .or(kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ProviderFormat::{Anthropic, OpenAiCompatible, OpenAiResponses};
+
+    fn decoder(format: ProviderFormat) -> ByokSseDecoder {
+        ByokSseDecoder::new(
+            format,
+            StreamMetadata {
+                request_id: "req".into(),
+                provider: "test".into(),
+                model: "model".into(),
+                role: ModelRole::Executor,
+            },
+        )
+    }
+
+    #[test]
+    fn buffered_tool_blocks_replay_at_every_chunk_boundary() -> Result<(), ByokError> {
+        let data = concat!(
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"{\"}}]}}]}\r\n\r\n",
+            "data: {\"error\":{\"type\":\"overloaded_error\"}}\r\n\r\n",
+        ).as_bytes();
+        for split in 1..=data.len() {
+            let mut stream = decoder(OpenAiCompatible);
+            let mut events = stream.push(&data[..split])?;
+            assert!(stream.output_started(), "prefix length {split}");
+            events.extend(stream.push(&data[split..])?);
+            assert!(matches!(events.as_slice(), [ProviderEvent::Error { .. }]));
+            assert!(stream.output_started(), "after error at split {split}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn terminal_error_cannot_hide_an_already_received_frame() -> Result<(), ByokError> {
+        let error = "data: {\"error\":{\"code\":\"server_error\"}}\n\n";
+        for suffix in [
+            "d",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"once\"}}]}\n\n",
+            "data: {\"usage\":{\"completion_tokens\":1}}\n\n",
+            "event: content_block_start\n\n",
+        ] {
+            let mut stream = decoder(OpenAiCompatible);
+            let events = stream.push(format!("{error}{suffix}").as_bytes())?;
+            assert!(matches!(events.as_slice(), [ProviderEvent::Error { .. }]));
+            assert!(stream.output_started(), "{suffix}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_standalone_control_frames_allow_replay() -> Result<(), ByokError> {
+        for (format, frame, started) in [
+            (Anthropic, r#"data: {"type":"ping"}"#, false),
+            (Anthropic, r#"data: {"type":"ping","message":"once"}"#, true),
+            (
+                OpenAiCompatible,
+                r#"data: {"model":"m","top_p":1,"error":{"type":"server_error"}}"#,
+                false,
+            ),
+            (
+                OpenAiResponses,
+                r#"data: {"type":"response.failed","response":{"output":[],"error":{"code":"server_error"}}}"#,
+                false,
+            ),
+            (
+                Anthropic,
+                r#"data: {"type":"ping","message":{"content":[{"type":"tool_use"}]}}"#,
+                true,
+            ),
+            (
+                Anthropic,
+                r#"data: {"type":"content_block_start","error":{"type":"overloaded_error"}}"#,
+                true,
+            ),
+            (
+                OpenAiResponses,
+                r#"data: {"type":"response.function_call_arguments.done","error":{"code":"server_error"}}"#,
+                true,
+            ),
+            (
+                OpenAiCompatible,
+                r#"data: {"error":{"type":"server_error"},"content":"once"}"#,
+                true,
+            ),
+            (
+                OpenAiCompatible,
+                r#"data: {"error":{"type":"server_error"},"message":{"tool_calls":[{}]}}"#,
+                true,
+            ),
+        ] {
+            let mut stream = decoder(format);
+            stream.push(format!("{frame}\n\n").as_bytes())?;
+            assert_eq!(stream.output_started(), started, "{frame}");
+        }
+        let mut stream = decoder(Anthropic);
+        stream.push(b"event: content_block_delta\ndata: {\"type\":\"ping\"}\n\n")?;
+        assert!(stream.output_started());
+        Ok(())
+    }
 }

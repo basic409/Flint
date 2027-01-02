@@ -1,27 +1,26 @@
 use super::{ByokError, ByokSseDecoder, ProviderEvent, optional_u32};
+use crate::retry;
 use serde_json::Value;
 
 fn classify_error(error: &Value, fallback: &'static str) -> ProviderEvent {
     let raw = super::error_code(error).unwrap_or(fallback);
-    let (code, retryable) = match raw {
-        "rate_limit_exceeded" | "rate_limit_error" | "too_many_requests" => {
-            ("rate_limit_exceeded", true)
-        }
-        "server_error"
-        | "upstream_error"
-        | "overloaded_error"
-        | "service_unavailable"
-        | "internal_error"
-        | "bad_gateway" => ("server_error", true),
-        "context_length_exceeded" => ("context_length_exceeded", false),
-        "insufficient_quota" => ("insufficient_quota", false),
-        "response.incomplete" | "gemini.incomplete" => (raw, false),
-        _ => (fallback, false),
+    let status = retry::provider_status(raw);
+    let retryable = status.is_some_and(retry::transient_status);
+    let code = match raw {
+        _ if status == Some(429) => "rate_limit_exceeded",
+        _ if retryable => "server_error",
+        "context_length_exceeded"
+        | "insufficient_quota"
+        | "response.incomplete"
+        | "gemini.incomplete" => raw,
+        _ => fallback,
     };
     // Error bodies can echo request headers and prompt text.
     ProviderEvent::Error {
         code: code.into(),
-        message: "provider did not complete the response".into(),
+        message: status
+            .map_or("模型服务未完成响应。", retry::status_diagnostic)
+            .into(),
         retryable,
     }
 }

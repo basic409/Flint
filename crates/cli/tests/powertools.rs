@@ -223,6 +223,113 @@ fn memory_views_resolve_roots_omit_bodies_and_leave_notes_intact() -> Result {
 }
 
 #[test]
+fn memory_commands_preserve_text_and_scope_across_the_full_lifecycle() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    let root = tmp.path().join("项目 根");
+    fs::create_dir(&root)?;
+    let path = root.to_str().expect("UTF-8");
+    invoke(endpoint, &["add-workspace", path], 0);
+    let other = tmp.path().join("other");
+    fs::create_dir(&other)?;
+    invoke(
+        endpoint,
+        &["add-workspace", other.to_str().expect("UTF-8")],
+        0,
+    );
+    let body = "第一行\n保留原始格式\t包括空格 ";
+    let memory = |args: &[&str], workspace: &str, code| {
+        let args = [&["memory"][..], args, &["--workspace", workspace, "--json"]].concat();
+        let output = invoke(endpoint, &args, code);
+        assert!(!output.contains("保留原始格式"));
+        if code == 0 {
+            assert_eq!(output.lines().count(), 1);
+            serde_json::from_str::<Value>(&output).expect("one object")
+        } else {
+            Value::String(output)
+        }
+    };
+    let note = |pinned, enabled| json!({"id": 1, "title": "工作流程", "pinned": pinned, "enabled": enabled});
+    assert_eq!(
+        memory(
+            &[
+                "add",
+                "工作流程",
+                "--disabled",
+                "--content",
+                body,
+                "--pinned"
+            ],
+            path,
+            0
+        ),
+        json!({"workspace_id": 1, "memory": note(true, false)})
+    );
+    memory(&["enable", "1"], "2", 4);
+    memory(&["remove", "1"], "2", 4);
+    for (verb, pinned, enabled) in [
+        ("unpin", false, false),
+        ("enable", false, true),
+        ("pin", true, true),
+        ("pin", true, true),
+        ("disable", true, false),
+    ] {
+        assert_eq!(
+            memory(&[verb, "1"], "1", 0),
+            json!({"workspace_id":1, "memory":note(pinned,enabled)})
+        );
+        assert_eq!(
+            memory(&["list"], path, 0)["memories"],
+            json!([note(pinned, enabled)])
+        );
+    }
+    let mut client = LocalHistoryClient::connect(endpoint)?;
+    let DesktopReply::WorkspaceMemories { memories, .. } =
+        client.command(&DesktopCommand::ListWorkspaceMemories { workspace_id: 1 })?
+    else {
+        panic!("expected saved memory")
+    };
+    assert_eq!(memories[0].content, body);
+    drop(client);
+    assert_eq!(
+        memory(&["remove", "1"], path, 0),
+        json!({"workspace_id":1, "removed_id":1})
+    );
+    assert_eq!(memory(&["list"], "1", 0)["memories"], json!([]));
+    for verb in ["pin", "unpin", "enable", "disable", "remove"] {
+        memory(&[verb, "1"], "1", 4);
+        for id in ["0", "01", "+1", "-1", "4294967296", "invalid-note-id"] {
+            let error = memory(&[verb, id], "1", 2);
+            assert!(error.as_str().is_some_and(|s| s.contains("前导零")));
+            assert!(!error.to_string().contains("invalid-note-id"));
+        }
+    }
+    let extra = memory(&["pin", "1", "--content", body], "1", 2);
+    assert!(!extra.to_string().contains("记忆 ID"));
+    let text = invoke(
+        endpoint,
+        &[
+            "memory",
+            "add",
+            "默认",
+            "--content",
+            body,
+            "--workspace",
+            "1",
+        ],
+        0,
+    );
+    assert!(text.contains("2\tfalse\ttrue\t默认") && !text.contains("保留原始格式"));
+    let rejected = memory(&["add", "拒绝", "--content", &"a".repeat(32)], "1", 1);
+    assert!(!rejected.to_string().contains("aaaa"));
+    let invalid = memory(&["add", "无效", "--content", &"界".repeat(2049)], "1", 2);
+    assert!(!invalid.to_string().contains("界"));
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn project_views_do_not_guess_an_unrelated_workspace_or_prune_unmanaged_files() -> Result {
     let tmp = tempfile::tempdir()?;
     let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
@@ -768,6 +875,17 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
         &["sessions", "show", "cha", "--json"],
         &["sessions", "export", "chat-1", "--format", "json"],
         &["memory", "list", "--workspace", "1", "--json"],
+        &[
+            "memory",
+            "add",
+            "title",
+            "--content",
+            "body",
+            "--workspace",
+            "1",
+        ],
+        &["memory", "pin", "1", "--workspace", "1"],
+        &["memory", "remove", "1", "--workspace", "1"],
         &["worktrees", "prune", "--workspace", "1", "--apply"],
     ] {
         let message = invoke(&endpoint, args, 3);
@@ -784,7 +902,16 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
     assert!(data["keyring_backend"].is_string());
     assert!(data["daemon_version"].is_null() && data["schema_version"].is_null());
     let checks = data["checks"].as_array().expect("checks");
-    for name in ["storage", "sqlite", "daemon", "keyring", "git", "catalog"] {
+    for name in [
+        "storage",
+        "sqlite",
+        "daemon",
+        "keyring",
+        "git",
+        "catalog",
+        "plugins",
+        "cli_engines",
+    ] {
         let check = checks
             .iter()
             .find(|item| item["name"] == name)
@@ -800,6 +927,9 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
         if name == "daemon" {
             assert_eq!(check["status"], "error");
             assert_eq!(check["repair_command"], "flint-daemon desktop-serve");
+        } else if name == "cli_engines" {
+            assert_eq!(check["status"], "warn");
+            assert_eq!(data["cli_engines"], Value::Null);
         }
     }
     for private in [
@@ -817,6 +947,103 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
 }
 
 #[test]
+fn doctor_counts_bad_manifests_and_missing_engines_without_exposing_inputs() -> Result {
+    use flint_protocol::{CliEngineKind, CliEngineProfile};
+
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("private-store");
+    let server = LocalHistoryServer::desktop(&store)?;
+    let endpoint = server.endpoint();
+    let good = store.join("plugins/private-bundle");
+    fs::create_dir_all(&good)?;
+    fs::write(
+        good.join("plugin.json"),
+        r#"{"name":"private-label","disabled":true}"#,
+    )?;
+    let healthy = report(endpoint, &["doctor", "--json"], 0);
+    assert_eq!(healthy["plugins"]["count"], 1);
+    assert_eq!(healthy["plugins"]["invalid_manifests"], 0);
+    assert_eq!(
+        healthy["cli_engines"],
+        json!({"count":0, "available":0, "unavailable":0})
+    );
+    for name in ["plugins", "cli_engines"] {
+        assert!(
+            healthy["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .any(|c| c["name"] == name && c["status"] == "ok")
+        );
+    }
+    let broken = store.join("plugins/private-broken");
+    fs::create_dir_all(&broken)?;
+    fs::write(broken.join("plugin.json"), "{private-malformed")?;
+    fs::create_dir_all(store.join("plugins/private-missing"))?;
+
+    // Pin a disposable local binary via the real desktop API, then remove it
+    // without changing its profile. No engine detection or model is needed.
+    let bin = tmp.path().join("bin");
+    fs::create_dir(&bin)?;
+    let program = bin.join(format!("private-program{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(env!("CARGO_BIN_EXE_flint"), &program)?;
+    LocalHistoryClient::connect(endpoint)?.command(&DesktopCommand::SaveCliEngineProfile {
+        profile: CliEngineProfile {
+            id: "private-id".into(),
+            name: "private-name".into(),
+            kind: CliEngineKind::Custom,
+            program: program.to_str().expect("local path").into(),
+            args: vec!["--private-arg".into()],
+            enabled: true,
+            detected_version: None,
+            verified_digest_short: None,
+        },
+    })?;
+    let found = report(endpoint, &["doctor", "--json"], 0);
+    assert_eq!(
+        found["cli_engines"],
+        json!({"count":1, "available":1, "unavailable":0})
+    );
+    fs::remove_file(&program)?;
+    let text = invoke(endpoint, &["doctor"], 0);
+    let strict = report(endpoint, &["doctor", "--strict", "--json"], 1);
+    assert_eq!(
+        strict["cli_engines"],
+        json!({"count":1, "available":0, "unavailable":1})
+    );
+    assert_eq!(strict["plugins"]["invalid_manifests"], 2);
+    assert_eq!(
+        strict["plugins"]["paths"],
+        json!([{"path":"<store>/plugins/<redacted>/plugin.json","count":2}])
+    );
+    for name in ["plugins", "cli_engines"] {
+        assert!(text.contains(&format!("[warn] {name}")));
+        assert!(
+            strict["checks"]
+                .as_array()
+                .expect("checks")
+                .iter()
+                .any(|c| c["name"] == name && c["status"] == "warn")
+        );
+    }
+    for output in [
+        text,
+        healthy.to_string(),
+        found.to_string(),
+        strict.to_string(),
+    ] {
+        assert!(!output.contains("private-"));
+    }
+    assert_eq!(
+        fs::read_to_string(broken.join("plugin.json"))?,
+        "{private-malformed"
+    );
+    assert!(!store.join("config.json").exists());
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn connected_daemon_without_a_store_path_reports_errors_in_both_modes() -> Result {
     let tmp = tempfile::tempdir()?;
     let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
@@ -825,6 +1052,9 @@ fn connected_daemon_without_a_store_path_reports_errors_in_both_modes() -> Resul
     for args in [&["doctor", "--json"][..], &["doctor", "--strict", "--json"]] {
         let data = report(&address, args, 1);
         assert_eq!(data["daemon_connected"], true);
+        // A desktop Sessions command could still return profiles here, but
+        // would also run maintenance. Only the read-only store may supply them.
+        assert_eq!(data["cli_engines"], Value::Null);
         assert_eq!(data["strict"], args.contains(&"--strict"));
         let checks = data["checks"].as_array().expect("checks");
         for name in ["storage", "sqlite"] {

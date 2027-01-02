@@ -23,8 +23,18 @@ const RULES: &[(&str, usize, &str)] = &[
     ("worktrees merge --strategy", 4, "merge squash"),
     ("worktrees preflight", 3, "--json"),
     ("worktrees prune", 2, "--workspace --apply --json"),
-    ("memory", 1, "list"),
+    ("memory", 1, "list add pin unpin enable disable remove"),
     ("memory list", 2, "--workspace --json"),
+    (
+        "memory add",
+        3,
+        "--content --pinned --disabled --workspace --json",
+    ),
+    ("memory pin", 3, "--workspace --json"),
+    ("memory unpin", 3, "--workspace --json"),
+    ("memory enable", 3, "--workspace --json"),
+    ("memory disable", 3, "--workspace --json"),
+    ("memory remove", 3, "--workspace --json"),
     ("plugins", 1, "list enable disable reset init"),
     ("plugins list", 2, "--workspace --json"),
     ("plugins enable", 3, "--workspace --json"),
@@ -153,7 +163,7 @@ const BASH: &str = r#"_flint() {
         prev=
     fi
     COMPREPLY=()
-    if [[ ( $first == plugins || $first == worktrees ) && $prev == --workspace ]]; then
+    if [[ ( $first == plugins || $first == worktrees || $first == memory ) && $prev == --workspace ]]; then
         compopt +o default -o dirnames 2>/dev/null
         return 0
     fi
@@ -168,7 +178,7 @@ _flint() {
     if (( n >= 6 )) && [[ $first == mcp && $words[CURRENT-2] == --arg ]]; then
         prev=
     fi
-    if [[ ( $first == plugins || $first == worktrees ) && $prev == --workspace ]]; then
+    if [[ ( $first == plugins || $first == worktrees || $first == memory ) && $prev == --workspace ]]; then
         _files -/
         return
     fi
@@ -184,7 +194,7 @@ _flint() {
 
 const SHARED: &str = r#"    local key="$first" word used=" "
     local -a choices
-    # A quoted query or tag may contain flag names.
+    # Quoted text may mention a flag without setting it.
     for word in "${prior[@]}"; do
         [[ $word == --* && $word != *' '* ]] && used+="$word "
     done
@@ -199,7 +209,7 @@ const SHARED: &str = r#"    local key="$first" word used=" "
     fi
     case "$prev" in
         --mode|--format|--scope|--strategy) key="$key $prev" ;;
-        --base|--turn|--title|--message|--arg|--days|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
+        --base|--turn|--title|--content|--message|--arg|--days|--before|--after|--limit|--tag|--add|--remove|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
     esac
     if [[ $key == 'git commit' && $used == *' --message '* ]] ||
        [[ $key == 'git discard' && $used == *' --confirm '* ]]; then
@@ -253,7 +263,7 @@ const FISH: &str = r#"function __flint_candidates
                     __fish_complete_directories (commandline -ct)
                 end
                 return
-            case --base --turn --title --message --arg --days --before --after --limit --tag --add --remove --output --approve --deny --allow-once --follow
+            case --base --turn --title --content --message --arg --days --before --after --limit --tag --add --remove --output --approve --deny --allow-once --follow
                 return
         end
     end
@@ -291,7 +301,7 @@ const FISH: &str = r#"function __flint_candidates
     end
 end
 complete -c flint -f -a '(__flint_candidates)'
-complete -c flint -f -n '__fish_seen_subcommand_from plugins; and string match -q -- --workspace (commandline -opc)[-1]' -a '(__fish_complete_directories)'
+complete -c flint -f -n '__fish_seen_subcommand_from plugins memory; and string match -q -- --workspace (commandline -opc)[-1]' -a '(__fish_complete_directories)'
 complete -c flint -F -n 'string match -q -- --output (commandline -opc)[-1]; or __fish_seen_subcommand_from add-workspace'
 "#;
 
@@ -309,13 +319,13 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
     }
     if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
         $prev = $words[-1]
-        if ($words[0] -in 'plugins','worktrees' -and $prev -eq '--workspace') {
+        if ($words[0] -in 'plugins','worktrees','memory' -and $prev -eq '--workspace') {
             [System.Management.Automation.CompletionCompleters]::CompleteFilename($wordToComplete) |
                 Where-Object { $_.ResultType -eq 'ProviderContainer' }
             return
         }
         if ($prev -in '--mode','--format','--scope','--strategy') { $key += ' ' + $prev }
-        elseif ($prev -in '--base','--turn','--title','--message','--arg','--days','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
+        elseif ($prev -in '--base','--turn','--title','--content','--message','--arg','--days','--before','--after','--limit','--tag','--add','--remove','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
     }
     if (($key -eq 'git commit' -and $words -contains '--message') -or
         ($key -eq 'git discard' -and $words -contains '--confirm')) { $key += ' reviewed' }

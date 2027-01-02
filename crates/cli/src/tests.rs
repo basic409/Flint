@@ -1702,7 +1702,7 @@ fn doctor_json_reports_each_offline_check_without_private_paths() -> Result<()> 
     let value: Value = serde_json::from_slice(&out)?;
     assert_eq!(value["ok"], false);
     assert_eq!(value["strict"], true);
-    assert_eq!(value["checks"].as_array().expect("checks").len(), 6);
+    assert_eq!(value["checks"].as_array().expect("checks").len(), 8);
     assert_eq!(value["schema_version"], 11);
     assert_eq!(value["catalog"]["providers"]["count"], 0);
     assert!(!value.to_string().contains("history.sqlite3"));

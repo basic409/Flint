@@ -88,6 +88,14 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
             "worktrees prune",
             "--workspace --apply --json",
             "memory list",
+            "list add pin unpin enable disable remove",
+            "memory add",
+            "--content --pinned --disabled --workspace --json",
+            "memory pin",
+            "memory unpin",
+            "memory enable",
+            "memory disable",
+            "memory remove",
             "list enable disable reset init",
             "plugins list",
             "plugins enable",
@@ -242,8 +250,13 @@ check 'merge squash' worktrees merge 1:chat-2:t --strategy
 check '--workspace --json' worktrees merge 1:chat-2:t --strategy squash --apply
 check '--json' worktrees preflight 1:chat-2:t
 check '--apply --json' worktrees prune --workspace 3
-check 'list' memory
+check 'list add pin unpin enable disable remove' memory
 check '--workspace' memory list --json
+check '--content --pinned --disabled --workspace --json' memory add title
+check '' memory add title --content
+check '--disabled --workspace --json' memory add title --content body --pinned
+check '--pinned --disabled --workspace --json' memory add title --content 'use --pinned here'
+check '--json' memory unpin 2 --workspace 1
 check 'list enable disable reset init' plugins
 check '--workspace --json' plugins list
 check '--json' plugins disable sample --workspace .
@@ -290,6 +303,11 @@ check 'flint worktrees preflight 1:chat-2:t --' --json --workspace
 check 'flint worktrees prune --json --' --apply --json
 check 'flint memory ' list prune
 check 'flint memory list --' --workspace --apply
+check 'flint memory a' add list
+check 'flint memory add title --' --content --apply
+check 'flint memory add title --content body --' --pinned --content
+check 'flint memory add title --content "use --pinned here" --' --pinned --content
+check 'flint memory disable 2 --' --json --disabled
 check 'flint plugins ' init prune
 check 'flint plugins list --' --json --force
 check 'flint plugins enable sample --json --' --workspace --json
@@ -337,8 +355,16 @@ check 'merge squash' worktrees merge 1:chat-2:t --strategy ''
 check '--workspace --json' worktrees merge 1:chat-2:t --strategy squash --apply ''
 check '--json' worktrees preflight 1:chat-2:t ''
 check '--workspace --json' worktrees prune --apply ''
-check 'list' memory ''
+check 'list add pin unpin enable disable remove' memory ''
 check '--json' memory list --workspace 1 ''
+check '' memory add ''
+check '--content --pinned --disabled --workspace --json' memory add title ''
+check '' memory add title --content ''
+check '--pinned --workspace --json' memory add title --disabled --content body ''
+check '--pinned --disabled --workspace --json' memory add title --content 'use --pinned here' ''
+check '' memory remove ''
+check '--workspace' memory pin 2 --json ''
+check '--workspace --json' memory enable 2 ''
 check 'list enable disable reset init' plugins ''
 check '--workspace --json' plugins list ''
 check '' plugins enable ''
@@ -414,6 +440,11 @@ foreach ($sample in @(
     @('flint worktrees list --j', '--json'),
     @('flint worktrees preflight 1:chat-2:t --j', '--json'),
     @('flint memory list --json --', '--workspace'),
+    @('flint memory un', 'unpin'),
+    @('flint memory add title --', '--content --pinned --disabled --workspace --json'),
+    @('flint memory add title --content "body text" --disabled --', '--pinned --workspace --json'),
+    @('flint memory add title --content "use --pinned here" --', '--pinned --disabled --workspace --json'),
+    @('flint memory remove 2 --json --', '--workspace'),
     @('flint plugins d', 'disable'),
     @('flint plugins list --', '--workspace --json'),
     @('flint plugins reset sample --workspace . --', '--json'),
