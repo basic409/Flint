@@ -2,12 +2,14 @@
 //! an isolated desktop owner. Never connect to a developer's default endpoint.
 use flint_cli::run_cli;
 use flint_daemon::{LocalHistoryClient, LocalHistoryEndpoint, LocalHistoryServer};
-use flint_protocol::{AgentMode, DesktopCommand};
+use flint_protocol::{AgentMode, DesktopCommand, DesktopReply, WorkspaceMemoryDraft};
 use serde_json::{Value, json};
 use std::{
     fs, io,
     process::{Command, ExitCode},
 };
+
+mod common;
 
 type Result = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -63,6 +65,18 @@ fn invalid_command_lines_fail_before_resolving_a_service() -> Result {
         &["sessions", "show", "chat-\n1"],
         &["sessions", "show", "chat-1", "--json", "--json"],
         &["sessions", "show", "chat-1", "--force"],
+        &["worktrees"],
+        &["worktrees", "list", "--apply"],
+        &["worktrees", "list", "--workspace", "--json"],
+        &["worktrees", "preflight"],
+        &["worktrees", "preflight", "1:chat-2:../t"],
+        &["worktrees", "preflight", "1:chat-2:t", "--workspace", "1"],
+        &["worktrees", "prune", "--apply", "--apply"],
+        &["worktrees", "prune", "--approve"],
+        &["worktrees", "prune", "--workspace", "0", "--apply"],
+        &["memory", "list", "--workspace", "1", "--workspace", "2"],
+        &["memory", "list", "--json", "--json"],
+        &["memory", "list", "--apply"],
         &["doctor", "--json", "unexpected"],
         &["doctor", "--strict", "--json", "--strict"],
         &["doctor", "--strict", "--json", "--json"],
@@ -78,6 +92,107 @@ fn invalid_command_lines_fail_before_resolving_a_service() -> Result {
         assert!(result.stdout.is_empty());
         assert!(String::from_utf8(result.stderr)?.contains("flint --help"));
     }
+    Ok(())
+}
+
+#[test]
+fn memory_views_resolve_roots_omit_bodies_and_leave_notes_intact() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    let root = tmp.path().join("项目 根");
+    let child = root.join("src");
+    fs::create_dir_all(&child)?;
+    let path = root.to_str().expect("UTF-8");
+    invoke(endpoint, &["add-workspace", path], 0);
+    let mut client = LocalHistoryClient::connect(endpoint)?;
+    let title = "界🛠".repeat(30);
+    let body = "仅供项目使用的正文";
+    client.command(&DesktopCommand::UpsertWorkspaceMemory {
+        workspace_id: 1,
+        id: None,
+        memory: WorkspaceMemoryDraft {
+            title: title.clone(),
+            content: body.into(),
+            pinned: true,
+            enabled: false,
+        },
+    })?;
+    let table = invoke(endpoint, &["memory", "list", "--workspace", "1"], 0);
+    assert!(table.contains(&format!("1\ttrue\tfalse\t{}…", "界🛠".repeat(24))));
+    assert!(!table.contains(body));
+    let output = invoke(
+        endpoint,
+        &["memory", "list", "--json", "--workspace", path],
+        0,
+    );
+    assert_eq!(output.lines().count(), 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(&output)?,
+        json!({
+            "workspace_id": 1,
+            "memories": [{"id":1,"title":title,"pinned":true,"enabled":false}]
+        })
+    );
+    let missing = invoke(
+        endpoint,
+        &[
+            "memory",
+            "list",
+            "--workspace",
+            child.to_str().expect("child"),
+        ],
+        4,
+    );
+    assert!(missing.contains("flint workspaces") && !missing.contains(path));
+    invoke(endpoint, &["memory", "list", "--workspace", "99"], 4);
+    let DesktopReply::WorkspaceMemories { memories, .. } =
+        client.command(&DesktopCommand::ListWorkspaceMemories { workspace_id: 1 })?
+    else {
+        panic!("memory listing")
+    };
+    assert_eq!(memories[0].content, body);
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn project_views_do_not_guess_an_unrelated_workspace_or_prune_unmanaged_files() -> Result {
+    let tmp = tempfile::tempdir()?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let endpoint = server.endpoint();
+    let repo = common::init_repo(tmp.path())?;
+    let path = repo.to_str().expect("root");
+    let file = repo.join("keep.txt");
+    fs::write(&file, "keep")?;
+    invoke(endpoint, &["add-workspace", path], 0);
+    invoke(endpoint, &["worktrees", "prune", "--apply"], 4);
+    let list = invoke(
+        endpoint,
+        &["worktrees", "list", "--workspace", path, "--json"],
+        0,
+    );
+    let result: Value = serde_json::from_str(&list)?;
+    assert_eq!(result["target_branch"], "main");
+    assert_eq!(result["worktrees"], json!([]));
+    let preview = invoke(endpoint, &["worktrees", "prune", "--workspace", "1"], 0);
+    assert!(preview.contains("dry-run"));
+    for apply in [false, true] {
+        let mut args = vec!["worktrees", "prune", "--workspace", "1", "--json"];
+        if apply {
+            args.push("--apply");
+        }
+        let output = invoke(endpoint, &args, 0);
+        assert_eq!(
+            serde_json::from_str::<Value>(&output)?,
+            json!({
+                "workspace_id":1, "dry_run":!apply, "candidates":[], "pruned":[]
+            })
+        );
+    }
+    assert_eq!(fs::read_to_string(file)?, "keep");
+    server.shutdown()?;
     Ok(())
 }
 

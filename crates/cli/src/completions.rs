@@ -7,11 +7,17 @@ const RULES: &[(&str, usize, &str)] = &[
     (
         "root",
         0,
-        "status server-info daemon-stop daemon workspaces add-workspace sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
+        "status server-info daemon-stop daemon workspaces add-workspace worktrees memory sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
     ),
     ("daemon", 1, "stop"),
     ("daemon stop", 2, "--force"),
     ("daemon-stop", 1, "--force"),
+    ("worktrees", 1, "list preflight prune"),
+    ("worktrees list", 2, "--workspace --json"),
+    ("worktrees preflight", 3, "--json"),
+    ("worktrees prune", 2, "--workspace --apply --json"),
+    ("memory", 1, "list"),
+    ("memory list", 2, "--workspace --json"),
     ("sessions", 1, "list show export --archived --before"),
     ("sessions --archived", 2, "--before"),
     ("sessions list", 2, "--workspace --limit --archived --json"),
@@ -139,7 +145,7 @@ const SHARED: &str = r#"    local key="$first" word
         key=root
     elif (( n >= 2 )); then
         case "$first" in
-            sessions|git|mcp|shortcuts|daemon) key="$first $second" ;;
+            sessions|git|mcp|shortcuts|daemon|worktrees|memory) key="$first $second" ;;
             usage) [[ $second == --* ]] || return 0 ;;
             completions) return 0 ;;
         esac
@@ -177,7 +183,7 @@ const FISH: &str = r#"function __flint_candidates
     end
     if test $n -ge 2
         switch $key
-            case sessions git mcp shortcuts daemon
+            case sessions git mcp shortcuts daemon worktrees memory
                 set key "$key $words[2]"
             case usage
                 string match -q -- '--*' $words[2]; or return
@@ -238,7 +244,7 @@ const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flin
     $key = 'root'
     if ($n -gt 0) { $key = $words[0] }
     if ($n -ge 2) {
-        if ($key -in 'sessions','git','mcp','shortcuts','daemon') { $key += ' ' + $words[1] }
+        if ($key -in 'sessions','git','mcp','shortcuts','daemon','worktrees','memory') { $key += ' ' + $words[1] }
         elseif ($key -eq 'completions' -or ($key -eq 'usage' -and $words[1] -notlike '--*')) { return }
     }
     if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {

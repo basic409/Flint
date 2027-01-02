@@ -21,6 +21,7 @@ mod export;
 use export::Format as ExportFormat;
 use export::Options as ExportOptions;
 mod manage;
+mod project;
 mod review;
 mod sessions;
 #[cfg(test)]
@@ -62,6 +63,14 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint daemon stop [--force]               同 daemon-stop
   flint workspaces                          列出已登记的工作区
   flint add-workspace ABS_PATH              用本地目录的绝对路径登记工作区
+  flint worktrees list [--workspace ID|PATH] [--json]
+                                            列出受管工作树、变更和领先/落后提交数
+  flint worktrees preflight WORKTREE_ID [--json]
+                                            用列表中的 ID 只读预检合入默认分支的冲突
+  flint worktrees prune [--workspace ID|PATH] [--apply] [--json]
+                                            默认预览，--apply 逐棵审批回收，保留分支和提交
+  flint memory list [--workspace ID|PATH] [--json]
+                                            查看项目记忆的脱敏标题、置顶和启用状态
   flint sessions [--archived] [--before N]  会话和工作区
   flint sessions list [--workspace ID] [--limit N] [--archived] [--json]
                                             按最近事件倒序，默认 20 条，--archived 仅查归档
@@ -119,10 +128,11 @@ MODE 可选 ask、plan、sandbox-auto、full-auto。--full-auto 等同于 --mode
 --text 将工具进度和分离回执写到标准错误。export 默认以 Markdown 脱敏导出到标准输出。
 交互输入一行，管道接收最多 65536 字节 UTF-8。工作区任务可能修改文件。
 任务审批可在桌面逐次处理。--detach 只返回提交回执。Ctrl+C 断开订阅，任务继续。
-Git 写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒绝并返回非零。
+git 子命令的写操作和 MCP 登记先向标准错误披露详情。默认或 --deny 拒绝并返回非零。
 仅 --approve 批准本次操作。discard 的 --confirm 不能代替 --approve。
 体检、汇总和会话列表与详情可加 --json，订阅逐行输出 EventDelta。--version 显示版本。
 会话更新时间取最近事件的 UTC 时间，无事件时为 null。--workspace 使用 flint workspaces 中的数字 ID。
+worktrees 和 memory 也接受已登记的根目录，省略时从当前目录向上查找最近的工作区。
 doctor 默认允许警告（如无法确认密钥库），--json 的 ok 仅在退出码为 0 时为 true。
 退出码 0 成功，1 操作失败或体检未通过，2 参数错误，3 服务不可达，4 资源不存在。";
 
@@ -131,6 +141,7 @@ enum Action<'a> {
     ServerInfo,
     Shutdown(bool),
     Workspaces,
+    Project(project::Options<'a>),
     AddWorkspace(&'a str),
     Sessions(Option<u32>, bool),
     List(sessions::List),
@@ -206,6 +217,13 @@ fn positive(s: &str) -> Option<u32> {
     (n != 0 && n.to_string() == s).then_some(n)
 }
 
+// Windows canonicalization may add the verbatim prefix to a local path.
+fn normalized_path(path: &str) -> &Path {
+    #[cfg(windows)]
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    Path::new(path)
+}
+
 fn before(args: &[&str]) -> Option<Option<u32>> {
     match args {
         [] => Some(None),
@@ -218,6 +236,7 @@ fn parse<'a>(args: &[&'a str]) -> Option<Action<'a>> {
     match args {
         ["search" | "prompts" | "shortcuts", ..] => return manage::parse(args),
         ["git" | "mcp", ..] => return review::parse(args),
+        ["worktrees" | "memory", ..] => return project::parse(args).map(Action::Project),
         _ => {}
     }
     if !matches!(
@@ -781,18 +800,16 @@ fn run_with_err(
                 _ => return Err(LocalIpcError::InvalidFrame.into()),
             }
         }
+        Action::Project(options) => {
+            let mut client = connect(endpoint)?;
+            project::run(|request| client.command(request), options, out, err)?;
+        }
         Action::Workspaces => {
-            let Reply::Sessions {
-                workspaces: Some(workspaces),
-                ..
-            } = command(Command::Sessions {
-                before: None,
-                archived: None,
-            })?
-            else {
-                return Err(LocalIpcError::InvalidFrame.into());
-            };
-            line(out, &workspaces)?;
+            let mut client = connect(endpoint)?;
+            line(
+                out,
+                &project::workspaces(&mut |request| client.command(request))?,
+            )?;
         }
         Action::AddWorkspace(path) => {
             let Reply::WorkspaceAdded { workspace } = command(Command::AddWorkspace {
@@ -1143,6 +1160,7 @@ fn dispatch(
             | Action::Doctor { .. }
             | Action::Export(_)
             | Action::List(_)
+            | Action::Project(_)
             | Action::Show { .. }
     );
     match execute(action, out, err) {

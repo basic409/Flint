@@ -1,6 +1,6 @@
 //! Git and MCP proposals are bound to one connection and one decision.
-use super::{Action, Command, LocalIpcError, Reply, Result, display, positive};
-use flint_protocol::{GitCommit, McpServer};
+use super::{Action, Command, LocalIpcError, Reply, Result, display, normalized_path, positive};
+use flint_protocol::{GitCommit, McpServer, PruneCandidate, PruneStatus};
 use std::{
     io::Write,
     path::Path,
@@ -13,12 +13,12 @@ fn operand(value: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
-fn session_id(value: &str) -> Option<String> {
+pub(super) fn session_id(value: &str) -> Option<String> {
     positive(value.strip_prefix("chat-")?)?;
     Some(value.into())
 }
 
-fn turn_id(value: &str) -> Option<String> {
+pub(super) fn turn_id(value: &str) -> Option<String> {
     if value.len() > 96
         || !value
             .chars()
@@ -248,6 +248,7 @@ fn matches_git(
     target: &str,
     args: &[String],
     commits: &[GitCommit],
+    prune: Option<&PruneCandidate>,
 ) -> bool {
     if (!matches!(proposal, Command::GitPush { .. }) && !local_path(target))
         || commits
@@ -330,6 +331,33 @@ fn matches_git(
                 && paths_valid(files)
         }
         (
+            Command::PruneStaleWorktrees {
+                workspace_id,
+                dry_run: Some(false),
+                branch: Some(requested),
+                after: None,
+            },
+            "git_discard",
+            [session, turn, branch, tip],
+        ) => {
+            let Some(candidate) = prune else { return false };
+            let owner_matches = match (&candidate.session_id, &candidate.turn_id) {
+                (Some(s), Some(t)) => session == s && turn == t,
+                // Retained checkouts no longer have a chat to bind the ticket to.
+                (None, None) => session == &format!("workspace-{workspace_id}") && turn == branch,
+                _ => false,
+            };
+            candidate.status == PruneStatus::Eligible
+                && owner_matches
+                && requested == branch
+                && branch == &candidate.branch
+                && branch
+                    .strip_prefix("flint/")
+                    .is_some_and(|name| Path::new(target).ends_with(format!("flint-{name}")))
+                && object_id(tip)
+                && commits.is_empty()
+        }
+        (
             Command::GitPush {
                 remote,
                 source_branch,
@@ -365,28 +393,51 @@ fn matches_head(proposal: &Command, args: &[String], head: &str) -> bool {
     }
 }
 
-fn program_path(path: &str) -> &Path {
-    // Windows canonicalization may add the verbatim prefix to a local path.
-    #[cfg(windows)]
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    Path::new(path)
-}
-
 fn matches_mcp(proposal: &Command, reviewed: &McpServer) -> bool {
     matches!(proposal, Command::RegisterMcp { server }
         if server.id == reviewed.id && server.workspace_id == reviewed.workspace_id
             && server.read_only == reviewed.read_only && server.arguments == reviewed.arguments
             && server.endpoint == reviewed.endpoint
-            && local_path(&reviewed.program) && program_path(&server.program) == program_path(&reviewed.program))
+            && local_path(&reviewed.program) && normalized_path(&server.program) == normalized_path(&reviewed.program))
 }
 
 pub(super) fn run(
-    mut exchange: impl FnMut(&Command) -> std::result::Result<Reply, LocalIpcError>,
+    exchange: impl FnMut(&Command) -> std::result::Result<Reply, LocalIpcError>,
     proposal: Command,
     approve: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<ExitCode> {
+    let Some(result) = resolve(exchange, proposal, approve, None, err)? else {
+        return Ok(ExitCode::FAILURE);
+    };
+    display::json(out, &result)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+pub(super) fn prune(
+    exchange: impl FnMut(&Command) -> std::result::Result<Reply, LocalIpcError>,
+    workspace_id: u32,
+    candidate: &PruneCandidate,
+    err: &mut dyn Write,
+) -> Result<()> {
+    let proposal = Command::PruneStaleWorktrees {
+        workspace_id,
+        dry_run: Some(false),
+        branch: Some(candidate.branch.clone()),
+        after: None,
+    };
+    resolve(exchange, proposal, true, Some(candidate), err)?.ok_or("回收未获批准")?;
+    Ok(())
+}
+
+fn resolve(
+    mut exchange: impl FnMut(&Command) -> std::result::Result<Reply, LocalIpcError>,
+    proposal: Command,
+    approve: bool,
+    prune: Option<&PruneCandidate>,
+    err: &mut dyn Write,
+) -> Result<Option<Reply>> {
     let review = exchange(&proposal)?;
     let (request_id, expires, valid) = match &review {
         Reply::GitApproval {
@@ -401,7 +452,7 @@ pub(super) fn run(
         } if !matches!(proposal, Command::RegisterMcp { .. }) => (
             request_id,
             expires_at_ms,
-            matches_git(&proposal, operation, target, arguments, commits)
+            matches_git(&proposal, operation, target, arguments, commits, prune)
                 && !impact.trim().is_empty()
                 && !risk.trim().is_empty(),
         ),
@@ -473,22 +524,16 @@ pub(super) fn run(
                 err,
                 "已拒绝，未执行。核对详情后可用 --approve 批准本次操作。"
             )?;
-            Ok(ExitCode::FAILURE)
+            Ok(None)
         }
-        (true, None, Reply::Accepted {}) => {
-            display::json(out, &result)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        (true, None, Reply::Accepted {}) => Ok(Some(result)),
         (
             true,
             Some((expected, args)),
             Reply::GitResult {
                 operation, head, ..
             },
-        ) if *operation == expected && matches_head(&proposal, &args, head) => {
-            display::json(out, &result)?;
-            Ok(ExitCode::SUCCESS)
-        }
+        ) if *operation == expected && matches_head(&proposal, &args, head) => Ok(Some(result)),
         _ => Err(LocalIpcError::InvalidFrame.into()),
     }
 }
