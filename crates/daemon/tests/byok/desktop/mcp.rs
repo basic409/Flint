@@ -132,6 +132,26 @@ pub(super) fn no_connection(listener: &TcpListener) -> std::io::Result<()> {
     Ok(())
 }
 
+fn assert_closed(mut stream: TcpStream) -> std::io::Result<()> {
+    use std::io::ErrorKind;
+    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
+    // Dropping a live SSE response can reset the socket if chunk framing
+    // is still in flight. Both reset and EOF prove the peer disconnected.
+    match stream.read(&mut [0]) {
+        Ok(0) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+            ) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e),
+        Ok(_) => panic!("unexpected data on the closing MCP stream"),
+    }
+}
+
 fn model_reply(listener: &TcpListener, response: &[u8]) -> std::io::Result<Value> {
     let mut socket = accept_local(listener)?;
     let body = serde_json::from_slice(&read_request(&mut socket))?;
@@ -651,7 +671,7 @@ fn sse_read_only_filters_private_input_denies_free_text_and_cancels_in_flight() 
         completed(event)
     })?;
     assert!(inline);
-    assert_eq!(stream.read(&mut [0])?, 0);
+    assert_closed(stream)?;
 
     client.command(&send(&session, "stop", "test"))?;
     let mut stream = sse_discovery(&listener)?;
@@ -678,7 +698,7 @@ fn sse_read_only_filters_private_input_denies_free_text_and_cancels_in_flight() 
             }
         )
     })?;
-    assert_eq!(stream.read(&mut [0])?, 0);
+    assert_closed(stream)?;
     assert!(start.elapsed() < Duration::from_secs(5));
     no_connection(&listener)?;
     no_connection(&model)?;

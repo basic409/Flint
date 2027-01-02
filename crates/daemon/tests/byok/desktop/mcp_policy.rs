@@ -30,24 +30,6 @@ fn discovery(listener: &TcpListener) -> std::io::Result<TcpStream> {
     )
 }
 
-fn assert_closed(mut stream: TcpStream) -> std::io::Result<()> {
-    use std::io::ErrorKind;
-    stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-    match stream.read(&mut [0]) {
-        Ok(0) => Ok(()),
-        Err(e)
-            if matches!(
-                e.kind(),
-                ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
-            ) =>
-        {
-            Ok(())
-        }
-        Err(e) => Err(e),
-        Ok(_) => panic!("unexpected data after discovery"),
-    }
-}
-
 fn probe(client: &mut LocalHistoryClient, listener: &TcpListener, enabled: bool) -> Test {
     let health = thread::scope(|scope| {
         let service = scope.spawn(|| discovery(listener));
