@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../budget_monitor.dart';
 import '../generated/protocol.dart';
+import '../ipc/daemon_transport.dart';
 import '../ipc/history_pipe.dart';
 import '../ipc/remote_profiles.dart';
 import '../session_controller.dart' show CompressionLabel;
@@ -44,6 +45,7 @@ class FlintSettings extends StatefulWidget {
     this.updates,
     this.showUpdates = false,
     this.profiles,
+    this.transport,
     this.showConnections = false,
     this.showRouting = false,
     this.shortcutRequest = 0,
@@ -58,6 +60,7 @@ class FlintSettings extends StatefulWidget {
   final FlintUpdates? updates;
   final bool showUpdates;
   final DaemonProfileStore? profiles;
+  final DaemonTransport? transport;
   final bool showConnections;
   final bool showRouting;
   final int shortcutRequest;
@@ -1136,6 +1139,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                               ),
                               _connectionsSection => RemoteDaemonPanel(
                                 store: _profiles,
+                                transport: widget.transport,
                               ),
                               _ => _buildGeneralSection(p, bounds.maxWidth),
                             },
@@ -3122,7 +3126,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildGeneralSection(FlintPalette p, double width) {
-    const fixedShortcuts = [...navigationKeys, ...chatKeys, ...editorKeys];
+    final fixedShortcuts = [...navigationKeys, ...chatKeys, ...editorKeys];
     Widget shortcutField(FlintShortcut action, String? error) => Wrap(
       crossAxisAlignment: WrapCrossAlignment.center,
       spacing: 12,

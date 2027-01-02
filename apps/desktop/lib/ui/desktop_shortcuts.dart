@@ -82,9 +82,10 @@ class DesktopShortcuts {
           .firstOrNull;
       if (action == null) continue;
       final activator = parseDesktopChord(item.chord);
-      // The help panel has a fixed route ahead of editable shortcuts.
+      // Fixed shortcuts run before editable shortcuts.
       if (activator == null) continue;
-      if (_sameChord(activator, shortcutHelpKey)) {
+      if (_sameChord(activator, shortcutHelpKey) ||
+          _readingBindings.keys.any((key) => _sameChord(activator, key))) {
         _reservedOverrides[action] = item.chord;
         continue;
       }
@@ -134,9 +135,41 @@ const shortcutHelpKey = SingleActivator(
   includeRepeats: false,
 );
 
+enum ReadingShortcut {
+  increase('增大字号', 'Ctrl+=', LogicalKeyboardKey.numpadAdd),
+  decrease('减小字号', 'Ctrl+-', LogicalKeyboardKey.numpadSubtract),
+  reset('重置字号', 'Ctrl+0', LogicalKeyboardKey.numpad0);
+
+  const ReadingShortcut(this.label, this.chord, this.numpad);
+  final String label;
+  final String chord;
+  final LogicalKeyboardKey numpad;
+
+  static ReadingShortcut? match(KeyEvent event) {
+    final hw = HardwareKeyboard.instance;
+    for (final binding in _readingBindings.entries) {
+      if (binding.key.accepts(event, hw)) return binding.value;
+    }
+    return null;
+  }
+}
+
+final _readingBindings = {
+  for (final action in ReadingShortcut.values) ...{
+    parseDesktopChord(action.chord)!: action,
+    SingleActivator(action.numpad, control: true): action,
+  },
+  // On a US keyboard '+' is Shift+=. Some layouts have a dedicated '+'.
+  const SingleActivator(LogicalKeyboardKey.equal, control: true, shift: true):
+      ReadingShortcut.increase,
+  SingleActivator(LogicalKeyboardKey('+'.codeUnitAt(0)), control: true):
+      ReadingShortcut.increase,
+};
+
 const _navigationChords = [('快捷键速查', 'Ctrl+/'), ('侧栏操作菜单', 'Shift+F10')];
 const navigationKeys = [..._navigationChords, ('关闭弹窗或设置', 'Esc')];
-const chatKeys = [
+final chatKeys = [
+  for (final action in ReadingShortcut.values) (action.label, action.chord),
   ('快速切换会话', 'Ctrl+1 … 9'),
   ('侧栏上一条 / 下一条会话', 'Alt+↑ / ↓'),
   ('发送消息 / 换行', 'Enter / Shift+Enter'),
@@ -168,6 +201,8 @@ Map<FlintShortcut, String> shortcutIssues(
   final parsed = <FlintShortcut, SingleActivator>{};
   final occupied = [
     ..._reservedChords,
+    for (final binding in _readingBindings.entries)
+      (binding.value.label, binding.key),
     for (final item in otherBindings)
       if (parseDesktopChord(item.chord) case final chord?) (item.action, chord),
   ];

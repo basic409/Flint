@@ -55,7 +55,7 @@ final class ConnectionSupervisor {
 
   void reconnectNow() {
     if (_disposed) return;
-    // A click from the retry pill can arrive after its timer has fired but
+    // A manual retry can arrive after its timer has fired but
     // before the new frame hides the action. Keep that attempt in flight.
     if (_attempt > 0 && _status.phase == ConnectionPhase.connecting) return;
     _attempt = 0;

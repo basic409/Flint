@@ -702,7 +702,7 @@ void main() {
     },
   );
 
-  testWidgets('settings manage profiles and share health with the sidebar', (
+  testWidgets('profiles and manual probe results stay in connection settings', (
     tester,
   ) async {
     final probe = Completer<DaemonHealth>();
@@ -741,8 +741,7 @@ void main() {
       await tester.pumpAndSettle();
     }
 
-    expect(find.text('本机内置服务 · 未检测'), findsOneWidget);
-    _expectFlatControls(tester, find.byType(DaemonStatusButton));
+    expect(find.textContaining('本机内置服务'), findsNothing);
     await tap('设置');
     final search = find.descendant(
       of: find.byWidgetPredicate((w) => w is FlintField && w.hint == '搜索设置'),
@@ -760,7 +759,7 @@ void main() {
     await tester.enterText(search, '');
     await tester.pumpAndSettle();
     await tap('连接与远端服务');
-    expect(find.text('默认检测连接 · 本机内置服务'), findsOneWidget);
+    expect(find.text('当前连接 · 本机内置服务'), findsOneWidget);
     _expectFlatControls(tester, find.byType(FlintSettings));
     expect(find.textContaining('请先使用本机 SSH 端口转发'), findsOneWidget);
     expect(find.text('删除'), findsNothing);
@@ -782,7 +781,7 @@ void main() {
     expect(find.text('仅用于开发'), findsOneWidget);
     final id = store.profiles.last.id;
     await tap('设为默认');
-    expect(find.text('默认检测连接 · 开发机'), findsOneWidget);
+    expect(find.text('当前连接 · 开发机'), findsOneWidget);
     await tester.tap(
       find.descendant(
         of: find.byKey(ValueKey('daemon-$id')),
@@ -792,28 +791,31 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('检测中…'), findsOneWidget);
     await tap('返回应用');
-    expect(find.text('开发机 · 检测中…'), findsOneWidget);
+    expect(find.textContaining('开发机'), findsNothing);
+    expect(find.textContaining('检测中'), findsNothing);
     probe.complete(
       const DaemonHealth(DaemonHealthState.reachable, latencyMs: 7),
     );
     await tester.pumpAndSettle();
-    await tap('开发机 · 可达 · 7 ms');
+    expect(find.textContaining('可达 · 7 ms'), findsNothing);
+    await tap('设置');
+    await tap('连接与远端服务');
     expect(find.text('连接管理'), findsOneWidget);
     expect(find.text('可达 · 7 ms'), findsOneWidget);
     await tap('编辑');
     await _fill(tester, '连接名称', '构建机');
     await tap('保存连接');
     expect(store.active.id, id);
-    expect(find.text('默认检测连接 · 构建机'), findsOneWidget);
+    expect(find.text('当前连接 · 构建机'), findsOneWidget);
     expect(store.healthFor(id).state, DaemonHealthState.untested);
     await tap('删除');
     await tap('取消');
     expect(store.profiles.length, 2);
     await tap('删除');
     await tap('确认删除');
-    expect(find.text('默认检测连接 · 本机内置服务'), findsOneWidget);
+    expect(find.text('当前连接 · 本机内置服务'), findsOneWidget);
     await tap('返回应用');
-    expect(find.text('本机内置服务 · 未检测'), findsOneWidget);
+    expect(find.textContaining('本机内置服务'), findsNothing);
   });
 
   for (final brightness in Brightness.values) {

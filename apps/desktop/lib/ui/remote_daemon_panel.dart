@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../ipc/connection_supervisor.dart';
+import '../ipc/daemon_transport.dart';
 import '../ipc/remote_profiles.dart';
 import 'primitives.dart';
 import 'tokens.dart';
@@ -19,120 +20,11 @@ extension on DaemonHealth {
   };
 }
 
-/// Live transport status. A manual reachability probe is independent of it.
-class DaemonConnectionPill extends StatelessWidget {
-  const DaemonConnectionPill({
-    super.key,
-    required this.profile,
-    required this.status,
-    this.latencyMs,
-    required this.onManage,
-    required this.onRetry,
-  });
-
-  final DaemonEndpointProfile profile;
-  final ConnectionStatus status;
-  final int? latencyMs;
-  final VoidCallback onManage;
-  final VoidCallback onRetry;
-
-  @override
-  Widget build(BuildContext context) {
-    final destination = switch (profile.kind) {
-      DaemonEndpointKind.localDefault => '本机',
-      DaemonEndpointKind.loopbackTcp => '远端 · ${profile.name}',
-      DaemonEndpointKind.unixSocket => profile.name,
-    };
-    final label = switch (status.phase) {
-      ConnectionPhase.connected => '已连接',
-      ConnectionPhase.connecting => '正在连接…',
-      ConnectionPhase.reconnecting => '正在重连…',
-      ConnectionPhase.disconnected => '已断开',
-    };
-    final text = '$destination（$label）';
-    final latency =
-        status.phase == ConnectionPhase.connected && latencyMs != null
-        ? '$latencyMs ms'
-        : null;
-    final action = switch (status.phase) {
-      ConnectionPhase.reconnecting => '立即重连（第 ${status.attempt} 次）',
-      ConnectionPhase.disconnected => '立即重连',
-      _ => '管理连接',
-    };
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final em = MediaQuery.textScalerOf(context).scale(12);
-        final width = constraints.maxWidth;
-        final timeWidth = latency == null ? 0.0 : latency.length * em + 6;
-        final timeOnly = latency != null && width < timeWidth + 3 * em + 8;
-        // Preserve the state and timing before spending width on a long name.
-        final room = width - timeWidth;
-        final compact = room < text.runes.length * em + 20;
-        final tight = room < 9 * em;
-        final caption = switch (status.phase) {
-          _ when timeOnly => latency,
-          ConnectionPhase.reconnecting when tight => '重连',
-          _ when tight => label,
-          _ when compact => '$label · $destination',
-          _ => text,
-        };
-        return ClipRRect(
-          borderRadius: BorderRadius.circular(14),
-          child: FlintButton(
-            label: caption,
-            trailing: latency != null && !timeOnly
-                ? Text(latency, style: FlintText.style(size: 12))
-                : null,
-            tooltip: [
-              action,
-              text,
-              if (latency != null) '最近一次请求往返 $latency',
-            ].join('\n'),
-            tonal: true,
-            size: FlintButtonSize.compact,
-            fontSize: 12,
-            padding: EdgeInsets.symmetric(horizontal: tight ? 4 : 10),
-            onPressed: status.canRetry ? onRetry : onManage,
-          ),
-        );
-      },
-    );
-  }
-}
-
-class DaemonStatusButton extends StatelessWidget {
-  const DaemonStatusButton({
-    super.key,
-    required this.store,
-    required this.onPressed,
-  });
-
-  final DaemonProfileStore store;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: store,
-    builder: (context, _) {
-      final profile = store.active;
-      final health = store.healthFor(profile.id);
-      final label = '${profile.name} · ${health.label}';
-      return FlintButton(
-        label: label,
-        icon: FlintGlyph.link,
-        tooltip: '管理连接与检测结果\n$label',
-        expand: true,
-        alignment: Alignment.centerLeft,
-        onPressed: onPressed,
-      );
-    },
-  );
-}
-
 class RemoteDaemonPanel extends StatefulWidget {
-  const RemoteDaemonPanel({super.key, required this.store});
+  const RemoteDaemonPanel({super.key, required this.store, this.transport});
 
   final DaemonProfileStore store;
+  final DaemonTransport? transport;
 
   @override
   State<RemoteDaemonPanel> createState() => _RemoteDaemonPanelState();
@@ -226,12 +118,14 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
             const SizedBox(height: 16),
             if (editing == null) ...[
               Text(
-                '默认检测连接 · ${store.active.name}',
+                '当前连接 · ${store.active.name}',
                 style: FlintText.style(color: p.fg, weight: FontWeight.w600),
               ),
+              if (widget.transport case final transport?)
+                _connectionDetails(p, transport),
               const SizedBox(height: 4),
               Text(
-                '切换默认连接会立即加载对应服务的会话，并清空当前草稿。侧栏显示最近一次连通性检测结果。',
+                '切换连接会加载对应服务的会话并清空当前草稿。连通性检测仅检查端口或套接字是否可达。',
                 style: FlintText.style(size: 13, color: p.muted),
               ),
               if (_error ?? store.warning case final message?)
@@ -254,6 +148,40 @@ class _RemoteDaemonPanelState extends State<RemoteDaemonPanel> {
           ],
         );
       },
+    );
+  }
+
+  Widget _connectionDetails(FlintPalette p, DaemonTransport transport) {
+    final status = transport.status;
+    final style = FlintText.style(size: 13, color: p.muted);
+    final label = switch (status.phase) {
+      ConnectionPhase.connected => '已连接',
+      ConnectionPhase.connecting => '正在连接…',
+      ConnectionPhase.reconnecting =>
+        '正在重连 · 第 ${status.attempt} 次 · 间隔 ${status.nextRetryIn.inMilliseconds} ms',
+      ConnectionPhase.disconnected when status.reason is UnsupportedError =>
+        'Unix 套接字仅支持检测，请切换连接。',
+      ConnectionPhase.disconnected => '已断开，请检查服务版本和连接设置。',
+    };
+    return Wrap(
+      spacing: 12,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        Text(label, style: style),
+        if (status.phase == ConnectionPhase.connected)
+          ValueListenableBuilder<int?>(
+            valueListenable: transport.latencyMs,
+            builder: (_, ms, _) => ms == null
+                ? const SizedBox.shrink()
+                : Text('最近请求往返 $ms ms', style: style),
+          ),
+        if (status.canRetry && status.reason is! UnsupportedError)
+          FlintButton(
+            label: '立即重连',
+            size: FlintButtonSize.compact,
+            onPressed: transport.retry,
+          ),
+      ],
     );
   }
 

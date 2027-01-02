@@ -11,6 +11,7 @@ import 'package:flint/ipc/remote_profiles.dart';
 import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
 import 'package:flint/ui/git_panel.dart';
+import 'package:flint/ui/primitives.dart';
 import 'package:flint/ui/remote_daemon_panel.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
@@ -20,6 +21,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'control_matchers.dart';
 import 'loopback_test_server.dart';
+import 'settings_navigation.dart';
 
 const _catalog = DesktopReplySessions(
   sessions: [],
@@ -468,10 +470,13 @@ void main() {
     final lost = throwsA(isA<PipeDisconnected>());
     // Latency resets before the disconnected frame is rendered. A listener
     // must not be able to issue a mutation on a fresh, unsupervised socket.
-    late Future<void> duringTeardown;
+    late Future<List<void>> duringTeardown;
     transport.latencyMs.addListener(() {
       if (transport.latencyMs.value == null) {
-        duringTeardown = expectLater(transport.command(_cancel), lost);
+        duringTeardown = Future.wait([
+          expectLater(transport.command(_cancel), lost),
+          expectLater(transport.openPipe(), lost),
+        ]);
       }
     });
     await Future.wait([
@@ -860,24 +865,24 @@ void main() {
       await store.upsert(_profile(1236, name: '新服务'));
       await tester.pump();
       await tester.pump();
-      final pill = find.byType(DaemonConnectionPill);
-      final retry = tester.widget<DaemonConnectionPill>(pill);
-      expect(retry.status.phase, ConnectionPhase.reconnecting);
-      expect(retry.profile.port, 1236);
-      first.complete(_catalog);
-      await tester.pump(const Duration(milliseconds: 499));
-      expect(
-        tester.widget<DaemonConnectionPill>(pill).status.phase,
-        ConnectionPhase.reconnecting,
+      final start = tester.binding.clock.now();
+      await openSettingsSection(tester, '连接与远端服务');
+      final retry = tester.widget<FlintButton>(
+        find.ancestor(
+          of: find.text('立即重连'),
+          matching: find.byType(FlintButton),
+        ),
       );
+      expect(find.text('127.0.0.1:1236'), findsOneWidget);
+      first.complete(_catalog);
+      final elapsed = tester.binding.clock.now().difference(start);
+      await tester.pump(const Duration(milliseconds: 499) - elapsed);
+      expect(find.textContaining('正在重连'), findsOneWidget);
       expect(ports, [1234, 1236]);
       await tester.pump(const Duration(milliseconds: 1));
       await tester.pump();
-      expect(
-        tester.widget<DaemonConnectionPill>(pill).status.phase,
-        ConnectionPhase.connected,
-      );
-      retry.onRetry();
+      expect(find.text('已连接'), findsOneWidget);
+      retry.onPressed!();
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump(const Duration(seconds: 10));
       expect(ports, [1234, 1236, 1236]);
@@ -943,10 +948,11 @@ void main() {
       }
 
       await until(() => a.requests.length == 2);
-      expect(find.text('远端 · 开发机（已连接）'), findsOneWidget);
+      expect(find.textContaining('开发机'), findsNothing);
       expect(a.requests.map((r) => r['type']), ['Sessions', 'PromptTemplates']);
-      await tester.tap(find.byType(DaemonConnectionPill));
-      await tester.pumpAndSettle();
+      await openSettingsSection(tester, '连接与远端服务');
+      expect(find.text('当前连接 · 开发机'), findsOneWidget);
+      expect(find.text('已连接'), findsOneWidget);
       expect(find.text('连接管理'), findsOneWidget);
       await tester.tap(find.text('返回应用'));
       await tester.pumpAndSettle();
@@ -957,24 +963,24 @@ void main() {
       expect(a.requests.where((r) => r['session_id'] == 'same'), isNotEmpty);
       await store.setActive('build');
       await until(() => b.requests.length == 2 && a.peers.isEmpty);
-      expect(find.text('远端 · 构建机（已连接）'), findsOneWidget);
+      expect(find.textContaining('构建机'), findsNothing);
       expect(find.text('新对话'), findsWidgets);
+      await openSettingsSection(tester, '连接与远端服务');
+      expect(find.text('当前连接 · 构建机'), findsOneWidget);
+      expect(find.text('已连接'), findsOneWidget);
       b.peers.single.destroy();
-      await until(() => find.text('远端 · 构建机（正在重连…）').evaluate().isNotEmpty);
-      await tester.tap(find.byType(DaemonConnectionPill));
+      await until(() => find.text('立即重连').evaluate().isNotEmpty);
+      await tester.tap(find.text('立即重连'));
       await until(
-        () =>
-            b.connections == 2 &&
-            find.text('远端 · 构建机（已连接）').evaluate().isNotEmpty,
+        () => b.connections == 2 && find.text('已连接').evaluate().isNotEmpty,
       );
       b.peers.last.destroy();
-      await until(() => find.text('远端 · 构建机（正在重连…）').evaluate().isNotEmpty);
+      await until(() => find.text('立即重连').evaluate().isNotEmpty);
       await store.setActive('dev');
       await until(
-        () =>
-            a.connections == 3 &&
-            find.text('远端 · 开发机（已连接）').evaluate().isNotEmpty,
+        () => a.connections == 3 && find.text('已连接').evaluate().isNotEmpty,
       );
+      expect(find.text('当前连接 · 开发机'), findsOneWidget);
       await tester.pump(const Duration(seconds: 10));
       await tester.pumpWidget(const SizedBox.shrink());
       await until(() => a.peers.isEmpty);
@@ -984,7 +990,7 @@ void main() {
 
   for (final brightness in Brightness.values) {
     testWidgets(
-      'quiet local default and flat neutral live status in $brightness',
+      'connection status stays in flat, neutral settings in $brightness',
       (tester) async {
         final store = DaemonProfileStore.memory();
         addTearDown(store.dispose);
@@ -1005,28 +1011,27 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        final pill = find.byType(DaemonConnectionPill);
-        expect(pill, findsNothing);
+        final panel = find.byType(RemoteDaemonPanel);
+        expect(panel, findsNothing);
+        expect(find.textContaining('本机内置服务'), findsNothing);
         final inspector = find.byKey(const ValueKey('inspector-toggle'));
         final rightEdge = tester.getTopRight(inspector).dx;
         reject = true;
         await store.setActive('dev');
         await tester.pumpAndSettle();
-        expect(
-          find.descendant(of: pill, matching: find.textContaining('已断开')),
-          findsOneWidget,
-        );
+        expect(find.textContaining('已断开'), findsNothing);
+        expect(find.textContaining('开发机'), findsNothing);
+        expect(find.text('立即重连'), findsNothing);
+        await openSettingsSection(tester, '连接与远端服务');
+        expect(find.textContaining('已断开'), findsOneWidget);
         reject = false;
-        await tester.tap(find.text('重试连接'));
+        await tester.tap(find.text('立即重连'));
         await tester.pumpAndSettle();
-        expect(
-          find.descendant(of: pill, matching: find.textContaining('已连接')),
-          findsOneWidget,
-        );
+        expect(find.text('已连接'), findsOneWidget);
         expect(tester.getTopRight(inspector).dx, rightEdge);
         final widgets = tester.widgetList<Widget>(
           find.descendant(
-            of: pill,
+            of: panel,
             matching: find.byWidgetPredicate((_) => true),
           ),
         );
@@ -1055,11 +1060,15 @@ void main() {
         }
         await store.upsert(_profile(1234, name: '开发机' * 20));
         await tester.pumpAndSettle();
-        expect(find.textContaining('已连接 · 远端'), findsOneWidget);
+        expect(find.text('当前连接 · ${'开发机' * 20}'), findsOneWidget);
+        expect(find.text('已连接'), findsOneWidget);
+        await tester.tap(find.text('返回应用'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('开发机'), findsNothing);
         expect(tester.getTopRight(inspector).dx, rightEdge);
         await store.setActive('local');
         await tester.pumpAndSettle();
-        expect(pill, findsNothing);
+        expect(panel, findsNothing);
       },
     );
   }

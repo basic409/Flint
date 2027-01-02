@@ -53,7 +53,6 @@ class FlintSidebar extends StatefulWidget {
     this.onRequestDeleteSession,
     this.onRequestRemoveWorkspace,
     required this.onOpenSettings,
-    this.connectionStatus,
     this.updates,
     this.onOpenUpdates,
     required this.onToggleTheme,
@@ -95,7 +94,6 @@ class FlintSidebar extends StatefulWidget {
   final ValueChanged<ChatSession>? onRequestDeleteSession;
   final ValueChanged<Workspace>? onRequestRemoveWorkspace;
   final VoidCallback onOpenSettings;
-  final Widget? connectionStatus;
   final FlintUpdates? updates;
   final VoidCallback? onOpenUpdates;
   final VoidCallback onToggleTheme;
@@ -635,11 +633,6 @@ class FlintSidebarState extends State<FlintSidebar>
                   ),
                 );
               },
-            ),
-          if (widget.connectionStatus case final status?)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-              child: status,
             ),
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),

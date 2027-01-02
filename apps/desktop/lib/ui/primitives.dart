@@ -780,7 +780,6 @@ class FlintButton extends StatefulWidget {
     this.showLockBadge = false,
     this.icon,
     this.trailingIcon,
-    this.trailing,
     this.focusNode,
     this.primary = false,
     this.tonal = false,
@@ -806,7 +805,6 @@ class FlintButton extends StatefulWidget {
   final bool showLockBadge;
   final FlintGlyph? icon;
   final FlintGlyph? trailingIcon;
-  final Widget? trailing;
   final FocusNode? focusNode;
   final bool primary;
   final bool tonal;
@@ -1091,7 +1089,6 @@ class _FlintButtonState extends State<FlintButton>
                     ),
                   ),
                 ),
-              ?widget.trailing,
               if (locked)
                 const FlintIcon(FlintGlyph.lock, size: 13)
               else if (widget.trailingIcon case final g?)

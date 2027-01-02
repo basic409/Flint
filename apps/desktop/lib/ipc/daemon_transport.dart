@@ -158,7 +158,11 @@ final class DaemonTransport {
   }
 
   Future<HistoryPipe> openPipe() async {
-    if (status.phase != ConnectionPhase.connected) {
+    // Disconnect clears the control channel before notifying listeners. A
+    // synchronous listener may still see 'connected' during that transition.
+    if (status.phase != ConnectionPhase.connected ||
+        (profile.kind == DaemonEndpointKind.loopbackTcp &&
+            _control?.isClosed != false)) {
       throw const PipeDisconnected();
     }
     return _open();
@@ -195,6 +199,11 @@ final class DaemonTransport {
     final reply = await _send(request);
     if (pipes != _pipes) throw const PipeDisconnected();
     return reply;
+  }
+
+  void retry() {
+    // A settings action can outlive the failed attempt or even its profile.
+    if (!_disposed && status.canRetry) supervisor.reconnectNow();
   }
 
   void _disconnect() {
