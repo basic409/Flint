@@ -57,11 +57,23 @@ pub(crate) fn open(path: &Path) -> io::Result<(Vec<File>, File)> {
     let file = {
         use flint_cli_host::unix_fs;
         let dir = unix_fs::pin(path.parent().ok_or_else(invalid)?)?;
-        let file = unix_fs::open_file(&dir, path.file_name().ok_or_else(invalid)?, false)?;
-        if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
-            return Err(invalid());
+        let name = path.file_name().ok_or_else(invalid)?;
+        let mut opened = None;
+        for attempt in 0..8 {
+            let file = unix_fs::open_file(&dir, name, false)?;
+            match std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) {
+                1 => {
+                    opened = Some(file);
+                    break;
+                }
+                // Atomic rename between open() and fstat() unlinks the old inode (nlink == 0);
+                // retry to open the newly published file, while rejecting hard links (nlink > 1)
+                // immediately.
+                0 if attempt < 7 => std::thread::yield_now(),
+                _ => return Err(invalid()),
+            }
         }
-        file
+        opened.ok_or_else(invalid)?
     };
     #[cfg(windows)]
     let file = {
