@@ -31,6 +31,7 @@ pub(crate) fn redact_git_subject(text: &str) -> String {
 mod images;
 mod mcp;
 mod preferences;
+mod presets;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
@@ -435,7 +436,7 @@ fn configure_model(settings: &mut DesktopSettings, model: ModelConfig) -> Result
     Ok(())
 }
 
-fn pricing(model: &ModelConfig) -> Result<Option<AskPricing>> {
+fn pricing(provider: &ProviderConfig, model: &ModelConfig) -> Result<Option<AskPricing>> {
     let custom = model.custom_pricing.unwrap_or_else(|| {
         model.multiplier != "1"
             || model.input_price.is_some()
@@ -460,7 +461,9 @@ fn pricing(model: &ModelConfig) -> Result<Option<AskPricing>> {
             PricePriority::UserOverride,
             model.multiplier.clone(),
         )
-    } else if let Some(prices) = PriceBook::reference(&model.model_id) {
+    } else if let Some(prices) =
+        PriceBook::reference_for_provider(&provider.id, &provider.name, &model.model_id)
+    {
         (prices, PricePriority::Community, "1".into())
     } else {
         return Ok(None);
@@ -557,7 +560,7 @@ fn routes(
             max_tokens: output_limit(context_limit, budget)?,
             timeout: Duration::from_secs(600),
             context_limit,
-            pricing: pricing(model)?,
+            pricing: pricing(provider, model)?,
         })
     };
     let primary = build(choice, role)?;
@@ -1089,6 +1092,23 @@ impl Desktop {
         }
         let db = &self.owner.history;
         match command {
+            DesktopCommand::GetPriceCatalog {} => Ok(presets::price_catalog()),
+            DesktopCommand::DetectStopHookPresets { workspace_id } => {
+                Ok(DesktopReply::StopHookPresets {
+                    presets: self.detect_stop_hooks(workspace_id)?,
+                })
+            }
+            DesktopCommand::GetStopHook { workspace_id } => self.stop_hook_status(workspace_id),
+            DesktopCommand::SaveStopHook {
+                workspace_id,
+                preset_id,
+                timeout_secs,
+            } => self.save_stop_hook(workspace_id, &preset_id, timeout_secs),
+            DesktopCommand::ClearStopHook { workspace_id } => {
+                db.set_stop_hook_preset(workspace_id, None)
+                    .map_err(unavailable)?;
+                self.stop_hook_status(workspace_id)
+            }
             #[cfg(windows)]
             DesktopCommand::CheckUpdate {} => self.updater.check(),
             #[cfg(windows)]

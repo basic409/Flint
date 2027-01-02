@@ -2101,6 +2101,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                               ? _toggleHideToTray
                               : null,
                           workspaces: _workspaces,
+                          activeWorkspaceId: _activeWorkspace?.workspaceId,
                           reviewCommand: widget.command,
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
