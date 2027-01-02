@@ -82,6 +82,10 @@ impl History {
                 if data.len() as u64 != bytes {
                     return Err(HistoryError::Invalid("wrong snapshot length"));
                 }
+                // Verify the bytes actually used, including changes during the read.
+                if blake3::hash(&data) != hash {
+                    return Err(HistoryError::Invalid("snapshot Blob hash mismatch"));
+                }
                 data
             }
         };

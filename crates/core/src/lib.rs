@@ -9,6 +9,7 @@ mod path_guard;
 mod permission;
 mod price_book;
 mod provider;
+mod runtime_env;
 mod sse;
 pub use conversation::{ModelCall, ToolConversation, ToolRound};
 mod stable_prefix;
@@ -35,6 +36,10 @@ pub use permission::{
 };
 pub use price_book::{EffectivePrice, PriceBook, PriceBookError, PricePriority};
 pub use provider::{ByokError, ByokSseDecoder, ProviderEvent, ProviderFormat, StreamMetadata};
+pub use runtime_env::{
+    RuntimeEnvError, WorkspaceRuntimeEnv, build_docker_argv, build_wsl_argv,
+    validate_workspace_runtime_env, validate_workspace_runtime_path, windows_path_to_wsl,
+};
 pub use sse::{SseDecoder, SseError, SseFrame};
 pub use stable_prefix::{
     PrefixChange, PrefixEntry, PrefixFingerprint, StablePrefixError, StablePrefixInput,

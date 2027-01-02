@@ -14,8 +14,23 @@ impl Desktop {
         for row in rows {
             // Listing is metadata-only. Don't follow paths or start Git for each
             // historical checkout. Preview and restore reopen the exact binding.
-            let Some(base) = row.checkout.as_deref().map(Path::new).or(root.as_deref()) else {
+            let Some(root) = root.as_deref() else {
                 continue;
+            };
+            let base = match row.checkout.as_deref().map(Path::new) {
+                Some(checkout)
+                    if row.repository.as_deref().map(Path::new) == Some(root)
+                        && checkout
+                            == crate::worktree::desktop_checkout(
+                                &self.owner.store,
+                                session,
+                                &row.turn_id,
+                            ) =>
+                {
+                    checkout
+                }
+                Some(_) => continue,
+                None => root,
             };
             let Some(relative_path) = NativeTools::snapshot_relative_path(
                 dunce::simplified(base),
@@ -56,7 +71,7 @@ impl Desktop {
             .workspace_root(id)?
             .ok_or_else(|| rejected("会话未绑定工作区"))?;
         if write {
-            for active in self.active.keys() {
+            for active in self.active.keys().chain(self.compactions.sessions()) {
                 if let Some(other) = self.workspace_root(self.chat_id(active)?)?
                     && crate::worktree::overlaps(&root, &other)
                 {
@@ -92,26 +107,27 @@ impl Desktop {
 
     pub(super) fn snapshot(
         &mut self,
+        session: &str,
         id: &str,
         restore: bool,
         cancelled: impl Fn() -> bool,
     ) -> Result<DesktopReply> {
-        let (session, turn) = self
+        let turn = self
             .owner
             .history
-            .snapshot_owner(id)
+            .snapshot_turn(session, id)
             .map_err(unavailable)?
             .ok_or_else(|| rejected("找不到此快照，请刷新列表"))?;
-        let mut tools = self.turn_tools(&session, &turn, restore)?;
+        let mut tools = self.turn_tools(session, &turn, restore)?;
         if !restore {
             let preview = tools
-                .preview_snapshot_diff(&session, &turn, id)
+                .preview_snapshot_diff(session, &turn, id)
                 .map_err(|_| rejected("无法预览，请检查快照内容、路径和文件状态"))?;
             return Ok(DesktopReply::SnapshotDiff { preview });
         }
         let backup_snapshot_id = tools
             .restore_snapshot(
-                &session,
+                session,
                 &turn,
                 id,
                 crate::now_ms().map_err(unavailable)?,
@@ -120,7 +136,7 @@ impl Desktop {
             .map_err(|error| match error {
                 NativeToolError::History(flint_storage::HistoryError::Invalid(
                     "session has unfinished changes",
-                )) => rejected("会话还有未完成的变更，暂时无法恢复"),
+                )) => rejected("工作区还有未完成的任务、审批或变更，暂时无法恢复"),
                 NativeToolError::TargetChanged => rejected("文件或路径已改变，请刷新后重试"),
                 _ => rejected("恢复未完成，请检查安全备份、文件占用和写入权限"),
             })?;

@@ -75,12 +75,13 @@ impl Fixture {
     }
 
     fn restore(&mut self, id: &str) -> Fallible<Option<String>> {
-        restore(&mut self.client, id)
+        restore(&mut self.client, &self.session, id)
     }
 
     fn preview(&mut self, id: &str) -> Fallible<SnapshotDiffPreview> {
         let Reply::SnapshotDiff { preview } =
             self.client.command(&Command::PreviewSnapshotDiff {
+                session_id: self.session.clone(),
                 snapshot_id: id.into(),
             })?
         else {
@@ -104,9 +105,10 @@ fn list(client: &mut LocalHistoryClient, session: &str) -> Fallible<Vec<Snapshot
     Ok(snapshots)
 }
 
-fn restore(client: &mut LocalHistoryClient, id: &str) -> Fallible<Option<String>> {
+fn restore(client: &mut LocalHistoryClient, session: &str, id: &str) -> Fallible<Option<String>> {
     let Reply::SnapshotRestored { backup_snapshot_id } =
         client.command(&Command::RestoreSnapshot {
+            session_id: session.into(),
             snapshot_id: id.into(),
         })?
     else {
@@ -151,6 +153,43 @@ fn newest_first_relative_metadata_and_session_isolation() -> Test {
         panic!("missing other chat")
     };
     assert!(list(&mut f.client, &session.session_id)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn snapshot_commands_require_the_requesting_chat_and_workspace() -> Test {
+    let mut f = Fixture::new()?;
+    let path = f.root.join("x");
+    fs::write(&path, b"current")?;
+    f.save("saved", "x", Some(b"earlier"), 1)?;
+    let other = f._temp.path().join("other");
+    fs::create_dir(&other)?;
+    let Reply::WorkspaceAdded { workspace } = f.client.command(&Command::AddWorkspace {
+        root_path: other.display().to_string(),
+    })?
+    else {
+        panic!("missing workspace")
+    };
+    for workspace_id in [f.workspace_id, workspace.workspace_id] {
+        let Reply::Created { session } = f.client.command(&Command::Create {
+            workspace_id: Some(workspace_id),
+        })?
+        else {
+            panic!("missing chat")
+        };
+        assert!(list(&mut f.client, &session.session_id)?.is_empty());
+        assert!(
+            f.client
+                .command(&Command::PreviewSnapshotDiff {
+                    session_id: session.session_id.clone(),
+                    snapshot_id: "saved".into(),
+                })
+                .is_err()
+        );
+        assert!(restore(&mut f.client, &session.session_id, "saved").is_err());
+    }
+    assert_eq!(fs::read(path)?, b"current");
+    assert_eq!(f.list()?.len(), 1);
     Ok(())
 }
 
@@ -225,8 +264,39 @@ fn creation_archived_removed_and_recovered_across_restart() -> Test {
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     let rows = list(&mut client, &f.session)?;
     assert_eq!(rows[0].size_bytes.0, 9000);
-    restore(&mut client, &rows[0].snapshot_id)?;
+    restore(&mut client, &f.session, &rows[0].snapshot_id)?;
     assert_eq!(fs::read(path)?, body);
+    Ok(())
+}
+
+#[test]
+fn repeated_undo_preserves_absence_empty_files_and_binary_bytes() -> Test {
+    let mut f = Fixture::new()?;
+    let bytes = (0..16384).map(|i| (i % 256) as u8).collect::<Vec<_>>();
+    let mut seen = std::collections::HashSet::new();
+    for (name, original) in [
+        ("empty", Some(b"".as_slice())),
+        ("new", None),
+        ("large", Some(&bytes[..8192])),
+    ] {
+        f.save(name, name, original, 1)?;
+        let path = f.root.join(name);
+        fs::write(&path, &bytes)?;
+        let mut id = name.to_owned();
+        for step in 0..6 {
+            id = f.restore(&id)?.ok_or("missing backup")?;
+            assert!(seen.insert(id.clone()));
+            assert_eq!(f.list()?[0].snapshot_id, id);
+            match if step % 2 == 0 {
+                original
+            } else {
+                Some(bytes.as_slice())
+            } {
+                None => assert!(!path.try_exists()?),
+                Some(expected) => assert_eq!(fs::read(&path)?, expected),
+            }
+        }
+    }
     Ok(())
 }
 
@@ -323,6 +393,130 @@ fn backup_failure_leaves_current_bytes_in_place() -> Test {
     assert!(f.restore("a").is_err());
     assert_eq!(fs::read(f.root.join("x"))?, b"keep");
     assert_eq!(f.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn failed_or_incomplete_backup_blocks_overwrite_and_parent_creation() -> Test {
+    let mut f = Fixture::new()?;
+    let path = f.root.join("x");
+    fs::write(&path, b"keep")?;
+    f.save("write", "x", Some(b"old"), 1)?;
+    f.save("create", "nested/x", Some(b"old"), 2)?;
+    let db = rusqlite::Connection::open(f.store.join("history.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON snapshot_files BEGIN SELECT RAISE(ABORT,'fail'); END;",
+    )?;
+    for id in ["write", "create"] {
+        assert!(f.restore(id).is_err());
+    }
+    assert_eq!(f.list()?.len(), 2);
+    assert!(!f.root.join("nested").try_exists()?);
+    assert_eq!(fs::read(&path)?, b"keep");
+    db.execute_batch(
+        "DROP TRIGGER fail;
+         CREATE TRIGGER incomplete BEFORE INSERT ON snapshot_files BEGIN SELECT RAISE(IGNORE); END;",
+    )?;
+    assert!(f.restore("write").is_err());
+    assert_eq!(fs::read(path)?, b"keep");
+    Ok(())
+}
+
+#[test]
+fn a_deferred_commit_error_cannot_publish_a_restore() -> Test {
+    let mut f = Fixture::new()?;
+    let path = f.root.join("x");
+    fs::write(&path, b"current")?;
+    f.save("saved", "x", Some(b"previous"), 1)?;
+    let db = rusqlite::Connection::open(f.store.join("history.sqlite3"))?;
+    // This constraint is checked at COMMIT, after both snapshot inserts.
+    db.execute_batch(
+        "CREATE TABLE commit_check(id TEXT REFERENCES snapshots(snapshot_id) DEFERRABLE INITIALLY DEFERRED);
+         CREATE TRIGGER check_commit AFTER INSERT ON snapshot_files BEGIN
+            INSERT INTO commit_check VALUES('missing');
+         END;",
+    )?;
+    assert!(f.restore("saved").is_err());
+    assert_eq!(fs::read(&path)?, b"current");
+    assert_eq!(f.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn new_approval_at_backup_commit_stops_publication() -> Test {
+    let mut f = Fixture::new()?;
+    let path = f.root.join("x");
+    fs::write(&path, b"current")?;
+    f.save("saved", "x", None, 1)?;
+    let db = rusqlite::Connection::open(f.store.join("history.sqlite3"))?;
+    db.execute_batch(
+        "CREATE TRIGGER late_approval AFTER INSERT ON snapshots BEGIN
+            INSERT INTO permission_requests(request_id,session_id,task_id,turn_id,operation_fingerprint,operation,target,arguments_json,impact,risk,created_at_ms,expires_at_ms,state)
+            VALUES('late',NEW.session_id,'task','turn',zeroblob(32),'op','target','[]','impact','risk',1,9223372036854775807,'pending');
+         END;",
+    )?;
+    assert!(f.restore("saved").is_err());
+    assert_eq!(fs::read(&path)?, b"current");
+    assert_eq!(f.list()?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn backup_blob_failure_preserves_the_current_file() -> Test {
+    let mut f = Fixture::new()?;
+    f.save("write", "x", Some(b"old"), 1)?;
+    let bytes = vec![9; 9000];
+    let path = f.root.join("x");
+    fs::write(&path, &bytes)?;
+    let hash = blake3::hash(&bytes).to_hex();
+    fs::write(
+        f.store.join("blobs").join(hash.as_str()),
+        vec![0; bytes.len()],
+    )?;
+    assert!(f.restore("write").is_err());
+    assert_eq!(fs::read(path)?, bytes);
+    assert_eq!(f.list()?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn approvals_block_restore_until_resolved_across_workspace() -> Test {
+    let mut f = Fixture::new()?;
+    f.save("a", "x", Some(b"old"), 1)?;
+    let path = f.root.join("x");
+    fs::write(&path, b"keep")?;
+    let Reply::Created { session } = f.client.command(&Command::Create {
+        workspace_id: Some(f.workspace_id),
+    })?
+    else {
+        panic!("missing sibling chat")
+    };
+    let db = rusqlite::Connection::open(f.store.join("history.sqlite3"))?;
+    for owner in [
+        f.session.clone(),
+        session.session_id,
+        format!("workspace-{}", f.workspace_id),
+    ] {
+        db.execute(
+            "INSERT INTO permission_requests(request_id,session_id,task_id,turn_id,operation_fingerprint,operation,target,arguments_json,impact,risk,created_at_ms,expires_at_ms,state)
+             VALUES(?1,?1,'task','turn',zeroblob(32),'op','target','[]','impact','risk',1,9223372036854775807,'pending')",
+            [&owner])?;
+        assert!(f.preview("a")?.has_conflicts_or_drifted);
+        assert!(f.restore("a").is_err());
+        db.execute(
+            "UPDATE permission_requests SET state='approved',resolved_at_ms=2 WHERE request_id=?1",
+            [&owner],
+        )?;
+        assert!(f.restore("a").is_err());
+        assert_eq!(f.list()?.len(), 1);
+        assert_eq!(fs::read(&path)?, b"keep");
+        db.execute(
+            "UPDATE permission_requests SET state='consumed',consumed_at_ms=3 WHERE request_id=?1",
+            [&owner],
+        )?;
+    }
+    f.restore("a")?;
+    assert_eq!(fs::read(path)?, b"old");
     Ok(())
 }
 
@@ -496,12 +690,12 @@ fn real_checkpoint_restores_only_the_recorded_git_checkout() -> Test {
     let checkout = Path::new(&binding.checkout);
     fs::write(repo.join("new.txt"), b"main")?;
     worktree::git(checkout, &["switch", "-qc", "unrelated"])?;
-    assert!(restore(&mut client, &rows[0].snapshot_id).is_err());
+    assert!(restore(&mut client, &session, &rows[0].snapshot_id).is_err());
     worktree::git(checkout, &["switch", "-q", &binding.branch])?;
-    restore(&mut client, &rows[0].snapshot_id)?;
+    restore(&mut client, &session, &rows[0].snapshot_id)?;
     assert!(!checkout.join("new.txt").exists());
     let backup = list(&mut client, &session)?;
-    restore(&mut client, &backup[0].snapshot_id)?;
+    restore(&mut client, &session, &backup[0].snapshot_id)?;
     assert_eq!(fs::read(checkout.join("new.txt"))?, b"created");
     assert_eq!(fs::read(repo.join("new.txt"))?, b"main");
     Ok(())

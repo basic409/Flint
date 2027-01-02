@@ -2906,13 +2906,19 @@ void main() {
       final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
       expect(widthCmd.leftWidth, greaterThan(248));
 
-      // Settings overlay opens, switches section cleanly, and keeps compact 34px vertical tabs.
+      // Settings keeps compact 32px rows as more sections are added.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
-      final tabsBox = tester.getRect(find.byType(FlintPillTabs).first);
-      expect(tabsBox.height, lessThan(220));
+      final tabs = find.byType(FlintPillTabs).first;
+      final labels = tester.widget<FlintPillTabs>(tabs).labels;
+      expect(labels, containsAll(['工作区运行环境', '预算与上下文', '项目验证']));
+      // Allow 4px between rows and 3px of padding at each edge.
+      expect(
+        tester.getSize(tabs).height,
+        lessThanOrEqualTo(32 * labels.length + 4 * (labels.length - 1) + 6),
+      );
 
       // Editing an existing provider expands downward directly below its card.
       final providerText = find.text('DeepSeek');

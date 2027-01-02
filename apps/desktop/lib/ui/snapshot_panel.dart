@@ -90,7 +90,7 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
       _truncated = false;
       _loading = ready;
       _selected = null;
-      _undoId = undoId;
+      _undoId = null;
       _preview = null;
       _notice = notice;
     });
@@ -119,7 +119,10 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
                   entry.turnId == restored.turnId,
             )
             .firstOrNull;
-        if (backup != null) await _select(backup, keepNotice: true);
+        if (backup != null && backup.snapshotId != restored.snapshotId) {
+          _undoId = backup.snapshotId;
+          await _select(backup, keepNotice: true);
+        }
       }
     } on Object catch (error) {
       if (!mounted || _request != request) return;
@@ -156,6 +159,7 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
 
   String? get _disabled {
     if (_restoring) return '正在恢复快照';
+    if (widget.session.pendingCount != 0) return '请在审批完成后恢复';
     if (widget.session.generating.value != null || widget.workspaceRunning) {
       return '工作区有任务正在运行，请在任务结束后恢复';
     }
@@ -367,7 +371,7 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
         selected: active,
         button: true,
         child: Tooltip(
-          message: '${row.relativePath}\n${row.turnId} · $status',
+          message: '${row.relativePath}\n${_time(row)} · $status',
           child: Material(
             color: active ? p.active : p.bg,
             borderRadius: BorderRadius.circular(8),
@@ -398,15 +402,20 @@ class _SnapshotPanelState extends State<SnapshotPanel> {
                     Row(
                       spacing: 8,
                       children: [
-                        Text(
-                          label,
-                          style: FlintText.style(
-                            size: 11.5,
-                            color: p.fg,
-                            weight: FontWeight.w500,
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FlintText.style(
+                              size: 11.5,
+                              color: p.fg,
+                              weight: FontWeight.w500,
+                            ),
                           ),
                         ),
                         Expanded(
+                          flex: 3,
                           child: Text(
                             _time(row),
                             maxLines: 1,

@@ -83,6 +83,7 @@ impl NativeTools {
         let _workspace = self.guard_workspace()?;
         let recovery = self.recovery(session, turn, id)?;
         if !recovery.changed() {
+            let _idle = self.history.restore_guard(session)?;
             return Ok(None);
         }
         let Recovery {
@@ -106,7 +107,9 @@ impl NativeTools {
         } else {
             #[cfg(windows)]
             let mut file = crate::path_guard::open_for_delete(&edit.path)?;
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            let mut file = edit.open_for_delete()?;
+            #[cfg(not(any(windows, unix)))]
             let mut file = open_regular(File::options().read(true), &edit.path)?;
             verify_edit_handle(&mut file, &current)?;
             Some(file)
@@ -132,11 +135,25 @@ impl NativeTools {
         batch.commit()?;
 
         check()?;
+        let _idle = self.history.restore_guard(session)?;
+        let persisted = self.history.before_image(session, turn, &backup_id)?;
+        if Path::new(&persisted.path) != edit.path
+            || persisted.read_only != current.read_only
+            || persisted.content.as_deref() != current.exists.then_some(current.bytes.as_slice())
+        {
+            return Err(NativeToolError::TargetChanged);
+        }
+        drop(persisted);
+        check()?;
+        self.guard_workspace()?;
         if let Some(bytes) = saved.content {
             edit.publish(&check, &current, &bytes, locked)?;
         } else {
             let file = locked.as_mut().ok_or(NativeToolError::TargetChanged)?;
             verify_edit_handle(file, &current)?;
+            #[cfg(unix)]
+            edit.discard(file)?;
+            #[cfg(not(unix))]
             undo::discard(&edit.path, file)?;
         }
         Ok(Some(backup_id))

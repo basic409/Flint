@@ -1,28 +1,27 @@
 <div align="center">
 
-<img src="apps/desktop/windows/runner/resources/app_icon.svg" alt="Flint" width="88" height="88" />
+<img src="apps/desktop/windows/runner/resources/app_icon.svg" alt="Flint" width="96" height="96" />
 
 # Flint
 
 **桌面端与命令行共用会话的 AI 编程工作台**
 
-[English](README.md) · **简体中文** · [下载版本](https://github.com/basic409/Flint/releases) · [MIT](LICENSE)
+[English](README.md) &nbsp;|&nbsp; **简体中文**
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-18181B.svg?style=flat-square)](LICENSE)
+[![Release](https://img.shields.io/github/v/release/basic409/Flint?include_prereleases&label=Release&color=18181B&style=flat-square)](https://github.com/basic409/Flint/releases)
+[![Desktop: Windows x64](https://img.shields.io/badge/Desktop-Windows%20x64-18181B.svg?style=flat-square)](#快速开始)
+[![CLI: Win / Linux / macOS](https://img.shields.io/badge/CLI-Win%20%7C%20Linux%20%7C%20macOS-18181B.svg?style=flat-square)](#快速开始)
 
 [快速开始](#快速开始) · [常用快捷键](#常用快捷键) · [文档导航](#文档导航)
 
 </div>
 
+---
+
 Flint 在当前用户下运行 Rust 后台服务（`flint-daemon`）。你可以在 Flutter 桌面端发起任务，在 `flint` 命令行查看变更，两端都能跟进进度。历史记录保存在本机，模型请求会将相关上下文发送给你配置的厂商。
 
 > 本指南对应 `main`。已安装版本可能缺少部分功能，详见[尚未发布的变更](CHANGELOG.md#unreleased)。
-
-## 核心特性
-
-- **单模型与双模型协作**。直接用执行模型处理任务，或让编排模型拆解任务、指定可修改的文件并复核结果。
-- **上下文与费用**。按角色查看用量和厂商报告的缓存命中情况，任务进行中可裁剪较大的工具输出。缺少单价时费用可能显示为未知。
-- **按会话设置权限**。为每个工作区会话选择自动执行范围，逐项审批、查看差异、按轮撤销有记录的编辑。编辑 Git 项目时使用独立工作树。对于不属于 Git 仓库的目录，Flint 会直接修改原文件。
-- **桌面操作**。可自定义快捷键，支持中文输入法组词，用对话标尺在提问之间跳转。支持更新的 Windows 版本可核对 ZIP 校验和并原地升级。
-- **打包与测试**。发布流程构建 Windows 桌面套件和 Linux、macOS 命令行套件。独立的[性能检查](benches/perf-gate.md)在 Windows 和 Ubuntu 上测量历史读取延迟与终端吞吐量。
 
 ## 快速开始
 
@@ -90,6 +89,7 @@ flint status
 | 配置模型并核对费用 | [Protocols](docs/PROTOCOLS.md) | [协议与计量](docs/zh-CN/PROTOCOLS.md) |
 | 审查 MCP 服务配置草稿 | [MCP templates](docs/MCP_TEMPLATES.md) | [MCP 配置模板](docs/zh-CN/MCP_TEMPLATES.md) |
 | 了解权限与数据流向 | [Security](docs/SECURITY.md) | [安全说明](docs/zh-CN/SECURITY.md) |
+| 了解进程隔离与 Linux 可选沙箱 | [Sandbox](docs/SANDBOX.md) | [沙箱说明](docs/zh-CN/SANDBOX.md) |
 | 从源码追踪请求流程 | [Architecture](docs/ARCHITECTURE.md) | [架构说明](docs/zh-CN/ARCHITECTURE.md) |
 | 在本地构建 Linux 和 macOS 桌面端 | [Cross-platform builds](docs/CROSS_PLATFORM_BUILD.md) | [跨平台构建](docs/zh-CN/CROSS_PLATFORM_BUILD.md) |
 | 校验发布包和清单 | [Releasing](docs/RELEASING.md) | [发版指南](docs/zh-CN/RELEASING.md) |

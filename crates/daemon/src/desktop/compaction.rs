@@ -19,6 +19,10 @@ impl Jobs {
         self.running.contains_key(session)
     }
 
+    pub(super) fn sessions(&self) -> impl Iterator<Item = &String> {
+        self.running.keys()
+    }
+
     pub(super) fn len(&self) -> usize {
         self.running.len()
     }
@@ -85,7 +89,7 @@ impl Desktop {
         } else {
             ModelRole::Executor
         };
-        let mut routes = routes(&self.owner, id, role, AgentMode::Ask)?;
+        let mut routes = routes(&self.owner, &self.mcp_permits, id, role, AgentMode::Ask)?;
         if routes.mcp.keys.is_empty() {
             routes.mcp.keys = mcp::keys(db)?;
         }

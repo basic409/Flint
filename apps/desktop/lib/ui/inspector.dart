@@ -77,7 +77,6 @@ kInspectorPanels = [
 
 class _FlintInspectorState extends State<FlintInspector> {
   double _tabDir = 1.0;
-  int _lastPending = 0;
 
   @override
   void didUpdateWidget(FlintInspector oldWidget) {
@@ -108,68 +107,66 @@ class _FlintInspectorState extends State<FlintInspector> {
             child: Row(
               spacing: 8,
               children: [
-                FlintPopoverMenu(
-                  key: const ValueKey('inspector-panel-picker'),
-                  label: meta.label,
-                  icon: meta.icon,
-                  options: menuOptions,
-                  index: safeTab,
-                  compact: true,
-                  onSelected: widget.onTabChanged,
-                ),
-                if (session == null)
-                  Text(
-                    '检查器',
-                    style: FlintText.style(
-                      size: 12,
-                      weight: FontWeight.w500,
-                      color: p.muted,
-                    ),
-                  )
-                else
-                  ListenableBuilder(
-                    listenable: session.reviewRevision,
-                    builder: (context, _) {
-                      final count = session.pendingCount;
-                      if (count > 0) _lastPending = count;
-                      if (count == 0) {
-                        return Text(
-                          '检查器',
-                          style: FlintText.style(
-                            size: 12,
-                            weight: FontWeight.w500,
-                            color: p.muted,
-                          ),
-                        );
-                      }
-                      return GestureDetector(
-                        behavior: HitTestBehavior.opaque,
-                        onTap: () => widget.onTabChanged(2),
-                        child: MouseRegion(
-                          cursor: SystemMouseCursors.click,
-                          child: Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 7,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: p.dangerBg,
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Text(
-                              '${count > 0 ? count : _lastPending} 待审批',
-                              style: FlintText.style(
-                                size: 11.5,
-                                weight: FontWeight.w500,
-                                color: p.dangerFg,
-                              ),
-                            ),
-                          ),
+                Expanded(
+                  child: Row(
+                    spacing: 8,
+                    children: [
+                      Flexible(
+                        flex: 3,
+                        child: FlintPopoverMenu(
+                          key: const ValueKey('inspector-panel-picker'),
+                          label: meta.label,
+                          icon: meta.icon,
+                          options: menuOptions,
+                          index: safeTab,
+                          compact: true,
+                          onSelected: widget.onTabChanged,
                         ),
-                      );
-                    },
+                      ),
+                      Flexible(
+                        flex: 2,
+                        child: session == null
+                            ? _headerLabel(p)
+                            : ListenableBuilder(
+                                listenable: session.reviewRevision,
+                                builder: (context, _) {
+                                  final count = session.pendingCount;
+                                  if (count == 0) return _headerLabel(p);
+                                  return GestureDetector(
+                                    behavior: HitTestBehavior.opaque,
+                                    onTap: () => widget.onTabChanged(2),
+                                    child: MouseRegion(
+                                      cursor: SystemMouseCursors.click,
+                                      child: Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 7,
+                                          vertical: 2,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: p.dangerBg,
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                        ),
+                                        child: Text(
+                                          '$count 待审批',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: FlintText.style(
+                                            size: 11.5,
+                                            weight: FontWeight.w500,
+                                            color: p.dangerFg,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                      ),
+                    ],
                   ),
-                const Spacer(),
+                ),
                 FlintButton(
                   icon: FlintGlyph.close,
                   tooltip: '关闭检查器 (${widget.toggleShortcut})',
@@ -238,6 +235,13 @@ class _FlintInspectorState extends State<FlintInspector> {
       ),
     );
   }
+
+  Widget _headerLabel(FlintPalette p) => Text(
+    '检查器',
+    maxLines: 1,
+    overflow: TextOverflow.ellipsis,
+    style: FlintText.style(size: 12, weight: FontWeight.w500, color: p.muted),
+  );
 }
 
 class _PlanTab extends StatelessWidget {
@@ -464,7 +468,7 @@ class _ChangesTabState extends State<_ChangesTab> {
       return _EmptyInspectorState(
         icon: FlintGlyph.diff,
         title: _error!,
-        subtitle: '确认 Daemon 在线后可重新加载。',
+        subtitle: '请在后台服务连接后重新加载。',
         actionLabel: '重试',
         onAction: () => unawaited(_refresh()),
       );
@@ -606,7 +610,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                       ? runningHint('撤销本轮')
                       : '请等待更改同步完成',
                   tonal: true,
-                  height: 30,
+                  height: 32,
                   fontSize: 12.5,
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
@@ -625,7 +629,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                       ? runningHint('恢复本轮')
                       : '请等待更改同步完成',
                   tonal: true,
-                  height: 30,
+                  height: 32,
                   fontSize: 12.5,
                   onPressed: widget.session.canUndo
                       ? () => unawaited(
@@ -845,7 +849,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                         key: ValueKey('change-ask-${file.path}'),
                         icon: FlintGlyph.quote,
                         tooltip: '针对此文件提要求',
-                        height: 26,
+                        height: 28,
                         iconSize: 13,
                         onPressed: () => widget.onRequestFileChange!(file.path),
                       ),
@@ -879,7 +883,7 @@ class _ChangesTabState extends State<_ChangesTab> {
                       child: FlintButton(
                         label: _loadingDiffs.contains(key) ? '读取中…' : '继续读取',
                         tonal: true,
-                        height: 30,
+                        height: 32,
                         fontSize: 12.5,
                         onPressed: _loadingDiffs.contains(key)
                             ? null
@@ -1235,7 +1239,7 @@ class _TerminalLogState extends State<_TerminalLog> {
                     ? const _EmptyInspectorState(
                         icon: FlintGlyph.terminal,
                         title: '暂无终端输出',
-                        subtitle: '执行经批准的验证命令或只读 CLI 时，只读流式日志将显示在这里。',
+                        subtitle: '运行经批准的验证命令或只读命令时，输出会实时显示在这里。',
                       )
                     : matches.isEmpty
                     ? Center(
@@ -1411,7 +1415,7 @@ class _FilesTab extends StatelessWidget {
                         FlintButton(
                           icon: FlintGlyph.close,
                           tooltip: '关闭文件标签',
-                          height: 24,
+                          height: 28,
                           iconSize: 11,
                           onPressed: () => onClose!(i),
                         ),
@@ -1580,14 +1584,14 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                   FlintButton(
                     icon: FlintGlyph.quote,
                     tooltip: '针对此文件提要求',
-                    height: 30,
+                    height: 32,
                     iconSize: 14,
                     onPressed: () => widget.onRequestFileChange!(cleanPath),
                   ),
                 FlintButton(
                   icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
                   tooltip: _copied ? '已复制' : '复制全文',
-                  height: 30,
+                  height: 32,
                   iconSize: 14,
                   onPressed: _copy,
                 ),
@@ -1638,7 +1642,7 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                     FlintButton(
                       label: _loadingMore ? '读取中…' : '继续读取更多内容',
                       tonal: true,
-                      height: 30,
+                      height: 32,
                       fontSize: 12.5,
                       onPressed: _loadingMore ? null : _loadMore,
                     ),

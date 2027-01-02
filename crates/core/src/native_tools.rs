@@ -3,6 +3,8 @@ use crate::{
     OperationClass, PermissionAction, PermissionContext, PermissionDecision, PermissionOperation,
     PermissionReason, evaluate_permission, permission::file_identity,
 };
+#[cfg(unix)]
+use flint_cli_host::unix_fs;
 use flint_protocol::AgentMode;
 use flint_storage::{
     History, PermissionRequestRecord, PermissionRequestState, SnapshotFile, SnapshotRecord,
@@ -11,7 +13,7 @@ use flint_storage::{
 use glob::Pattern;
 use std::{
     collections::VecDeque,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
     process::{Command, Stdio},
@@ -1379,6 +1381,16 @@ impl NativeTools {
                 "native edits are limited to 16 MiB files",
             ));
         }
+        #[cfg(unix)]
+        let mut file = {
+            let parent = unix_fs::pin(target.parent().ok_or(NativeToolError::TargetChanged)?)?;
+            unix_fs::open_file(
+                &parent,
+                target.file_name().ok_or(NativeToolError::TargetChanged)?,
+                false,
+            )?
+        };
+        #[cfg(not(unix))]
         let mut file = open_regular(File::options().read(true), target)?;
         require_single_link(&file)?;
         let opened = file.metadata()?;
@@ -1393,6 +1405,10 @@ impl NativeTools {
             return Err(NativeToolError::InvalidInput(
                 "native edits are limited to 16 MiB files",
             ));
+        }
+        require_single_link(&file)?;
+        if !same_metadata_identity(&opened, &file.metadata()?) || !same_file_path(target, &file)? {
+            return Err(NativeToolError::TargetChanged);
         }
         Ok(FileState {
             exists: true,

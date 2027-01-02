@@ -136,6 +136,12 @@ impl NativeTools {
         if fs::canonicalize(ancestor)? != ancestor {
             return Err(NativeToolError::TargetChanged);
         }
+        #[cfg(unix)]
+        let locks = {
+            let mut pinned = locks;
+            pinned.push(unix_fs::pin(ancestor)?);
+            pinned
+        };
         match fs::symlink_metadata(probe) {
             Ok(meta)
                 if probe != path
@@ -458,9 +464,9 @@ impl EditTarget {
 
     pub(super) fn bind_parent(&self, material: &mut Vec<u8>) -> Result<(), NativeToolError> {
         // A grant for a missing leaf must not follow a newly substituted parent.
-        #[cfg(windows)]
+        #[cfg(any(windows, unix))]
         let file = self._locks.last().ok_or(NativeToolError::TargetChanged)?;
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, unix)))]
         let file = &File::open(&self.ancestor)?;
         material.extend_from_slice(&file_identity(file)?);
         material.extend_from_slice(self.ancestor.as_os_str().as_encoded_bytes());
@@ -468,11 +474,54 @@ impl EditTarget {
     }
 
     pub(super) fn capture(&self, tools: &NativeTools) -> Result<FileState, NativeToolError> {
+        #[cfg(unix)]
+        self.pinned_parent(&[], &self.ancestor)?;
         if self.missing_parent().is_some() {
             Ok(FileState::default())
         } else {
             tools.capture_file(&self.path)
         }
+    }
+
+    // POSIX directory descriptors survive a rename. Reject a changed binding
+    // and use the retained descriptor for the operation itself.
+    #[cfg(unix)]
+    fn pinned_parent<'a>(
+        &'a self,
+        parents: &'a [File],
+        path: &Path,
+    ) -> Result<&'a File, NativeToolError> {
+        let parent = parents
+            .last()
+            .or_else(|| self._locks.last())
+            .ok_or(NativeToolError::TargetChanged)?;
+        if file_identity(&unix_fs::pin(path)?)? != file_identity(parent)? {
+            return Err(NativeToolError::TargetChanged);
+        }
+        Ok(parent)
+    }
+
+    #[cfg(unix)]
+    fn name(&self) -> Result<&std::ffi::OsStr, NativeToolError> {
+        self.path.file_name().ok_or(NativeToolError::TargetChanged)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn open_for_delete(&self) -> Result<File, NativeToolError> {
+        let parent = self.pinned_parent(&[], &self.ancestor)?;
+        Ok(unix_fs::open_file(parent, self.name()?, false)?)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn discard(&self, file: &File) -> Result<(), NativeToolError> {
+        let parent = self.pinned_parent(&[], &self.ancestor)?;
+        require_single_link(file)?;
+        if file_identity(&unix_fs::open_file(parent, self.name()?, false)?)? != file_identity(file)?
+        {
+            return Err(NativeToolError::TargetChanged);
+        }
+        unix_fs::remove(parent, self.name()?)?;
+        Ok(())
     }
 
     pub(super) fn verify(
@@ -543,7 +592,14 @@ impl EditTarget {
                 }
                 guards.push(directory);
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
+            {
+                let dir = self.pinned_parent(&guards, &current)?;
+                let child = unix_fs::create_directory(dir, part.as_os_str())?;
+                guards.push(child);
+                current.push(part);
+            }
+            #[cfg(not(any(windows, unix)))]
             {
                 current.push(part);
                 fs::create_dir(&current)?;
@@ -603,7 +659,7 @@ impl EditTarget {
         // The staged file stays pinned. Both no-clobber publication and
         // failure cleanup use this handle without reopening its temporary name.
         let mut file = open_regular(
-            OpenOptions::new()
+            File::options()
                 .create_new(true)
                 .access_mode(FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE),
             &stage,
@@ -648,7 +704,19 @@ impl EditTarget {
         let stage = self
             .path
             .with_file_name(format!(".flint-{:032x}.tmp", u128::from_le_bytes(random)));
-        let mut file = open_regular(OpenOptions::new().create_new(true).write(true), &stage)?;
+        #[cfg(unix)]
+        let (parent, stage_name, target_name) = (
+            self.pinned_parent(
+                &parents,
+                self.path.parent().ok_or(NativeToolError::TargetChanged)?,
+            )?,
+            stage.file_name().ok_or(NativeToolError::TargetChanged)?,
+            self.name()?,
+        );
+        #[cfg(unix)]
+        let mut file = unix_fs::create_stage(parent, stage_name)?;
+        #[cfg(not(unix))]
+        let mut file = open_regular(File::options().create_new(true).write(true), &stage)?;
         let id = file_identity(&file)?;
         let prepared = (|| -> Result<(), NativeToolError> {
             for chunk in bytes.chunks(256 * 1024) {
@@ -659,6 +727,7 @@ impl EditTarget {
                 file.set_permissions(metadata.permissions())?;
             }
             file.sync_all()?;
+            check_active()?;
             require_single_link(&file)?;
             if !same_file_path(&stage, &file)? {
                 return Err(NativeToolError::TargetChanged);
@@ -666,15 +735,31 @@ impl EditTarget {
             if baseline.exists {
                 // Demand the same access as the original guarded in-place
                 // writer. A writable directory alone does not grant edits.
+                #[cfg(unix)]
+                let mut target = unix_fs::open_file(parent, target_name, true)?;
+                #[cfg(not(unix))]
                 let mut target = open_regular(File::options().read(true).write(true), &self.path)?;
                 verify_edit_handle(&mut target, baseline)?;
                 if !same_file_path(&self.path, &target)? {
                     return Err(NativeToolError::TargetChanged);
                 }
             }
-            check_active()
+            #[cfg(unix)]
+            {
+                self.pinned_parent(
+                    &parents,
+                    self.path.parent().ok_or(NativeToolError::TargetChanged)?,
+                )?;
+                if file_identity(&unix_fs::open_file(parent, stage_name, false)?)? != id {
+                    return Err(NativeToolError::TargetChanged);
+                }
+            }
+            Ok(())
         })();
         let published = prepared.and_then(|()| {
+            #[cfg(unix)]
+            unix_fs::publish(parent, stage_name, target_name, baseline.exists)?;
+            #[cfg(not(unix))]
             if baseline.exists {
                 fs::rename(&stage, &self.path)?;
             } else {
@@ -685,9 +770,20 @@ impl EditTarget {
             Ok(())
         });
         if !baseline.exists || published.is_err() {
+            #[cfg(unix)]
+            {
+                if file_identity(&unix_fs::open_file(parent, stage_name, false)?)? != id {
+                    return Err(NativeToolError::TargetChanged);
+                }
+                unix_fs::remove(parent, stage_name)?;
+            }
+            #[cfg(not(unix))]
             remove_stage(&stage, id)?;
         }
         published?;
+        #[cfg(unix)]
+        let installed = unix_fs::open_file(parent, target_name, false)?;
+        #[cfg(not(unix))]
         let installed = open_regular(File::options().read(true), &self.path)?;
         require_single_link(&installed)?;
         if file_identity(&installed)? != id || !same_file_path(&self.path, &installed)? {
@@ -697,7 +793,7 @@ impl EditTarget {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(unix, windows)))]
 fn remove_stage(stage: &Path, id: [u8; 32]) -> Result<(), NativeToolError> {
     let file = open_regular(File::options().read(true), stage)?;
     if file_identity(&file)? != id {

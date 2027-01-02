@@ -12,9 +12,11 @@ import 'desktop_shortcuts.dart';
 import 'markdown.dart';
 import 'mcp_templates.dart';
 import 'primitives.dart';
+import 'runtime_env_panel.dart';
 import 'tokens.dart';
 import 'updates.dart';
 
+part 'mcp_workbench.dart';
 part 'settings_stop_hook.dart';
 
 /// Full-screen borderless Settings overlay (`Esc` to close) with left vertical
@@ -62,6 +64,11 @@ class FlintSettings extends StatefulWidget {
 }
 
 class _FlintSettingsState extends State<FlintSettings> {
+  static const _runtimeSection = 5;
+  static const _updatesSection = 6;
+  static const _budgetSection = 7;
+  static const _stopHookSection = 8;
+
   static const _sections = [
     (
       label: '厂商与密钥',
@@ -87,6 +94,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       label: '常规与快捷键',
       icon: FlintGlyph.settings,
       keywords: 'general theme shortcut tray 常规 主题 快捷键 托盘 后台 关闭 退出',
+    ),
+    (
+      label: '工作区运行环境',
+      icon: FlintGlyph.terminal,
+      keywords: 'workspace runtime native wsl2 docker 工作区 运行环境 容器 发行版',
     ),
     (
       label: '应用更新',
@@ -193,6 +205,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   bool _mcpLoaded = false;
   bool _loadingMcp = false;
   bool _addingMcp = false;
+  final _mcpInFlight = <String>{};
   final _mcpId = TextEditingController();
   final _mcpIdFocus = FocusNode();
   final _mcpProgram = TextEditingController();
@@ -220,7 +233,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   void initState() {
     super.initState();
     if (widget.showRouting) _section = 2;
-    if (widget.showUpdates && widget.updates != null) _section = 5;
+    if (widget.showUpdates && widget.updates != null) {
+      _section = _updatesSection;
+    }
     _fetchProviderId = widget.settings.providers.firstOrNull?.id;
     _modelProviderId = widget.settings.providers.firstOrNull?.id;
     _modelId.addListener(_discardStaleQuote);
@@ -920,7 +935,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                           final q = value.text.trim().toLowerCase();
                           final visible = <int>[
                             for (var i = 0; i < _sections.length; i++)
-                              if ((i != 5 ||
+                              if ((i != _updatesSection ||
                                       widget.updates != null && q.isNotEmpty) &&
                                   (q.isEmpty ||
                                       _sections[i].label.toLowerCase().contains(
@@ -957,7 +972,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                                 if (next == 3 && !_mcpLoaded) {
                                   unawaited(_loadMcpServers());
                                 }
-                                if (next == 6) unawaited(_loadDaily());
+                                if (next == _budgetSection) {
+                                  unawaited(_loadDaily());
+                                }
                               },
                             ),
                           );
@@ -979,14 +996,14 @@ class _FlintSettingsState extends State<FlintSettings> {
                               icon: FlintGlyph.download,
                               label: '应用更新',
                               tooltip: updates.hint ?? '检查更新',
-                              selected: _section == 5,
+                              selected: _section == _updatesSection,
                               tonal: updates.hint != null,
                               expand: true,
                               height: 38,
                               alignment: Alignment.centerLeft,
                               onPressed: () => setState(() {
                                 _sectionDir = 1;
-                                _section = 5;
+                                _section = _updatesSection;
                               }),
                             ),
                           ),
@@ -1059,9 +1076,13 @@ class _FlintSettingsState extends State<FlintSettings> {
                               1 => _buildModelsSection(p),
                               2 => _buildRoutingSection(p),
                               3 => _buildMcpSection(p),
-                              5 => _buildUpdatesSection(p, widget.updates!),
-                              6 => _buildBudgetSection(p),
-                              7 => _StopHookSection(
+                              _runtimeSection => _buildRuntimeEnvSection(),
+                              _updatesSection => _buildUpdatesSection(
+                                p,
+                                widget.updates!,
+                              ),
+                              _budgetSection => _buildBudgetSection(p),
+                              _stopHookSection => _StopHookSection(
                                 workspaces: widget.workspaces,
                                 activeWorkspaceId: widget.activeWorkspaceId,
                                 onCommand: widget.onCommand,
@@ -2505,8 +2526,24 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
   }
 
+  bool get _mcpLocked => _busy || _loadingMcp || _pendingMcpApproval != null;
+  bool get _mcpListLocked => _mcpLocked || _mcpInFlight.isNotEmpty;
+
+  Future<DesktopReply> _workbenchCommand(String id, DesktopCommand cmd) async {
+    // The section can be rebuilt while a row is awaiting a reply.
+    if (_mcpLocked || _mcpInFlight.contains(id)) {
+      throw StateError('MCP operation in progress');
+    }
+    setState(() => _mcpInFlight.add(id));
+    try {
+      return await widget.onCommand(cmd);
+    } finally {
+      if (mounted) setState(() => _mcpInFlight.remove(id));
+    }
+  }
+
   Future<void> _loadMcpServers() async {
-    if (_loadingMcp) return;
+    if (_loadingMcp || _mcpInFlight.isNotEmpty) return;
     setState(() => _loadingMcp = true);
     try {
       final reply = await widget.onCommand(const DesktopCommandMcpServers());
@@ -2527,6 +2564,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _openMcpTemplates() async {
+    if (_mcpListLocked) return;
     final draft = await showDialog<FlintMcpTemplate>(
       context: context,
       builder: (context) {
@@ -2574,9 +2612,7 @@ class _FlintSettingsState extends State<FlintSettings> {
         );
       },
     );
-    if (!mounted || draft == null || _busy || _pendingMcpApproval != null) {
-      return;
-    }
+    if (!mounted || draft == null || _mcpListLocked) return;
     setState(() {
       _addingMcp = true;
       _mcpUseSse = draft.useSse;
@@ -2592,7 +2628,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   Future<void> _proposeRegisterMcp() async {
     // The approval belongs to the open review pipe. A second proposal
     // would close that pipe and invalidate the pending request.
-    if (_busy || _pendingMcpApproval != null) return;
+    if (_mcpListLocked) return;
     final id = _mcpId.text.trim();
     final program = _mcpUseSse ? '' : _mcpProgram.text.trim();
     final endpoint = _mcpUseSse ? _mcpEndpoint.text.trim() : null;
@@ -2718,6 +2754,7 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Future<void> _removeMcp(McpServer server) async {
+    if (_mcpListLocked) return;
     final reply = await _run(
       DesktopCommandRemoveMcp(id: server.id),
       okMessage: '已解绑 MCP 服务「${server.id}」',
@@ -2750,6 +2787,12 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildMcpSection(FlintPalette p) {
+    final listLocked = _mcpListLocked;
+    final disabledReason = _pendingMcpApproval != null
+        ? '请先处理待确认的登记'
+        : _mcpInFlight.isNotEmpty || _loadingMcp
+        ? '正在更新 MCP 服务，请稍候'
+        : '正在更新设置，请稍候';
     final wsNames = {
       for (final w in widget.workspaces) w.workspaceId: w.displayName,
     };
@@ -2768,7 +2811,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       children: [
         _SectionHeader(
           title: 'MCP 服务',
-          subtitle: '可从预设模板填写本地 stdio 或回环 SSE 服务。请核对配置后再发起审批。',
+          subtitle: '可用预设模板填写配置，请核对后再发起审批。测试连接会启动本地程序或连接回环 SSE，只读取工具清单。',
           trailing: Wrap(
             runSpacing: 6,
             spacing: 8,
@@ -2777,25 +2820,25 @@ class _FlintSettingsState extends State<FlintSettings> {
                 icon: FlintGlyph.refresh,
                 tooltip: '刷新 MCP 列表',
                 tonal: true,
-                onPressed: _loadingMcp
+                disabledTooltip: disabledReason,
+                onPressed: listLocked
                     ? null
                     : () => unawaited(_loadMcpServers()),
               ),
               FlintButton(
                 label: '预设模板',
                 tonal: true,
-                disabledTooltip: _pendingMcpApproval != null
-                    ? '请先处理待确认的登记'
-                    : '正在更新设置，请稍候',
-                onPressed: _busy || _pendingMcpApproval != null
-                    ? null
-                    : _openMcpTemplates,
+                disabledTooltip: disabledReason,
+                onPressed: listLocked ? null : _openMcpTemplates,
               ),
               FlintButton(
                 icon: FlintGlyph.plus,
                 label: '添加服务',
                 primary: true,
-                onPressed: () => setState(() => _addingMcp = !_addingMcp),
+                disabledTooltip: disabledReason,
+                onPressed: listLocked
+                    ? null
+                    : () => setState(() => _addingMcp = !_addingMcp),
               ),
             ],
           ),
@@ -2983,10 +3026,8 @@ class _FlintSettingsState extends State<FlintSettings> {
                     FlintButton(
                       label: '发起审批登记',
                       primary: true,
-                      disabledTooltip: _pendingMcpApproval != null
-                          ? '请先处理待确认的登记'
-                          : '正在更新设置，请稍候',
-                      onPressed: _busy || _pendingMcpApproval != null
+                      disabledTooltip: disabledReason,
+                      onPressed: listLocked
                           ? null
                           : () => unawaited(_proposeRegisterMcp()),
                     ),
@@ -3001,84 +3042,19 @@ class _FlintSettingsState extends State<FlintSettings> {
         else if (_mcpServers.isEmpty)
           _EmptySettingsCard(
             title: '尚未登记任何 MCP 服务',
-            subtitle: '点击右上角「添加服务」登记受控本地 stdio 工具服务（最多 16 个）。',
+            subtitle: '点击「添加服务」登记本地程序或回环 SSE 服务，最多可登记 16 个。',
           )
         else
           for (final srv in _mcpServers)
-            _SettingsCard(
-              child: Row(
-                spacing: 12,
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 3,
-                      children: [
-                        Row(
-                          spacing: 8,
-                          children: [
-                            Text(
-                              srv.id,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: FontWeight.w500,
-                                color: p.fg,
-                              ),
-                            ),
-                            Flexible(
-                              child: Text(
-                                srv.workspaceId == null
-                                    ? '全局'
-                                    : (wsNames[srv.workspaceId] ??
-                                          '工作区 #${srv.workspaceId}'),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FlintText.style(
-                                  size: 11,
-                                  color: p.muted,
-                                ),
-                              ),
-                            ),
-                            Text(
-                              srv.endpoint != null ? 'SSE' : 'stdio',
-                              style: FlintText.style(size: 11, color: p.muted),
-                            ),
-                            if (srv.readOnly)
-                              Text(
-                                '只读',
-                                style: FlintText.style(
-                                  size: 11,
-                                  color: p.muted,
-                                ),
-                              ),
-                          ],
-                        ),
-                        Text(
-                          srv.endpoint != null
-                              ? srv.endpoint!
-                              : srv.arguments.isEmpty
-                              ? srv.program
-                              : '${srv.program} ${srv.arguments.join(' ')}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: FlintText.style(
-                            size: 12,
-                            color: p.muted,
-                            monospace: true,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                  FlintButton(
-                    icon: FlintGlyph.trash,
-                    tooltip: '解绑 MCP 服务',
-                    height: 32,
-                    iconSize: 15,
-                    onPressed: _busy ? null : () => unawaited(_removeMcp(srv)),
-                  ),
-                ],
-              ),
+            _McpWorkbench(
+              key: ObjectKey(srv),
+              server: srv,
+              scope: srv.workspaceId == null
+                  ? '全局'
+                  : (wsNames[srv.workspaceId] ?? '工作区 #${srv.workspaceId}'),
+              locked: _mcpLocked || _mcpInFlight.contains(srv.id),
+              onCommand: (cmd) => _workbenchCommand(srv.id, cmd),
+              onRemove: listLocked ? null : () => unawaited(_removeMcp(srv)),
             ),
       ],
     );
@@ -3222,6 +3198,22 @@ class _FlintSettingsState extends State<FlintSettings> {
             ],
           ),
         ),
+      ],
+    );
+  }
+
+  Widget _buildRuntimeEnvSection() {
+    final workspace = widget.workspaces
+        .where((item) => item.workspaceId == widget.activeWorkspaceId)
+        .firstOrNull;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
+      children: [
+        const _SectionHeader(
+          title: '工作区运行环境',
+          subtitle: '此设置只保存当前工作区的配置。工具和验证程序仍在本机运行。',
+        ),
+        RuntimeEnvPanel(workspace: workspace, onCommand: widget.onCommand),
       ],
     );
   }

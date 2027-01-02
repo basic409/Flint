@@ -2056,7 +2056,10 @@ final class SessionController extends ChangeNotifier {
     }
     final connection = _connection;
     final reply = await command!(
-      DesktopCommandPreviewSnapshotDiff(snapshotId: row.snapshotId),
+      DesktopCommandPreviewSnapshotDiff(
+        sessionId: row.sessionId,
+        snapshotId: row.snapshotId,
+      ),
     );
     if (!desktopReady || connection != _connection) {
       throw const PipeDisconnected();
@@ -2071,6 +2074,8 @@ final class SessionController extends ChangeNotifier {
 
   Future<String?> restoreSnapshot(SnapshotEntry row, int version) async {
     if (!canUndo ||
+        compacting ||
+        pendingCount != 0 ||
         version != _changesVersion ||
         row.sessionId != feed.cursor.sessionId) {
       throw const PipeDisconnected();
@@ -2080,7 +2085,10 @@ final class SessionController extends ChangeNotifier {
     reviewRevision.value++;
     try {
       final reply = await command!(
-        DesktopCommandRestoreSnapshot(snapshotId: row.snapshotId),
+        DesktopCommandRestoreSnapshot(
+          sessionId: row.sessionId,
+          snapshotId: row.snapshotId,
+        ),
       );
       if (!desktopReady || connection != _connection) {
         throw const PipeDisconnected();

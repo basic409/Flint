@@ -76,12 +76,17 @@ class _Fixture {
           snapshots: rows,
           truncated: truncated,
         );
-      case DesktopCommandPreviewSnapshotDiff(:final snapshotId):
+      case DesktopCommandPreviewSnapshotDiff(
+        :final sessionId,
+        :final snapshotId,
+      ):
+        expect(sessionId, id);
         previews.add(snapshotId);
         final row = rows.firstWhere((e) => e.snapshotId == snapshotId);
         if (showPreview != null) return showPreview!(row);
         return _preview(row);
-      case DesktopCommandRestoreSnapshot(:final snapshotId):
+      case DesktopCommandRestoreSnapshot(:final sessionId, :final snapshotId):
+        expect(sessionId, id);
         restores.add(snapshotId);
         if (onRestore != null) return onRestore!();
         rows = [
@@ -113,10 +118,16 @@ class _Fixture {
     bool dark = false,
     double width = 320,
     double height = 560,
+    double scale = 1,
   }) async {
     await t.pumpWidget(
       MaterialApp(
         theme: buildFlintTheme(dark ? Brightness.dark : Brightness.light),
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: TextScaler.linear(scale)),
+          child: child!,
+        ),
         home: Scaffold(
           body: SizedBox(
             width: width,
@@ -297,6 +308,22 @@ void main() {
     expect(f.previews, ['a']);
   });
 
+  testWidgets('unrelated backup cannot become the undo action on selection', (
+    t,
+  ) async {
+    final f = _Fixture()
+      ..rows = [_row('a'), _row('rollback-other', path: 'other.txt')]
+      ..onRestore = () async => const DesktopReplySnapshotRestored(
+        backupSnapshotId: 'rollback-other',
+      );
+    await _open(t, f);
+    await _confirm(t);
+    expect(_restore, findsNothing);
+    await _tap(t, _entry('rollback-other'));
+    expect(find.text('撤销本次恢复'), findsNothing);
+    expect(find.text('恢复到此快照'), findsOneWidget);
+  });
+
   testWidgets('new file removal is explicit in confirmation', (t) async {
     final f = _Fixture()..rows = [_row('a', existed: false)];
     await _open(t, f);
@@ -452,6 +479,32 @@ void main() {
     expect(t.takeException(), isNull);
     await _tap(t, find.text('取消'));
   });
+
+  for (final width in [200.0, 720.0]) {
+    testWidgets('inspector fits enlarged text and backup at width $width', (
+      t,
+    ) async {
+      final f = _Fixture(id: 'chat-12')
+        ..rows = [
+          _row('rollback-saved', session: 'chat-12', path: '${"长目录/" * 20}x'),
+        ];
+      await f.mount(t, inspector: true, width: width, height: 340, scale: 1.8);
+      await _tap(t, _entry('rollback-saved'));
+      expect(t.takeException(), isNull);
+      expect(f.previews, ['rollback-saved']);
+      final right = t.getTopRight(find.byType(FlintInspector)).dx;
+      final close = find.byTooltip('关闭检查器 (Ctrl+Alt+B)');
+      expect(right - t.getTopRight(close).dx, closeTo(10, 1));
+      final buttons = t.widgetList<FlintButton>(
+        find.descendant(
+          of: find.byType(FlintInspector),
+          matching: find.byType(FlintButton),
+        ),
+      );
+      expect(buttons.map((b) => b.height), everyElement(isIn([28, 32, 36])));
+      expect(t.widget<FlintButton>(_restore).onPressed, isNotNull);
+    });
+  }
 
   for (final dark in [false, true]) {
     testWidgets('flat neutral controls and standard sizes dark=$dark', (

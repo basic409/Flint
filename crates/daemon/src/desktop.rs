@@ -36,7 +36,7 @@ mod snapshots;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
-pub(crate) use mcp::Registrations;
+pub(crate) use mcp::{Registrations, mcp_filter};
 mod workspace;
 
 use credentials::key_for;
@@ -501,6 +501,7 @@ fn output_limit(context_limit: Option<u32>, thinking: u32) -> Result<u32> {
 
 fn routes(
     owner: &ExecutionWorker,
+    permits: &mcp::CallPermits,
     id: u32,
     role: ModelRole,
     policy: AgentMode,
@@ -583,7 +584,7 @@ fn routes(
     } else {
         None
     };
-    let mut mcp = mcp::Registrations::load(db, id, policy)?;
+    let mut mcp = mcp::Registrations::load(db, id, policy, permits)?;
     if (summarizer.is_some() || primary.role == ModelRole::Summarizer) && mcp.keys.is_empty() {
         mcp.keys = mcp::keys(db)?;
     }
@@ -611,6 +612,7 @@ pub(crate) struct Desktop {
     owner: ExecutionWorker,
     git: git::Pending,
     mcp: mcp::Pending,
+    mcp_permits: mcp::CallPermits,
     uploads: images::Uploads,
     active: HashMap<String, SessionBackend>,
     compactions: compaction::Jobs,
@@ -689,6 +691,7 @@ impl Desktop {
             updater: updater::Updater::default(),
             git: git::Pending::default(),
             mcp: mcp::Pending::default(),
+            mcp_permits: mcp::CallPermits::default(),
             uploads: images::Uploads::default(),
             active: HashMap::new(),
             compactions: compaction::Jobs::default(),
@@ -1150,6 +1153,11 @@ impl Desktop {
                 approved,
             } => self.resolve_mcp(&request_id, approved, connection, &cancelled),
             DesktopCommand::RemoveMcp { id } => self.remove_mcp(&id),
+            DesktopCommand::InspectMcpServer { id } => self.probe_mcp(id, &cancelled),
+            DesktopCommand::SetMcpToolPolicy {
+                server_id,
+                disabled_tools,
+            } => self.set_mcp_tool_policy(&server_id, disabled_tools),
             DesktopCommand::McpServers {} => Ok(DesktopReply::McpServers {
                 servers: db
                     .mcp_servers()
@@ -1350,12 +1358,14 @@ impl Desktop {
                 })
             }
             DesktopCommand::ListSessionSnapshots { session_id } => self.snapshots(&session_id),
-            DesktopCommand::PreviewSnapshotDiff { snapshot_id } => {
-                self.snapshot(&snapshot_id, false, cancelled)
-            }
-            DesktopCommand::RestoreSnapshot { snapshot_id } => {
-                self.snapshot(&snapshot_id, true, cancelled)
-            }
+            DesktopCommand::PreviewSnapshotDiff {
+                session_id,
+                snapshot_id,
+            } => self.snapshot(&session_id, &snapshot_id, false, cancelled),
+            DesktopCommand::RestoreSnapshot {
+                session_id,
+                snapshot_id,
+            } => self.snapshot(&session_id, &snapshot_id, true, cancelled),
             DesktopCommand::CheckWorktree {
                 session_id,
                 turn_id,
@@ -1551,6 +1561,37 @@ impl Desktop {
                     direct: crate::worktree::git_marker(&root).ok().map(|git| !git),
                 })
             }
+            DesktopCommand::GetWorkspaceRuntimeEnv { workspace_id } => {
+                workspace::root(db, workspace_id)?;
+                let env = db
+                    .workspace_runtime_env(workspace_id)
+                    .map_err(unavailable)?;
+                flint_core::validate_workspace_runtime_env(&env)
+                    .map_err(|_| rejected("工作区运行环境配置无效"))?;
+                Ok(DesktopReply::WorkspaceRuntimeEnv { workspace_id, env })
+            }
+            DesktopCommand::SetWorkspaceRuntimeEnv { workspace_id, env } => {
+                let root = workspace::root(db, workspace_id)?;
+                flint_core::validate_workspace_runtime_env(&env)
+                    .map_err(|_| rejected("发行版名或 Docker 镜像名无效"))?;
+                flint_core::validate_workspace_runtime_path(&env, dunce::simplified(&root))
+                    .map_err(|_| rejected("当前工作区路径不支持所选运行环境"))?;
+                // A custom socket can also live directly in an otherwise ordinary
+                // workspace. Inspect the entry without following a symlink.
+                if matches!(env, flint_protocol::WorkspaceRuntimeEnv::Docker { .. })
+                    && !matches!(
+                        std::fs::symlink_metadata(root.join("docker.sock")),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                    )
+                {
+                    return Err(rejected(
+                        "无法确认工作区内没有 Docker 控制接口，请检查 docker.sock 和目录权限",
+                    ));
+                }
+                db.set_workspace_runtime_env(workspace_id, &env)
+                    .map_err(unavailable)?;
+                Ok(DesktopReply::WorkspaceRuntimeEnv { workspace_id, env })
+            }
             DesktopCommand::Create { workspace_id } => {
                 if let Some(id) = workspace_id {
                     workspace::root(db, id)?;
@@ -1707,7 +1748,7 @@ impl Desktop {
                         kind: db.cli_adapter(workspace).map_err(unavailable)?,
                     }
                 } else {
-                    let mut routes = routes(&self.owner, id, role, policy)?;
+                    let mut routes = routes(&self.owner, &self.mcp_permits, id, role, policy)?;
                     if let Some(ids) = images {
                         routes.images = self.uploads.load(&session_id, &turn_id, &ids)?;
                     }
