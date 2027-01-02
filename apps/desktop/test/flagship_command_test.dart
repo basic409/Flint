@@ -155,6 +155,16 @@ Future<void> _mount(
   Brightness tone = Brightness.light,
   Map<int, List<String>> tags = const {},
 }) async {
+  final queues = <String, List<QueuedFollowUp>>{};
+  var serial = 0;
+  DesktopReplyFollowUpQueue snapshot(String id, [String? queueId]) =>
+      DesktopReplyFollowUpQueue(
+        queueId: queueId,
+        queue: FollowUpQueueSnapshot(
+          sessionId: id,
+          entries: List.unmodifiable(queues[id] ?? const <QueuedFollowUp>[]),
+        ),
+      );
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(1440, 900);
   addTearDown(tester.view.reset);
@@ -177,6 +187,50 @@ Future<void> _mount(
           },
           command: (cmd) async {
             sent.add(cmd);
+            switch (cmd) {
+              case DesktopCommandQueueFollowUp(:final sessionId, :final prompt):
+                final queue = queues.putIfAbsent(sessionId, () => []);
+                final id = 'queued-${++serial}';
+                queue.add(
+                  QueuedFollowUp(
+                    queueId: id,
+                    position: queue.length + 1,
+                    preview: prompt,
+                    createdAtMs: WireU64('0'),
+                  ),
+                );
+                return snapshot(sessionId, id);
+              case DesktopCommandGetFollowUpQueue(:final sessionId):
+                return snapshot(sessionId);
+              case DesktopCommandCancelQueuedFollowUp(
+                :final sessionId,
+                :final queueId,
+              ):
+                queues[sessionId]?.removeWhere(
+                  (entry) => entry.queueId == queueId,
+                );
+                return snapshot(sessionId);
+              case DesktopCommandClearFollowUpQueue(:final sessionId):
+                queues[sessionId]?.clear();
+                return snapshot(sessionId);
+              case DesktopCommandForkSession(
+                :final sessionId,
+                :final upToTurnNumber,
+              ):
+                return DesktopReplyCreated(
+                  session: ChatSession(
+                    sessionId: 'branch',
+                    label: '重试策略分支',
+                    workspaceId: 1,
+                    parentSessionId: sessionId,
+                    forkedFromTurn: upToTurnNumber,
+                    after: WireU64('0'),
+                    model: _executor,
+                  ),
+                );
+              default:
+                break;
+            }
             return switch (cmd) {
               DesktopCommandSessions() => DesktopReplySessions(
                 settings: _settings,
@@ -301,6 +355,74 @@ void _request(SessionController session) {
     session,
     3,
     const PayloadTaskStateChanged(state: TaskState.awaitingApproval),
+  );
+}
+
+const _previewStudio = bool.fromEnvironment('FLINT_STUDIO_PREVIEW');
+
+Future<void> _capture(WidgetTester tester, String name) async {
+  final boundary = tester.renderObject<RenderRepaintBoundary>(
+    find.byKey(_boundary),
+  );
+  await tester.runAsync(() async {
+    final image = await boundary.toImage();
+    expect(image.width, 1440);
+    expect(image.height, 900);
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    final png = File('../../TMP/ui_preview_shots/$name.png');
+    await png.parent.create(recursive: true);
+    await png.writeAsBytes(data!.buffer.asUint8List());
+  });
+}
+
+void _streamRetry(SessionController session) {
+  session.synchronize(
+    HistoryPage(
+      sessionId: session.feed.cursor.sessionId,
+      turns: [
+        const HistoryTurn(
+          number: 2,
+          userText: '再验证一下并发请求，避免多个客户端在同一秒重试。',
+          assistantText: '',
+          turnId: 'active',
+          taskId: 'task',
+          askState: AskState.streaming,
+          artifacts: [],
+        ),
+        HistoryTurn(
+          number: 1,
+          turnId: 'edit',
+          askState: AskState.answered,
+          userText: '继续',
+          assistantText:
+              '已将固定间隔改为**指数退避**，仅在收到 429 或 503 时重试。\n\n'
+              '每次请求最多重试 3 次，等待时间从 1 秒递增到 4 秒。边界测试已通过。',
+          artifacts: [for (final file in _files.take(3)) file.diff],
+        ),
+      ],
+    ),
+  );
+  session.setCaughtUp(true);
+  _emit(session, 1, const PayloadTaskStateChanged(state: TaskState.running));
+  _emit(
+    session,
+    2,
+    const PayloadToolStarted(
+      callId: 'read',
+      tool: 'read_file',
+      detail: 'lib/network/retry_policy.dart',
+    ),
+  );
+  _emit(session, 3, const PayloadToolCompleted(callId: 'read', success: true));
+  _emit(
+    session,
+    4,
+    const PayloadToolStarted(
+      callId: 'test',
+      tool: 'run_workspace_command',
+      detail: 'dart test test/network',
+    ),
   );
 }
 
@@ -588,7 +710,8 @@ void main() {
     _seed(session);
     await _settle(tester);
     expect(find.text('docs/network.md'), findsNothing);
-    expect(find.byType(LineDeltaLabel), findsNWidgets(2));
+    expect(find.byType(LineDeltaLabel), findsNWidgets(3));
+    expect(find.byKey(const ValueKey('session-delta')), findsOneWidget);
     await tester.tap(find.text('展开其余 1 个文件'));
     await _settle(tester);
     expect(find.text('docs/network.md'), findsOneWidget);
@@ -614,7 +737,120 @@ void main() {
     expect(commands.whereType<DesktopCommandUndo>().single.turnId, 'edit');
   });
 
-  if (const bool.fromEnvironment('FLINT_PREVIEW')) {
+  for (final tone in Brightness.values) {
+    testWidgets('Studio 工作台聚焦、排队、撤销与按轮分叉 ${tone.name}', (tester) async {
+      final commands = <DesktopCommand>[];
+      await _mount(tester, commands, tone: tone);
+      final field = find.descendant(
+        of: find.byType(FlintComposer),
+        matching: find.byType(TextField),
+      );
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      addTearDown(mouse.removePointer);
+      Future<void> focusComposer() async {
+        final target = tester.getCenter(field);
+        await mouse.moveTo(target);
+        await tester.pump();
+        await tester.pump(FlintMotion.hover);
+        await mouse.down(target);
+        await mouse.up();
+        await _settle(tester);
+        expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+        expect(_composer(tester).controller.selection.isCollapsed, isTrue);
+      }
+
+      expect(find.text('在 Atlas SDK 中开始工作'), findsOneWidget);
+      expect(find.text('feat/retry-policy'), findsWidgets);
+      expect(find.text('审查未提交改动'), findsOneWidget);
+      expect(find.text('新建隔离工作树任务'), findsOneWidget);
+      expect(find.text('搜索历史会话'), findsOneWidget);
+      expect(find.text('查看工作树状态'), findsOneWidget);
+      await focusComposer();
+      if (_previewStudio) {
+        await _capture(tester, 'studio_launchpad_${tone.name}');
+      }
+
+      final current = await _select(tester, 0);
+      _streamRetry(current);
+      await _settle(tester);
+      expect(find.text('在 Atlas SDK 中开始工作'), findsNothing);
+      final stages = find.textContaining('执行步骤 · ');
+      expect(stages, findsOneWidget);
+      final expanded = tester.getSize(find.byKey(const ValueKey('wf-group-0')));
+      await tester.tap(stages);
+      await _settle(tester);
+      expect(
+        tester.getSize(find.byKey(const ValueKey('wf-group-0'))).height,
+        lessThan(expanded.height),
+      );
+      await tester.tap(stages);
+      await _settle(tester);
+
+      for (final prompt in ['补一组 50 个客户端同时请求的测试。', '把退避策略和重试上限同步到文档。']) {
+        await tester.enterText(field, prompt);
+        await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+        await _settle(tester);
+        expect(_composer(tester).controller.text, isEmpty);
+      }
+      expect(commands.whereType<DesktopCommandQueueFollowUp>(), hasLength(2));
+      expect(commands.whereType<DesktopCommandSend>(), isEmpty);
+      expect(find.text('排队中 · 2 条'), findsOneWidget);
+      await focusComposer();
+      final bubble = find.byKey(const ValueKey('user-bubble-1'));
+      final fork = find.byKey(const ValueKey('fork-turn-1'));
+      expect(tester.getSize(bubble).width, inInclusiveRange(45, 85));
+      expect(find.text('继续'), findsOneWidget);
+      expect(find.text('回退本轮'), findsOneWidget);
+      expect(find.text('审查'), findsOneWidget);
+      expect(find.byKey(const ValueKey('fork-turn-2')), findsNothing);
+      await mouse.moveTo(tester.getCenter(bubble));
+      await tester.pump();
+      await tester.pump(FlintMotion.hover);
+      await mouse.moveTo(tester.getCenter(fork));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 150));
+      expect(fork.hitTestable(), findsOneWidget);
+      expect(_composer(tester).focusNode.hasPrimaryFocus, isTrue);
+      if (_previewStudio) await _capture(tester, 'studio_active_${tone.name}');
+
+      await tester.tap(find.byTooltip('取消第 1 条排队消息'));
+      await _settle(tester);
+      expect(find.text('排队中 · 1 条'), findsOneWidget);
+      expect(
+        commands.whereType<DesktopCommandCancelQueuedFollowUp>().single.queueId,
+        'queued-1',
+      );
+      await tester.tap(find.text('清空'));
+      await _settle(tester);
+      expect(find.textContaining('排队中 ·'), findsNothing);
+      expect(
+        commands.whereType<DesktopCommandClearFollowUpQueue>(),
+        hasLength(1),
+      );
+      await tester.tap(find.byKey(const ValueKey('session-delta')));
+      await _settle(tester);
+      expect(tester.widget<FlintInspector>(find.byType(FlintInspector)).tab, 1);
+      await tester.tap(find.byKey(const ValueKey('inspector-toggle')));
+      await _settle(tester);
+      await mouse.moveTo(tester.getCenter(bubble));
+      await _settle(tester);
+      await tester.tap(fork);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      final command = commands.whereType<DesktopCommandForkSession>().single;
+      expect(command.sessionId, 's0');
+      expect(command.upToTurnNumber, 1);
+      expect(_composer(tester).session!.feed.cursor.sessionId, 'branch');
+      expect(find.text('↳ 分叉自第 1 轮'), findsOneWidget);
+      await _settle(tester);
+      await tester.tap(find.byKey(const ValueKey('top-title')));
+      await _settle(tester);
+      expect(find.byKey(const ValueKey('top-title-editor')), findsOneWidget);
+    });
+  }
+
+  if (_previewStudio || const bool.fromEnvironment('FLINT_PREVIEW')) {
     setUpAll(() async {
       for (final family in ['Segoe UI', 'Noto Sans SC', 'Cascadia Mono']) {
         final file = File('../../TMP/preview_fonts/$family.ttf');
@@ -623,6 +859,8 @@ void main() {
         )..addFont(file.readAsBytes().then(ByteData.sublistView))).load();
       }
     });
+  }
+  if (const bool.fromEnvironment('FLINT_PREVIEW')) {
     for (final tone in Brightness.values) {
       testWidgets('1440 × 900 桌面预览 ${tone.name}', (tester) async {
         await _mount(tester, [], tone: tone);
@@ -644,21 +882,7 @@ void main() {
         await _settle(tester);
         expect(find.text('回到最新'), findsOneWidget);
         expect(find.text('回退本轮'), findsOneWidget);
-        final boundary = tester.renderObject<RenderRepaintBoundary>(
-          find.byKey(_boundary),
-        );
-        await tester.runAsync(() async {
-          final image = await boundary.toImage();
-          expect(image.width, 1440);
-          expect(image.height, 900);
-          final data = await image.toByteData(format: ui.ImageByteFormat.png);
-          image.dispose();
-          final png = File(
-            '../../TMP/ui_preview_shots/flagship_command_${tone.name}.png',
-          );
-          await png.parent.create(recursive: true);
-          await png.writeAsBytes(data!.buffer.asUint8List());
-        });
+        await _capture(tester, 'flagship_command_${tone.name}');
       });
     }
   }

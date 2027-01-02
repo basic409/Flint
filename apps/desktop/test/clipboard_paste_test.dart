@@ -7,6 +7,7 @@ import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
+import 'package:flint/ui/transcript.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -118,6 +119,7 @@ class _Clipboard {
   Object? image = {'bytes': _png, 'mime': 'image/png'};
   int probes = 0;
   int textReads = 0;
+  bool failSend = false;
   final commands = <DesktopCommand>[];
 
   Future<void> mount(
@@ -196,6 +198,8 @@ class _Clipboard {
                 DesktopReplyImageProgress(
                   nextOffset: offset + base64Decode(dataBase64).length,
                 ),
+              DesktopCommandSendWithImages() when failSend =>
+                throw const FormatException(),
               _ => const DesktopReplyAccepted(),
             };
           },
@@ -386,6 +390,187 @@ void main() {
     },
     variant: windows,
   );
+
+  testWidgets('多图预览独占键盘和滚轮，切换重置缩放，移除后恢复选区和焦点', (tester) async {
+    final clip = _Clipboard();
+    await clip.mount(tester);
+    const draft = TextEditingValue(
+      text: '保留这段草稿',
+      selection: TextSelection(baseOffset: 1, extentOffset: 4),
+    );
+    final composer = _composer(tester);
+    composer.controller.value = draft;
+    await tester.pump();
+    for (var i = 0; i < 2; i++) {
+      await _ctrl(tester, LogicalKeyboardKey.keyV);
+    }
+    final last = _composer(tester).attachedImages.last;
+    final thumb = find.byKey(ValueKey('img-thumb-${last.id}'));
+    final remove = find.byKey(ValueKey('img-remove-${last.id}'));
+    expect(remove.hitTestable(), findsNothing);
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    addTearDown(mouse.removePointer);
+    await mouse.down(tester.getCenter(thumb));
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    final viewer = find.byType(InteractiveViewer);
+    double scale() => tester
+        .widget<InteractiveViewer>(viewer)
+        .transformationController!
+        .value
+        .getMaxScaleOnAxis();
+    await tester.sendKeyEvent(LogicalKeyboardKey.equal);
+    await tester.pump();
+    expect(scale(), closeTo(1.25, .001));
+    await tester.sendKeyEvent(LogicalKeyboardKey.minus);
+    await tester.pump();
+    expect(scale(), 1);
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(viewer),
+        scrollDelta: const Offset(0, -100),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(scale(), greaterThan(1));
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+    await tester.pumpAndSettle();
+    expect(find.text('1 / 2'), findsOneWidget);
+    expect(scale(), 1);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowRight);
+    await tester.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
+    await tester.pumpAndSettle();
+    expect(viewer, findsNothing);
+    expect(composer.focusNode.hasFocus, isTrue);
+    expect(composer.controller.value, draft);
+    await mouse.moveTo(Offset.zero);
+    await mouse.moveTo(tester.getCenter(thumb));
+    await tester.pumpAndSettle();
+    expect(remove.hitTestable(), findsOneWidget);
+    await mouse.down(tester.getCenter(remove));
+    await mouse.up();
+    await tester.pumpAndSettle();
+    expect(_composer(tester).attachedImages, hasLength(1));
+    expect(composer.controller.value, draft);
+    expect(composer.focusNode.hasFocus, isTrue);
+    expect(clip.commands.whereType<DesktopCommandSendWithImages>(), isEmpty);
+  }, variant: windows);
+
+  testWidgets('已确认发送的图片只在对应会话和轮次可预览，不影响新草稿', (tester) async {
+    final clip = _Clipboard();
+    await clip.mount(tester);
+    await tester.enterText(_field, '检查截图');
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    final composer = _composer(tester);
+    final thumb = find.byKey(
+      ValueKey('sent-img-thumb-${composer.attachedImages.last.id}'),
+    );
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    final sent = clip.commands.whereType<DesktopCommandSendWithImages>().single;
+    void replay(String sessionId) {
+      _composer(tester).session!.synchronize(
+        HistoryPage(
+          sessionId: sessionId,
+          turns: [
+            HistoryTurn(
+              number: 1,
+              userText: sent.prompt,
+              assistantText: '收到\n\n' * 60,
+              turnId: sent.turnId,
+              askState: AskState.answered,
+              artifacts: const [],
+            ),
+          ],
+        ),
+      );
+    }
+
+    replay('a');
+    await tester.pumpAndSettle();
+    await tester.enterText(_field, '接着检查');
+    ScrollPosition timeline() => tester
+        .widget<ListView>(
+          find
+              .descendant(
+                of: find.byType(FlintTranscript),
+                matching: find.byType(ListView),
+              )
+              .first,
+        )
+        .controller!
+        .position;
+    expect(timeline().maxScrollExtent, greaterThan(0));
+    timeline().jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(thumb, kind: PointerDeviceKind.mouse);
+    await tester.pumpAndSettle();
+    expect(find.text('2 / 2'), findsOneWidget);
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(find.byType(InteractiveViewer)),
+        scrollDelta: const Offset(0, 100),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tapAt(const Offset(12, 12));
+    await tester.pumpAndSettle();
+    expect(timeline().pixels, 0);
+    expect(composer.focusNode.hasFocus, isTrue);
+    expect(composer.controller.text, '接着检查');
+    await _select(tester, '另一会话');
+    replay('b');
+    await tester.pumpAndSettle();
+    expect(thumb, findsNothing);
+    await _select(tester, '图片会话');
+    timeline().jumpTo(0);
+    await tester.pumpAndSettle();
+    expect(thumb, findsOneWidget);
+  }, variant: windows);
+
+  testWidgets('发送未确认时保留附件，键盘移除后相同文本的消息不带旧图', (tester) async {
+    final clip = _Clipboard()..failSend = true;
+    await clip.mount(tester);
+    await tester.enterText(_field, '请检查');
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    final composer = _composer(tester);
+    final id = composer.attachedImages.single.id;
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(_composer(tester).attachedImages.single.id, id);
+    expect(composer.controller.text, '请检查');
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.delete);
+    await tester.pumpAndSettle();
+    expect(_composer(tester).attachedImages, isEmpty);
+    expect(composer.focusNode.hasFocus, isTrue);
+    expect(composer.controller.text, '请检查');
+    composer.session!.synchronize(
+      const HistoryPage(
+        sessionId: 'a',
+        turns: [
+          HistoryTurn(
+            number: 1,
+            turnId: 'other',
+            userText: '请检查',
+            assistantText: '收到',
+            artifacts: [],
+          ),
+        ],
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(ValueKey('sent-img-thumb-$id')), findsNothing);
+  }, variant: windows);
 
   testWidgets(
     'no image delegates once to Flutter selection replacement and undo',

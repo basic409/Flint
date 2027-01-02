@@ -1016,28 +1016,29 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
                     color: p.fg,
                   ),
                 ),
-                TextFormField(
-                  key: const ValueKey('workspace-alias'),
-                  autofocus: true,
-                  initialValue: _value,
-                  onChanged: (text) => setState(() => _value = text),
-                  onFieldSubmitted: (_) => save(),
-                  style: FlintText.style(size: 14, color: p.fg),
-                  textAlignVertical: TextAlignVertical.center,
-                  decoration: InputDecoration(
-                    constraints: BoxConstraints.tightFor(
-                      height: FlintButtonSize.standard.height,
+                FlintFieldFrame(
+                  color: p.surface,
+                  focused: true,
+                  child: TextFormField(
+                    key: const ValueKey('workspace-alias'),
+                    autofocus: true,
+                    initialValue: _value,
+                    onChanged: (text) => setState(() => _value = text),
+                    onFieldSubmitted: (_) => save(),
+                    style: FlintText.style(size: 14, color: p.fg),
+                    textAlignVertical: TextAlignVertical.center,
+                    decoration: InputDecoration(
+                      constraints: BoxConstraints.tightFor(
+                        height: FlintButtonSize.standard.height,
+                      ),
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                      ),
+                      hintText: widget.workspace.name,
+                      hintStyle: FlintText.style(size: 14, color: p.muted),
+                      border: InputBorder.none,
+                      isDense: true,
                     ),
-                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
-                    filled: true,
-                    fillColor: p.surface,
-                    hintText: widget.workspace.name,
-                    hintStyle: FlintText.style(size: 14, color: p.muted),
-                    border: OutlineInputBorder(
-                      borderSide: BorderSide.none,
-                      borderRadius: BorderRadius.circular(8),
-                    ),
-                    isDense: true,
                   ),
                 ),
                 Text(
@@ -1761,22 +1762,26 @@ class _SessionTileState extends State<_SessionTile> {
             }
             return KeyEventResult.ignored;
           },
-          child: TextField(
-            controller: widget.renameController,
-            focusNode: widget.renameFocus,
-            style: FlintText.style(
-              size: 14,
-              weight: FontWeight.w500,
-              color: p.fg,
+          child: FlintFieldFrame(
+            radius: 9,
+            focused: true,
+            child: TextField(
+              controller: widget.renameController,
+              focusNode: widget.renameFocus,
+              style: FlintText.style(
+                size: 14,
+                weight: FontWeight.w500,
+                color: p.fg,
+              ),
+              cursorColor: p.accent,
+              decoration: const InputDecoration(
+                isDense: true,
+                border: InputBorder.none,
+                contentPadding: EdgeInsets.symmetric(vertical: 6),
+              ),
+              onSubmitted: (_) => finishRename(widget.onCommitRename),
+              onTapOutside: (_) => finishRename(widget.onCommitRename),
             ),
-            cursorColor: p.accent,
-            decoration: const InputDecoration(
-              isDense: true,
-              border: InputBorder.none,
-              contentPadding: EdgeInsets.symmetric(vertical: 6),
-            ),
-            onSubmitted: (_) => finishRename(widget.onCommitRename),
-            onTapOutside: (_) => finishRename(widget.onCommitRename),
           ),
         ),
       );
@@ -1792,181 +1797,188 @@ class _SessionTileState extends State<_SessionTile> {
         selected: widget.selected,
         onTap: widget.onTap,
         onMenu: hasActions ? _openMenu : null,
-        child: Container(
-          height: 38,
-          clipBehavior: Clip.antiAlias,
-          decoration: BoxDecoration(
-            color: !widget.selected && _hovered ? p.hover : null,
-            borderRadius: BorderRadius.circular(9),
-          ),
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              Padding(
-                padding: EdgeInsets.only(
-                  left: 16,
-                  right: _hovered && hasActions
-                      ? _actionInset(
-                          widget.onQuickArchiveOrRestore == null ? 1 : 2,
-                        )
-                      : 8,
-                ),
-                child: Row(
-                  children: [
-                    if (widget.session.pinned == true)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: FlintIcon(
-                          FlintGlyph.pin,
-                          size: 12,
-                          color: p.muted,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(9),
+          child: AnimatedContainer(
+            duration: FlintMotion.resolve(context, FlintMotion.hover),
+            curve: FlintMotion.easeOut,
+            height: 38,
+            decoration: BoxDecoration(
+              color: !widget.selected && _hovered
+                  ? p.hover
+                  : p.hover.withValues(alpha: 0),
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Padding(
+                  padding: EdgeInsets.only(
+                    left: 16,
+                    right: _hovered && hasActions
+                        ? _actionInset(
+                            widget.onQuickArchiveOrRestore == null ? 1 : 2,
+                          )
+                        : 8,
+                  ),
+                  child: Row(
+                    children: [
+                      if (widget.session.pinned == true)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: FlintIcon(
+                            FlintGlyph.pin,
+                            size: 12,
+                            color: p.muted,
+                          ),
                         ),
-                      ),
-                    Expanded(
-                      child: Row(
-                        spacing: 5,
-                        children: [
-                          Flexible(
-                            flex: 3,
-                            child: Text(
-                              widget.session.label,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: widget.selected
-                                    ? FontWeight.w600
-                                    : FontWeight.w500,
-                                color: widget.selected
-                                    ? p.accent
-                                    : _hovered
-                                    ? p.fg
-                                    : p.muted,
+                      Expanded(
+                        child: Row(
+                          spacing: 5,
+                          children: [
+                            Flexible(
+                              flex: 3,
+                              child: Text(
+                                widget.session.label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: FlintText.style(
+                                  size: 14,
+                                  weight: widget.selected
+                                      ? FontWeight.w600
+                                      : FontWeight.w500,
+                                  color: widget.selected
+                                      ? p.accent
+                                      : _hovered
+                                      ? p.fg
+                                      : p.muted,
+                                ),
                               ),
                             ),
-                          ),
-                          if (widget.session.tags case final tags?
-                              when tags.isNotEmpty)
-                            Flexible(
-                              child: Tooltip(
-                                message: tags.join(' · '),
-                                child: Text(
-                                  '#${tags.first}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: FlintText.style(
-                                    size: 12,
-                                    color: p.muted,
+                            if (widget.session.tags case final tags?
+                                when tags.isNotEmpty)
+                              Flexible(
+                                child: Tooltip(
+                                  message: tags.join(' · '),
+                                  child: Text(
+                                    '#${tags.first}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: FlintText.style(
+                                      size: 12,
+                                      color: p.muted,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    if (widget.delta case final delta?
-                        when !(_hovered && hasActions))
-                      Padding(
-                        padding: const EdgeInsets.only(left: 4),
-                        child: Tooltip(
-                          message:
-                              '最近 20 轮记录的变更  +${delta.added} -${delta.removed}',
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              maxWidth: widget.pending ? 56 : 76,
-                            ),
-                            child: LineDeltaLabel(delta, compact: true),
-                          ),
-                        ),
-                      ),
-                    if (widget.pending)
-                      Container(
-                        margin: const EdgeInsets.only(left: 6),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 6,
-                          vertical: 2,
-                        ),
-                        decoration: BoxDecoration(
-                          color: p.elevated,
-                          borderRadius: BorderRadius.circular(6),
-                        ),
-                        child: Text(
-                          '待审批',
-                          style: FlintText.style(
-                            size: 11,
-                            weight: FontWeight.w600,
-                            color: _amber(context),
-                          ),
-                        ),
-                      )
-                    else if (widget.running)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 8, right: 2),
-                        child: Semantics(
-                          label: '正在运行',
-                          child: FlintPulseDot(color: p.fg),
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              // Full-height clipped overlay stays flush with the row's rounded
-              // edge and stays hidden while the gliding pill is in flight.
-              if (hasActions)
-                Positioned(
-                  right: 0,
-                  top: 0,
-                  bottom: 0,
-                  child: ValueListenableBuilder<bool>(
-                    valueListenable: widget.pillMoving,
-                    builder: (context, moving, child) {
-                      final visible = _hovered && !(widget.selected && moving);
-                      return IgnorePointer(
-                        ignoring: !visible,
-                        child: AnimatedOpacity(
-                          opacity: visible ? 1.0 : 0.0,
-                          duration: FlintMotion.resolve(
-                            context,
-                            FlintMotion.fast,
-                          ),
-                          child: child,
-                        ),
-                      );
-                    },
-                    child: ColoredBox(
-                      color: overlayBg,
-                      child: Padding(
-                        padding: const EdgeInsets.only(right: 6),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.center,
-                          spacing: FlintButtonSize.toolbarGap,
-                          children: [
-                            if (widget.onQuickArchiveOrRestore != null)
-                              _MiniIconAction(
-                                key: ValueKey(
-                                  'session-quick-archive-${widget.session.sessionId}',
-                                ),
-                                glyph: widget.archived
-                                    ? FlintGlyph.refresh
-                                    : FlintGlyph.archive,
-                                tooltip: widget.archived ? '快捷恢复' : '快捷归档',
-                                onTap: widget.onQuickArchiveOrRestore!,
-                              ),
-                            _MiniMenuTrigger(
-                              key: ValueKey(
-                                'session-menu-${widget.session.sessionId}',
-                              ),
-                              tooltip: '会话操作',
-                              onOpen: _openMenu,
-                            ),
                           ],
+                        ),
+                      ),
+                      if (widget.delta case final delta?
+                          when !(_hovered && hasActions))
+                        Padding(
+                          padding: const EdgeInsets.only(left: 4),
+                          child: Tooltip(
+                            message:
+                                '最近 20 轮记录的变更  +${delta.added} -${delta.removed}',
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxWidth: widget.pending ? 56 : 76,
+                              ),
+                              child: LineDeltaLabel(delta, compact: true),
+                            ),
+                          ),
+                        ),
+                      if (widget.pending)
+                        Container(
+                          margin: const EdgeInsets.only(left: 6),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 6,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.elevated,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Text(
+                            '待审批',
+                            style: FlintText.style(
+                              size: 11,
+                              weight: FontWeight.w600,
+                              color: _amber(context),
+                            ),
+                          ),
+                        )
+                      else if (widget.running)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 8, right: 2),
+                          child: Semantics(
+                            label: '正在运行',
+                            child: FlintPulseDot(color: p.fg),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                // Full-height clipped overlay stays flush with the row's rounded
+                // edge and stays hidden while the gliding pill is in flight.
+                if (hasActions)
+                  Positioned(
+                    right: 0,
+                    top: 0,
+                    bottom: 0,
+                    child: ValueListenableBuilder<bool>(
+                      valueListenable: widget.pillMoving,
+                      builder: (context, moving, child) {
+                        final visible =
+                            _hovered && !(widget.selected && moving);
+                        return IgnorePointer(
+                          ignoring: !visible,
+                          child: AnimatedOpacity(
+                            opacity: visible ? 1.0 : 0.0,
+                            duration: FlintMotion.resolve(
+                              context,
+                              FlintMotion.fast,
+                            ),
+                            child: child,
+                          ),
+                        );
+                      },
+                      child: ColoredBox(
+                        color: overlayBg,
+                        child: Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.center,
+                            spacing: FlintButtonSize.toolbarGap,
+                            children: [
+                              if (widget.onQuickArchiveOrRestore != null)
+                                _MiniIconAction(
+                                  key: ValueKey(
+                                    'session-quick-archive-${widget.session.sessionId}',
+                                  ),
+                                  glyph: widget.archived
+                                      ? FlintGlyph.refresh
+                                      : FlintGlyph.archive,
+                                  tooltip: widget.archived ? '快捷恢复' : '快捷归档',
+                                  onTap: widget.onQuickArchiveOrRestore!,
+                                ),
+                              _MiniMenuTrigger(
+                                key: ValueKey(
+                                  'session-menu-${widget.session.sessionId}',
+                                ),
+                                tooltip: '会话操作',
+                                onOpen: _openMenu,
+                              ),
+                            ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

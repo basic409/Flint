@@ -329,12 +329,23 @@ void main() {
       expect(decoration.border, FlintPalette.dark.hairline);
       expect(decoration.borderRadius, BorderRadius.circular(14));
       expect(bounds.width, 780);
-      expect(tester.getTopLeft(find.text(prompt)).dx, bounds.left + 16);
+      final bubble = tester.getRect(_key('user-bubble-1'));
+      expect(bubble.right, bounds.right);
+      expect(bubble.width, tester.getSize(find.text(prompt)).width + 28);
       expect(
         tester.getTopLeft(find.text('已完成', findRichText: true)).dx,
         bounds.left,
       );
-      expect(tester.getRect(find.byTooltip('重试本轮')).right, bounds.right - 10);
+      final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await mouse.addPointer();
+      addTearDown(mouse.removePointer);
+      await mouse.moveTo(bubble.center);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(_key('user-bubble-1')), bubble);
+      expect(
+        tester.getRect(find.byTooltip('重试本轮')).right,
+        lessThan(bubble.left),
+      );
       expect(find.byTooltip('复制提示词'), findsOneWidget);
       await _tap(tester, find.byTooltip('引用提示词'));
       expect(composer().attachedQuotes.single.text, prompt);
@@ -433,7 +444,13 @@ void main() {
         final left = find.byWidgetPredicate(
           (w) => w is FlintButton && w.icon == FlintGlyph.sidebarLeft,
         );
-        _checkRow(tester, [left, search, _key('top-shortcuts-toggle')]);
+        expect(tester.getSize(_key('workspace-top-bar')).height, 44);
+        expect(tester.getCenter(left).dy, tester.getCenter(search).dy);
+        expect(
+          tester.getCenter(search).dx,
+          greaterThan(tester.getCenter(_key('workspace-top-bar')).dx),
+        );
+        _checkRow(tester, [search, _key('top-shortcuts-toggle'), inspector]);
         expect(_key('top-theme-toggle'), findsNothing);
         expect(_key('top-settings-toggle'), findsNothing);
         expect(find.text('设置'), findsOneWidget);

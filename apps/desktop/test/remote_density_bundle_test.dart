@@ -46,7 +46,7 @@ bool _templatesReceived(WidgetTester tester) => tester
     .isNotEmpty;
 
 final _retry = find.text('立即重连');
-final _toolbar = find.byType(NavigationToolbar);
+final _toolbar = find.byKey(const ValueKey('workspace-top-bar'));
 final _input = find.byKey(const ValueKey('search-palette-input'));
 final _inspector = find.byKey(const ValueKey('inspector-toggle'));
 final _composer = find.descendant(
@@ -183,7 +183,7 @@ void main() {
   testWidgets('本机与远端共用同一顶栏，缩放不增加控件、不挤占标题', (tester) async {
     final store = await _mount(tester, local: true);
     final rect = tester.getRect(_toolbar);
-    expect(rect.height, 48);
+    expect(rect.height, 44);
     final buttons = find.descendant(
       of: _toolbar,
       matching: find.byType(FlintButton),

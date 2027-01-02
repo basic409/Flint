@@ -5532,8 +5532,8 @@ void main() {
         await tester.pumpAndSettle();
         final prompt = find.text('目标问题 $number');
         expect(prompt, findsOneWidget);
-        // The message starts at the viewport edge, with a 14 px prompt inset.
-        expect(tester.getTopLeft(prompt).dy, closeTo(top + 14, 1));
+        // The message starts at the viewport edge, with a 9 px prompt inset.
+        expect(tester.getTopLeft(prompt).dy, closeTo(top + 9, 1));
       }
 
       // A pending correction from the first click must not override the second.
@@ -5542,7 +5542,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 30));
       await tester.tapAt(tick(24));
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(find.text('目标问题 24')).dy, closeTo(top + 14, 1));
+      expect(tester.getTopLeft(find.text('目标问题 24')).dy, closeTo(top + 9, 1));
       expect(find.byType(SnackBar), findsNothing);
     },
   );

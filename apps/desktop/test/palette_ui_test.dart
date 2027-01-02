@@ -65,6 +65,7 @@ void main() {
   test('Desktop motion and critically damped drawer keep their cadence', () {
     expect(
       [
+        FlintMotion.hover,
         FlintMotion.press,
         FlintMotion.fast,
         FlintMotion.normal,
@@ -72,7 +73,7 @@ void main() {
         FlintMotion.menuOpen,
         FlintMotion.overlayOpen,
       ].map((d) => d.inMilliseconds),
-      [100, 120, 190, 160, 170, 190],
+      [140, 120, 120, 190, 160, 170, 190],
     );
     final spring = FlintMotion.drawerSpring;
     expect(spring.stiffness, 320);
@@ -107,14 +108,14 @@ void main() {
     expect(fill(), p.accentHover);
     await mouse.down(bounds.center);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(FlintMotion.press ~/ 2);
     expect(
       fill(),
       Color.lerp(p.accentHover, p.accentPressed, Curves.easeOut.transform(0.5)),
     );
     expect(tester.getRect(button), bounds);
     expect(tester.getRect(label), textBounds);
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(FlintMotion.press ~/ 2);
     expect(fill(), p.accentPressed);
     await mouse.up();
     await tester.pumpAndSettle();
@@ -202,6 +203,40 @@ void main() {
         expect(selection.cursorColor, p.fg);
         expect(selection.selectionHandleColor, p.fg);
         expect(selection.selectionColor, p.accentSurface);
+        expect(scheme.surfaceTint, Colors.transparent);
+        expect(scheme.shadow, Colors.transparent);
+        for (final style in [
+          theme.iconButtonTheme.style!,
+          theme.textButtonTheme.style!,
+          theme.elevatedButtonTheme.style!,
+          theme.outlinedButtonTheme.style!,
+          theme.filledButtonTheme.style!,
+        ]) {
+          for (final state in [
+            WidgetState.hovered,
+            WidgetState.focused,
+            WidgetState.pressed,
+          ]) {
+            expect(style.overlayColor!.resolve({state}), Colors.transparent);
+            expect(style.shadowColor!.resolve({state}), Colors.transparent);
+            expect(
+              style.surfaceTintColor!.resolve({state}),
+              Colors.transparent,
+            );
+            expect(style.elevation!.resolve({state}), 0);
+          }
+        }
+        expect(theme.inputDecorationTheme.filled, isFalse);
+        expect(theme.inputDecorationTheme.hoverColor, Colors.transparent);
+        expect(theme.inputDecorationTheme.fillColor, Colors.transparent);
+        expect(theme.inputDecorationTheme.border, InputBorder.none);
+        expect(
+          theme.switchTheme.overlayColor!.resolve({WidgetState.hovered}),
+          Colors.transparent,
+        );
+        expect(theme.popupMenuTheme.elevation, 0);
+        expect(theme.dialogTheme.elevation, 0);
+        expect(theme.dropdownMenuTheme.menuStyle!.elevation!.resolve({}), 0);
         for (final color in [
           p.accent,
           p.onAccent,
@@ -221,7 +256,6 @@ void main() {
           scheme.primaryContainer,
           scheme.onPrimaryContainer,
           scheme.inversePrimary,
-          scheme.surfaceTint,
           scheme.secondary,
           scheme.onSecondary,
           scheme.secondaryContainer,

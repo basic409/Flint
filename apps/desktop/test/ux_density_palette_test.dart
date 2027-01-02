@@ -366,7 +366,10 @@ void main() {
             expect(surface.border, palette.hairline);
             final prompt = find.text('阅读问题');
             final reply = find.text('回答正文');
-            expect(tester.getTopLeft(prompt).dx, bounds.left + 16);
+            expect(
+              tester.getTopRight(prompt).dx,
+              closeTo(bounds.right - 14, .01),
+            );
             expect(tester.getTopLeft(reply).dx, bounds.left);
             expect(
               tester.widget<Text>(reply).textSpan!.style!.fontSize,

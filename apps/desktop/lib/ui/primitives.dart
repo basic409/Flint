@@ -784,6 +784,7 @@ class FlintButton extends StatefulWidget {
     required this.onPressed,
     this.label,
     this.tooltip,
+    this.semanticLabel,
     this.disabledTooltip,
     this.showLockBadge = false,
     this.icon,
@@ -810,6 +811,7 @@ class FlintButton extends StatefulWidget {
   final VoidCallback? onPressed;
   final String? label;
   final String? tooltip;
+  final String? semanticLabel;
   final String? disabledTooltip;
   final bool showLockBadge;
   final FlintGlyph? icon;
@@ -958,6 +960,7 @@ class _FlintButtonState extends State<FlintButton> {
                 Flexible(
                   child: Text(
                     text,
+                    semanticsLabel: widget.semanticLabel,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: FlintText.style(
@@ -1000,7 +1003,12 @@ class _FlintButtonState extends State<FlintButton> {
     // Animate the fill only. Pointer targets and glyphs stay pixel-aligned,
     // and a fast release interpolates from the current shade.
     Widget button = TweenAnimationBuilder<Color?>(
-      duration: FlintMotion.resolve(context, FlintMotion.press),
+      duration: FlintMotion.resolve(
+        context,
+        _states.value.contains(WidgetState.pressed)
+            ? FlintMotion.press
+            : FlintMotion.hover,
+      ),
       curve: Curves.easeOut,
       tween: ColorTween(end: bg(_states.value)),
       child: child,
@@ -1043,6 +1051,12 @@ class _FlintButtonState extends State<FlintButton> {
       ),
     );
 
+    button = ClipRRect(
+      borderRadius: BorderRadius.circular(
+        widget.circular ? widget.height / 2 : FlintButtonSize.radius,
+      ),
+      child: button,
+    );
     final hint = reason ?? widget.tooltip;
     if (hint != null) {
       button = Tooltip(
@@ -1845,7 +1859,7 @@ class _FlintSwitchState extends State<FlintSwitch>
         child: TextButton(
           onPressed: widget.onChanged,
           style: ButtonStyle(
-            animationDuration: FlintMotion.instant,
+            animationDuration: FlintMotion.resolve(context, FlintMotion.hover),
             minimumSize: const WidgetStatePropertyAll(Size.zero),
             tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             alignment: Alignment.centerLeft,
@@ -1887,7 +1901,68 @@ class _FlintSwitchState extends State<FlintSwitch>
         ),
       ),
     );
-    return FlintFocusRing(radius: 10, inverse: true, child: toggle);
+    return FlintFocusRing(
+      radius: 14,
+      inverse: true,
+      child: ClipRRect(borderRadius: BorderRadius.circular(14), child: toggle),
+    );
+  }
+}
+
+/// Paint the edge on top of the same clip in every state. This keeps
+/// text baselines and hit targets stationary as focus moves between fields.
+class FlintFieldFrame extends StatefulWidget {
+  const FlintFieldFrame({
+    super.key,
+    required this.child,
+    this.focused = false,
+    this.enabled = true,
+    this.radius = 12,
+    this.color,
+  });
+  final Widget child;
+  final bool focused;
+  final bool enabled;
+  final double radius;
+  final Color? color;
+
+  @override
+  State<FlintFieldFrame> createState() => _FlintFieldFrameState();
+}
+
+class _FlintFieldFrameState extends State<FlintFieldFrame> {
+  bool _hover = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final radius = BorderRadius.circular(widget.radius);
+    final alpha = !widget.enabled
+        ? 0.0
+        : widget.focused
+        ? .36
+        : _hover
+        ? .18
+        : 0.0;
+    return MouseRegion(
+      onEnter: (_) => setState(() => _hover = true),
+      onExit: (_) => setState(() => _hover = false),
+      child: ClipRRect(
+        borderRadius: radius,
+        child: AnimatedContainer(
+          duration: FlintMotion.resolve(context, FlintMotion.hover),
+          curve: FlintMotion.easeOut,
+          decoration: BoxDecoration(color: widget.color, borderRadius: radius),
+          foregroundDecoration: BoxDecoration(
+            borderRadius: radius,
+            border: alpha == 0
+                ? null
+                : Border.all(color: p.divider.withValues(alpha: alpha)),
+          ),
+          child: widget.child,
+        ),
+      ),
+    );
   }
 }
 
@@ -1908,7 +1983,7 @@ class FlintField extends StatelessWidget {
     this.minLines,
     this.fontSize = 14,
     this.toolbar = false,
-    this.radius = FlintButtonSize.radius,
+    this.radius = 12,
     this.onRail = false,
     this.padding,
   });
@@ -1941,13 +2016,13 @@ class FlintField extends StatelessWidget {
       listenable: listenable,
       builder: (context, _) {
         final showClear = clearable && enabled && controller.text.isNotEmpty;
-        return DecoratedBox(
-          decoration: BoxDecoration(
-            color: enabled && focusNode.hasFocus
-                ? p.elevated
-                : (onRail ? p.bg : p.surface),
-            borderRadius: BorderRadius.circular(radius),
-          ),
+        return FlintFieldFrame(
+          focused: focusNode.hasFocus,
+          enabled: enabled,
+          radius: radius,
+          color: enabled && focusNode.hasFocus
+              ? p.elevated
+              : (onRail ? p.bg : p.surface),
           child: TextField(
             controller: controller,
             focusNode: focusNode,
@@ -1967,19 +2042,7 @@ class FlintField extends StatelessWidget {
                 minHeight: height,
                 maxHeight: maxLines == 1 ? height : double.infinity,
               ),
-              filled: true,
-              fillColor: !enabled
-                  ? p.surface
-                  : focusNode.hasFocus
-                  ? p.elevated
-                  : onRail
-                  ? p.bg
-                  : p.surface,
-              hoverColor: focusNode.hasFocus ? p.elevated : p.hover,
-              border: OutlineInputBorder(
-                borderRadius: BorderRadius.circular(radius),
-                borderSide: BorderSide.none,
-              ),
+              border: InputBorder.none,
               hintText: hint,
               hintStyle: FlintText.style(size: fontSize, color: p.muted),
               prefixIcon: prefix == null
