@@ -73,8 +73,16 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
             assert!(vocabulary.contains(flag), "{shell} lacks {flag}");
         }
         for fragment in [
-            "list search tag show export --archived --before",
-            "list preflight prune",
+            "list search tag show fork export --archived --before",
+            "list create preflight merge prune",
+            "sessions fork",
+            "--turn --title --json",
+            "worktrees create",
+            "--workspace --base --title --json",
+            "worktrees merge",
+            "--workspace --strategy --apply --json",
+            "worktrees merge --strategy",
+            "merge squash",
             "worktrees list",
             "worktrees preflight",
             "worktrees prune",
@@ -232,8 +240,14 @@ check() {
     [[ "${(j: :)results}" == "$expected" ]] || exit 1
 }
 check '--strict' doctor --json
-check 'list preflight prune' worktrees
+check 'list create preflight merge prune' worktrees
 check '--workspace --json' worktrees list
+check '--turn --title --json' sessions fork chat-1
+check '--turn --json' sessions fork chat-1 --title 'use --turn here'
+check '--base --title --json' worktrees create --workspace .
+check '--workspace --strategy --apply --json' worktrees merge 1:chat-2:t
+check 'merge squash' worktrees merge 1:chat-2:t --strategy
+check '--workspace --json' worktrees merge 1:chat-2:t --strategy squash --apply
 check '--json' worktrees preflight 1:chat-2:t
 check '--apply --json' worktrees prune --workspace 3
 check 'list add pin unpin enable disable remove' memory
@@ -278,6 +292,11 @@ function check
     return 0
 end
 check 'flint doctor --json --' --strict --json
+check 'flint sessions fork chat-1 --' --turn --apply
+check 'flint worktrees create --' --base --apply
+check 'flint worktrees merge 1:chat-2:t --' --strategy --title
+check 'flint worktrees merge 1:chat-2:t --strategy s' squash merge
+check 'flint worktrees merge 1:chat-2:t --strategy squash --' --apply --strategy
 check 'flint worktrees pr' preflight list
 check 'flint worktrees list --' --workspace --apply
 check 'flint worktrees preflight 1:chat-2:t --' --json --workspace
@@ -325,9 +344,15 @@ check() {
     _flint
     [[ "${COMPREPLY[*]}" == "$expected" ]] || exit 1
 }
-check 'list search tag show export --archived --before' sessions ''
-check 'list preflight prune' worktrees ''
+check 'list search tag show fork export --archived --before' sessions ''
+check 'list create preflight merge prune' worktrees ''
 check '--workspace --json' worktrees list ''
+check '--turn --title --json' sessions fork chat-1 ''
+check '--turn --json' sessions fork chat-1 --title 'use --turn here' ''
+check '--base --title --json' worktrees create --workspace . ''
+check '--workspace --strategy --apply --json' worktrees merge 1:chat-2:t ''
+check 'merge squash' worktrees merge 1:chat-2:t --strategy ''
+check '--workspace --json' worktrees merge 1:chat-2:t --strategy squash --apply ''
 check '--json' worktrees preflight 1:chat-2:t ''
 check '--workspace --json' worktrees prune --apply ''
 check 'list add pin unpin enable disable remove' memory ''
@@ -405,6 +430,11 @@ foreach ($sample in @(
     @('flint sessions tag chat-1 --add "use --clear here" --', '--add --remove --json'),
     @('flint sessions tag chat-1 --remove sprint --', '--add --remove --json'),
     @('flint sessions tag chat-1 --clear --', '--json'),
+    @('flint sessions fork chat-1 --', '--turn --title --json'),
+    @('flint worktrees create --workspace . --', '--base --title --json'),
+    @('flint worktrees merge 1:chat-2:t --', '--workspace --strategy --apply --json'),
+    @('flint worktrees merge 1:chat-2:t --strategy s', 'squash'),
+    @('flint worktrees merge 1:chat-2:t --strategy merge --', '--workspace --apply --json'),
     @('flint worktrees pr', 'preflight prune'),
     @('flint worktrees prune --workspace 1 --', '--apply --json'),
     @('flint worktrees list --j', '--json'),

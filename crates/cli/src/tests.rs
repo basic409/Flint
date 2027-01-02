@@ -9,6 +9,7 @@ mod common;
 mod decisions;
 mod parity;
 mod project_views;
+mod workflows;
 
 fn dispatch(args: &[&str], execute: impl FnOnce(Action<'_>) -> Result<ExitCode>) -> ExitCode {
     super::dispatch(args, &mut io::sink(), &mut io::sink(), |action, _, _| {
@@ -392,6 +393,8 @@ fn finds_older_sessions_and_shares_one_owner_with_other_clients() -> Result<()> 
 
 #[cfg(windows)]
 mod windows {
+    mod actions;
+
     use super::*;
     use flint_protocol::{
         ByokFormat, EventDelta, ModelConfig, ModelRef, Payload, ProviderConfig, RoleRouting,
@@ -616,6 +619,17 @@ mod windows {
         assert_eq!(forecast["conflicts"], json!([name]));
         let text = String::from_utf8(invoke(&server, &check[..3], "")?)?;
         assert!(text.contains("Conflicts") && text.contains(name));
+        let merge = ["worktrees", "merge", id, "--json"];
+        let preview = query(&server, &merge)?;
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["conflicts"], json!([name]));
+        let table = String::from_utf8(invoke(&server, &merge[..3], "")?)?;
+        assert!(table.contains("Conflicts") && table.contains(name) && table.contains("main"));
+        assert_failure(
+            server.endpoint(),
+            &["worktrees", "merge", id, "--apply"],
+            "冲突",
+        );
         assert_eq!(snapshot()?, before);
         assert_eq!(std::fs::read_to_string(tree.join(name))?, "created");
 
