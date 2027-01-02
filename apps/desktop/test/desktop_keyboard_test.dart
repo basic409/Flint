@@ -92,6 +92,9 @@ void main() {
     await tester.enterText(search, '');
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.pumpAndSettle();
+    expect(find.text('添加厂商'), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
+    await tester.pumpAndSettle();
     expect(find.text('暗色外观'), findsOneWidget);
     expect(find.text('连接管理'), findsNothing);
     await tester.tap(find.text('110%'));

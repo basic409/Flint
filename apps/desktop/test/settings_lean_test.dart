@@ -17,27 +17,31 @@ void main() {
   if (_preview) {
     setUpAll(() async {
       final fonts = '${Platform.environment['SystemRoot']}/Fonts';
-      for (final (family, path) in [
-        ('Segoe UI', '$fonts/segoeui.ttf'),
-        ('Microsoft YaHei UI', '$fonts/msyh.ttc'),
-        ('Microsoft YaHei UI', '$fonts/msyhbd.ttc'),
-        ('Cascadia Mono', '$fonts/CascadiaMono.ttf'),
-        (
-          'MaterialIcons',
+      // flutter_test can resolve an unregistered family to its test font for
+      // some Han characters. Bind the first CJK fallback to local YaHei.
+      for (final entry in {
+        FlintText.ui: ['$fonts/segoeui.ttf', '$fonts/seguisb.ttf'],
+        FlintText.fallback.first: ['$fonts/msyh.ttc', '$fonts/msyhbd.ttc'],
+        FlintText.mono: ['$fonts/CascadiaMono.ttf'],
+        'MaterialIcons': [
           'build/unit_test_assets/fonts/MaterialIcons-Regular.otf',
-        ),
-      ]) {
-        await (FontLoader(
-          family,
-        )..addFont(File(path).readAsBytes().then(ByteData.sublistView))).load();
+        ],
+      }.entries) {
+        final loader = FontLoader(entry.key);
+        for (final path in entry.value) {
+          loader.addFont(File(path).readAsBytes().then(ByteData.sublistView));
+        }
+        await loader.load();
       }
     });
   }
 
   for (final tone in Brightness.values) {
     testWidgets('设置中心 1440 × 900 · ${tone.name} · 悬停与聚焦保持边界不变', (tester) async {
-      await tester.binding.setSurfaceSize(const Size(1440, 900));
-      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1440, 900);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
       final prefs = DisplayPrefs();
       addTearDown(prefs.dispose);
       final updates = FlintUpdates(
@@ -51,6 +55,7 @@ void main() {
         RepaintBoundary(
           key: boundary,
           child: MaterialApp(
+            debugShowCheckedModeBanner: false,
             theme: buildFlintTheme(tone),
             home: FlintDisplay(
               notifier: prefs,
@@ -75,7 +80,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('settings-page-4')));
+      await tester.tap(find.byKey(const ValueKey('settings-page-6')));
       await tester.pumpAndSettle();
       final field = find.byKey(const ValueKey('shortcut-new_session'));
       final target = find.descendant(
@@ -89,26 +94,34 @@ void main() {
       await mouse.addPointer(location: rect.center);
       addTearDown(mouse.removePointer);
       await tester.pumpAndSettle();
+      expect(MediaQuery.sizeOf(tester.element(target)), const Size(1440, 900));
       expect(tester.getRect(field), rect);
       await tester.tap(target);
       await mouse.moveTo(Offset.zero);
       await tester.pumpAndSettle();
       expect(tester.widget<TextField>(target).focusNode!.hasFocus, isTrue);
+      for (final input in tester.widgetList<TextField>(
+        find.byType(TextField),
+      )) {
+        expect(input.selectionControls, same(desktopTextSelectionControls));
+        expect(input.enableInteractiveSelection, isTrue);
+      }
+      for (final text in ['调整对话正文和代码的阅读字号。', '版本与发布']) {
+        final style = tester.widget<Text>(find.text(text)).style!;
+        expect(style.fontFamily, FlintText.ui);
+        expect(style.fontFamilyFallback, FlintText.fallback);
+      }
       expect(tester.getRect(field), rect);
-      final fieldFrame = find.ancestor(
-        of: field,
-        matching: find.byType(SettingsFieldFrame),
-      );
       final clip = find
-          .descendant(of: fieldFrame, matching: find.byType(ClipRRect))
+          .descendant(of: field, matching: find.byType(ClipRRect))
           .first;
       expect(tester.getRect(clip), rect);
       expect(
         tester.widget<ClipRRect>(clip).borderRadius,
-        BorderRadius.circular(8),
+        BorderRadius.circular(10),
       );
       final border = find.descendant(
-        of: fieldFrame,
+        of: field,
         matching: find.byWidgetPredicate(
           (w) =>
               w is DecoratedBox &&
@@ -117,10 +130,15 @@ void main() {
               (w.decoration as BoxDecoration).border != null,
         ),
       );
+      expect(border, findsOneWidget);
       final decoration =
-          tester.widget<DecoratedBox>(border.first).decoration as BoxDecoration;
+          tester.widget<DecoratedBox>(border).decoration as BoxDecoration;
       expect((decoration.border as Border).top.width, 1);
-      expect(decoration.borderRadius, BorderRadius.circular(8));
+      final stroke = (decoration.border as Border).top.color;
+      expect(stroke.r, stroke.g);
+      expect(stroke.g, stroke.b);
+      expect(stroke.a, greaterThan(0.5));
+      expect(decoration.borderRadius, BorderRadius.circular(10));
       expect(decoration.boxShadow, isNull);
       final theme = Theme.of(tester.element(target));
       expect(theme.splashFactory, NoSplash.splashFactory);
@@ -152,6 +170,13 @@ void main() {
           await file.writeAsBytes(data!.buffer.asUint8List());
         });
       }
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.sendKeyEvent(LogicalKeyboardKey.arrowLeft);
+      await tester.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+      await tester.pumpAndSettle();
+      final selection = tester.widget<TextField>(target).controller!.selection;
+      expect(selection.end - selection.start, 1);
+      expect(tester.getRect(field), rect);
     });
   }
 }

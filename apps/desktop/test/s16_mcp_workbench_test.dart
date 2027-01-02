@@ -113,7 +113,7 @@ Future<void> _open(
     ),
   );
   await tester.pumpAndSettle();
-  await _tap(tester, '扩展与工具');
+  await _tap(tester, '技能与 MCP');
   await _tap(tester, 'MCP 服务');
 }
 

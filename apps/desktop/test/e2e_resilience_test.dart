@@ -653,7 +653,7 @@ void main() {
     await desktop.open(tester, select: false);
     Future<void> tap(String text) => _tap(tester, find.text(text));
     await tap('设置');
-    await tap('扩展与工具');
+    await tap('技能与 MCP');
     await tap('MCP 服务');
     final preset = kFlintMcpTemplates.firstWhere((t) => t.useSse);
     await tap('预设模板');
@@ -663,7 +663,7 @@ void main() {
     expect(find.text(preset.endpoint), findsOneWidget);
     expect(find.text('发起审批登记'), findsOneWidget);
     expect(desktop.commands.whereType<DesktopCommandRegisterMcp>(), isEmpty);
-    await tap('模型与引擎');
+    await tap('模型与厂商');
     await tap('导入 / 导出模板');
     await tap('导入模板');
     final template = FlintConfigTemplate.exportJson(_configured);

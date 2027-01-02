@@ -718,7 +718,7 @@ void main() {
       );
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('扩展与工具'));
+      await tester.tap(find.text('技能与 MCP'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('MCP 服务'));
       await tester.pumpAndSettle();
@@ -2935,7 +2935,16 @@ void main() {
       expect(find.text('引擎与编排'), findsOneWidget);
       expect(find.text('工作区与扩展'), findsOneWidget);
       final icons = <IconData?>{};
-      final pages = ['模型与引擎', '角色编排', '工作区', '扩展与工具', '通用'];
+      expect(find.text('应用'), findsOneWidget);
+      final pages = [
+        '模型与厂商',
+        '本地 CLI 引擎',
+        '角色编排',
+        '工作区',
+        '插件',
+        '技能与 MCP',
+        '通用',
+      ];
       for (var i = 0; i < pages.length; i++) {
         final row = find.byKey(ValueKey('settings-page-$i'));
         expect(
@@ -2951,8 +2960,11 @@ void main() {
               .icon,
         );
       }
-      expect(icons, hasLength(5));
-      expect(find.byKey(const ValueKey('settings-page-5')), findsNothing);
+      expect(icons, hasLength(pages.length));
+      expect(
+        find.byKey(ValueKey('settings-page-${pages.length}')),
+        findsNothing,
+      );
       expect(find.text('预算与上下文'), findsNothing);
 
       // Editing an existing provider expands downward directly below its card.
@@ -4364,7 +4376,7 @@ void main() {
       // 2. Open Settings -> MCP 服务 -> register & approve.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('扩展与工具'));
+      await tester.tap(find.text('技能与 MCP'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('MCP 服务'));
       await tester.pumpAndSettle();

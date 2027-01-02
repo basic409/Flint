@@ -23,6 +23,7 @@ import 'updates.dart';
 
 part 'mcp_workbench.dart';
 part 'settings_memory.dart';
+part 'settings_plugins.dart';
 part 'settings_stop_hook.dart';
 
 enum SettingsPage { providers, routing, skills, updates, connections }
@@ -87,21 +88,31 @@ class FlintSettings extends StatefulWidget {
 class _FlintSettingsState extends State<FlintSettings> {
   static const _pages = [
     (
-      title: '模型与引擎',
+      title: '模型与厂商',
+      heading: '模型接入',
       icon: Icons.hub_outlined,
       sections: [
         ('厂商与密钥', 'api provider key openai responses anthropic 密钥 协议 端点 导入 导出'),
         ('模型选择', 'model 模型 远端模型 思考强度'),
-        ('本地 CLI 引擎', 'codex claude code gemini antigravity cli 订阅 自动探测'),
+      ],
+    ),
+    (
+      title: '本地 CLI 引擎',
+      heading: '探测与配置',
+      icon: Icons.terminal_rounded,
+      sections: [
+        ('本机引擎', 'codex claude code gemini antigravity cli 订阅 自动探测 自定义'),
       ],
     ),
     (
       title: '角色编排',
+      heading: '规划与执行',
       icon: Icons.alt_route_rounded,
       sections: [('编排方式', 'routing planner executor 路由 配对 单引擎 规划 执行 摘要 压缩')],
     ),
     (
       title: '工作区',
+      heading: '当前项目',
       icon: Icons.folder_outlined,
       sections: [
         ('运行环境', 'workspace runtime native wsl2 docker 项目路径 容器 发行版'),
@@ -110,16 +121,24 @@ class _FlintSettingsState extends State<FlintSettings> {
       ],
     ),
     (
-      title: '扩展与工具',
+      title: '插件',
+      heading: '启用与范围',
       icon: Icons.extension_outlined,
+      sections: [('插件管理', 'plugins hooks rules 插件包 钩子 规则 启用 停用')],
+    ),
+    (
+      title: '技能与 MCP',
+      heading: '技能与工具',
+      icon: Icons.construction_outlined,
       sections: [
-        ('本地技能', 'skills skill.md 插件'),
+        ('本地技能', 'skills skill.md'),
         ('MCP 服务', 'mcp stdio sse tool server 预设 工具服务'),
         ('提示模板', 'snippet prompt template 常用提示模板 片段 提示词 变量 分类 json'),
       ],
     ),
     (
       title: '通用',
+      heading: '偏好设置',
       icon: Icons.tune_rounded,
       sections: [
         ('外观与快捷键', 'general theme shortcut tray 常规 主题 字体缩放 亮 暗 托盘 关闭 后台'),
@@ -129,12 +148,14 @@ class _FlintSettingsState extends State<FlintSettings> {
     ),
   ];
 
-  static const _engines = 0,
-      _routing = 1,
-      _workspace = 2,
-      _extensions = 3,
-      _general = 4;
-  int _page = _engines;
+  static const _providers = 0,
+      _cli = 1,
+      _routing = 2,
+      _workspace = 3,
+      _plugins = 4,
+      _extensions = 5,
+      _general = 6;
+  int _page = _providers;
   int _section = 0;
   bool _advancedRouting = false;
   final _navigation = FocusNode(skipTraversal: true);
@@ -713,12 +734,14 @@ class _FlintSettingsState extends State<FlintSettings> {
   int _match(int page) {
     final q = _searchCtrl.text.trim().toLowerCase();
     final entry = _pages[page];
-    if (q.isEmpty || entry.title.contains(q)) return 0;
-    return entry.sections.indexWhere(
+    if (q.isEmpty) return 0;
+    final section = entry.sections.indexWhere(
       (section) =>
           (section.$1 != '应用更新' || widget.updates != null) &&
           '${section.$1} ${section.$2}'.toLowerCase().contains(q),
     );
+    if (section >= 0) return section;
+    return entry.title.toLowerCase().contains(q) ? 0 : -1;
   }
 
   List<int> get _visible => [
@@ -832,22 +855,21 @@ class _FlintSettingsState extends State<FlintSettings> {
             ],
           ),
           const SizedBox(height: 18),
-          SettingsFieldFrame(
-            child: FlintField(
-              controller: _searchCtrl,
-              focusNode: _searchFocus,
-              hint: '搜索设置',
-              prefix: FlintGlyph.search,
-              clearable: true,
-              onRail: true,
-              fontSize: 13,
-            ),
+          FlintField(
+            controller: _searchCtrl,
+            focusNode: _searchFocus,
+            hint: '搜索设置',
+            prefix: FlintGlyph.search,
+            clearable: true,
+            onRail: true,
+            fontSize: 13,
           ),
           Expanded(
             child: ValueListenableBuilder<TextEditingValue>(
               valueListenable: _searchCtrl,
               builder: (context, value, _) {
                 final visible = _visible;
+                final compact = MediaQuery.sizeOf(context).height < 620;
                 return SingleChildScrollView(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -860,13 +882,19 @@ class _FlintSettingsState extends State<FlintSettings> {
                             style: FlintText.style(size: 13, color: p.muted),
                           ),
                         ),
-                      for (final group in [
-                        ('引擎与编排', [0, 1]),
-                        ('工作区与扩展', [2, 3, 4]),
+                      for (final group in const [
+                        ('引擎与编排', [_providers, _cli, _routing]),
+                        ('工作区与扩展', [_workspace, _plugins, _extensions]),
+                        ('应用', [_general]),
                       ])
                         if (group.$2.any(visible.contains)) ...[
                           Padding(
-                            padding: const EdgeInsets.fromLTRB(12, 28, 12, 8),
+                            padding: EdgeInsets.fromLTRB(
+                              12,
+                              compact ? 8 : 24,
+                              12,
+                              compact ? 2 : 6,
+                            ),
                             child: Text(
                               group.$1,
                               style: FlintText.style(
@@ -879,7 +907,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                           for (final i in group.$2)
                             if (visible.contains(i))
                               Padding(
-                                padding: const EdgeInsets.only(bottom: 4),
+                                padding: EdgeInsets.only(
+                                  bottom: compact ? 0 : 4,
+                                ),
                                 child: _Choice(
                                   key: ValueKey('settings-page-$i'),
                                   label: _pages[i].title,
@@ -907,9 +937,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   );
 
   Widget _body(FlintPalette p) => switch ((_page, _section)) {
-    (_engines, 1) => _buildModelsSection(p),
-    (_engines, 2) => _buildCliSection(p),
-    (_engines, _) => _buildProvidersSection(p),
+    (_providers, 1) => _buildModelsSection(p),
+    (_providers, _) => _buildProvidersSection(p),
+    (_cli, _) => _buildCliSection(p),
     (_routing, _) => _buildRoutingSection(p),
     (_workspace, 2) => _StopHookSection(
       workspaces: widget.workspaces,
@@ -917,6 +947,11 @@ class _FlintSettingsState extends State<FlintSettings> {
       onCommand: widget.onCommand,
     ),
     (_workspace, _) => _buildWorkspaceSection(),
+    (_plugins, _) => _PluginsSection(
+      workspaces: widget.workspaces,
+      activeWorkspaceId: widget.activeWorkspaceId,
+      onCommand: widget.onCommand,
+    ),
     (_extensions, 1) => _buildMcpSection(p),
     (_extensions, 2) => PromptSnippetSettings(store: widget.snippetStore),
     (_extensions, _) => _SkillsSection(
@@ -932,130 +967,125 @@ class _FlintSettingsState extends State<FlintSettings> {
     final p = FlintPalette.of(context);
     final entry = _pages[_page];
     final tabs = _page != _general && entry.sections.length > 1;
-    return Theme(
-      data: _settingsTheme(context),
-      child: FocusScope(
-        node: _scope,
-        onKeyEvent: _onKey,
-        child: Material(
-          color: p.bg,
-          surfaceTintColor: Colors.transparent,
-          shadowColor: Colors.transparent,
-          child: Row(
-            children: [
-              _rail(p),
-              Expanded(
-                child: Align(
-                  alignment: Alignment.topCenter,
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 896),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        Padding(
-                          padding: const EdgeInsets.fromLTRB(28, 30, 28, 0),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              Semantics(
-                                header: true,
-                                child: Text(
-                                  '设置  /  ${entry.title}',
-                                  style: FlintText.style(
-                                    size: 12,
-                                    color: p.muted,
-                                  ),
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                const [
-                                  '引擎配置',
-                                  '规划与执行',
-                                  '当前项目',
-                                  '扩展管理',
-                                  '偏好设置',
-                                ][_page],
+    final pane = FocusScope(
+      node: _scope,
+      onKeyEvent: _onKey,
+      child: Material(
+        color: p.bg,
+        surfaceTintColor: Colors.transparent,
+        shadowColor: Colors.transparent,
+        child: Row(
+          children: [
+            _rail(p),
+            Expanded(
+              child: Align(
+                alignment: Alignment.topCenter,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 896),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(28, 30, 28, 0),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            Semantics(
+                              header: true,
+                              child: Text(
+                                '设置  /  ${entry.title}',
                                 style: FlintText.style(
-                                  size: 25,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
+                                  size: 12,
+                                  color: p.muted,
                                 ),
                               ),
-                              if (tabs) ...[
-                                const SizedBox(height: 18),
-                                Wrap(
-                                  spacing: 4,
-                                  runSpacing: 4,
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              entry.heading,
+                              style: FlintText.style(
+                                size: 25,
+                                weight: FontWeight.w600,
+                                color: p.fg,
+                              ),
+                            ),
+                            if (tabs) ...[
+                              const SizedBox(height: 18),
+                              Wrap(
+                                spacing: 4,
+                                runSpacing: 4,
+                                children: [
+                                  for (
+                                    var i = 0;
+                                    i < entry.sections.length;
+                                    i++
+                                  )
+                                    _Choice(
+                                      key: ValueKey('settings-tab-$_page-$i'),
+                                      label: entry.sections[i].$1,
+                                      selected: _section == i,
+                                      onTap: () => _select(_page, section: i),
+                                    ),
+                                ],
+                              ),
+                              const SizedBox(height: 12),
+                            ] else
+                              const SizedBox(height: 18),
+                            Divider(color: p.divider, height: 1, thickness: 1),
+                            if (_banner case final message?)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 10),
+                                child: Row(
                                   children: [
-                                    for (
-                                      var i = 0;
-                                      i < entry.sections.length;
-                                      i++
-                                    )
-                                      _Choice(
-                                        key: ValueKey('settings-tab-$_page-$i'),
-                                        label: entry.sections[i].$1,
-                                        selected: _section == i,
-                                        onTap: () => _select(_page, section: i),
-                                      ),
-                                  ],
-                                ),
-                                const SizedBox(height: 12),
-                              ] else
-                                const SizedBox(height: 18),
-                              Divider(
-                                color: p.divider,
-                                height: 1,
-                                thickness: 1,
-                              ),
-                              if (_banner case final message?)
-                                Padding(
-                                  padding: const EdgeInsets.only(top: 10),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: Semantics(
-                                          liveRegion: true,
-                                          child: Text(
-                                            message,
-                                            style: FlintText.style(
-                                              size: 13,
-                                              color: _bannerError
-                                                  ? p.dangerFg
-                                                  : p.fg,
-                                            ),
+                                    Expanded(
+                                      child: Semantics(
+                                        liveRegion: true,
+                                        child: Text(
+                                          message,
+                                          style: FlintText.style(
+                                            size: 13,
+                                            color: _bannerError
+                                                ? p.dangerFg
+                                                : p.fg,
                                           ),
                                         ),
                                       ),
-                                      FlintButton(
-                                        icon: FlintGlyph.close,
-                                        tooltip: '关闭提示',
-                                        onPressed: () =>
-                                            setState(() => _banner = null),
-                                      ),
-                                    ],
-                                  ),
+                                    ),
+                                    FlintButton(
+                                      icon: FlintGlyph.close,
+                                      tooltip: '关闭提示',
+                                      onPressed: () =>
+                                          setState(() => _banner = null),
+                                    ),
+                                  ],
                                 ),
-                            ],
-                          ),
+                              ),
+                          ],
                         ),
-                        Expanded(
-                          child: FlintFadeIn(
-                            key: ValueKey((_page, tabs ? _section : 0)),
-                            duration: FlintMotion.fast,
-                            offsetY: 0,
-                            child: _body(p),
-                          ),
+                      ),
+                      Expanded(
+                        child: FlintFadeIn(
+                          key: ValueKey((_page, tabs ? _section : 0)),
+                          duration: FlintMotion.fast,
+                          offsetY: 0,
+                          child: _body(p),
                         ),
-                      ],
-                    ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
+      ),
+    );
+    return Theme(
+      data: _settingsTheme(context),
+      child: FlintControlTheme(
+        radius: 10,
+        duration: FlintMotion.resolve(context, FlintMotion.fast),
+        child: pane,
       ),
     );
   }
@@ -2009,15 +2039,13 @@ class _FlintSettingsState extends State<FlintSettings> {
                           spacing: 8,
                           children: [
                             Expanded(
-                              child: SettingsFieldFrame(
-                                child: FlintField(
-                                  key: const ValueKey('compression-threshold'),
-                                  controller: _threshold,
-                                  focusNode: _thresholdFocus,
-                                  enabled: !_busy && config.autoEnabled,
-                                  hint: '例如 96000、96K 或 80%',
-                                  onRail: true,
-                                ),
+                              child: FlintField(
+                                key: const ValueKey('compression-threshold'),
+                                controller: _threshold,
+                                focusNode: _thresholdFocus,
+                                enabled: !_busy && config.autoEnabled,
+                                hint: '例如 96000、96K 或 80%',
+                                onRail: true,
                               ),
                             ),
                             FlintButton(
@@ -2597,7 +2625,7 @@ class _FlintSettingsState extends State<FlintSettings> {
       padding: const EdgeInsets.fromLTRB(28, 24, 28, 36),
       children: [
         _SectionHeader(
-          title: '本机引擎',
+          title: '自动探测',
           subtitle: '直接复用本机 CLI 官方登录态，Flint 不读取或存储账号凭证。',
           trailing: FlintButton(
             label: '探测本机 CLI',
@@ -3040,15 +3068,13 @@ class _FlintSettingsState extends State<FlintSettings> {
           width: 180,
           child: Semantics(
             label: action.label,
-            child: SettingsFieldFrame(
-              child: FlintField(
-                key: ValueKey('shortcut-${action.action}'),
-                controller: _shortcutCtrls[action.action]!,
-                focusNode: _shortcutFoci[action.action]!,
-                hint: action.fallback,
-                onRail: true,
-                fontSize: 13,
-              ),
+            child: FlintField(
+              key: ValueKey('shortcut-${action.action}'),
+              controller: _shortcutCtrls[action.action]!,
+              focusNode: _shortcutFoci[action.action]!,
+              hint: action.fallback,
+              onRail: true,
+              fontSize: 13,
             ),
           ),
         ),
@@ -3540,11 +3566,7 @@ class _FormRow extends StatelessWidget {
             ),
           ),
         ),
-        Flexible(
-          child: child is FlintField
-              ? SettingsFieldFrame(child: child as FlintField)
-              : child,
-        ),
+        Flexible(child: child),
       ],
     );
   }
@@ -3626,55 +3648,6 @@ ThemeData _settingsTheme(BuildContext context) {
   );
 }
 
-/// One clipped surface owns the fill and the inset stroke. The common field
-/// otherwise paints both an opaque hover tint and its own focus background.
-class SettingsFieldFrame extends StatelessWidget {
-  const SettingsFieldFrame({super.key, required this.child});
-  final FlintField child;
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    final radius = BorderRadius.circular(child.radius);
-    final fieldTheme = Theme.of(context).copyWith(
-      extensions: [
-        p.copyWith(
-          bg: Colors.transparent,
-          surface: Colors.transparent,
-          hover: Colors.transparent,
-          elevated: Colors.transparent,
-        ),
-      ],
-    );
-    return ClipRRect(
-      borderRadius: radius,
-      child: ListenableBuilder(
-        listenable: child.focusNode,
-        child: Theme(data: fieldTheme, child: child),
-        builder: (context, field) {
-          final focused = child.enabled && child.focusNode.hasFocus;
-          return Container(
-            color: focused || child.onRail ? p.bg : p.sidebar,
-            foregroundDecoration: BoxDecoration(
-              borderRadius: radius,
-              border: Border.all(
-                color: focused
-                    ? Color.lerp(
-                        Colors.black,
-                        Colors.white,
-                        p.fg.r,
-                      )!.withValues(alpha: 0.72)
-                    : p.divider,
-              ),
-            ),
-            child: field,
-          );
-        },
-      ),
-    );
-  }
-}
-
 class _Choice extends StatelessWidget {
   const _Choice({
     super.key,
@@ -3692,7 +3665,8 @@ class _Choice extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final rail = icon != null;
-    final radius = BorderRadius.circular(rail ? 8 : 6);
+    final controls = FlintControlTheme.maybeOf(context)!;
+    final radius = BorderRadius.circular(controls.radius);
     final color = selected ? p.fg : p.muted;
     return Semantics(
       selected: selected,
@@ -3701,6 +3675,7 @@ class _Choice extends StatelessWidget {
         child: TextButton(
           onPressed: onTap,
           style: ButtonStyle(
+            animationDuration: controls.duration,
             alignment: rail ? Alignment.centerLeft : Alignment.center,
             shape: WidgetStatePropertyAll(
               RoundedRectangleBorder(borderRadius: radius),
@@ -3720,7 +3695,7 @@ class _Choice extends StatelessWidget {
             side: WidgetStateProperty.resolveWith(
               (states) => BorderSide(
                 color: states.contains(WidgetState.focused)
-                    ? p.muted
+                    ? p.divider.withValues(alpha: 0.66)
                     : Colors.transparent,
               ),
             ),

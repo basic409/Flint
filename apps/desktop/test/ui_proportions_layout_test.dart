@@ -722,7 +722,7 @@ void main() {
         await tester.ensureVisible(_button('保存验证预设'));
         expect(tester.getSize(_button('保存验证预设')).height, 36);
         _checkSurfaces(tester);
-        await section('扩展与工具');
+        await section('技能与 MCP');
         await section('提示模板');
         _checkRow(
           tester,
@@ -742,7 +742,7 @@ void main() {
         await _tap(tester, _button('取消'));
         await section('角色编排');
         expect(find.text('默认执行模型'), findsOneWidget);
-        await section('扩展与工具');
+        await section('技能与 MCP');
         await section('MCP 服务');
         _checkRow(tester, [
           find.byTooltip('刷新 MCP 列表'),

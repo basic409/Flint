@@ -4,7 +4,6 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import 'primitives.dart';
-import 'settings.dart' show SettingsFieldFrame;
 import 'tokens.dart';
 
 class RuntimeEnvPanel extends StatelessWidget {
@@ -293,14 +292,12 @@ class _RuntimeFormState extends State<_RuntimeForm> {
         label,
         style: FlintText.style(size: 13, color: FlintPalette.of(context).muted),
       ),
-      SettingsFieldFrame(
-        child: FlintField(
-          controller: controller,
-          focusNode: focus,
-          hint: hint,
-          onRail: true,
-          enabled: !_busy,
-        ),
+      FlintField(
+        controller: controller,
+        focusNode: focus,
+        hint: hint,
+        onRail: true,
+        enabled: !_busy,
       ),
     ],
   );

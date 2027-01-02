@@ -4,7 +4,6 @@ import '../ipc/connection_supervisor.dart';
 import '../ipc/daemon_transport.dart';
 import '../ipc/remote_profiles.dart';
 import 'primitives.dart';
-import 'settings.dart' show SettingsFieldFrame;
 import 'tokens.dart';
 
 extension on DaemonHealth {
@@ -380,14 +379,12 @@ class _EndpointEditorState extends State<_EndpointEditor> {
           child: Text(label, style: FlintText.style(color: p.muted)),
         ),
         Expanded(
-          child: SettingsFieldFrame(
-            child: FlintField(
-              key: ValueKey(label),
-              controller: input,
-              focusNode: _focus[input]!,
-              hint: hint,
-              enabled: !widget.saving,
-            ),
+          child: FlintField(
+            key: ValueKey(label),
+            controller: input,
+            focusNode: _focus[input]!,
+            hint: hint,
+            enabled: !widget.saving,
           ),
         ),
       ],

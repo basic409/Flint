@@ -319,7 +319,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final target = find.byKey(const ValueKey('settings-page-4'));
+      final target = find.byKey(const ValueKey('settings-page-6'));
       final rect = tester.getRect(target);
       final mouse = await _hover(tester, target);
       Finder fill(Color color) => find.descendant(
@@ -358,7 +358,7 @@ void main() {
       expect(tester.getRect(target), rect);
       await tester.enterText(search, 'model');
       await tester.pumpAndSettle();
-      await tester.tap(find.text('模型与引擎'));
+      await tester.tap(find.text('模型与厂商'));
       await tester.pumpAndSettle();
       expect(find.text('添加模型'), findsOneWidget);
       await tester.enterText(search, '');

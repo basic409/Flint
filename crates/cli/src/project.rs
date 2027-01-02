@@ -1,4 +1,4 @@
-//! Project views use the desktop owner's inventory and Git approvals exclusively.
+//! Project operations use the desktop owner's inventory and Git approvals exclusively.
 use super::{
     Command, LocalIpcError, MISSING, Reply, Result, display, failure, line, normalized_path,
     positive, review, sessions,
@@ -7,6 +7,8 @@ use flint_protocol::{MergeCheck, PruneStatus, Workspace, WorktreeStats};
 use serde::Serialize;
 use serde_json::json;
 use std::{fs, io::Write};
+
+mod memory;
 
 type Exchange<'a> = dyn FnMut(&Command) -> std::result::Result<Reply, LocalIpcError> + 'a;
 
@@ -26,7 +28,7 @@ enum View {
     Prune {
         apply: bool,
     },
-    Memory,
+    Memory(memory::Operation),
 }
 
 pub(super) fn message(error: &(dyn std::error::Error + 'static)) -> String {
@@ -40,6 +42,8 @@ pub(super) fn message(error: &(dyn std::error::Error + 'static)) -> String {
                 | "工作树已锁定或仍有 Git 操作，不能回收"
                 | "Git 审批已失效，请刷新并重新审阅"
                 | "目标本地分支不存在"
+                | "请检查项目记忆的长度、格式，并移除敏感信息"
+                | "项目记忆不存在或已达到条目上限"
                 | "项目目录不可用，请检查路径与访问权限" => reason.clone(),
                 _ => "服务拒绝了项目请求，请核对工作区、工作树状态和审批条件".into(),
             }
@@ -81,7 +85,10 @@ pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
                 rest,
             )
         }
-        ["memory", "list", rest @ ..] => (View::Memory, rest),
+        ["memory", args @ ..] => {
+            let (operation, rest) = memory::Operation::parse(args)?;
+            (View::Memory(operation), rest)
+        }
         _ => return None,
     };
     let mut workspace = None;
@@ -102,8 +109,12 @@ pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
                 workspace = Some(workspace_selector(value)?);
                 tail
             }
+            _ if let View::Memory(operation) = &mut view => operation.option(rest)?,
             _ => return None,
         };
+    }
+    if matches!(&view, View::Memory(memory::Operation::Add(draft)) if draft.content.is_empty()) {
+        return None;
     }
     Some(Options {
         view,
@@ -183,53 +194,8 @@ pub(super) fn run(
             ..
         } => preflight(&mut exchange, workspace_id, session_id, turn_id, json, out),
         View::Prune { apply } => prune(&mut exchange, workspace_id, apply, json, out, err),
-        View::Memory => memory(&mut exchange, workspace_id, json, out),
+        View::Memory(operation) => operation.run(&mut exchange, workspace_id, json, out),
     }
-}
-
-fn memory(exchange: &mut Exchange<'_>, id: u32, json: bool, out: &mut dyn Write) -> Result<()> {
-    let Reply::WorkspaceMemories {
-        workspace_id,
-        memories,
-    } = exchange(&Command::ListWorkspaceMemories { workspace_id: id })?
-    else {
-        return Err(LocalIpcError::InvalidFrame.into());
-    };
-    if workspace_id != id {
-        return Err(LocalIpcError::InvalidFrame.into());
-    }
-    // Never serialize a memory draft, even into a temporary JSON value.
-    #[derive(Serialize)]
-    struct Note {
-        id: u32,
-        title: String,
-        pinned: bool,
-        enabled: bool,
-    }
-    let memories: Vec<_> = memories
-        .into_iter()
-        .map(|m| Note {
-            id: m.id,
-            title: display::field(m.title),
-            pinned: m.pinned,
-            enabled: m.enabled,
-        })
-        .collect();
-    if json {
-        return line(out, &json!({ "workspace_id": id, "memories": memories }));
-    }
-    writeln!(out, "ID\tPINNED\tENABLED\tTITLE")?;
-    for m in memories {
-        writeln!(
-            out,
-            "{}\t{}\t{}\t{}",
-            m.id,
-            m.pinned,
-            m.enabled,
-            display::clip(&m.title, 48)
-        )?;
-    }
-    Ok(())
 }
 
 fn managed(branch: &str) -> bool {

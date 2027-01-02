@@ -669,7 +669,7 @@ void main() {
     await tester.pumpAndSettle();
     await _until(tester, () => find.text('Ubuntu').evaluate().isNotEmpty);
     expect(peers['GetWorkspaceRuntimeEnv'], same(peers['Sessions']));
-    await _tap(tester, find.text('扩展与工具'));
+    await _tap(tester, find.text('技能与 MCP'));
     await _tap(tester, find.text('MCP 服务'));
     await tester.pumpAndSettle();
     await _until(

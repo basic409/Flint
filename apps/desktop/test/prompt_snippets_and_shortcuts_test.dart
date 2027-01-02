@@ -223,7 +223,7 @@ void main() {
       final host = _Host();
       await host.mount(tester);
       await _tap(tester, find.text('设置'));
-      await _tap(tester, find.text('扩展与工具'));
+      await _tap(tester, find.text('技能与 MCP'));
       await _tap(tester, find.text('提示模板'));
       await _tap(tester, _button('新增模板'));
       await _tap(tester, _button('保存模板'));
@@ -424,7 +424,7 @@ void main() {
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
       expect(overlay, findsNothing);
-      await _tap(tester, find.text('模型与引擎'));
+      await _tap(tester, find.text('模型与厂商'));
       await _ctrl(tester, LogicalKeyboardKey.slash);
       await _tap(tester, _button('自定义快捷键'));
       expect(save, findsOneWidget);
