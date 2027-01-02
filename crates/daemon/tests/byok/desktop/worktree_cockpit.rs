@@ -24,8 +24,9 @@ struct Tree {
 impl Fixture {
     fn new() -> Fallible<Self> {
         let temp = tempfile::tempdir()?;
-        let store = temp.path().join("store");
-        let repo = temp.path().join("主 仓库");
+        let base = dunce::canonicalize(temp.path())?;
+        let store = base.join("store");
+        let repo = base.join("主 仓库");
         fs::create_dir(&repo)?;
         git(&repo, &["init", "-q", "-b", "main"])?;
         fs::write(repo.join("src.txt"), "base\n")?;
@@ -548,6 +549,12 @@ fn redirects_inside_checkout_and_git_markers_fail_even_when_destination_is_valid
     assert!(f.request(preflight(&tree)).is_err());
     assert!(f.approve(&prompt).is_err());
     assert_eq!(fs::read(outside.join("private"))?, b"keep");
+    // A dangling entry is still a redirect, even under an ignored name.
+    fs::remove_file(outside.join("private"))?;
+    fs::remove_dir(&outside)?;
+    assert!(fs::symlink_metadata(&nested).is_ok());
+    assert!(f.request(preflight(&tree)).is_err());
+    assert!(f.propose(&tree).is_err());
     let second = f.tree(false)?;
     let admin = PathBuf::from(git(&second.path, &["rev-parse", "--absolute-git-dir"])?);
     let alias = f.repo.with_file_name("alias");

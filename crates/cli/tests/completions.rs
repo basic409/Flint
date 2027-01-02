@@ -35,6 +35,16 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
     ] {
         let text = script(shell);
         assert!(text.contains(registration));
+        let directories = match shell {
+            "bash" => "compopt +o default -o dirnames",
+            "zsh" => "_files -/",
+            "fish" => "__fish_complete_directories",
+            _ => "ProviderContainer",
+        };
+        assert!(
+            text.contains(directories),
+            "{shell} lacks directory completion"
+        );
         let root = text
             .rsplit_once("'root'")
             .expect("root rule")
@@ -70,6 +80,14 @@ fn all_shells_cover_the_same_commands_and_values() -> Result {
             "worktrees prune",
             "--workspace --apply --json",
             "memory list",
+            "list enable disable reset init",
+            "plugins list",
+            "plugins enable",
+            "plugins disable",
+            "plugins reset",
+            "plugins init --scope",
+            "--scope --workspace --force",
+            "workspace global",
             "branches remotes summary switch commit merge discard push",
             "list register remove",
             "set reset",
@@ -208,6 +226,11 @@ check '--json' worktrees preflight 1:chat-2:t
 check '--apply --json' worktrees prune --workspace 3
 check 'list' memory
 check '--workspace' memory list --json
+check 'list enable disable reset init' plugins
+check '--workspace --json' plugins list
+check '--json' plugins disable sample --workspace .
+check '--scope --workspace --force' plugins init sample
+check 'workspace global' plugins init sample --scope
 check '--json' sessions show chat-1
 check 'md txt markdown json' sessions export chat-1 --format
 check '--detach --text' send chat-1 --cli
@@ -238,6 +261,11 @@ check 'flint worktrees preflight 1:chat-2:t --' --json --workspace
 check 'flint worktrees prune --json --' --apply --json
 check 'flint memory ' list prune
 check 'flint memory list --' --workspace --apply
+check 'flint plugins ' init prune
+check 'flint plugins list --' --json --force
+check 'flint plugins enable sample --json --' --workspace --json
+check 'flint plugins init sample --scope g' global workspace
+check 'flint plugins init sample --' --force --json
 check 'flint sessions show chat-1 --' --json --limit
 check 'flint sessions export chat-1 --format m' md txt
 check 'flint send chat-1 --cli --' --text --planner
@@ -270,6 +298,17 @@ check '--json' worktrees preflight 1:chat-2:t ''
 check '--workspace --json' worktrees prune --apply ''
 check 'list' memory ''
 check '--json' memory list --workspace 1 ''
+check 'list enable disable reset init' plugins ''
+check '--workspace --json' plugins list ''
+check '' plugins enable ''
+check '--json' plugins disable sample --workspace . ''
+check '--workspace' plugins reset sample --json ''
+check '--scope --workspace --force' plugins init sample ''
+check 'workspace global' plugins init sample --force --scope ''
+check '--workspace' plugins init sample --scope global --force ''
+compopt() { opts="$*"; }
+check '' plugins init sample --workspace ''
+[[ "$opts" == '+o default -o dirnames' ]] || exit 1
 check '--json --strict' doctor ''
 check '--strict' doctor --json ''
 check '--json' doctor --strict ''
@@ -303,6 +342,11 @@ fn powershell_registers_native_completions_for_partial_tokens() -> Result {
     let driver = r#"
 $ErrorActionPreference = 'Stop'
 . ([ScriptBlock]::Create([Console]::In.ReadToEnd()))
+$line = 'flint plugins list --workspace ./'
+$paths = (TabExpansion2 $line $line.Length).CompletionMatches
+if (!$paths.Count -or ($paths | Where-Object { $_.ResultType -ne 'ProviderContainer' })) {
+    throw 'expected workspace directories only'
+}
 foreach ($sample in @(
     @('flint sessions list --w', '--workspace'),
     @('flint worktrees pr', 'preflight prune'),
@@ -310,6 +354,11 @@ foreach ($sample in @(
     @('flint worktrees list --j', '--json'),
     @('flint worktrees preflight 1:chat-2:t --j', '--json'),
     @('flint memory list --json --', '--workspace'),
+    @('flint plugins d', 'disable'),
+    @('flint plugins list --', '--workspace --json'),
+    @('flint plugins reset sample --workspace . --', '--json'),
+    @('flint plugins init sample --scope g', 'global'),
+    @('flint plugins init sample --scope workspace --', '--workspace --force'),
     @('flint doctor --js', '--json'),
     @('flint doctor --json --', '--strict'),
     @('flint doctor --strict --', '--json'),

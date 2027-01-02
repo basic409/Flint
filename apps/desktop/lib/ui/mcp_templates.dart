@@ -34,15 +34,19 @@ final class FlintMcpTemplate {
   bool get useSse => endpoint.isNotEmpty;
 }
 
-/// Example paths and arguments must be checked against the installed server.
+// Never point a draft at an executable on the user's machine.
+const _programPlaceholder = '<MCP>/';
+const _stdioArgs = ['--transport', 'stdio'];
+
+/// All selectable drafts. Access restrictions must be set on the server.
 const kFlintMcpTemplates = <FlintMcpTemplate>[
   FlintMcpTemplate._(
     id: 'office-review',
     category: '办公文档',
     title: 'PDF / DOCX / XLSX 交付核对',
     summary: '提取文档标题、页数和工作表名称，核对交付清单。',
-    program: r'C:\path\to\office-mcp.exe',
-    args: ['--transport', 'stdio'],
+    program: '${_programPlaceholder}office-mcp.exe',
+    args: _stdioArgs,
     suggestedReadOnly: true,
     prerequisites: '需安装支持这三种格式的本地 MCP 阅读服务。',
     safetyNote: '仅开放待核对的副本，禁用宏和外部链接。',
@@ -52,8 +56,8 @@ const kFlintMcpTemplates = <FlintMcpTemplate>[
     category: '数据分析',
     title: 'Python / DuckDB 数据汇总',
     summary: '按预设查询统计 CSV 或 Parquet 的行数、缺失值和分组结果。',
-    program: r'C:\path\to\analysis-mcp.exe',
-    args: ['--transport', 'stdio'],
+    program: '${_programPlaceholder}analysis-mcp.exe',
+    args: _stdioArgs,
     suggestedReadOnly: true,
     prerequisites: '需配置带 DuckDB 的 Python 环境和仅提供预设查询的 MCP 服务。',
     safetyNote: '仅允许读取指定数据，禁用自定义脚本和任意 SQL 查询。',
@@ -66,18 +70,50 @@ const kFlintMcpTemplates = <FlintMcpTemplate>[
     endpoint: 'http://127.0.0.1:8787/sse',
     suggestedReadOnly: true,
     prerequisites: '需在本机运行支持 MCP SSE 的实验监控服务。',
-    safetyNote: '核实端口对应的进程，仅开放本次实验的日志，禁用作业控制。',
+    safetyNote: '仅开放本次实验的日志，禁用作业控制。',
   ),
   FlintMcpTemplate._(
     id: 'media-batch',
     category: '多媒体',
     title: '本地批量转码与缩略图',
     summary: '按固定预设批量转码视频或生成缩略图。',
-    program: r'C:\path\to\media-mcp.exe',
-    args: ['--transport', 'stdio'],
+    program: '${_programPlaceholder}media-mcp.exe',
+    args: _stdioArgs,
     suggestedReadOnly: false,
     prerequisites: '需安装 FFmpeg 和支持批处理的本地 MCP 服务。',
     safetyNote: '源文件保持只读，仅允许写入独立输出目录，逐次核对目标文件。',
+  ),
+  FlintMcpTemplate._(
+    id: 'git-search',
+    category: 'Git 仓库',
+    title: '本地 Git 历史与代码检索',
+    summary: '按文件或关键词查找提交，查看对应的代码差异。',
+    program: '${_programPlaceholder}git-mcp.exe',
+    args: _stdioArgs,
+    suggestedReadOnly: true,
+    prerequisites: '需配置仅检索单个本地仓库副本的 MCP 服务。',
+    safetyNote: '只读挂载已脱敏的副本，禁用写入、钩子和远程访问。',
+  ),
+  FlintMcpTemplate._(
+    id: 'sqlite-inspect',
+    category: 'SQLite',
+    title: 'SQLite 表结构与数据核对',
+    summary: '查看表结构和索引，按预设查询核对记录数。',
+    program: '${_programPlaceholder}sqlite-mcp.exe',
+    args: _stdioArgs,
+    suggestedReadOnly: true,
+    prerequisites: '需配置以只读模式打开单个数据库快照的 MCP 服务。',
+    safetyNote: '仅开放指定表的预设查询，禁用附加数据库和加载扩展。',
+  ),
+  FlintMcpTemplate._(
+    id: 'browser-devtools',
+    category: '前端调试',
+    title: '浏览器 DevTools 页面诊断',
+    summary: '查看本地测试页的控制台错误、请求耗时和布局偏移。',
+    endpoint: 'http://127.0.0.1:8790/sse',
+    suggestedReadOnly: false,
+    prerequisites: '需本机 MCP SSE 桥接服务，请勿填写浏览器调试端口。',
+    safetyNote: '使用未登录的独立浏览器配置，仅开放测试页，禁用脚本执行和表单操作。',
   ),
 ];
 
@@ -104,7 +140,7 @@ class _FlintMcpTemplatePickerState extends State<FlintMcpTemplatePicker> {
       spacing: 12,
       children: [
         Text(
-          '模板仅预填草稿，仍需确认程序信息并逐次人工审阅。',
+          '填充只会生成草稿，不会启动或连接服务。核对作用域和目标后，需单独批准登记。',
           style: FlintText.style(size: 13, color: p.fg),
         ),
         Wrap(
@@ -162,12 +198,17 @@ class _TemplatePreview extends StatelessWidget {
           ),
           Text(template.summary, style: body),
           Text('服务 ID　${template.id} · $transport · $access', style: detail),
-          if (template.useSse)
-            Text('示例地址　${template.endpoint}', style: code)
-          else ...[
-            Text('示例程序　${template.program}', style: code),
+          if (template.useSse) ...[
+            Text('示例地址　${template.endpoint}', style: code),
+            Text('BLAKE3 摘要仅绑定回环地址，请核实端口对应的进程。', style: detail),
+          ] else ...[
+            Text('程序占位　${template.program}', style: code),
             if (template.args.isNotEmpty)
               Text('示例参数　${template.args.join(' ')}', style: code),
+            Text(
+              '请用 MCP 程序的绝对路径替换整行。仅在程序支持时保留示例参数，审批时核对程序的 BLAKE3 摘要。',
+              style: detail,
+            ),
           ],
           Text(template.prerequisites, style: detail),
           Text(template.safetyNote, style: body),

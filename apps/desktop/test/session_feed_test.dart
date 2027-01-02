@@ -54,7 +54,7 @@ void main() {
               target: '文件',
               arguments: [],
               impact: 'update',
-              risk: 'L2',
+              risk: '写入工作区文件',
             ),
           ),
           event(

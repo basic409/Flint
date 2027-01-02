@@ -573,6 +573,32 @@ fn run_job(
     notify: &watch::Sender<Option<u64>>,
     desktop: Option<DesktopTurn<'_>>,
 ) -> Result<()> {
+    // Resolve once per turn, from the selected project (before any temporary
+    // checkout). Do not persist the expanded local file in the transcript.
+    let skill = if let Some(chat) = &desktop {
+        match crate::desktop::skill_constraint(chat.workspace, &owner.store, &job.task.prompt) {
+            Ok(skill) => skill,
+            Err(error) => {
+                slot.lock().map_err(|_| ExecutionError::Worker)?.take();
+                drop(job.admitted.send(Err(error)));
+                return Ok(());
+            }
+        }
+    } else {
+        String::new()
+    };
+    let chat_id = match runner {
+        Runner::Cli(_) => crate::desktop::chat_number(&job.task.session_id),
+        Runner::Byok(_, routes) => routes.chat_id,
+    };
+    let goal = match harness::goal_anchor(&owner.history, chat_id) {
+        Ok(goal) => goal,
+        Err(error) => {
+            slot.lock().map_err(|_| ExecutionError::Worker)?.take();
+            drop(job.admitted.send(Err(crate::desktop::goal_error(error))));
+            return Ok(());
+        }
+    };
     let (client, routes) = match runner {
         Runner::Cli(adapter) => {
             return cli::run(
@@ -582,6 +608,7 @@ fn run_job(
                 notify,
                 desktop.ok_or(ExecutionError::State)?,
                 adapter,
+                &(skill + &goal),
             );
         }
         Runner::Byok(client, routes) => (client, routes),
@@ -603,10 +630,9 @@ fn run_job(
     };
     let config = &routes.primary;
     let mut chat = config.chat(&task);
-    chat.messages
-        .last_mut()
-        .ok_or(ExecutionError::State)?
-        .attach_images(&routes.images)?;
+    let message = chat.messages.last_mut().ok_or(ExecutionError::State)?;
+    message.content.push_str(&skill);
+    message.attach_images(&routes.images)?;
     let mut allowance = summary::Allowance::new(match config {
         Route::Api(config) => config.timeout,
         Route::Local { .. } => Duration::from_secs(600),
@@ -628,9 +654,11 @@ fn run_job(
             Ok((workspace, tools))
         })
         .transpose()?;
-    let capacity = config.input_capacity();
+    let capacity = config
+        .input_capacity()
+        .saturating_sub(goal.len() + skill.len());
     let batch = if let (true, Some(route)) = (include_context, &routes.summarizer) {
-        summary::prepare(&owner.history, &task, route, capacity)?
+        summary::prepare(&owner.history, &task, route, capacity, &goal)?
     } else {
         None
     };
@@ -681,6 +709,7 @@ fn run_job(
     let first = writer.first_sequence().ok_or(ExecutionError::State)?;
     // Once committed the owner runs independently of the initiating reader.
     drop(admitted.send(Ok(first)));
+    let summarizing = batch.is_some();
     let summary = (|| -> Result<()> {
         if let (Some(route), Some(batch)) = (&routes.summarizer, batch) {
             summary::Job {
@@ -712,6 +741,19 @@ fn run_job(
     let prepared = summary.and_then(|()| -> Result<_> {
         if workspace.is_some() {
             return Ok(None);
+        }
+        // A plain chat may also have waited on a summary while the user
+        // edited the checklist. Its writer holds the main history handle.
+        let goal = if summarizing {
+            harness::goal_anchor(
+                &flint_storage::History::read_only(&owner.store)?,
+                routes.chat_id,
+            )?
+        } else {
+            goal
+        };
+        if !goal.is_empty() {
+            chat.system.get_or_insert_with(String::new).push_str(&goal);
         }
         let step = config.prepare(
             &chat,
@@ -755,6 +797,8 @@ fn run_job(
                 store: &owner.store,
                 task: &task,
                 rules: &routes.rules,
+                chat_id: routes.chat_id,
+                skill: &skill,
                 mcp: &routes.mcp,
                 config,
                 executor,

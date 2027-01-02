@@ -39,6 +39,8 @@ mod snapshots;
 pub(crate) mod updater;
 pub(crate) use export::{redact, redact_chunk, session_mask};
 pub(crate) use mcp::{Registrations, mcp_filter};
+mod workbench;
+pub(crate) use workbench::{goal_error, skill_constraint};
 mod workspace;
 
 use credentials::key_for;
@@ -1712,6 +1714,38 @@ impl Desktop {
                 let tree = self.task_tree(&session_id, &turn_id)?;
                 crate::worktree::summary(&tree, session_id, turn_id)
                     .map_err(|_| rejected("工作树摘要不可用，请检查身份、基准与变更规模"))
+            }
+            DesktopCommand::ListWorkspaceFiles {
+                workspace_id,
+                query,
+                limit,
+            } => workbench::files(&self.git_root(workspace_id)?, &query, limit),
+            DesktopCommand::ListSkills { workspace_id } => {
+                let root = workspace_id.map(|id| self.git_root(id)).transpose()?;
+                workbench::list_skills(root.as_deref(), &self.owner.store)
+            }
+            DesktopCommand::GetSessionGoal { chat_id } => {
+                let goal = db
+                    .session_goal(self.chat_id(&chat_id)?)
+                    .map_err(workbench::goal_error)?;
+                workbench::goal_reply(chat_id, goal)
+            }
+            DesktopCommand::SetSessionGoal { chat_id, goal } => {
+                let id = self.chat_id(&chat_id)?;
+                let record = goal.as_ref().map(workbench::goal_record).transpose()?;
+                db.set_session_goal(id, record.as_ref())
+                    .map_err(unavailable)?;
+                Ok(DesktopReply::SessionGoal { chat_id, goal })
+            }
+            DesktopCommand::ToggleGoalCriterion {
+                chat_id,
+                criterion_id,
+                done,
+            } => {
+                let goal = db
+                    .toggle_goal_criterion(self.chat_id(&chat_id)?, &criterion_id, done)
+                    .map_err(|_| rejected("无法更新验收项，请重新打开会话再试"))?;
+                workbench::goal_reply(chat_id, goal)
             }
             DesktopCommand::ListWorkspaceWorktrees {
                 workspace_id,

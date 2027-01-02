@@ -11,13 +11,16 @@ use std::{
 const CONFIG: &str = "config.json";
 const LOCK: &str = ".plugins.lock";
 
-// Windows can report either a sharing violation on open or access denied on
-// replacement while a reader holds the previous file. Never retry parse errors.
+// Unix readers can lose the opened inode to an atomic rename before fstat.
+// Windows can report a sharing violation on open or access denied on replace.
+// Always reopen through the original path checks. Never retry parse errors.
 fn with_config_access<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    #[cfg(windows)]
     for delay in [1, 2, 4, 8, 16, 32] {
         match operation() {
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))) =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
             result => return result,
@@ -89,6 +92,23 @@ fn writer(store: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Serializes plugin changes made through the same private store.
+pub struct WriteLock {
+    _writer: fs::File,
+    _directories: Vec<fs::File>,
+}
+
+/// Hold the store's existing lock across a scaffold's capacity check and writes.
+/// Release it before calling `set_enabled`, which acquires the same lock.
+pub fn lock_writes(store: &Path) -> io::Result<WriteLock> {
+    local_path(store)?;
+    let directories = lock_directories(store)?;
+    Ok(WriteLock {
+        _writer: writer(store)?,
+        _directories: directories,
+    })
+}
+
 /// Save a choice by directory ID across workspaces, even while uninstalled.
 /// Pass `None` to restore the manifest default. Only the private store is written.
 pub fn set_enabled(
@@ -100,9 +120,7 @@ pub fn set_enabled(
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let enabled = enabled.into();
-    local_path(store)?;
-    let _guard = lock_directories(store)?;
-    let _writer = writer(store)?;
+    let _lock = lock_writes(store)?;
     let mut config = preferences(store)?;
     if config["plugins"][dir_name]["enabled"].as_bool() == enabled {
         return Ok(());
@@ -157,4 +175,24 @@ fn publish(store: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(store.join(stage));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_config_reads_reopen_but_invalid_data_fails_immediately() {
+        let mut attempts = 0;
+        let result = with_config_access(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Err(io::ErrorKind::InvalidData.into()),
+                _ => Ok(()),
+            }
+        });
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(attempts, 2);
+    }
 }

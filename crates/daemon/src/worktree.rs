@@ -1,6 +1,8 @@
 //! Trusted, local Git worktree provisioning. No client-supplied Git arguments.
 pub(crate) mod catalog;
 mod preview;
+#[cfg(windows)]
+mod windows_git;
 use crate::{ExecutionError, ExecutionWorker, Result, now_ms};
 pub(crate) use catalog::{branches, remotes, summary};
 use flint_core::{
@@ -994,7 +996,10 @@ enum GitObjects<'a> {
 }
 
 pub(crate) fn git_command(root: &Path) -> Command {
-    let mut command = Command::new("git");
+    configure_git_command(root, Command::new("git"))
+}
+
+fn configure_git_command(root: &Path, mut command: Command) -> Command {
     // Inherited Git directives can redirect the repository, index, config,
     // child executable or trace output away from our audited roots.
     for (name, _) in std::env::vars_os() {
@@ -1055,6 +1060,9 @@ fn git_output(
     cancelled: &dyn Fn() -> bool,
     objects: Option<GitObjects<'_>>,
 ) -> Result<(i32, String)> {
+    #[cfg(windows)]
+    let mut command = configure_git_command(root, windows_git::command(args, objects.is_none()));
+    #[cfg(not(windows))]
     let mut command = git_command(root);
     if let Some(GitObjects::Index(index)) = objects {
         command

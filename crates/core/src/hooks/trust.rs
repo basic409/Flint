@@ -58,8 +58,12 @@ pub(crate) fn open(path: &Path) -> io::Result<(Vec<File>, File)> {
         use flint_cli_host::unix_fs;
         let dir = unix_fs::pin(path.parent().ok_or_else(invalid)?)?;
         let file = unix_fs::open_file(&dir, path.file_name().ok_or_else(invalid)?, false)?;
-        if std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) != 1 {
-            return Err(invalid());
+        match std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) {
+            // An atomic replacement between openat and fstat detached this
+            // inode. Reject the handle, but let a config reader start over.
+            0 => return Err(io::ErrorKind::Interrupted.into()),
+            1 => {}
+            _ => return Err(invalid()),
         }
         file
     };

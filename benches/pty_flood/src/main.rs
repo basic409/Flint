@@ -5,6 +5,8 @@ mod flood;
 #[path = "../../gate.rs"]
 mod gate;
 #[cfg(any(windows, unix))]
+mod verify;
+#[cfg(any(windows, unix))]
 mod workload;
 
 #[cfg(any(windows, unix))]

@@ -26,6 +26,7 @@ class FlintInspector extends StatefulWidget {
     super.key,
     required this.session,
     this.workspace,
+    this.goalCard,
     this.directWorkspace = false,
     this.workspaceRunning = false,
     this.runningSessionIds = const {},
@@ -48,6 +49,7 @@ class FlintInspector extends StatefulWidget {
 
   final SessionController? session;
   final Workspace? workspace;
+  final Widget? goalCard;
   final bool directWorkspace;
   final bool workspaceRunning;
   final Set<String> runningSessionIds;
@@ -204,6 +206,11 @@ class _FlintInspectorState extends State<FlintInspector> {
                   )
                 : safeTab == worktreeTab
                 ? _worktrees()
+                : session == null && safeTab == 0 && widget.goalCard != null
+                ? ListView(
+                    padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
+                    children: [widget.goalCard!],
+                  )
                 : session == null
                 ? _EmptyInspectorState(
                     icon: meta.icon,
@@ -219,7 +226,10 @@ class _FlintInspectorState extends State<FlintInspector> {
                         '${session.feed.cursor.sessionId}:$safeTab',
                       ),
                       child: switch (safeTab) {
-                        0 => _PlanTab(session: session),
+                        0 => _PlanTab(
+                          session: session,
+                          goalCard: widget.goalCard,
+                        ),
                         1 => _ChangesTab(
                           session: session,
                           focusPath: widget.focusChangePath,
@@ -274,7 +284,8 @@ class _FlintInspectorState extends State<FlintInspector> {
 }
 
 class _PlanTab extends StatelessWidget {
-  const _PlanTab({required this.session});
+  const _PlanTab({required this.session, this.goalCard});
+  final Widget? goalCard;
   final SessionController session;
 
   @override
@@ -284,24 +295,26 @@ class _PlanTab extends StatelessWidget {
       builder: (context, _) {
         final live = session.head;
         final steps = live?.steps.values.toList() ?? const [];
-        if (steps.isEmpty) {
-          return const _EmptyInspectorState(
-            icon: FlintGlyph.plan,
-            title: '暂无执行计划',
-            subtitle: '当任务生成分步计划时，每一步的实时进度与旋转状态会同步到这里。',
-          );
-        }
         return ListView(
           padding: const EdgeInsets.fromLTRB(14, 4, 14, 16),
           children: [
-            FlintPlanCard(
-              key: ObjectKey(live),
-              activity: live,
-              steps: steps,
-              toolCount: live?.tools.length ?? 0,
-              running: live != null && !live.terminal,
-              initiallyExpanded: true,
-            ),
+            ?goalCard,
+            const SizedBox(height: 14),
+            if (steps.isEmpty)
+              const _EmptyInspectorState(
+                icon: FlintGlyph.plan,
+                title: '暂无执行计划',
+                subtitle: '任务开始后，分步计划和执行进度会显示在这里。',
+              )
+            else
+              FlintPlanCard(
+                key: ObjectKey(live),
+                activity: live,
+                steps: steps,
+                toolCount: live?.tools.length ?? 0,
+                running: live != null && !live.terminal,
+                initiallyExpanded: true,
+              ),
           ],
         );
       },
