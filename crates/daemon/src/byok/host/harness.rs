@@ -1,5 +1,5 @@
 //! Workspace BYOK tool loop, owned by the session's dedicated blocking worker.
-use super::{AskConfig, Meter, stream};
+use super::{DesktopTurn, Meter, Prepared, Route, cli::routed, stream};
 use crate::{ExecutionError, Result, now_ms};
 use flint_core::{
     ByokClient, ByokError, CancellationToken, ChatRequest, CheckCommand, CheckResult, HookLimits,
@@ -18,6 +18,8 @@ use std::{
 };
 use tokio::sync::watch;
 
+#[path = "../../hooks.rs"]
+mod hooks;
 mod loop_guard;
 mod mcp;
 mod orchestration;
@@ -146,10 +148,10 @@ pub(super) struct Turn<'a> {
     pub workspace: Workspace<'a>,
     pub store: &'a Path,
     pub task: &'a StartTask,
-    pub config: &'a AskConfig,
+    pub config: &'a Route,
     pub rules: &'a [flint_core::PrefixEntry],
     pub mcp: &'a crate::desktop::Registrations,
-    pub executor: Option<(&'a AskConfig, Meter<'a>)>,
+    pub executor: Option<(&'a Route, Meter<'a>)>,
     pub chat: ChatRequest,
     pub approval: Inbox,
     pub trim: Trim,
@@ -348,8 +350,14 @@ fn decode<'a, T: Deserialize<'a>>(args: &'a Value) -> Option<T> {
     T::deserialize(args).ok()
 }
 
-fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConversation {
-    let mut tools = ToolConversation::with_input_capacity(route.format, route.input_capacity());
+fn definitions(route: &Route, mode: AgentMode, read_only: bool) -> ToolConversation {
+    let mut tools = ToolConversation::with_input_capacity(
+        match route {
+            Route::Api(c) => c.format,
+            Route::Local { .. } => flint_core::ProviderFormat::OpenAiCompatible,
+        },
+        route.input_capacity(),
+    );
     let path = json!({"type":"string"});
     let schema = |properties, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
     tools.define("read_file", "Read a UTF-8 byte range up to 1048576 bytes. Large ranges show the start and end only. Use read_lines or smaller ranges for details. Paths are relative to the workspace.", schema(json!({"path":path,"offset":{"type":"integer","minimum":0},"max_bytes":{"type":"integer","minimum":1,"maximum":1048576}}), &["path"]));
@@ -391,7 +399,7 @@ fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConve
         "List declaration line numbers, kinds, names and nesting levels in a workspace-relative Rust, Dart, TS/JS, Python, C/C++ or Markdown file. Use read_lines for details.",
         schema(json!({"path":path,"max_symbols":{"type":"integer","minimum":1,"maximum":500,"default":200}}), &["path"]),
     );
-    let executor = mode != AgentMode::Ask && route.role == ModelRole::Executor;
+    let executor = mode != AgentMode::Ask && *route.role() == ModelRole::Executor;
     if executor && !read_only {
         tools.define(
             "apply_patch",
@@ -420,7 +428,7 @@ fn definitions(route: &AskConfig, mode: AgentMode, read_only: bool) -> ToolConve
             schema(json!({"path":path}), &["path"]),
         );
     }
-    if route.role == ModelRole::Executor {
+    if *route.role() == ModelRole::Executor {
         let description = if read_only {
             "Only fixed probes: git or rg --version, which TOOL, or Windows where /? or .:README.md."
         } else {
@@ -467,6 +475,7 @@ pub(super) fn run(
         Ok(answer) => AskOutcome::Answered(answer),
         Err(ExecutionError::Byok(ByokError::BudgetExceeded)) if turn.loop_guard.blocked => {
             AskOutcome::FailedWith {
+                code: "ask_failed",
                 message: "连续三次相同的工具调用未取得进展，已阻止重复调用。请检查参数或调整任务。"
                     .into(),
                 retryable: false,
@@ -578,7 +587,9 @@ impl Turn<'_> {
         let mut audit = History::open(self.store)?;
         let compression = audit.desktop_settings()?.compression;
         let deadline = self.allowance.deadline;
+        let mut hooks = hooks::Lifecycle::freeze(self);
         let mut verification = verification::Verification::freeze(self, native, &audit, deadline)?;
+        hooks.start(self)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .max_blocking_threads(1)
@@ -619,7 +630,7 @@ impl Turn<'_> {
             .map_or(self.config.input_capacity(), |(route, _)| {
                 self.config.input_capacity().min(route.input_capacity())
             });
-        let memory = if self.config.role == ModelRole::Summarizer {
+        let memory = if *self.config.role() == ModelRole::Summarizer {
             String::new()
         } else {
             crate::desktop::memory::reference(
@@ -627,8 +638,10 @@ impl Turn<'_> {
                 &self.task.session_id,
                 &self.chat,
                 capacity,
-                std::iter::once(&self.config.api_key)
-                    .chain(executor.iter().map(|(route, _)| &route.api_key))
+                self.config
+                    .key()
+                    .into_iter()
+                    .chain(executor.iter().filter_map(|(route, _)| route.key()))
                     .chain(&self.mcp.keys),
             )?
         };
@@ -662,18 +675,31 @@ impl Turn<'_> {
                 }
             } else {
                 conversation.compact_requested()?;
-                if self.config.role == ModelRole::Executor {
+                if *self.config.role() == ModelRole::Executor {
                     peers.define(&mut conversation, &audit)?;
                 }
             }
-            let (chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
-                (Some(child), Some((_, meter))) => (
+            hooks.invocation(
+                self,
+                work.as_mut().map(|child| &mut child.step.chat),
+                step + 1,
+                true,
+            )?;
+            let (route, chat, meter, transcript, writes) = match (work.as_ref(), &executor) {
+                (Some(child), Some((route, meter))) => (
+                    *route,
                     &child.step.chat,
                     meter,
                     &child.step.transcript,
                     &mut executor_writes,
                 ),
-                _ => (&self.chat, self.meter, &conversation, &mut planner_writes),
+                _ => (
+                    self.config,
+                    &self.chat,
+                    self.meter,
+                    &conversation,
+                    &mut planner_writes,
+                ),
             };
             let quote = meter.initial.cost.as_ref();
             // A one-shot question should never pay an explicit cache write.
@@ -682,12 +708,14 @@ impl Turn<'_> {
                 && chat.format == flint_core::ProviderFormat::Anthropic
                 && writes.allow(review.is_some())
                 && cache_write_pays_off(quote)?;
-            let prepared = chat.prepare_with_rules(transcript, self.rules, allow_write)?;
-            if (executor.is_some() && prepared.bytes() > remaining_bytes)
+            let prepared =
+                route.prepare(chat, transcript, self.rules, allow_write, &self.mcp.keys)?;
+            let request_bytes = prepared.bytes();
+            if (executor.is_some() && request_bytes > remaining_bytes)
                 || !self
                     .allowance
                     .budget
-                    .reserve(quote, prepared.bytes(), chat.max_tokens)?
+                    .reserve(quote, request_bytes, chat.max_tokens)?
             {
                 drop(prepared);
                 if let Some(child) = work.take() {
@@ -696,38 +724,87 @@ impl Turn<'_> {
                 return Err(ByokError::BudgetExceeded.into());
             }
             if executor.is_some() {
-                remaining_bytes -= prepared.bytes();
+                remaining_bytes -= request_bytes;
             }
+            let mut initial = meter.initial.clone();
+            initial.request_id.clone_from(&chat.request_id);
             if step != 0 {
-                let mut initial = meter.initial.clone();
-                initial.request_id.clone_from(&chat.request_id);
                 self.writer.record_step_usage(&initial)?;
             }
-            audit.record_prompt_prefix(
-                &chat.request_id,
-                &prepared.route,
-                prepared.prefix.sections(),
-            )?;
-            // After a write or with a required preset, a completion claim is
-            // provisional until the host has actually verified this revision.
-            let staged = verification.configured() || edited || !failed_operations.is_empty();
-            let request_bytes = prepared.bytes();
+            // CLI output must be parsed before publication. Edits, active
+            // hooks, and configured checks also require host verification first.
+            let staged = matches!(prepared, Prepared::Local(..))
+                || hooks.stage_answer()
+                || verification.configured()
+                || edited
+                || !failed_operations.is_empty();
             let stream::Completion {
                 text: mut step_text,
                 round,
                 usage: last_usage,
                 finish_reason,
-            } = stream::Step {
-                client: self.client,
-                cancellation: &self.cancellation,
-                deadline: tokio::time::Instant::from_std(deadline),
-                writer: &mut self.writer,
-                notify: self.notify,
-                meter,
-                first: step == 0,
-                staged: delegated || staged,
-            }
-            .run(&runtime, prepared, &mut bytes)?;
+            } = match prepared {
+                Prepared::Local(driver, input) => {
+                    let mut channel = Approval {
+                        inbox: &self.approval,
+                        cancellation: &self.cancellation,
+                        writer: &mut self.writer,
+                        notify: self.notify,
+                    };
+                    let text = routed::Step {
+                        driver,
+                        planner: *self.config.role() == ModelRole::Planner,
+                        task: self.task,
+                        store: self.store,
+                        keys: &self.mcp.keys,
+                        deadline,
+                        desktop: DesktopTurn {
+                            workspace: Some(self.workspace.root()),
+                            output: self.output,
+                        },
+                    }
+                    .run(
+                        &mut channel,
+                        &mut audit,
+                        initial,
+                        &input,
+                        format!("cli-role-{step}"),
+                    )?;
+                    bytes = bytes.saturating_add(text.len());
+                    if bytes > super::super::MAX_OUTPUT_BYTES {
+                        return Err(ByokError::EventBurst.into());
+                    }
+                    stream::Completion {
+                        round: routed::reply(transcript, step, &text)?,
+                        text,
+                        ..Default::default()
+                    }
+                }
+                Prepared::Api(prepared) => {
+                    audit.record_prompt_prefix(
+                        &chat.request_id,
+                        &prepared.route,
+                        prepared.prefix.sections(),
+                    )?;
+                    stream::Step {
+                        client: self.client,
+                        cancellation: &self.cancellation,
+                        deadline: tokio::time::Instant::from_std(deadline),
+                        writer: &mut self.writer,
+                        notify: self.notify,
+                        meter,
+                        first: step == 0,
+                        staged: delegated || staged,
+                    }
+                    .run(&runtime, prepared, &mut bytes)?
+                }
+            };
+            hooks.invocation(
+                self,
+                work.as_mut().map(|child| &mut child.step.chat),
+                step + 1,
+                false,
+            )?;
             if !delegated && !staged {
                 answer.push_str(&step_text);
             }
@@ -811,7 +888,7 @@ impl Turn<'_> {
             }) {
                 self.bind_workspace(&audit, native)?;
             }
-            let Some(round) = round else {
+            let Some(mut round) = round else {
                 if let Some(child) = work {
                     if step_text.trim().is_empty() {
                         if empty_nudges < 1 && ordinal > 0 {
@@ -878,6 +955,7 @@ impl Turn<'_> {
                         self.writer.number(),
                     )?;
                     let child = work.take().ok_or(ExecutionError::State)?;
+                    hooks.report(self, matches!(outcome, Outcome::Verified), &mut step_text);
                     *review = Some(child.report(
                         self,
                         &mut conversation,
@@ -918,6 +996,16 @@ impl Turn<'_> {
                         step_text = "已完成工作区修改。".into();
                     }
                 }
+                // Stop can request a revision, never skip the frozen verifier
+                // or turn a failed tool operation into a successful turn.
+                let resume = hooks.stop(
+                    self,
+                    if failed_operations.is_empty() {
+                        "completed"
+                    } else {
+                        "tool_error"
+                    },
+                )?;
                 if self.task.mode != AgentMode::Ask
                     && let Some(correction) = verification.verify(
                         self,
@@ -930,6 +1018,13 @@ impl Turn<'_> {
                     )?
                 {
                     conversation.append_revision(brief(&step_text), correction.message)?;
+                    continue;
+                }
+                if resume && step + 1 < step_limit {
+                    conversation.append_revision(
+                        brief(&step_text),
+                        "Continue the current task within its original scope.".into(),
+                    )?;
                     continue;
                 }
                 self.publish_worktree()?;
@@ -960,12 +1055,13 @@ impl Turn<'_> {
             }
             if work.is_none()
                 && let Some((route, _)) = &executor
-                && let [call] = round.calls.as_slice()
+                && let [call] = round.calls.as_mut_slice()
                 && call.name == "delegate_task"
             {
                 if step + 2 >= step_limit {
                     return Err(ByokError::BudgetExceeded.into());
                 }
+                let policy = hooks.before_tool(self, call);
                 let key = self.loop_guard.check(call)?;
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
@@ -981,19 +1077,25 @@ impl Turn<'_> {
                     tool: call.name.clone(),
                     detail: assignment.as_ref().ok().and_then(|task| task.detail()),
                 })?;
+                let assignment = match hooks.refusal(self, &mut audit, native, &id, call, policy)? {
+                    Some(reason) => Err(reason),
+                    None => assignment.map_err(str::to_owned),
+                };
                 let assignment = match assignment {
                     Ok(assignment) => assignment,
-                    Err(reason) => {
-                        self.writer.record_tool_result(&id, false, reason)?;
+                    Err(mut feedback) => {
+                        let warn = self.loop_guard.observe(key, &call.name, false, &feedback);
+                        hooks.after_tool(self, call, false, &mut feedback);
+                        self.writer.record_tool_result(&id, false, &feedback)?;
                         self.notify.send_replace(None);
-                        let mut feedback = reason.to_owned();
-                        if self.loop_guard.observe(key, &call.name, false, reason) {
+                        if warn {
                             feedback.push_str(loop_guard::CORRECTION);
                         }
                         conversation.append(round, vec![(false, feedback)])?;
                         continue;
                     }
                 };
+                hooks.delegated(call);
                 *work = Some(orchestration::Work::start(
                     self,
                     (route, &memory),
@@ -1008,13 +1110,15 @@ impl Turn<'_> {
             }
             let mut summaries = Vec::new();
             let mut results = Vec::with_capacity(round.calls.len());
-            for call in &round.calls {
+            let batch_size = round.calls.len();
+            for call in &mut round.calls {
+                let policy = hooks.before_tool(self, call);
                 let key = self.loop_guard.check(call)?;
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
                 let peer = peers.find(&call.name).filter(|_| match work.as_ref() {
                     Some(child) => !child.step.read_only(),
-                    None => self.config.role == ModelRole::Executor,
+                    None => *self.config.role() == ModelRole::Executor,
                 });
                 let tool_name = if peer.is_some() {
                     call.name.to_owned()
@@ -1026,8 +1130,12 @@ impl Turn<'_> {
                     tool: tool_name,
                     detail: tool_detail(&call.name, &call.arguments),
                 })?;
-                let (success, output) = if call.name == "set_plan_outline" {
-                    if executor.is_some() && !delegated && round.calls.len() == 1 {
+                let (success, mut output) = if let Some(reason) =
+                    hooks.refusal(self, &mut audit, native, &id, call, policy)?
+                {
+                    (false, reason)
+                } else if call.name == "set_plan_outline" {
+                    if executor.is_some() && !delegated && batch_size == 1 {
                         delegations.set_outline(self, &call.arguments)?
                     } else {
                         (
@@ -1047,7 +1155,7 @@ impl Turn<'_> {
                     && self.task.mode == AgentMode::Plan
                     && !delegated
                 {
-                    if round.calls.len() != 1 || plan.is_some() {
+                    if batch_size != 1 || plan.is_some() {
                         (
                             false,
                             "Submit exactly one plan before executing any changes.".into(),
@@ -1083,7 +1191,7 @@ impl Turn<'_> {
                     // coordinator the child's write authority.
                     let edit_scope: &[PathBuf] = match work.as_ref() {
                         Some(child) => &child.step.scope,
-                        None if self.config.role == ModelRole::Planner => &[],
+                        None if *self.config.role() == ModelRole::Planner => &[],
                         None => &scope,
                     };
                     self.execute(
@@ -1132,8 +1240,9 @@ impl Turn<'_> {
                         failed_operations.insert(operation);
                     }
                 }
-                let stored = self.writer.record_tool_result(&id, success, &output)?;
                 let warn = self.loop_guard.observe(key, &call.name, success, &output);
+                hooks.after_tool(self, call, success, &mut output);
+                let stored = self.writer.record_tool_result(&id, success, &output)?;
                 let mut model_output = if let StoredText::External {
                     hash,
                     bytes,
@@ -1159,7 +1268,7 @@ impl Turn<'_> {
                         brief
                     } else {
                         expansion_left -= expanded.len();
-                        let from_end = round.calls.len() - results.len() - 1;
+                        let from_end = batch_size - results.len() - 1;
                         summaries.push((from_end, brief, self.trim.register()?));
                         expanded
                     }
@@ -1215,7 +1324,7 @@ impl Turn<'_> {
             (true, true) if call.name == "run_workspace_command" => task.mode,
             (true, true) => AgentMode::Ask,
             (true, false) if task.mode != AgentMode::FullAuto => AgentMode::Plan,
-            (false, _) if self.config.role == ModelRole::Planner => AgentMode::Ask,
+            (false, _) if *self.config.role() == ModelRole::Planner => AgentMode::Ask,
             _ => task.mode,
         };
         let cancellation = self.cancellation.native().clone();
@@ -1269,7 +1378,7 @@ impl Turn<'_> {
                 Some(request)
             }
             "run_workspace_command"
-                if (!delegated && self.config.role != ModelRole::Executor)
+                if (!delegated && *self.config.role() != ModelRole::Executor)
                     || (mode == AgentMode::Plan && !plan_approved) =>
             {
                 return Ok((false, "Command requires an authorized executor.".into()));
@@ -1373,7 +1482,7 @@ impl Turn<'_> {
     ) -> Result<bool> {
         // In orchestration the approval discloses paths, while delegation
         // owns the progress rows. Do not count the approval as extra work.
-        if self.config.role != ModelRole::Planner {
+        if *self.config.role() != ModelRole::Planner {
             for (index, step) in plan.steps.iter().enumerate() {
                 self.publish(Payload::PlanUpdated {
                     step_id: format!("{call}-{index}"),

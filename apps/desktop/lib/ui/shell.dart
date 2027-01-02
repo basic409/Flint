@@ -346,6 +346,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   Workspace? _draftWorkspace;
   ModelRef? _draftModel;
   bool _draftCli = false;
+  String? _draftEngineId;
   final _plannerSessions = <String?>{};
   final _drafts = <String?, TextEditingValue>{};
   final _draftImages = <String?, List<PendingImage>>{};
@@ -472,6 +473,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           model: latest.model,
           planner: latest.planner,
           cli: latest.cli,
+          engineId: latest.cliEngineId,
           mode: latest.mode,
         );
       }
@@ -708,13 +710,24 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       _restoreSessions(reply.sessions);
       _nextSessionsBefore = reply.nextBefore;
       _draftWorkspace ??= _workspaces.firstOrNull;
-      _draftModel ??= _defaultModelFor(settings);
+      _applyDraftDefaults();
     });
     if (_draftWorkspace case final ws?) {
       unawaited(_refreshBranch(ws.workspaceId));
     }
     unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
     if (_local) _updates.check();
+  }
+
+  void _applyDraftDefaults() {
+    if (_draftCli || _draftModel != null || _plannerSessions.contains(null)) {
+      return;
+    }
+    final engine = _settings.resolveCli(_settings.routing.executorCli);
+    if (engine != null) {
+      _draftCli = true;
+      _draftEngineId = engine.id;
+    }
   }
 
   ModelRef? _defaultModelFor(DesktopSettings settings) {
@@ -855,8 +868,44 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     return _draftModel ?? _defaultModelFor(_settings);
   }
 
-  bool get _activeCli =>
-      _selectedSessionId == null ? _draftCli : _activeMeta?.cli == true;
+  // Older chats without an explicit model follow the current default.
+  // Bind a default CLI to the session before sending its first question.
+  String? get _inheritedCli {
+    final meta = _activeMeta;
+    if (meta == null ||
+        _orchestrating ||
+        meta.cli == true ||
+        meta.model != null) {
+      return null;
+    }
+    return _settings.resolveCli(_settings.routing.executorCli)?.id;
+  }
+
+  bool get _activeCli => _selectedSessionId == null
+      ? _draftCli
+      : _activeMeta?.cli == true || _inheritedCli != null;
+
+  bool get _localInput =>
+      _activeCli || (_orchestrating && _settings.routing.plannerCli != null);
+
+  String? get _activeEngineId => _selectedSessionId == null
+      ? _draftEngineId
+      : _activeMeta?.cliEngineId ?? _inheritedCli;
+
+  bool _hasEngine(String id) =>
+      _settings.cliEngines.any((p) => p.enabled && p.id == id);
+
+  void _clearUnavailableEngines() {
+    if (_draftEngineId case final id? when !_hasEngine(id)) {
+      _draftEngineId = null;
+      _draftCli = false;
+    }
+    for (final meta in [..._sessions, ..._archivedSessions, ?_activeMeta]) {
+      if (meta.cliEngineId case final id? when !_hasEngine(id)) {
+        _updateSelection(meta, meta.model, false);
+      }
+    }
+  }
 
   bool get _canUseCli {
     final cli = _activeWorkspace?.cli;
@@ -972,7 +1021,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       if (targetWs != null) {
         _chooseWorkspace(targetWs);
       }
-      _draftModel ??= _defaultModelFor(_settings);
+      _applyDraftDefaults();
     });
     if (targetWs != null) {
       if (!_branches.containsKey(targetWs.workspaceId)) {
@@ -1331,7 +1380,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 
   void _chooseWorkspace(Workspace? ws) {
     if (_draftWorkspace?.workspaceId != ws?.workspaceId) {
-      _draftCli = false;
+      if (_draftEngineId == null) _draftCli = false;
       _draftApprovalMode = AgentMode.sandboxAuto;
     }
     _draftWorkspace = ws;
@@ -1351,7 +1400,16 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 
   void _togglePlanner(bool on) {
     if (_selectionBlocked || on == _orchestrating) return;
-    if (on && _activeModel == null) {
+    final executor = _settings.resolveCli(_settings.routing.executorCli);
+    if (!on && executor != null) {
+      unawaited(_select(null, engineId: executor.id));
+      return;
+    }
+    if (on &&
+        _activeWorkspace != null &&
+        _currentApprovalMode != AgentMode.ask &&
+        executor == null &&
+        _activeModel == null) {
       setState(() => _sendError = '请先选择执行模型');
       return;
     }
@@ -1362,6 +1420,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           meta,
           model:
               on &&
+                  executor == null &&
                   meta.model == null &&
                   _settings.resolveModel(_settings.routing.executor) == null
               ? _activeModel
@@ -1372,13 +1431,16 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       return;
     }
     setState(() {
-      if (on) _draftCli = false;
+      if (on) {
+        _draftCli = false;
+        _draftEngineId = null;
+      }
       _setPlanner(null, on);
     });
   }
 
   void _restoreSessions(Iterable<ChatSession> sessions) {
-    final available = _settings.resolveModel(_settings.routing.planner) != null;
+    final available = _settings.plannerName != null;
     if (!available) _plannerSessions.clear();
     for (final session in sessions) {
       if (session.sessionId == _selectedSessionId) {
@@ -1462,10 +1524,17 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     }
   }
 
-  /// A null model selects the registered CLI. The menu always reflects the
-  /// last confirmed selection, including while a control reply is in flight.
-  Future<void> _select(ModelRef? model, {bool effortOnly = false}) async {
-    if (_selectionBlocked || (model == null && !_canUseCli)) return;
+  /// Keep the confirmed choice visible while the daemon validates a switch.
+  Future<void> _select(
+    ModelRef? model, {
+    String? engineId,
+    bool effortOnly = false,
+  }) async {
+    if (_selectionBlocked ||
+        (model == null &&
+            (engineId == null ? !_canUseCli : !_hasEngine(engineId)))) {
+      return;
+    }
     // Selecting the current executor explicitly still exits orchestration.
     // SelectModel alone updates the executor without changing the planner flag.
     final keepPlanner = _orchestrating && effortOnly;
@@ -1473,6 +1542,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     if (meta == null) {
       setState(() {
         _draftCli = model == null;
+        _draftEngineId = engineId;
         if (model != null) _draftModel = model;
         _setPlanner(null, keepPlanner);
       });
@@ -1482,6 +1552,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       meta,
       model: model,
       cli: model == null,
+      engineId: engineId,
       planner: _orchestrating && !keepPlanner && model != null ? false : null,
     );
   }
@@ -1490,6 +1561,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     ChatSession meta, {
     ModelRef? model,
     bool cli = false,
+    String? engineId,
     bool? planner,
     AgentMode? mode,
   }) async {
@@ -1504,7 +1576,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 
     try {
       if (cli) {
-        await accept(DesktopCommandSelectCli(sessionId: id));
+        await accept(
+          engineId == null
+              ? DesktopCommandSelectCli(sessionId: id)
+              : DesktopCommandSelectSessionCliEngine(
+                  sessionId: id,
+                  profileId: engineId,
+                ),
+        );
       } else {
         if (model != null) {
           await accept(DesktopCommandSelectModel(sessionId: id, model: model));
@@ -1521,9 +1600,10 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       if (cli || planner != null) {
         _updateSelection(
           meta,
-          cli ? null : model ?? meta.model,
+          cli && engineId == null ? null : model ?? meta.model,
           planner == true,
           cli: cli,
+          engineId: engineId,
         );
       }
       if (mode != null) {
@@ -1535,6 +1615,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           current.model,
           _plannerSessions.contains(id),
           cli: current.cli == true,
+          engineId: current.cliEngineId,
           mode: mode,
         );
       }
@@ -1564,6 +1645,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     required ModelRef? model,
     required bool? planner,
     required bool? cli,
+    required String? engineId,
     required AgentMode? mode,
   }) => ChatSession(
     sessionId: current.sessionId,
@@ -1572,6 +1654,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     workspaceId: current.workspaceId,
     model: model,
     cli: cli,
+    cliEngineId: engineId,
     planner: planner,
     mode: mode,
     pinned: current.pinned,
@@ -1583,6 +1666,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     ModelRef? model,
     bool planner, {
     bool cli = false,
+    String? engineId,
     AgentMode? mode,
   }) {
     final id = meta.sessionId;
@@ -1592,6 +1676,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       model: model,
       planner: planner,
       cli: cli,
+      engineId: engineId,
       mode: mode ?? _selections[id]?.session.mode ?? current.mode,
     );
     _selections[id] = (revision: ++_selectionRevision, session: updated);
@@ -1630,12 +1715,24 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       return;
     }
     final cli = _activeCli;
-    if (cli && !_canUseCli) {
-      setState(() => _sendError = '此项目没有已登记的只读 CLI，请重新选择引擎');
+    final engineId = _activeEngineId;
+    if (cli && (engineId == null ? !_canUseCli : !_hasEngine(engineId))) {
+      setState(
+        () => _sendError = engineId == null
+            ? '此项目没有已登记的只读 CLI，请重新选择引擎'
+            : '本地 CLI 已停用或删除，请重新选择引擎',
+      );
       return;
     }
     final planner = !cli && _orchestrating;
-    final model = _activeModel;
+    final model = planner && _settings.routing.executorCli != null
+        ? null
+        : _activeModel;
+    if (_localInput &&
+        (_draftImages[_selectedSessionId]?.isNotEmpty ?? false)) {
+      setState(() => _sendError = '本地 CLI 暂不支持图片，请移除图片或选择 API 模型');
+      return;
+    }
     // Capture the displayed policy before creating a chat or uploading images.
     // A conflicting saved policy must be rejected, even after switching tabs.
     final sendMode = !cli && _activeWorkspace != null
@@ -1696,6 +1793,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           _sending.remove(null);
           _sending.add(id);
           _draftCli = false;
+          _draftEngineId = null;
           _draftApprovalMode = AgentMode.sandboxAuto;
           _plannerSessions.remove(null);
           if (_selectedSessionId == null) {
@@ -1716,12 +1814,20 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           final confirmed = await _confirmSelection(
             meta,
             cli: cli,
+            engineId: engineId,
             model: cli ? null : model,
             planner: planner ? true : null,
             mode: sendMode,
           );
           if (!mounted || !confirmed) return;
         }
+      } else if (cli && _inheritedCli != null) {
+        final confirmed = await _confirmSelection(
+          _activeMeta!,
+          cli: true,
+          engineId: engineId,
+        );
+        if (!mounted || !confirmed) return;
       }
       final turnId =
           't-${DateTime.now().microsecondsSinceEpoch.toRadixString(36)}';
@@ -2314,14 +2420,26 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                           onSettingsUpdated: (next) {
                             if (!mounted) return;
                             setState(() {
+                              final previousExecutor =
+                                  _settings.routing.executorCli;
                               _settings = next;
-                              if (next.resolveModel(next.routing.planner) ==
-                                  null) {
+                              _clearUnavailableEngines();
+                              if (next.plannerName == null ||
+                                  (previousExecutor != null &&
+                                      next.executorName == null)) {
                                 _plannerSessions.clear();
                               }
                               if (next.resolveModel(_draftModel) == null) {
-                                _draftModel = _defaultModelFor(next);
+                                _draftModel = null;
                               }
+                              if (_draftEngineId == previousExecutor &&
+                                  previousExecutor != null &&
+                                  previousExecutor !=
+                                      next.routing.executorCli) {
+                                _draftCli = false;
+                                _draftEngineId = null;
+                              }
+                              _applyDraftDefaults();
                             });
                           },
                           onClose: _closeSettings,
@@ -2720,7 +2838,10 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         key: ValueKey(stageKey),
         composerHeight: _composerHeight,
         workspace: activeWs,
-        hasModels: _settings.availableModels.isNotEmpty,
+        hasModels:
+            _activeCli ||
+            _orchestrating ||
+            _settings.availableModels.isNotEmpty,
         onPrompt: (text) {
           _composerCtrl.text = text;
           _composerCtrl.selection = TextSelection.collapsed(
@@ -2746,7 +2867,10 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
             return _FlintWelcome(
               composerHeight: _composerHeight,
               workspace: activeWs,
-              hasModels: _settings.availableModels.isNotEmpty,
+              hasModels:
+                  _activeCli ||
+                  _orchestrating ||
+                  _settings.availableModels.isNotEmpty,
               onPrompt: (text) {
                 _composerCtrl.text = text;
                 _composerCtrl.selection = TextSelection.collapsed(
@@ -2758,6 +2882,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
             );
           }
           return FlintTranscript(
+            settings: _settings,
             session: activeCtrl,
             orchestrating: _orchestrating,
             bottomPadding: _composerHeight.value + 16,
@@ -2960,6 +3085,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
               onSelectEffort: (ref) =>
                   unawaited(_select(ref, effortOnly: true)),
               onSelectCli: () => unawaited(_select(null)),
+              cliEngineId: _activeEngineId,
+              onSelectEngine: (id) => unawaited(_select(null, engineId: id)),
               onToggleOrchestration: _togglePlanner,
               onOpenRouting: () => _openSettings(routing: true),
               onOpenSettings: _openSettings,
@@ -2977,7 +3104,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   : null,
               attachedImages: _draftImages[_selectedSessionId] ?? const [],
               onRemoveImage: _removeImage,
-              onAddImage: _pickImages,
+              onAddImage: _localInput ? null : _pickImages,
               onPasteImage: _pasteClipboardImages,
               attachedQuotes: _draftQuotes[_selectedSessionId] ?? const [],
               onRemoveQuote: _removeQuote,
@@ -3226,14 +3353,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   }
 
   Future<void> _pickImages() async {
-    if (_activeCli || _selectionBlocked) return;
+    if (_localInput || _selectionBlocked) return;
     final session = _selectedSessionId;
     final workspace = _activeWorkspace?.workspaceId;
     bool current() =>
         mounted &&
         session == _selectedSessionId &&
         workspace == _activeWorkspace?.workspaceId &&
-        !_activeCli &&
+        !_localInput &&
         !_selectionBlocked;
     try {
       final paths = await _windowChannel.invokeListMethod<String>('pickImages');
@@ -3260,7 +3387,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   String? _clipboardError;
 
   Future<bool> _pasteClipboardImages() async {
-    if (_activeCli) return false;
+    if (_localInput) return false;
     final session = _selectedSessionId;
     final workspace = _activeWorkspace?.workspaceId;
     // Switching away and back can restore the same session ID and selection
@@ -3276,7 +3403,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         _composerFocus.hasFocus &&
         session == _selectedSessionId &&
         workspace == _activeWorkspace?.workspaceId &&
-        !_activeCli &&
+        !_localInput &&
         !isComposingText(_composerCtrl.value);
 
     bool reject(String message) {

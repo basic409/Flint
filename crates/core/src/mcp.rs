@@ -549,6 +549,38 @@ mod tests {
     }
 
     #[test]
+    fn local_executor_refreshes_offered_and_callable_tools_together() -> io::Result<()> {
+        let mut client = Client {
+            peer: Peer::Closed,
+            serial: 0,
+            server: local("http://127.0.0.1:80/sse"),
+            digest: [0; 32],
+            tools: BTreeMap::new(),
+        };
+        for name in ["sum", "reset"] {
+            client.insert(&mut json!({"name":name,"inputSchema":{"type":"object"}}))?;
+        }
+        let mut conversation = ToolConversation::new(crate::ProviderFormat::OpenAiCompatible);
+        for enabled in [true, false, true] {
+            let mut disabled = BTreeSet::new();
+            if !enabled {
+                disabled.insert("reset".to_owned());
+            }
+            client.define_enabled(&mut conversation, &disabled);
+            let context = conversation.local_context(vec![]).expect("CLI prompt");
+            let tools = context["tools"].as_array().expect("tool list");
+            for (wire, offered) in [("mcp__local__sum", true), ("mcp__local__reset", enabled)] {
+                assert_eq!(tools.iter().any(|tool| tool["name"] == wire), offered);
+                assert_eq!(
+                    conversation.local_call("step", wire, json!({})).is_ok(),
+                    offered
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn read_only_needs_both_a_grant_and_all_three_hints() -> io::Result<()> {
         for (granted, read, destructive, open) in [
             (true, true, false, false),

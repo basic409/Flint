@@ -25,13 +25,7 @@ impl Allowance {
 pub(super) fn attach(chat: &mut ChatRequest, context: Vec<(String, String)>, routes: &TurnRoutes) {
     // Storage has no credential access. Catch even unlabelled keys from the
     // active routes before replaying either half of a historical pair.
-    let contains_key = |text: &str| {
-        std::iter::once(&routes.primary.api_key)
-            .chain(routes.executor.iter().map(|route| &route.api_key))
-            .chain(routes.summarizer.iter().map(|route| &route.api_key))
-            .chain(&routes.mcp.keys)
-            .any(|key| key.occurs_in(text))
-    };
+    let contains_key = |text: &str| routes.mcp.keys.iter().any(|key| key.occurs_in(text));
     let clean = |text: String| {
         if !contains_key(&text) {
             return text;
@@ -62,7 +56,9 @@ pub(super) fn attach(chat: &mut ChatRequest, context: Vec<(String, String)>, rou
 
 pub(super) struct Job<'a> {
     pub task: &'a StartTask,
-    pub route: &'a AskConfig,
+    pub route: &'a Route,
+    pub desktop: DesktopTurn<'a>,
+    pub approval: &'a harness::Inbox,
     pub routes: &'a TurnRoutes,
     pub capacity: usize,
     pub cancellation: &'a CancellationToken,
@@ -74,7 +70,7 @@ pub(super) struct Job<'a> {
 pub(super) fn prepare(
     history: &History,
     task: &StartTask,
-    route: &AskConfig,
+    route: &Route,
     capacity: usize,
 ) -> Result<Option<(ChatRequest, SummaryBatch)>> {
     let (chat, limit) = request(task, route)?;
@@ -83,7 +79,7 @@ pub(super) fn prepare(
         .map(|batch| (chat, batch)))
 }
 
-fn request(task: &StartTask, route: &AskConfig) -> Result<(ChatRequest, usize)> {
+fn request(task: &StartTask, route: &Route) -> Result<(ChatRequest, usize)> {
     let mut chat = route.chat(task);
     chat.request_id.push_str(":summary");
     chat.role = ModelRole::Summarizer;
@@ -100,7 +96,13 @@ fn request(task: &StartTask, route: &AskConfig) -> Result<(ChatRequest, usize)> 
     // Keep the existing 1 KiB reserve, or the actual provider envelope if
     // larger (e.g. an unusually long, escaped model identifier).
     chat.messages[0].content.clear();
-    let limit = if let Some(limit) = route.context_limit {
+    let limit = if let Route::Local { .. } = route {
+        route.input_capacity()
+    } else if let Route::Api(AskConfig {
+        context_limit: Some(limit),
+        ..
+    }) = route
+    {
         let overhead = chat
             .prepare_step(&ToolConversation::new(chat.format), None, false)?
             .bytes();
@@ -118,15 +120,7 @@ fn sanitize(text: &str, routes: &TurnRoutes) -> String {
     let mut filtered = String::new();
     for line in clean.split_inclusive('\n') {
         if SummaryBatch::sensitive_line(line)
-            || routes.primary.api_key.occurs_in(line)
-            || routes
-                .executor
-                .as_ref()
-                .is_some_and(|r| r.api_key.occurs_in(line))
-            || routes
-                .summarizer
-                .as_ref()
-                .is_some_and(|r| r.api_key.occurs_in(line))
+            || routes.mcp.keys.iter().any(|key| key.occurs_in(line))
         {
             filtered.push_str("[已脱敏]");
             if line.ends_with('\n') {
@@ -163,12 +157,21 @@ impl Job<'_> {
         allowance: &mut Allowance,
     ) -> Result<()> {
         chat.messages[0].content = source(&batch, self.routes)?;
-        let prepared = chat.prepare_step(&ToolConversation::new(chat.format), None, false)?;
+        let prepared = self.route.prepare(
+            &chat,
+            &ToolConversation::new(chat.format),
+            &[],
+            false,
+            &self.routes.mcp.keys,
+        )?;
         let meter = self.route.meter(&chat, crate::now_ms()?)?;
-        if self
-            .route
-            .context_limit
-            .is_some_and(|n| prepared.bytes() > n.saturating_sub(chat.max_tokens) as usize)
+        let over_limit = match self.route {
+            Route::Api(config) => config
+                .context_limit
+                .is_some_and(|n| prepared.bytes() > n.saturating_sub(chat.max_tokens) as usize),
+            Route::Local { .. } => false,
+        };
+        if over_limit
             || !allowance.budget.reserve(
                 meter.initial.cost.as_ref(),
                 prepared.bytes(),
@@ -178,33 +181,68 @@ impl Job<'_> {
             return Ok(());
         }
         allowance.summary_bytes = prepared.bytes();
+        writer.record_step_usage(&meter.initial)?;
         writer.record_workflow(&Payload::ToolStarted {
             call_id: "context-summary".into(),
             tool: "summarize_context".into(),
             detail: None,
         })?;
-        writer.record_step_usage(&meter.initial)?;
         let mut db = History::open(self.store)?;
-        db.record_prompt_prefix(
-            &chat.request_id,
-            &prepared.route,
-            prepared.prefix.sections(),
-        )?;
         self.notify.send_replace(None);
         let mut cost = None;
-        let result = collect(
-            self.client,
-            self.cancellation,
-            prepared,
-            allowance.deadline,
-            &meter,
-            |usage| {
-                writer.record_step_usage(usage)?;
-                self.notify.send_replace(None);
-                Ok(())
-            },
-            &mut cost,
-        )
+        let result = match prepared {
+            Prepared::Api(request) => {
+                db.record_prompt_prefix(
+                    &chat.request_id,
+                    &request.route,
+                    request.prefix.sections(),
+                )?;
+                collect(
+                    self.client,
+                    self.cancellation,
+                    request,
+                    allowance.deadline,
+                    &meter,
+                    |usage| {
+                        writer.record_step_usage(usage)?;
+                        self.notify.send_replace(None);
+                        Ok(())
+                    },
+                    &mut cost,
+                )
+            }
+            Prepared::Local(driver, input) => {
+                let mut channel = harness::Approval {
+                    inbox: self.approval,
+                    cancellation: self.cancellation,
+                    writer,
+                    notify: self.notify,
+                };
+                cli::routed::Step {
+                    driver,
+                    planner: *self.routes.primary.role() == ModelRole::Planner,
+                    task: self.task,
+                    desktop: self.desktop,
+                    store: self.store,
+                    keys: &self.routes.mcp.keys,
+                    deadline: allowance.deadline,
+                }
+                .run(
+                    &mut channel,
+                    &mut db,
+                    meter.initial,
+                    &input,
+                    "cli-summary".into(),
+                )
+                .and_then(|memo| {
+                    if memo.len() <= 4096 {
+                        Ok(memo)
+                    } else {
+                        Err(ByokError::EventBurst.into())
+                    }
+                })
+            }
+        }
         .map(|memo| sanitize(&memo, self.routes));
         if !allowance.budget.settle(cost.as_deref())? {
             writer.record_tool_result(
@@ -248,7 +286,11 @@ impl Job<'_> {
                 writer.record_tool_result(
                     "context-summary",
                     false,
-                    "压缩未完成，已保留原文和上次摘要。",
+                    if matches!(self.route, Route::Local { .. }) {
+                        "摘要 CLI 未获批准或运行失败，已保留原文和进度。"
+                    } else {
+                        "压缩未完成，已保留原文和上次摘要。"
+                    },
                 )?;
             }
             Err(error) => return Err(error),
@@ -331,7 +373,10 @@ impl SessionBackend {
         routes: &TurnRoutes,
         cancellation: &CancellationToken,
     ) -> Result<CompactionState> {
-        let route = &routes.primary;
+        // Standalone compaction has no active turn to approve a CLI step.
+        let Route::Api(route) = &routes.primary else {
+            return Err(ExecutionError::State);
+        };
         let mut db = History::open(store)?;
         let task = StartTask {
             session_id,
@@ -340,7 +385,7 @@ impl SessionBackend {
             mode: AgentMode::Ask,
             prompt: String::new(),
         };
-        let (mut chat, limit) = request(&task, route)?;
+        let (mut chat, limit) = request(&task, &routes.primary)?;
         let Some(batch) =
             db.manual_summary_batch(&task.session_id, route.input_capacity(), limit)?
         else {

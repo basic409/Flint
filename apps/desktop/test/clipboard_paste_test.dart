@@ -120,7 +120,10 @@ class _Clipboard {
   int textReads = 0;
   final commands = <DesktopCommand>[];
 
-  Future<void> mount(WidgetTester tester) async {
+  Future<void> mount(
+    WidgetTester tester, {
+    List<CliEngineProfile> engines = const [],
+  }) async {
     const window = MethodChannel('flint/window');
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(window, (call) async {
@@ -162,10 +165,11 @@ class _Clipboard {
             commands.add(cmd);
             return switch (cmd) {
               DesktopCommandSessions() => DesktopReplySessions(
-                settings: const DesktopSettings(
-                  providers: [],
-                  models: [],
-                  routing: RoleRouting(),
+                settings: DesktopSettings(
+                  cliEngines: engines,
+                  providers: const [],
+                  models: const [],
+                  routing: const RoleRouting(),
                   leftWidth: 248,
                   rightWidth: 340,
                 ),
@@ -239,6 +243,43 @@ Future<void> _menuPaste(WidgetTester tester) async {
 
 void main() {
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+  testWidgets('切换本地 CLI 后保留图片并阻止遗漏附件的发送', (tester) async {
+    final clip = _Clipboard();
+    await clip.mount(
+      tester,
+      engines: const [
+        CliEngineProfile(
+          id: 'first',
+          name: 'Codex',
+          program: 'codex',
+          kind: CliEngineKind.codex,
+          enabled: true,
+        ),
+      ],
+    );
+    await tester.enterText(_field, '看图');
+    await _ctrl(tester, LogicalKeyboardKey.keyV);
+    final image = _composer(tester).attachedImages.single;
+    _composer(tester).onSelectEngine!('first');
+    await tester.pumpAndSettle();
+    expect(_composer(tester).useCli, isTrue);
+    _composer(tester).onSend();
+    await tester.pumpAndSettle();
+    expect(clip.commands.whereType<DesktopCommandSendCli>(), isEmpty);
+    expect(_composer(tester).controller.text, '看图');
+    expect(
+      find.byKey(ValueKey('img-thumb-${image.id}')).hitTestable(),
+      findsOneWidget,
+    );
+    _composer(tester).onRemoveImage!(image.id);
+    await tester.pumpAndSettle();
+    _composer(tester).onSend();
+    await tester.pumpAndSettle();
+    expect(
+      clip.commands.whereType<DesktopCommandSendCli>().single.prompt,
+      '看图',
+    );
+  }, variant: windows);
   testWidgets('图片按钮复用文件校验，运行中仍可粘贴文字但不能添加图片', (tester) async {
     final clip = _Clipboard()..picked = ['selected.png'];
     await clip.mount(tester);
