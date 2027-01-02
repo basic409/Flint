@@ -219,6 +219,23 @@ pub(super) fn redact_export(value: &mut Value) {
     }
 }
 
+// Redact the complete field first. Truncating before checking could split a marker.
+pub(super) fn field(text: String) -> String {
+    let mut value = Value::String(text);
+    redact_export(&mut value);
+    value
+        .as_str()
+        .unwrap_or_default()
+        .replace(['\n', '\t'], " ")
+}
+
+pub(super) fn clip(text: &str, width: usize) -> String {
+    let Some((end, _)) = text.char_indices().nth(width) else {
+        return text.to_owned();
+    };
+    format!("{}…", &text[..end])
+}
+
 fn scrub(value: &mut Value, hidden: &mut bool) {
     match value {
         Value::String(s) if sensitive(s) || s.contains(formatting) => {
