@@ -32,6 +32,14 @@ impl History {
     /// Called inside delete_session's immediate transaction, before removing
     /// the Git journal. Never revive discarded or ambiguous checkouts.
     pub(super) fn retain_worktrees(&self, session: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO desktop_retained_worktrees(branch,repository,checkout,base_commit,head)
+             SELECT branch,repository,checkout,base_commit,base_commit FROM desktop_session_checkouts
+             WHERE session_id=?1 AND claimed_turn IS NULL", [session])?;
+        self.db.execute(
+            "DELETE FROM desktop_session_checkouts WHERE session_id=?1",
+            [session],
+        )?;
         let mut query = self.db.prepare(
             "SELECT w.branch,r.stream_turn,w.base_commit FROM desktop_worktrees w
              JOIN ask_requests r USING(session_id,turn_no) WHERE w.session_id=?1",
@@ -74,6 +82,13 @@ impl History {
              FROM desktop_worktrees w JOIN ask_requests r USING(session_id,turn_no)
              JOIN desktop_sessions s ON w.session_id='chat-'||s.id
              WHERE s.workspace_id=?1 AND w.repository=?2 AND w.branch>?3 AND (?4 IS NULL OR w.branch=?4)
+             UNION ALL
+             SELECT w.branch,w.checkout,w.base_commit,w.session_id,s.title,'',
+                EXISTS(SELECT 1 FROM ask_requests a WHERE a.session_id=w.session_id AND state='streaming'),
+                0,NULL
+             FROM desktop_session_checkouts w JOIN desktop_sessions s ON w.session_id='chat-'||s.id
+             WHERE w.claimed_turn IS NULL AND s.workspace_id=?1 AND w.repository=?2
+               AND w.branch>?3 AND (?4 IS NULL OR w.branch=?4)
              UNION ALL
              SELECT branch,checkout,base_commit,NULL,NULL,NULL,0,1,
                 CASE WHEN NOT EXISTS (

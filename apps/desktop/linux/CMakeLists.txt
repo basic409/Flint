@@ -105,6 +105,14 @@ install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
 install(PROGRAMS "${FLINT_ROOT}/target/release/flint-daemon"
   DESTINATION "${CMAKE_INSTALL_PREFIX}" COMPONENT Runtime)
 
+# Share the AppDir/deb launcher and icon with the unpackaged Flutter bundle.
+set(FLINT_DESKTOP_DIR "${FLINT_ROOT}/packaging/linux")
+install(FILES "${FLINT_DESKTOP_DIR}/flint.desktop"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}/share/applications" COMPONENT Runtime)
+install(FILES "${FLINT_DESKTOP_DIR}/flint.svg"
+  DESTINATION "${CMAKE_INSTALL_PREFIX}/share/icons/hicolor/scalable/apps"
+  COMPONENT Runtime)
+
 install(FILES "${FLUTTER_ICU_DATA_FILE}" DESTINATION "${INSTALL_BUNDLE_DATA_DIR}"
   COMPONENT Runtime)
 

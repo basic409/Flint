@@ -33,7 +33,11 @@ fn open(entry: &Entry, repo: &Path, store: &Path, write: bool) -> Result<Worktre
     .map_err(|_| invalid())
 }
 
-fn target(git: &LocalGit, repo: &Path, requested: Option<&str>) -> Result<(String, String)> {
+pub(super) fn target(
+    git: &LocalGit,
+    repo: &Path,
+    requested: Option<&str>,
+) -> Result<(String, String)> {
     let mut names = Vec::new();
     if let Some(name) = requested {
         validate_branch(name)?;
@@ -92,18 +96,57 @@ fn project(
     tree: Worktree,
     store: &Path,
     head: &str,
+    path: Option<&str>,
     git: &LocalGit,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Forecast> {
     let _guard = GitRootIdentity::checkout(tree.root())
         .and_then(|id| id.lock())
         .map_err(|_| invalid())?;
-    tree.forecast(head, store, git.deadline, cancelled)
+    tree.forecast(head, path, store, git.deadline, cancelled)
         .map_err(|_| rejected("无法安全完成合入预检，请检查 Git 版本、分支、索引与变更规模"))
 }
 
 impl Desktop {
-    fn inventory(
+    pub(in crate::desktop) fn create_worktree_session(
+        &self,
+        workspace: u32,
+        base: Option<String>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Reply> {
+        let repo = self.git_root(workspace)?;
+        let _guard = GitRootIdentity::repository(&repo)
+            .and_then(|id| id.lock())
+            .map_err(|_| invalid())?;
+        let git = LocalGit::new(&repo).map_err(|_| invalid())?;
+        let (_, head) = target(&git, &repo, base.as_deref())?;
+        if cancelled() {
+            return Err(stale());
+        }
+        let db = &self.owner.history;
+        let session = db.create_chat_in(Some(workspace)).map_err(unavailable)?;
+        if Worktree::provision_desktop(
+            &repo,
+            &self.owner.store,
+            db,
+            (&session.session_id, ""),
+            &NativeToolCancellationToken::default(),
+            None,
+            Some(&head),
+        )
+        .is_err()
+        {
+            // Only ambiguous, unrecoverable reservations remain for inspection.
+            db.delete_session(self.chat_id(&session.session_id)?)
+                .map_err(unavailable)?;
+            return Err(rejected(
+                "隔离任务创建失败，请检查工作区、项目规则与 Git 状态",
+            ));
+        }
+        Ok(Reply::Created { session })
+    }
+
+    pub(super) fn inventory(
         &self,
         workspace: u32,
         repo: &Path,
@@ -154,6 +197,7 @@ impl Desktop {
         session_id: String,
         turn_id: String,
         target_branch: Option<String>,
+        file: Option<(String, String, String)>,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Reply> {
         let repo = self.git_root(workspace_id)?;
@@ -187,9 +231,29 @@ impl Desktop {
             &NativeToolCancellationToken::default(),
         )
         .map_err(|_| invalid())?;
-        let result = project(tree, store, &target_head, &git, cancelled)?;
+        if let Some((_, source, expected)) = &file
+            && (expected != &target_head || source != tree.tip())
+        {
+            return Err(stale());
+        }
+        let result = project(
+            tree,
+            store,
+            &target_head,
+            file.as_ref().map(|f| f.0.as_str()),
+            &git,
+            cancelled,
+        )?;
         if target(&git, &repo, Some(&target_branch))?.1 != target_head {
             return Err(stale());
+        }
+        if let Some((path, _, _)) = file {
+            return Ok(Reply::WorktreeFileDiff {
+                session_id,
+                turn_id,
+                path,
+                diff: result.diff.ok_or_else(invalid)?,
+            });
         }
         Ok(Reply::WorktreeMergePreflight {
             workspace_id,
@@ -223,7 +287,7 @@ impl Desktop {
         let entries = self.inventory(workspace_id, &repo, after.as_deref(), None)?;
         let next_after = page(entries, &git, cancelled, |entry| {
             let result = open(entry, &repo, store, false)
-                .and_then(|tree| project(tree, store, &target_head, &git, cancelled));
+                .and_then(|tree| project(tree, store, &target_head, None, &git, cancelled));
             let (stats, merge_check) = match result {
                 Ok(result) => (Some(result.stats), result.merge_check),
                 Err(_) => (None, MergeCheck::Unavailable),
@@ -234,7 +298,7 @@ impl Desktop {
                 base_commit: entry.record.base_commit.clone(),
                 session_id: owner.map(|o| o.session.clone()),
                 title: owner.map(|o| o.title.clone()),
-                turn_id: owner.map(|o| o.turn.clone()),
+                turn_id: owner.filter(|o| !o.turn.is_empty()).map(|o| o.turn.clone()),
                 active: owner.is_some_and(|o| o.active),
                 stats,
                 merge_check,
@@ -325,7 +389,11 @@ impl Desktop {
             candidates.push(PruneCandidate {
                 branch: entry.record.branch.clone(),
                 session_id: entry.owner.as_ref().map(|o| o.session.clone()),
-                turn_id: entry.owner.as_ref().map(|o| o.turn.clone()),
+                turn_id: entry
+                    .owner
+                    .as_ref()
+                    .filter(|o| !o.turn.is_empty())
+                    .map(|o| o.turn.clone()),
                 status,
             });
         })?;

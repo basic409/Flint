@@ -184,6 +184,15 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         json!({"type":"WorktreeCommit","session_id":"chat-1","turn_id":"t","message":"修复"}),
     )?;
     cases.valid::<DesktopCommand>(
+        json!({"type":"CreateWorktreeSession","workspace_id":1,"base_branch":"main"}),
+    )?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"MergeWorktreeBack","workspace_id":1,"session_id":"chat-1","turn_id":"t","target_branch":"main","target_head":"a","source_head":"b","strategy":"Squash"}),
+    )?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"WorktreeFileDiff","workspace_id":1,"session_id":"chat-1","turn_id":"t","target_branch":"main","target_head":"a","source_head":"b","path":"file"}),
+    )?;
+    cases.valid::<DesktopCommand>(
         json!({"type":"WorktreeMerge","session_id":"chat-1","turn_id":"t","target_branch":"main"}),
     )?;
     cases.valid::<DesktopCommand>(

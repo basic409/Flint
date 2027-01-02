@@ -25,7 +25,7 @@ fn edit(
     root: &Path,
     store: &Path,
 ) -> Result<(LocalHistoryServer, LocalHistoryClient, PathBuf), Box<dyn std::error::Error>> {
-    fixture(root)?;
+    fixture_with_file(root, "NOTES.md")?;
     let server = LocalHistoryServer::desktop(store)?;
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
@@ -109,7 +109,7 @@ fn committed_turn_reopens_at_reviewed_tip_and_only_fast_forwards_clean_main() ->
     merge["target_branch"] = json!("main");
     assert!(request(&mut client, merge.clone()).is_err());
     assert_eq!(fs::read_to_string(repo.join("src.txt"))?, "未提交的修改\n");
-    git(&repo, &["restore", "--", "src.txt", "AGENTS.md"])?;
+    git(&repo, &["restore", "--", "src.txt", "NOTES.md"])?;
     fs::remove_file(repo.join(".gitignore"))?;
     assert_eq!(
         request(&mut client, summary.clone())?["can_fast_forward"],
@@ -153,7 +153,7 @@ fn register(client: &mut LocalHistoryClient, root: &Path) -> Test {
 fn switch_is_local_single_use_and_bound_to_the_live_connection() -> Test {
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("project");
-    fixture(&repo)?;
+    fixture_with_file(&repo, "NOTES.md")?;
     let store = temp.path().join("store");
     let server = LocalHistoryServer::desktop(&store)?;
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
@@ -161,7 +161,7 @@ fn switch_is_local_single_use_and_bound_to_the_live_connection() -> Test {
     let switch = |name: &str, create: bool| json!({"type":"GitSwitchBranch","workspace_id":1,"branch":name,"create":create});
     let create = switch("topic/工作", true);
     assert!(request(&mut client, create.clone()).is_err());
-    git(&repo, &["restore", "--", "src.txt", "AGENTS.md"])?;
+    git(&repo, &["restore", "--", "src.txt", "NOTES.md"])?;
     fs::remove_file(repo.join(".gitignore"))?;
     for invalid in [
         "--force",
@@ -242,17 +242,22 @@ fn unmerged_discard_requires_an_unchanged_review_and_snapshots_dirty_bytes() -> 
         &["update-index", "--no-assume-unchanged", "src.txt"],
     )?;
     git(&checkout, &["restore", "--", "src.txt"])?;
-    git(&checkout, &["add", "--", "AGENTS.md"])?;
+    fs::write(checkout.join("NOTES.md"), "暂存修改")?;
+    git(&checkout, &["add", "--", "NOTES.md"])?;
     assert!(request(&mut client, commit).is_err());
-    git(&checkout, &["restore", "--staged", "--", "AGENTS.md"])?;
+    git(
+        &checkout,
+        &["restore", "--staged", "--worktree", "--", "NOTES.md"],
+    )?;
     let prompt = request(&mut client, discard.clone())?;
-    fs::write(checkout.join("AGENTS.md"), "外部修改")?;
+    fs::write(checkout.join("NOTES.md"), "外部修改")?;
     assert!(decide(&mut client, &prompt, true).is_err());
     assert!(checkout.exists());
+    git(&checkout, &["restore", "--", "NOTES.md"])?;
     let prompt = request(&mut client, discard)?;
     decide(&mut client, &prompt, true)?;
     assert!(!checkout.exists());
-    assert_eq!(fs::read_to_string(repo.join("AGENTS.md"))?, "当前规则");
+    assert_eq!(fs::read_to_string(repo.join("NOTES.md"))?, "当前规则");
     let db = flint_storage::History::read_only(&store)?;
     let id = prompt["request_id"].as_str().ok_or("missing id")?;
     let snapshot = db.snapshot(id)?.ok_or("missing snapshot")?;
@@ -277,7 +282,7 @@ fn unmerged_discard_requires_an_unchanged_review_and_snapshots_dirty_bytes() -> 
 fn local_catalog_and_denied_publication_never_contact_an_endpoint() -> Test {
     let temp = tempfile::tempdir()?;
     let repo = temp.path().join("workspace");
-    fixture(&repo)?;
+    fixture_with_file(&repo, "NOTES.md")?;
     let base = git(&repo, &["rev-parse", "HEAD"])?;
     git(&repo, &["update-ref", "refs/remotes/origin/main", &base])?;
     git(
@@ -360,5 +365,277 @@ fn local_catalog_and_denied_publication_never_contact_an_endpoint() -> Test {
             .iter()
             .any(|v| v.contains(&tip) && v.ends_with("本地提交"))
     );
+    Ok(())
+}
+
+#[test]
+fn merge_back_rechecks_both_checkouts_and_refs_before_publishing() -> Test {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    let store = temp.path().join("store");
+    let (server, mut client, checkout) = edit(&repo, &store)?;
+    git(&repo, &["restore", "--", "src.txt", "NOTES.md"])?;
+    fs::remove_file(repo.join(".gitignore"))?;
+    fs::remove_file(checkout.join(".gitignore"))?;
+    let mut commit = action("WorktreeCommit");
+    commit["message"] = json!("新增文件");
+    let prompt = request(&mut client, commit)?;
+    let source = decide(&mut client, &prompt, true)?["head"].clone();
+    let target = git(&repo, &["rev-parse", "HEAD"])?;
+    git(&repo, &["branch", "topic"])?;
+    let mut merge = action("MergeWorktreeBack");
+    merge["workspace_id"] = json!(1);
+    merge["strategy"] = json!("Squash");
+    merge["target_branch"] = json!("main");
+    merge["target_head"] = json!(target);
+    merge["source_head"] = source;
+    for (field, value) in [
+        ("source_head", json!(target)),
+        ("target_head", merge["source_head"].clone()),
+        ("workspace_id", json!(2)),
+        ("turn_id", json!("unknown")),
+        ("target_branch", json!("../main")),
+    ] {
+        let mut invalid = merge.clone();
+        invalid[field] = value;
+        assert!(request(&mut client, invalid).is_err(), "{field}");
+    }
+
+    let prompt = request(&mut client, merge.clone())?;
+    let usage = serde_json::from_value(json!({
+        "request_id":"second","provider":"p","model":"local","role":"Executor","confidence":"Unknown"
+    }))?;
+    let mut db = flint_storage::History::open(&store)?;
+    let writer = db.start_streamed_ask("chat-1", "second", "next", "new task", &usage, 3)?;
+    assert!(decide(&mut client, &prompt, true).is_err());
+    writer.finish(flint_storage::AskOutcome::Cancelled, 4)?;
+    assert!(decide(&mut client, &prompt, true).is_err());
+
+    let prompt = request(&mut client, merge.clone())?;
+    fs::write(checkout.join("other.txt"), "keep")?;
+    assert!(decide(&mut client, &prompt, true).is_err());
+    assert_eq!(fs::read_to_string(checkout.join("other.txt"))?, "keep");
+    fs::remove_file(checkout.join("other.txt"))?;
+
+    let prompt = request(&mut client, merge.clone())?;
+    let lock = repo.join(".git/index.lock");
+    fs::write(&lock, "held")?;
+    assert!(decide(&mut client, &prompt, true).is_err());
+    assert_eq!(fs::read_to_string(&lock)?, "held");
+    fs::remove_file(lock)?;
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, target);
+    assert!(!repo.join("新增.txt").exists());
+
+    let prompt = request(&mut client, merge.clone())?;
+    let exclude = repo.join(".git/info/exclude");
+    fs::create_dir_all(repo.join(".git/info"))?;
+    fs::write(&exclude, "新增.txt\n")?;
+    fs::write(repo.join("新增.txt"), "local ignored file")?;
+    assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
+    assert!(decide(&mut client, &prompt, true).is_err());
+    assert_eq!(
+        fs::read_to_string(repo.join("新增.txt"))?,
+        "local ignored file"
+    );
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, target);
+    fs::remove_file(repo.join("新增.txt"))?;
+    fs::remove_file(exclude)?;
+
+    let prompt = request(&mut client, merge.clone())?;
+    fs::write(repo.join("新增.txt"), "main version\n")?;
+    git(&repo, &["add", "--", "新增.txt"])?;
+    git(&repo, &["commit", "--no-gpg-sign", "-qm", "conflict"])?;
+    let moved = git(&repo, &["rev-parse", "HEAD"])?;
+    assert!(decide(&mut client, &prompt, true).is_err());
+    merge["target_head"] = json!(moved);
+    assert!(request(&mut client, merge.clone()).is_err());
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, moved);
+    assert_eq!(fs::read_to_string(repo.join("新增.txt"))?, "main version\n");
+    for marker in [
+        "MERGE_HEAD",
+        "MERGE_MSG",
+        "SQUASH_MSG",
+        "index.lock",
+        "HEAD.lock",
+    ] {
+        assert!(!repo.join(".git").join(marker).exists(), "{marker}");
+    }
+
+    merge["target_head"] = json!(target);
+    merge["target_branch"] = json!("topic");
+    let prompt = request(&mut client, merge.clone())?;
+    fs::write(repo.join("src.txt"), "dirty")?;
+    assert!(decide(&mut client, &prompt, true).is_err());
+    assert!(request(&mut client, merge.clone()).is_err());
+    assert_eq!(git(&repo, &["rev-parse", "topic"])?, target);
+    git(&repo, &["restore", "--", "src.txt"])?;
+    git(&repo, &["update-index", "--assume-unchanged", "src.txt"])?;
+    assert!(request(&mut client, merge.clone()).is_err());
+    git(&repo, &["update-index", "--no-assume-unchanged", "src.txt"])?;
+    let prompt = request(&mut client, merge)?;
+    let result = decide(&mut client, &prompt, true)?;
+    assert_eq!(git(&repo, &["rev-parse", "topic"])?, result["head"]);
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, moved);
+    assert_eq!(fs::read_to_string(repo.join("新增.txt"))?, "main version\n");
+    assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn isolated_chat_rolls_back_checkout_and_reservation_on_rule_sync_failure() -> Test {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("repo");
+    fixture_with_file(&repo, "NOTES.md")?;
+    let store = temp.path().join("store");
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    register(&mut client, &repo)?;
+    let create = json!({"type":"CreateWorktreeSession","workspace_id":1});
+    let initial = git(&repo, &["worktree", "list", "--porcelain"])?;
+    fs::write(repo.join(".gitignore"), vec![b'a'; 1024 * 1024])?;
+    assert!(request(&mut client, create.clone()).is_err());
+    assert_eq!(git(&repo, &["worktree", "list", "--porcelain"])?, initial);
+    assert!(git(&repo, &["branch", "--list", "flint/*"])?.is_empty());
+    assert_eq!(fs::read_dir(temp.path().join("FlintWorktrees"))?.count(), 0);
+    let db = flint_storage::History::read_only(&store)?;
+    assert!(
+        db.workspace_checkouts(1, repo.canonicalize()?.to_str().ok_or("repo")?, None, None)?
+            .0
+            .is_empty()
+    );
+    fs::remove_file(repo.join(".gitignore"))?;
+    assert_eq!(request(&mut client, create)?["type"], "Created");
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn isolated_chat_claims_its_original_checkout_and_merges_only_after_review() -> Test {
+    for strategy in ["Squash", "Merge"] {
+        let temp = tempfile::tempdir()?;
+        let repo = temp.path().join("repo");
+        fixture_with_file(&repo, "NOTES.md")?;
+        git(&repo, &["restore", "--", "src.txt", "NOTES.md"])?;
+        fs::remove_file(repo.join(".gitignore"))?;
+        git(&repo, &["branch", "topic"])?;
+        let store = temp.path().join("store");
+        let server = LocalHistoryServer::desktop(&store)?;
+        let mut client = LocalHistoryClient::connect(server.endpoint())?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        workspace(&mut client, &repo, &listener)?;
+        let list = json!({"type":"ListWorkspaceWorktrees","workspace_id":1});
+        for invalid in [
+            "--no-track",
+            "../main",
+            "main\n--force",
+            "flint/task-bad",
+            "HEAD",
+            "main.lock",
+        ] {
+            assert!(
+                request(
+                    &mut client,
+                    json!({"type":"CreateWorktreeSession","workspace_id":1,"base_branch":invalid})
+                )
+                .is_err()
+            );
+        }
+        let base = if strategy == "Squash" {
+            Some("topic")
+        } else {
+            None
+        };
+        let created = request(
+            &mut client,
+            json!({"type":"CreateWorktreeSession","workspace_id":1,"base_branch":base}),
+        )?;
+        let id = created["session"]["session_id"].as_str().ok_or("no chat")?;
+        let before = request(&mut client, list.clone())?;
+        assert_eq!(before["worktrees"][0]["session_id"], id);
+        assert!(before["worktrees"][0]["turn_id"].is_null());
+        let worker = thread::spawn(move || {
+            respond(
+                &listener,
+                &calls(&[(
+                    "create_file",
+                    json!({"path":"新增.txt","text":"隔离变更\n"}),
+                )]),
+            );
+            respond(&listener, &full_body());
+        });
+        client.command(&send(id, "first", "新增文件"))?;
+        let mut cursor = SessionCursor {
+            session_id: id.to_owned(),
+            after: None,
+        };
+        workflow(&mut client, &mut cursor, completed)?;
+        worker.join().expect("provider");
+        let after = request(&mut client, list)?;
+        assert_eq!(
+            after["worktrees"]
+                .as_array()
+                .ok_or("missing checkout")?
+                .len(),
+            1
+        );
+        let task = &after["worktrees"][0];
+        assert_eq!(before["worktrees"][0]["branch"], task["branch"]);
+        assert_eq!(task["turn_id"], "first");
+        assert!(!repo.join("新增.txt").exists());
+        let prompt = request(
+            &mut client,
+            json!({"type":"WorktreeCommit","session_id":id,"turn_id":"first","message":"增加文件"}),
+        )?;
+        let head = decide(&mut client, &prompt, true)?["head"].clone();
+        fs::write(repo.join("src.txt"), "diverged\n")?;
+        git(&repo, &["commit", "-a", "--no-gpg-sign", "-qm", "diverge"])?;
+        let target = git(&repo, &["rev-parse", "HEAD"])?;
+        let merge = json!({"type":"MergeWorktreeBack","workspace_id":1,"session_id":id,"turn_id":"first",
+            "target_branch":"main","target_head":target,"source_head":head,"strategy":strategy});
+        let prompt = request(&mut client, merge.clone())?;
+        assert_eq!(prompt["operation"], "git_merge");
+        assert_eq!(prompt["arguments"][2], task["branch"]);
+        assert_eq!(prompt["arguments"][6], strategy);
+        assert_eq!(prompt["arguments"][7], "1");
+        assert_eq!(prompt["arguments"][8], "1");
+        assert_eq!(prompt["arguments"][11], "新增.txt");
+        decide(&mut client, &prompt, false)?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert!(!repo.join("新增.txt").exists());
+        let prompt = request(&mut client, merge.clone())?;
+        fs::write(repo.join("新增.txt"), "external")?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert_eq!(fs::read_to_string(repo.join("新增.txt"))?, "external");
+        fs::remove_file(repo.join("新增.txt"))?;
+        let prompt = request(&mut client, merge.clone())?;
+        let lock = repo.join(".git/refs/heads/main.lock");
+        fs::write(&lock, "locked")?;
+        let index = fs::read(repo.join(".git/index"))?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert_eq!(index, fs::read(repo.join(".git/index"))?);
+        assert!(!repo.join("新增.txt").exists());
+        assert_eq!(fs::read_to_string(&lock)?, "locked");
+        fs::remove_file(lock)?;
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, target);
+        assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
+        let prompt = request(&mut client, merge.clone())?;
+        let result = decide(&mut client, &prompt, true)?;
+        assert!(decide(&mut client, &prompt, true).is_err());
+        assert!(request(&mut client, merge).is_err());
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"])?, result["head"]);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD^"])?, target);
+        let parents = git(&repo, &["show", "-s", "--format=%P", "HEAD"])?;
+        assert_eq!(
+            parents.split_whitespace().count(),
+            if strategy == "Merge" { 2 } else { 1 }
+        );
+        assert_eq!(fs::read_to_string(repo.join("新增.txt"))?, "隔离变更\n");
+        assert!(git(&repo, &["status", "--porcelain"])?.is_empty());
+        drop(client);
+        server.shutdown()?;
+    }
     Ok(())
 }
