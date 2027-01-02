@@ -1740,8 +1740,8 @@ final class WorkspaceRuntimeEnvDocker extends WorkspaceRuntimeEnv {
   final bool readOnlyRootfs;
   const WorkspaceRuntimeEnvDocker({
     required this.image,
-    required this.networkDisabled,
-    required this.readOnlyRootfs,
+    this.networkDisabled = false,
+    this.readOnlyRootfs = false,
   });
   factory WorkspaceRuntimeEnvDocker._decode(Object? value) {
     final json = _object(value, const {
@@ -1803,90 +1803,96 @@ enum UpdatePhase {
 sealed class DesktopCommand {
   const DesktopCommand();
   Map<String, Object?> toJson();
-  factory DesktopCommand.fromJson(Object? value) =>
-      switch (_object(value)['type']) {
-        'GetPriceCatalog' => DesktopCommandGetPriceCatalog._decode(value),
-        'DetectStopHookPresets' => DesktopCommandDetectStopHookPresets._decode(
-          value,
-        ),
-        'GetStopHook' => DesktopCommandGetStopHook._decode(value),
-        'SaveStopHook' => DesktopCommandSaveStopHook._decode(value),
-        'ClearStopHook' => DesktopCommandClearStopHook._decode(value),
-        'McpServers' => DesktopCommandMcpServers._decode(value),
-        'InspectMcpServer' => DesktopCommandInspectMcpServer._decode(value),
-        'SetMcpToolPolicy' => DesktopCommandSetMcpToolPolicy._decode(value),
-        'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
-        'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
-        'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
-        'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
-        'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
-        'ServerInfo' => DesktopCommandServerInfo._decode(value),
-        'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
-        'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
-        'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
-        'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
-        'Shutdown' => DesktopCommandShutdown._decode(value),
-        'Sessions' => DesktopCommandSessions._decode(value),
-        'SearchHistory' => DesktopCommandSearchHistory._decode(value),
-        'RenameSession' => DesktopCommandRenameSession._decode(value),
-        'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
-        'PinSession' => DesktopCommandPinSession._decode(value),
-        'DeleteSession' => DesktopCommandDeleteSession._decode(value),
-        'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
-        'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
-        'ExportSession' => DesktopCommandExportSession._decode(value),
-        'ContinueExport' => DesktopCommandContinueExport._decode(value),
-        'Create' => DesktopCommandCreate._decode(value),
-        'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
-        'GitBranches' => DesktopCommandGitBranches._decode(value),
-        'GitRemotes' => DesktopCommandGitRemotes._decode(value),
-        'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
-        'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
-        'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
-        'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
-        'GitPush' => DesktopCommandGitPush._decode(value),
-        'ResolveGit' => DesktopCommandResolveGit._decode(value),
-        'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
-        'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
-        'GetWorkspaceRuntimeEnv' =>
-          DesktopCommandGetWorkspaceRuntimeEnv._decode(value),
-        'SetWorkspaceRuntimeEnv' =>
-          DesktopCommandSetWorkspaceRuntimeEnv._decode(value),
-        'SaveProvider' => DesktopCommandSaveProvider._decode(value),
-        'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
-        'TestProvider' => DesktopCommandTestProvider._decode(value),
-        'FetchModels' => DesktopCommandFetchModels._decode(value),
-        'SaveModel' => DesktopCommandSaveModel._decode(value),
-        'RemoveModel' => DesktopCommandRemoveModel._decode(value),
-        'SetRouting' => DesktopCommandSetRouting._decode(value),
-        'SetCompression' => DesktopCommandSetCompression._decode(value),
-        'SetBudgetConfig' => DesktopCommandSetBudgetConfig._decode(value),
-        'GetBudgetSummary' => DesktopCommandGetBudgetSummary._decode(value),
-        'SelectModel' => DesktopCommandSelectModel._decode(value),
-        'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
-        'SelectCli' => DesktopCommandSelectCli._decode(value),
-        'SetWidths' => DesktopCommandSetWidths._decode(value),
-        'SelectMode' => DesktopCommandSelectMode._decode(value),
-        'Control' => DesktopCommandControl._decode(value),
-        'ReadArtifact' => DesktopCommandReadArtifact._decode(value),
-        'ReadTerminal' => DesktopCommandReadTerminal._decode(value),
-        'ReadUsage' => DesktopCommandReadUsage._decode(value),
-        'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
-        'Changes' => DesktopCommandChanges._decode(value),
-        'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
-        'Undo' => DesktopCommandUndo._decode(value),
-        'Redo' => DesktopCommandRedo._decode(value),
-        'CompactContext' => DesktopCommandCompactContext._decode(value),
-        'CompactionStatus' => DesktopCommandCompactionStatus._decode(value),
-        'TrimTools' => DesktopCommandTrimTools._decode(value),
-        'SendCli' => DesktopCommandSendCli._decode(value),
-        'UploadImage' => DesktopCommandUploadImage._decode(value),
-        'DropImage' => DesktopCommandDropImage._decode(value),
-        'SendWithImages' => DesktopCommandSendWithImages._decode(value),
-        'Send' => DesktopCommandSend._decode(value),
-        'Cancel' => DesktopCommandCancel._decode(value),
-        _ => _invalid('DesktopCommand tag'),
-      };
+  factory DesktopCommand.fromJson(Object? value) => switch (_object(
+    value,
+  )['type']) {
+    'GetPriceCatalog' => DesktopCommandGetPriceCatalog._decode(value),
+    'DetectStopHookPresets' => DesktopCommandDetectStopHookPresets._decode(
+      value,
+    ),
+    'GetStopHook' => DesktopCommandGetStopHook._decode(value),
+    'SaveStopHook' => DesktopCommandSaveStopHook._decode(value),
+    'ClearStopHook' => DesktopCommandClearStopHook._decode(value),
+    'McpServers' => DesktopCommandMcpServers._decode(value),
+    'InspectMcpServer' => DesktopCommandInspectMcpServer._decode(value),
+    'SetMcpToolPolicy' => DesktopCommandSetMcpToolPolicy._decode(value),
+    'RegisterMcp' => DesktopCommandRegisterMcp._decode(value),
+    'ResolveMcp' => DesktopCommandResolveMcp._decode(value),
+    'RemoveMcp' => DesktopCommandRemoveMcp._decode(value),
+    'PromptTemplates' => DesktopCommandPromptTemplates._decode(value),
+    'SetShortcuts' => DesktopCommandSetShortcuts._decode(value),
+    'ServerInfo' => DesktopCommandServerInfo._decode(value),
+    'CheckUpdate' => DesktopCommandCheckUpdate._decode(value),
+    'UpdateStatus' => DesktopCommandUpdateStatus._decode(value),
+    'DownloadUpdate' => DesktopCommandDownloadUpdate._decode(value),
+    'ApplyUpdate' => DesktopCommandApplyUpdate._decode(value),
+    'Shutdown' => DesktopCommandShutdown._decode(value),
+    'Sessions' => DesktopCommandSessions._decode(value),
+    'SearchHistory' => DesktopCommandSearchHistory._decode(value),
+    'RenameSession' => DesktopCommandRenameSession._decode(value),
+    'ArchiveSession' => DesktopCommandArchiveSession._decode(value),
+    'PinSession' => DesktopCommandPinSession._decode(value),
+    'DeleteSession' => DesktopCommandDeleteSession._decode(value),
+    'RenameWorkspace' => DesktopCommandRenameWorkspace._decode(value),
+    'RemoveWorkspace' => DesktopCommandRemoveWorkspace._decode(value),
+    'ExportSession' => DesktopCommandExportSession._decode(value),
+    'ContinueExport' => DesktopCommandContinueExport._decode(value),
+    'Create' => DesktopCommandCreate._decode(value),
+    'AddWorkspace' => DesktopCommandAddWorkspace._decode(value),
+    'GitBranches' => DesktopCommandGitBranches._decode(value),
+    'GitRemotes' => DesktopCommandGitRemotes._decode(value),
+    'GitSwitchBranch' => DesktopCommandGitSwitchBranch._decode(value),
+    'WorktreeCommit' => DesktopCommandWorktreeCommit._decode(value),
+    'WorktreeMerge' => DesktopCommandWorktreeMerge._decode(value),
+    'WorktreeDiscard' => DesktopCommandWorktreeDiscard._decode(value),
+    'GitPush' => DesktopCommandGitPush._decode(value),
+    'ResolveGit' => DesktopCommandResolveGit._decode(value),
+    'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
+    'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
+    'GetWorkspaceRuntimeEnv' => DesktopCommandGetWorkspaceRuntimeEnv._decode(
+      value,
+    ),
+    'SetWorkspaceRuntimeEnv' => DesktopCommandSetWorkspaceRuntimeEnv._decode(
+      value,
+    ),
+    'SaveProvider' => DesktopCommandSaveProvider._decode(value),
+    'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
+    'TestProvider' => DesktopCommandTestProvider._decode(value),
+    'FetchModels' => DesktopCommandFetchModels._decode(value),
+    'SaveModel' => DesktopCommandSaveModel._decode(value),
+    'RemoveModel' => DesktopCommandRemoveModel._decode(value),
+    'SetRouting' => DesktopCommandSetRouting._decode(value),
+    'SetCompression' => DesktopCommandSetCompression._decode(value),
+    'SetBudgetConfig' => DesktopCommandSetBudgetConfig._decode(value),
+    'GetBudgetSummary' => DesktopCommandGetBudgetSummary._decode(value),
+    'SelectModel' => DesktopCommandSelectModel._decode(value),
+    'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
+    'SelectCli' => DesktopCommandSelectCli._decode(value),
+    'SetWidths' => DesktopCommandSetWidths._decode(value),
+    'SelectMode' => DesktopCommandSelectMode._decode(value),
+    'Control' => DesktopCommandControl._decode(value),
+    'ReadArtifact' => DesktopCommandReadArtifact._decode(value),
+    'ReadTerminal' => DesktopCommandReadTerminal._decode(value),
+    'ReadUsage' => DesktopCommandReadUsage._decode(value),
+    'ReadUsageTotals' => DesktopCommandReadUsageTotals._decode(value),
+    'Changes' => DesktopCommandChanges._decode(value),
+    'ListSessionSnapshots' => DesktopCommandListSessionSnapshots._decode(value),
+    'PreviewSnapshotDiff' => DesktopCommandPreviewSnapshotDiff._decode(value),
+    'RestoreSnapshot' => DesktopCommandRestoreSnapshot._decode(value),
+    'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
+    'Undo' => DesktopCommandUndo._decode(value),
+    'Redo' => DesktopCommandRedo._decode(value),
+    'CompactContext' => DesktopCommandCompactContext._decode(value),
+    'CompactionStatus' => DesktopCommandCompactionStatus._decode(value),
+    'TrimTools' => DesktopCommandTrimTools._decode(value),
+    'SendCli' => DesktopCommandSendCli._decode(value),
+    'UploadImage' => DesktopCommandUploadImage._decode(value),
+    'DropImage' => DesktopCommandDropImage._decode(value),
+    'SendWithImages' => DesktopCommandSendWithImages._decode(value),
+    'Send' => DesktopCommandSend._decode(value),
+    'Cancel' => DesktopCommandCancel._decode(value),
+    _ => _invalid('DesktopCommand tag'),
+  };
 }
 
 final class DesktopCommandGetPriceCatalog extends DesktopCommand {
@@ -3128,6 +3134,66 @@ final class DesktopCommandChanges extends DesktopCommand {
   };
 }
 
+final class DesktopCommandListSessionSnapshots extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandListSessionSnapshots({required this.sessionId});
+  factory DesktopCommandListSessionSnapshots._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandListSessionSnapshots(
+      sessionId: _string(json['session_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ListSessionSnapshots',
+    'session_id': _string(sessionId),
+  };
+}
+
+final class DesktopCommandPreviewSnapshotDiff extends DesktopCommand {
+  final String sessionId;
+  final String snapshotId;
+  const DesktopCommandPreviewSnapshotDiff({
+    required this.sessionId,
+    required this.snapshotId,
+  });
+  factory DesktopCommandPreviewSnapshotDiff._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'snapshot_id'});
+    return DesktopCommandPreviewSnapshotDiff(
+      sessionId: _string(json['session_id']),
+      snapshotId: _string(json['snapshot_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'PreviewSnapshotDiff',
+    'session_id': _string(sessionId),
+    'snapshot_id': _string(snapshotId),
+  };
+}
+
+final class DesktopCommandRestoreSnapshot extends DesktopCommand {
+  final String sessionId;
+  final String snapshotId;
+  const DesktopCommandRestoreSnapshot({
+    required this.sessionId,
+    required this.snapshotId,
+  });
+  factory DesktopCommandRestoreSnapshot._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id', 'snapshot_id'});
+    return DesktopCommandRestoreSnapshot(
+      sessionId: _string(json['session_id']),
+      snapshotId: _string(json['snapshot_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'RestoreSnapshot',
+    'session_id': _string(sessionId),
+    'snapshot_id': _string(snapshotId),
+  };
+}
+
 final class DesktopCommandCheckWorktree extends DesktopCommand {
   final String sessionId;
   final String turnId;
@@ -3704,6 +3770,78 @@ final class FileChange {
   };
 }
 
+final class SnapshotEntry {
+  final String snapshotId;
+  final String sessionId;
+  final String turnId;
+  final String relativePath;
+  final WireU64 createdAtMs;
+  final bool existedBefore;
+  final WireU64 sizeBytes;
+  const SnapshotEntry({
+    required this.snapshotId,
+    required this.sessionId,
+    required this.turnId,
+    required this.relativePath,
+    required this.createdAtMs,
+    required this.existedBefore,
+    required this.sizeBytes,
+  });
+  factory SnapshotEntry.fromJson(Object? value) {
+    final json = _object(value);
+    return SnapshotEntry(
+      snapshotId: _string(json['snapshot_id']),
+      sessionId: _string(json['session_id']),
+      turnId: _string(json['turn_id']),
+      relativePath: _string(json['relative_path']),
+      createdAtMs: WireU64.fromJson(json['created_at_ms']),
+      existedBefore: _boolean(json['existed_before']),
+      sizeBytes: WireU64.fromJson(json['size_bytes']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'snapshot_id': _string(snapshotId),
+    'session_id': _string(sessionId),
+    'turn_id': _string(turnId),
+    'relative_path': _string(relativePath),
+    'created_at_ms': createdAtMs.toJson(),
+    'existed_before': _boolean(existedBefore),
+    'size_bytes': sizeBytes.toJson(),
+  };
+}
+
+final class SnapshotDiffPreview {
+  final String snapshotId;
+  final String relativePath;
+  final String unifiedDiff;
+  final bool hasConflictsOrDrifted;
+  final bool currentExists;
+  const SnapshotDiffPreview({
+    required this.snapshotId,
+    required this.relativePath,
+    required this.unifiedDiff,
+    required this.hasConflictsOrDrifted,
+    required this.currentExists,
+  });
+  factory SnapshotDiffPreview.fromJson(Object? value) {
+    final json = _object(value);
+    return SnapshotDiffPreview(
+      snapshotId: _string(json['snapshot_id']),
+      relativePath: _string(json['relative_path']),
+      unifiedDiff: _string(json['unified_diff']),
+      hasConflictsOrDrifted: _boolean(json['has_conflicts_or_drifted']),
+      currentExists: _boolean(json['current_exists']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'snapshot_id': _string(snapshotId),
+    'relative_path': _string(relativePath),
+    'unified_diff': _string(unifiedDiff),
+    'has_conflicts_or_drifted': _boolean(hasConflictsOrDrifted),
+    'current_exists': _boolean(currentExists),
+  };
+}
+
 final class WorktreeFileCheck {
   final String path;
   final bool matches;
@@ -3904,6 +4042,9 @@ sealed class DesktopReply {
         'UsageTotals' => DesktopReplyUsageTotals._decode(value),
         'BudgetSummary' => DesktopReplyBudgetSummary._decode(value),
         'Changes' => DesktopReplyChanges._decode(value),
+        'SessionSnapshots' => DesktopReplySessionSnapshots._decode(value),
+        'SnapshotDiff' => DesktopReplySnapshotDiff._decode(value),
+        'SnapshotRestored' => DesktopReplySnapshotRestored._decode(value),
         'WorktreeCheck' => DesktopReplyWorktreeCheck._decode(value),
         'ContextCompaction' => DesktopReplyContextCompaction._decode(value),
         'Trimmed' => DesktopReplyTrimmed._decode(value),
@@ -4658,6 +4799,60 @@ final class DesktopReplyChanges extends DesktopReply {
     'files': files.map((v) => v.toJson()).toList(growable: false),
     'next_before': _optional(nextBefore, _u32),
     'worktrees': worktrees?.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplySessionSnapshots extends DesktopReply {
+  final List<SnapshotEntry> snapshots;
+  final bool truncated;
+  const DesktopReplySessionSnapshots({
+    required this.snapshots,
+    required this.truncated,
+  });
+  factory DesktopReplySessionSnapshots._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySessionSnapshots(
+      snapshots: _list(json['snapshots'], SnapshotEntry.fromJson),
+      truncated: _boolean(json['truncated']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SessionSnapshots',
+    'snapshots': snapshots.map((v) => v.toJson()).toList(growable: false),
+    'truncated': _boolean(truncated),
+  };
+}
+
+final class DesktopReplySnapshotDiff extends DesktopReply {
+  final SnapshotDiffPreview preview;
+  const DesktopReplySnapshotDiff({required this.preview});
+  factory DesktopReplySnapshotDiff._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySnapshotDiff(
+      preview: SnapshotDiffPreview.fromJson(json['preview']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SnapshotDiff',
+    'preview': preview.toJson(),
+  };
+}
+
+final class DesktopReplySnapshotRestored extends DesktopReply {
+  final String? backupSnapshotId;
+  const DesktopReplySnapshotRestored({this.backupSnapshotId});
+  factory DesktopReplySnapshotRestored._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplySnapshotRestored(
+      backupSnapshotId: _optional(json['backup_snapshot_id'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SnapshotRestored',
+    'backup_snapshot_id': _optional(backupSnapshotId, _string),
   };
 }
 

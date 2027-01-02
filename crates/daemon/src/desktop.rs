@@ -32,6 +32,7 @@ mod images;
 mod mcp;
 mod preferences;
 mod presets;
+mod snapshots;
 #[cfg(windows)]
 pub(crate) mod updater;
 pub(crate) use export::redact;
@@ -1356,6 +1357,15 @@ impl Desktop {
                     worktrees: Some(worktrees),
                 })
             }
+            DesktopCommand::ListSessionSnapshots { session_id } => self.snapshots(&session_id),
+            DesktopCommand::PreviewSnapshotDiff {
+                session_id,
+                snapshot_id,
+            } => self.snapshot(&session_id, &snapshot_id, false, cancelled),
+            DesktopCommand::RestoreSnapshot {
+                session_id,
+                snapshot_id,
+            } => self.snapshot(&session_id, &snapshot_id, true, cancelled),
             DesktopCommand::CheckWorktree {
                 session_id,
                 turn_id,
@@ -1364,42 +1374,7 @@ impl Desktop {
                 session_id,
                 turn_id,
             } => {
-                let id = self.chat_id(&session_id)?;
-                self.reap()?;
-                let root = self
-                    .workspace_root(id)?
-                    .ok_or_else(|| rejected("会话未绑定工作区"))?;
-                for active in self.active.keys() {
-                    if let Some(other) = self.workspace_root(self.chat_id(active)?)?
-                        && (root.starts_with(&other) || other.starts_with(&root))
-                    {
-                        return Err(rejected("请先结束此工作区内正在运行的任务"));
-                    }
-                }
-                let db = &self.owner.history;
-                let tree = db
-                    .desktop_worktree(&session_id, &turn_id)
-                    .map_err(unavailable)?
-                    .map(|record| {
-                        crate::Worktree::reopen_desktop(
-                            &root,
-                            &self.owner.store,
-                            &session_id,
-                            &turn_id,
-                            &record,
-                        )
-                    })
-                    .transpose()
-                    .map_err(|_| rejected("任务工作树、分支或基准已改变，无法安全撤销"))?;
-                let native = flint_core::NativeTools::open(
-                    tree.as_ref().map_or(root.as_path(), crate::Worktree::root),
-                    History::open(&self.owner.store).map_err(unavailable)?,
-                )
-                .map_err(unavailable)?;
-                if tree.as_ref().is_some_and(|tree| tree.tip() != tree.base()) {
-                    return Err(rejected("该轮变更已提交，请在 Git 中审阅和撤回"));
-                }
-                native
+                self.turn_tools(&session_id, &turn_id, true)?
                     .undo_turn(&session_id, &turn_id)
                     .map_err(|err| match err {
                         flint_core::NativeToolError::TargetChanged => {
@@ -1416,42 +1391,7 @@ impl Desktop {
                 session_id,
                 turn_id,
             } => {
-                let id = self.chat_id(&session_id)?;
-                self.reap()?;
-                let root = self
-                    .workspace_root(id)?
-                    .ok_or_else(|| rejected("会话未绑定工作区"))?;
-                for active in self.active.keys() {
-                    if let Some(other) = self.workspace_root(self.chat_id(active)?)?
-                        && (root.starts_with(&other) || other.starts_with(&root))
-                    {
-                        return Err(rejected("请先结束此工作区内正在运行的任务"));
-                    }
-                }
-                let db = &self.owner.history;
-                let tree = db
-                    .desktop_worktree(&session_id, &turn_id)
-                    .map_err(unavailable)?
-                    .map(|record| {
-                        crate::Worktree::reopen_desktop(
-                            &root,
-                            &self.owner.store,
-                            &session_id,
-                            &turn_id,
-                            &record,
-                        )
-                    })
-                    .transpose()
-                    .map_err(|_| rejected("任务工作树、分支或基准已改变，无法安全恢复"))?;
-                let native = flint_core::NativeTools::open(
-                    tree.as_ref().map_or(root.as_path(), crate::Worktree::root),
-                    History::open(&self.owner.store).map_err(unavailable)?,
-                )
-                .map_err(unavailable)?;
-                if tree.as_ref().is_some_and(|tree| tree.tip() != tree.base()) {
-                    return Err(rejected("该轮变更已提交，请在 Git 中审阅和恢复"));
-                }
-                native
+                self.turn_tools(&session_id, &turn_id, true)?
                     .redo_turn(&session_id, &turn_id)
                     .map_err(|err| match err {
                         flint_core::NativeToolError::TargetChanged => {

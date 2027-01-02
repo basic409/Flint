@@ -27,6 +27,9 @@ mod worktree;
 #[path = "workspace_tools.rs"]
 mod workspace_tools;
 
+#[path = "snapshots.rs"]
+mod snapshots;
+
 #[path = "shell_policy.rs"]
 mod shell_policy;
 

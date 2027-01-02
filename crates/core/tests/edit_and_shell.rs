@@ -87,6 +87,57 @@ fn blocked(result: Result<NativeToolResult, NativeToolError>) -> bool {
 }
 
 #[test]
+fn cancelling_after_the_safety_copy_keeps_disk_and_backup_intact() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::SandboxAuto);
+    let path = Path::new("cancel.txt");
+    fs::write(f.work.join(path), b"original")?;
+    let (_, id) = completed(f.tools.write_file(&ctx, path, b"current")?)?;
+    let result = f.tools.restore_snapshot("session", "turn", &id, 101, || {
+        f.history
+            .session_snapshots("session")
+            .is_ok_and(|(rows, _)| rows.len() == 2)
+    });
+    assert!(matches!(result, Err(NativeToolError::Cancelled)));
+    assert_eq!(fs::read(f.work.join(path))?, b"current");
+    let (rows, _) = f.history.session_snapshots("session")?;
+    assert_eq!(rows.len(), 2);
+    let backup = f
+        .history
+        .before_image("session", "turn", &rows[0].snapshot_id)?;
+    assert_eq!(backup.content.as_deref(), Some(b"current".as_slice()));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn a_moved_parent_aborts_publication_after_the_safety_copy() -> Test {
+    let mut f = fixture()?;
+    let ctx = context(AgentMode::SandboxAuto);
+    let path = Path::new("nested/file");
+    let dir = f.work.join("nested");
+    let moved = f.work.join("moved");
+    fs::create_dir(&dir)?;
+    fs::write(f.work.join(path), b"original")?;
+    let (_, id) = completed(f.tools.write_file(&ctx, path, b"current")?)?;
+    let result = f.tools.restore_snapshot("session", "turn", &id, 101, || {
+        if !moved.exists()
+            && f.history
+                .session_snapshots("session")
+                .is_ok_and(|(rows, _)| rows.len() == 2)
+        {
+            fs::rename(&dir, &moved).expect("move directory");
+            fs::create_dir(&dir).expect("recreate directory");
+        }
+        false
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(moved.join("file"))?, b"current");
+    assert_eq!(fs::read_dir(dir)?.count(), 0);
+    Ok(())
+}
+
+#[test]
 fn edit_and_shell_replace_snapshot_diff_and_undo() -> Test {
     let mut f = fixture()?;
     let ctx = context(AgentMode::SandboxAuto);

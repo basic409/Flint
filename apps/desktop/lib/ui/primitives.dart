@@ -2756,12 +2756,16 @@ Future<bool> showFlintConfirmDialog({
                       ),
                     ),
                     const SizedBox(height: 8),
-                    Text(
-                      message,
-                      style: FlintText.style(
-                        size: 13.5,
-                        height: 1.55,
-                        color: p.muted,
+                    Flexible(
+                      child: SingleChildScrollView(
+                        child: Text(
+                          message,
+                          style: FlintText.style(
+                            size: 13.5,
+                            height: 1.55,
+                            color: p.muted,
+                          ),
+                        ),
                       ),
                     ),
                     const SizedBox(height: 20),

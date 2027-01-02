@@ -493,6 +493,31 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopReply>(json!({"type":"WorkspaceStatus","branch":"feature/a"}))?;
     cases.valid::<DesktopReply>(json!({"type":"WorkspaceStatus","branch":null,"direct":true}))?;
     cases.valid::<DesktopReply>(json!({"type":"Changes","files":[],"next_before":null}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"ListSessionSnapshots","session_id":"chat-1"}))?;
+    for backup in [Some("rollback-1"), None] {
+        cases.valid::<DesktopReply>(
+            json!({"type":"SnapshotRestored","backup_snapshot_id":backup}),
+        )?;
+    }
+    for kind in ["PreviewSnapshotDiff", "RestoreSnapshot"] {
+        cases.valid::<DesktopCommand>(
+            json!({"type":kind,"session_id":"chat-1","snapshot_id":"s"}),
+        )?;
+        cases.invalid::<DesktopCommand>(json!({"type":kind,"snapshot_id":"s"}));
+        cases.invalid::<DesktopCommand>(
+            json!({"type":kind,"session_id":"chat-1","snapshot_id":"s","path":"override"}),
+        );
+    }
+    cases.valid::<DesktopReply>(
+        json!({"type":"SessionSnapshots","truncated":false,"snapshots":[{
+            "session_id":"chat-1","turn_id":"edit","snapshot_id":"s","relative_path":"文件.txt",
+            "created_at_ms":"1720000000000","existed_before":false,"size_bytes":"0"
+        }]}),
+    )?;
+    cases.valid::<DesktopReply>(json!({"type":"SnapshotDiff","preview":{
+        "snapshot_id":"s","relative_path":"文件.txt","unified_diff":"--- a/文件.txt\n+++ /dev/null\n",
+        "has_conflicts_or_drifted":true,"current_exists":true
+    }}))?;
     cases.valid::<DesktopCommand>(
         json!({"type":"CheckWorktree","session_id":"chat-1","turn_id":"edit"}),
     )?;
