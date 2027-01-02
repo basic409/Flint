@@ -607,18 +607,25 @@ class FlintSidebarState extends State<FlintSidebar>
                 if (hint == null) return const SizedBox.shrink();
                 return Padding(
                   padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
-                  child: FlintButton(
-                    icon: switch (updates.state?.phase) {
-                      UpdatePhase.ready => FlintGlyph.refresh,
-                      UpdatePhase.verifying => FlintGlyph.shield,
-                      _ => FlintGlyph.download,
-                    },
-                    label: hint,
-                    tooltip: '查看应用更新',
-                    tonal: true,
-                    expand: true,
-                    alignment: Alignment.centerLeft,
-                    onPressed: widget.onOpenUpdates,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: p.divider),
+                    ),
+                    child: FlintButton(
+                      icon: switch (updates.state?.phase) {
+                        UpdatePhase.ready => FlintGlyph.refresh,
+                        UpdatePhase.verifying => FlintGlyph.shield,
+                        _ => FlintGlyph.download,
+                      },
+                      label: hint,
+                      tooltip: '查看应用更新',
+                      tonal: true,
+                      expand: true,
+                      alignment: Alignment.centerLeft,
+                      onPressed: widget.onOpenUpdates,
+                    ),
                   ),
                 );
               },
@@ -836,7 +843,10 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
     return Center(
       child: Material(
         color: p.popover,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
         child: SizedBox(
           width: 380,
           child: Padding(

@@ -1911,19 +1911,26 @@ class _ImageThumbChip extends StatelessWidget {
                 onTap: onPreview,
                 child: MouseRegion(
                   cursor: SystemMouseCursors.click,
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(10),
-                    child: ColoredBox(
-                      color: p.hover,
-                      child: Image.memory(
-                        image.bytes,
-                        fit: BoxFit.cover,
-                        cacheWidth: 112,
-                        errorBuilder: (_, _, _) => Center(
-                          child: FlintIcon(
-                            FlintGlyph.image,
-                            size: 20,
-                            color: p.muted,
+                  child: DecoratedBox(
+                    position: DecorationPosition.foreground,
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(color: p.fg.withValues(alpha: 0.1)),
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: ColoredBox(
+                        color: p.hover,
+                        child: Image.memory(
+                          image.bytes,
+                          fit: BoxFit.cover,
+                          cacheWidth: 112,
+                          errorBuilder: (_, _, _) => Center(
+                            child: FlintIcon(
+                              FlintGlyph.image,
+                              size: 20,
+                              color: p.muted,
+                            ),
                           ),
                         ),
                       ),
@@ -1950,6 +1957,7 @@ class _ImageThumbChip extends StatelessWidget {
                           decoration: BoxDecoration(
                             color: p.fg,
                             shape: BoxShape.circle,
+                            border: Border.all(color: p.surface, width: 1.5),
                           ),
                           alignment: Alignment.center,
                           child: FlintIcon(
@@ -1981,7 +1989,10 @@ void _showImagePreview(BuildContext context, PendingImage image) {
         backgroundColor: p.bg,
         elevation: 0,
         insetPadding: const EdgeInsets.all(32),
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 880, maxHeight: 680),
           child: Column(

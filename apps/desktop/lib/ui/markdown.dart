@@ -127,12 +127,16 @@ class _CodeBlock extends StatelessWidget {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             DecoratedBox(
-              decoration: BoxDecoration(color: p.surface),
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border(bottom: BorderSide(color: p.divider)),
+              ),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
                 child: Row(
@@ -170,7 +174,9 @@ class _CodeBlock extends StatelessWidget {
                     child: Container(
                       width: gutterWidth,
                       padding: const EdgeInsets.only(right: 10),
-                      decoration: BoxDecoration(color: p.surface),
+                      decoration: BoxDecoration(
+                        border: Border(right: BorderSide(color: p.divider)),
+                      ),
                       child: Text(
                         [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
                         textAlign: TextAlign.right,
@@ -379,10 +385,9 @@ class _RichParagraphs extends StatelessWidget {
         widgets.add(
           Container(
             margin: const EdgeInsets.symmetric(vertical: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+            padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
             decoration: BoxDecoration(
-              color: p.surface,
-              borderRadius: BorderRadius.circular(8),
+              border: Border(left: BorderSide(color: p.active, width: 2)),
             ),
             child: _inlineText(
               context,
@@ -469,6 +474,7 @@ class _MarkdownTable extends StatelessWidget {
       borderRadius: BorderRadius.circular(8),
       child: Table(
         defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+        border: TableBorder(horizontalInside: BorderSide(color: p.divider)),
         children: [
           TableRow(
             decoration: BoxDecoration(color: p.surface),
@@ -488,11 +494,8 @@ class _MarkdownTable extends StatelessWidget {
                 ),
             ],
           ),
-          for (final (index, row) in rows.indexed)
+          for (final row in rows)
             TableRow(
-              decoration: BoxDecoration(
-                color: index.isEven ? p.popover : p.surface,
-              ),
               children: [
                 for (var c = 0; c < header.length; c++)
                   Padding(
@@ -814,6 +817,7 @@ class FlintDiffView extends StatelessWidget {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: p.divider),
         ),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),

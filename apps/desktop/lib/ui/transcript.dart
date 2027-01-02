@@ -790,6 +790,7 @@ class _UserTurnRulerState extends State<_UserTurnRuler> {
                           decoration: BoxDecoration(
                             color: p.bg,
                             borderRadius: BorderRadius.circular(10),
+                            border: Border.all(color: p.divider),
                           ),
                           child: Column(
                             mainAxisSize: MainAxisSize.min,
@@ -843,7 +844,11 @@ class _JumpButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     return DecoratedBox(
-      decoration: BoxDecoration(shape: BoxShape.circle, color: p.elevated),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        color: p.elevated,
+        border: Border.all(color: p.muted),
+      ),
       child: Stack(
         children: [
           FlintButton(
@@ -1978,8 +1983,7 @@ class _ThinkingStageState extends State<_ThinkingStage> {
               margin: const EdgeInsets.only(top: 4, bottom: 4, left: 4),
               padding: const EdgeInsets.only(left: 12, top: 4, bottom: 4),
               decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(8),
+                border: Border(left: BorderSide(color: p.divider, width: 2)),
               ),
               child: DefaultTextStyle.merge(
                 style: FlintText.style(size: 13, height: 1.55, color: p.muted),
@@ -2162,8 +2166,7 @@ class _ToolBatchStageState extends State<_ToolBatchStage> {
             padding: const EdgeInsets.only(left: 10, top: 4, bottom: 4),
             child: DecoratedBox(
               decoration: BoxDecoration(
-                color: p.surface,
-                borderRadius: BorderRadius.circular(8),
+                border: Border(left: BorderSide(color: p.divider, width: 1.5)),
               ),
               child: Padding(
                 padding: const EdgeInsets.only(left: 12),
@@ -3217,7 +3220,9 @@ Widget buildFlintCodeBody({
         child: Container(
           width: gutterWidth,
           padding: const EdgeInsets.only(right: 10),
-          decoration: BoxDecoration(color: p.surface),
+          decoration: BoxDecoration(
+            border: Border(right: BorderSide(color: p.divider)),
+          ),
           child: Text(
             nums.join('\n'),
             textAlign: TextAlign.right,
@@ -3324,7 +3329,10 @@ class _PatchDiagnostic extends StatelessWidget {
     return Container(
       key: const ValueKey('patch-diagnostic'),
       padding: const EdgeInsets.all(10),
-      decoration: BoxDecoration(color: p.bg),
+      decoration: BoxDecoration(
+        color: p.bg,
+        border: Border(bottom: BorderSide(color: p.divider)),
+      ),
       child: Column(
         spacing: 5,
         children: [
@@ -3397,6 +3405,7 @@ class _OutputBoxState extends State<_OutputBox> {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3407,7 +3416,10 @@ class _OutputBoxState extends State<_OutputBox> {
                     lang != null ||
                     widget.onOpenInInspector != null))
               DecoratedBox(
-                decoration: BoxDecoration(color: p.surface),
+                decoration: BoxDecoration(
+                  color: p.surface,
+                  border: Border(bottom: BorderSide(color: p.divider)),
+                ),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -4582,6 +4594,7 @@ class _FlintPlanCardState extends State<FlintPlanCard> {
         decoration: BoxDecoration(
           color: p.surface,
           borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4903,6 +4916,7 @@ class _PlanStepRowState extends State<_PlanStepRow> {
                       decoration: BoxDecoration(
                         color: p.bg,
                         borderRadius: BorderRadius.circular(8),
+                        border: Border.all(color: p.divider),
                       ),
                       child: Padding(
                         padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
@@ -4978,6 +4992,7 @@ class _ExecutionRecord extends StatelessWidget {
       decoration: BoxDecoration(
         color: p.bg,
         borderRadius: BorderRadius.circular(8),
+        border: Border.all(color: p.divider),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -5053,6 +5068,7 @@ class _TurnChangesCard extends StatelessWidget {
           decoration: BoxDecoration(
             color: p.surface,
             borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: p.divider),
           ),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(6, 6, 6, 8),

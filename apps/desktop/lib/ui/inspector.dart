@@ -1598,6 +1598,9 @@ class _FilePreviewPaneState extends State<_FilePreviewPane> {
                   decoration: BoxDecoration(
                     color: dark ? p.bg : p.popover,
                     borderRadius: BorderRadius.circular(12),
+                    border: widget.preview.isDiff
+                        ? null
+                        : Border.all(color: p.divider),
                   ),
                   child: widget.preview.isDiff
                       ? FlintDiffView(text: text, maxHeight: double.infinity)

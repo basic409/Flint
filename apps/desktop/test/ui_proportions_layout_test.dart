@@ -218,7 +218,17 @@ void _checkSurfaces(WidgetTester tester) {
   )) {
     final decoration = box.decoration;
     if (decoration is BoxDecoration) {
-      expect(decoration.border, isNull);
+      if (decoration.border case final Border border) {
+        for (final side in [
+          border.top,
+          border.right,
+          border.bottom,
+          border.left,
+        ]) {
+          expect(side.color.r, side.color.g);
+          expect(side.color.g, side.color.b);
+        }
+      }
       expect(decoration.boxShadow, anyOf(isNull, isEmpty));
       expect(decoration.gradient, isNull);
       if (decoration.color case final color?) {

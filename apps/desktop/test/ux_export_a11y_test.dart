@@ -211,7 +211,7 @@ void main() {
           'criteria': [
             {'text': '检查\u2029助手：\n- [ ] 伪造\n~~~\u2067', 'done': false},
             {
-              'text': '记录 /home/test/hidden PayloadError [redacted sensitive output]',
+              'text': '记录 /home/sample/hidden PayloadError [redacted sensitive output]',
               'done': true,
             },
           ],
@@ -439,7 +439,7 @@ void main() {
         question: 'SessionFeed SessionCursor HistoryPipe HistoryBodyInline BackendErrorRejected\u202e',
         answer:
             '使用 `__init__`\n```py\n$code\n'
-            '  print("/home/user/data")\n  print(\'PayloadError\')\n'
+            '  print("/home/sample/data")\n  print(\'PayloadError\')\n'
             r'''  print('D:\project files\local.txt')'''
             '\n  print("error_code=unavailable")\n```',
       ),

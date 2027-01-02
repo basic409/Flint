@@ -6,7 +6,7 @@ publish.workspace = true
 
 [[bin]]
 name = "flint"
-path = "src/main.rs"
+path = "src/bin/flint.rs"
 
 [dependencies]
 flint-daemon = { path = "../daemon" }

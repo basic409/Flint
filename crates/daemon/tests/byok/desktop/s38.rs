@@ -205,18 +205,21 @@ fn s38_workspace_lookup_explicit_skill_and_goal_recovery() -> Test {
     client.command(&send(&session, "a", "/skill:review 请审查"))?;
     let (mut stream, _) = listener.accept()?;
     let first: Value = serde_json::from_slice(&read_request(&mut stream))?;
-    // Change the live goal between requests in the same turn.
+    // A retry must reuse the prepared skill and goal even if the checklist
+    // changes. The next tool step should pick up the new goal exactly once.
     client.command(&Command::ToggleGoalCriterion {
         chat_id: session.clone(),
         criterion_id: "test".into(),
         done: false,
     })?;
-    reply_sse(
-        &mut stream,
-        &calls(&[("read_file", json!({"path":"src/workbench.rs"}))]),
-    );
+    reply_sse(&mut stream, b": heartbeat\n\n");
     drop(stream);
     let worker = thread::spawn(move || {
+        let retry = respond(
+            &listener,
+            &calls(&[("read_file", json!({"path":"src/workbench.rs"}))]),
+        );
+        assert_eq!(retry, first);
         let follow = respond(&listener, &full_body());
         let next = respond(&listener, &full_body());
         let last = respond(&listener, &full_body());
@@ -226,11 +229,13 @@ fn s38_workspace_lookup_explicit_skill_and_goal_recovery() -> Test {
             let content = system["content"].as_str().expect("anchor");
             assert_eq!(content.matches("交付清单").count(), 1);
             assert!(content.contains(&format!("- {mark} test 保留记录")));
-            assert!(
+            assert_eq!(
                 request["messages"][1]["content"]
                     .as_str()
                     .expect("user")
-                    .contains("仅检查本轮变更")
+                    .matches("仅检查本轮变更")
+                    .count(),
+                1
             );
             assert!(!request.to_string().contains("仅本地测试"));
         }

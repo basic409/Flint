@@ -1210,6 +1210,7 @@ class _FlintSettingsState extends State<FlintSettings> {
               decoration: BoxDecoration(
                 color: p.elevated,
                 shape: BoxShape.circle,
+                border: Border.all(color: p.divider),
               ),
               child: Padding(
                 padding: const EdgeInsets.all(11),
@@ -1378,6 +1379,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                 decoration: BoxDecoration(
                   color: p.surface,
                   borderRadius: BorderRadius.circular(12),
+                  border: Border.all(color: p.divider),
                 ),
                 child: SelectionArea(child: FlintMarkdown(text: notes)),
               ),

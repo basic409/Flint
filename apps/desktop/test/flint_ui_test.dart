@@ -441,21 +441,20 @@ void main() {
         position.jumpTo(position.maxScrollExtent - 121);
         await advance();
         expect(jump, findsOneWidget);
-        final jumpSurface = tester
+        final ring = tester
             .widgetList<DecoratedBox>(
               find.ancestor(of: jump, matching: find.byType(DecoratedBox)),
             )
             .map((box) => box.decoration)
             .whereType<BoxDecoration>()
             .singleWhere(
-              (box) => box.shape == BoxShape.circle && box.color != null,
+              (box) => box.shape == BoxShape.circle && box.border != null,
             );
-        expect(jumpSurface.border, isNull);
-        final color = jumpSurface.color!;
-        expect(color, FlintPalette.of(tester.element(jump)).elevated);
+        expect(ring.border!.top.width, 1);
+        final color = ring.border!.top.color;
         expect(color.r, color.g);
         expect(color.g, color.b);
-        expect(jumpSurface.boxShadow, isNull);
+        expect(ring.boxShadow, isNull);
         position.jumpTo(200);
         await advance();
         expect(find.text('最新提问'), findsNothing);

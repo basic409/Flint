@@ -634,6 +634,7 @@ class _ExportDialogState extends State<_ExportDialog> {
           color: p.popover,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
+            side: BorderSide(color: p.divider),
           ),
           child: SizedBox(
             width: 488,

@@ -746,8 +746,8 @@ class FlintFocusRing extends StatelessWidget {
           decoration: BoxDecoration(
             shape: circular ? BoxShape.circle : BoxShape.rectangle,
             borderRadius: circular ? null : BorderRadius.circular(radius),
-            color: _navigation.value && focused
-                ? (inverse ? p.bg : p.fg).withValues(alpha: 0.12)
+            border: _navigation.value && focused
+                ? Border.all(color: inverse ? p.bg : p.fg)
                 : null,
           ),
           child: child,
@@ -2848,6 +2848,7 @@ Future<T?> showFlintPanel<T>(
             color: p.popover,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(16),
+              side: BorderSide(color: p.divider),
             ),
             child: SizedBox(
               width: 560,

@@ -12,9 +12,9 @@ const desktopCursors = [
 Finder keyboardHighlight(Color color) => find.byWidgetPredicate((widget) {
   if (widget case DecoratedBox(
     position: DecorationPosition.foreground,
-    decoration: BoxDecoration(border: null, color: final fill),
+    decoration: BoxDecoration(border: final border),
   )) {
-    return fill == color.withValues(alpha: 0.12);
+    return border == Border.all(color: color);
   }
   return false;
 });

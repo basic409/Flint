@@ -1,6 +1,6 @@
 //! A single bounded turn per response. No routing metadata, raw events,
 //! workspace paths, snapshots or approval arguments enter the export.
-use super::{ApiKey, Desktop, DesktopReply, Result, key_for, rejected, unavailable};
+use super::{ApiKey, Desktop, DesktopReply, Result, mcp, rejected, unavailable};
 use flint_protocol::ExportFormat;
 use flint_storage::StoredText;
 use serde_json::json;
@@ -54,6 +54,29 @@ pub(crate) fn redact(text: &str, keys: &[ApiKey]) -> String {
     out
 }
 
+// Check before the CLI removes formatting or flattens a field to one line.
+fn contains_key(text: &str, keys: &[ApiKey]) -> bool {
+    let control = |c: char| {
+        c.is_control()
+            || matches!(c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
+            | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+    };
+    let found = |value: &str| keys.iter().any(|key| key.occurs_in(value));
+    !keys.is_empty()
+        && (found(text) || (text.contains(control) && found(&text.replace(control, ""))))
+}
+
+// Load once per nonempty page, on the owner thread. Do not return
+// unchecked text when a provider's key store is locked.
+pub(crate) fn session_mask(db: &flint_storage::History) -> impl Fn(String) -> String {
+    let keys = std::cell::OnceCell::new();
+    move |text| match keys.get_or_init(|| mcp::keys(db).ok()) {
+        Some(keys) if !contains_key(&text, keys) => text,
+        _ => "[redacted]".into(),
+    }
+}
+
 fn block(content: &mut String, text: &str) {
     // Indent untrusted text so Markdown viewers cannot load remote images.
     for line in text.split('\n') {
@@ -87,26 +110,10 @@ impl Desktop {
             Some((n, end)) if n > 0 && n < through && end == through => n,
             _ => return Err(rejected("导出游标无效或会话已更新，请重新导出")),
         };
-        let settings = db.desktop_settings().map_err(unavailable)?;
-        let keys = settings
-            .providers
-            .iter()
-            .map(|p| key_for(db, p))
-            .collect::<Result<Vec<_>>>()?;
+        let keys = mcp::keys(db)?;
         let clean = |text: &str| {
-            // Formatting characters removed by the CLI must not reconstruct
-            // a configured value that was split across lines or deltas.
-            let control = |c: char| {
-                c.is_control()
-                    || matches!(c,
-                    '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}'
-                    | '\u{2060}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
-            };
-            if !keys.is_empty() && text.contains(control) {
-                let stripped = text.replace(control, "");
-                if keys.iter().any(|key| key.occurs_in(&stripped)) {
-                    return "[redacted sensitive output]".to_owned();
-                }
+            if contains_key(text, &keys) {
+                return "[redacted sensitive output]".to_owned();
             }
             redact(text, &keys)
         };

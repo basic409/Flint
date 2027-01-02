@@ -46,6 +46,7 @@ class FlintBudgetBanner extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         decoration: BoxDecoration(
           color: p.popover,
+          border: Border.all(color: p.active),
           borderRadius: BorderRadius.circular(12),
         ),
         child: LayoutBuilder(
@@ -235,7 +236,10 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
       elevation: 0,
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(16),
+        side: BorderSide(color: p.active),
+      ),
       constraints: const BoxConstraints(maxWidth: 380),
       insetPadding: const EdgeInsets.all(20),
       child: SingleChildScrollView(
