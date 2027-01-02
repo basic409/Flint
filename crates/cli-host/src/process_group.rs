@@ -105,7 +105,7 @@ mod unix {
             if !self.can_poll_leader()? {
                 return Ok(None);
             }
-            self.signal_group()?;
+            self.signal_group(killpg)?;
             // Only reap this leader, after the last group signal. Child caches
             // its exit status so subsequent polls preserve the same result.
             let result = leader.try_wait();
@@ -120,29 +120,66 @@ mod unix {
         pub(crate) fn terminate(&mut self) -> io::Result<()> {
             // Also check ownership on cancellation, before the first poll.
             self.can_poll_leader()?;
-            self.signal_group()
+            self.signal_group(killpg)
         }
 
-        fn signal_group(&mut self) -> io::Result<()> {
+        fn signal_group(
+            &mut self,
+            mut send: impl FnMut(Pid, Signal) -> nix::Result<()>,
+        ) -> io::Result<()> {
             let State::Owned(pid) = self.0 else {
                 return Ok(());
             };
-            match killpg(pid, Signal::SIGTERM) {
-                Ok(()) => thread::sleep(Duration::from_millis(50)),
-                Err(Errno::ESRCH) => (),
-                Err(error) => return Err(error.into()),
-            }
-            match killpg(pid, Signal::SIGKILL) {
-                Ok(()) | Err(Errno::ESRCH) => {
-                    self.0 = State::AwaitingReap;
-                    Ok(())
+            for signal in [Signal::SIGTERM, Signal::SIGKILL] {
+                match send(pid, signal) {
+                    Ok(()) if signal == Signal::SIGTERM => thread::sleep(Duration::from_millis(50)),
+                    Ok(()) | Err(Errno::ESRCH) => (),
+                    // Darwin can report EPERM for a group containing only zombies.
+                    // Recheck after the failure since the leader may have exited
+                    // during the TERM grace period, leaving live descendants.
+                    #[cfg(target_os = "macos")]
+                    Err(Errno::EPERM) if self.can_poll_leader()? && no_live_members(pid) => break,
+                    Err(error) => return Err(error.into()),
                 }
-                Err(error) => Err(error.into()),
             }
+            self.0 = State::AwaitingReap;
+            Ok(())
         }
 
         pub(crate) fn needs_cleanup(&self) -> bool {
             matches!(self.0, State::Owned(_) | State::AwaitingReap)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[allow(unsafe_code)]
+    fn no_live_members(leader: Pid) -> bool {
+        use nix::unistd::getpgid;
+
+        // The unreaped leader pins the PGID. A signal-zero probe can itself
+        // return EPERM, so query group membership independently via libproc.
+        let mut members: Vec<libc::pid_t> = vec![0; 16];
+        loop {
+            let Ok(bytes) = libc::c_int::try_from(size_of_val(&members[..])) else {
+                return false;
+            };
+            Errno::clear();
+            // SAFETY: libproc receives the full size of a writable PID array in bytes.
+            let count = unsafe {
+                libc::proc_listpgrppids(leader.as_raw(), members.as_mut_ptr().cast(), bytes)
+            };
+            if count <= 0 {
+                return matches!(Errno::last_raw(), 0 | libc::ESRCH);
+            }
+            // A full buffer may omit live processes. Retry before concluding
+            // that only the zombie leader and vanished descendants remain.
+            if count as usize >= members.len() {
+                members.resize(members.len() * 2, 0);
+                continue;
+            }
+            return members[..count as usize].iter().all(|&pid| {
+                pid == leader.as_raw() || getpgid(Some(Pid::from_raw(pid))) == Err(Errno::ESRCH)
+            });
         }
     }
 
@@ -162,6 +199,52 @@ mod unix {
             ))?;
             Ok((*info.as_ptr()).si_signo != 0)
         }
+    }
+
+    #[test]
+    fn eperm_is_only_ignored_for_dead_groups_on_macos() -> io::Result<()> {
+        use std::{
+            os::unix::process::CommandExt,
+            process::{Command, Stdio},
+            time::Instant,
+        };
+
+        for (script, has_descendant) in [
+            ("read x; exit 23", false),
+            ("read x; sleep 10 & exit 23", true),
+        ] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", script])
+                .process_group(0)
+                .stdin(Stdio::piped())
+                .spawn()?;
+            let mut group = Group::new(child.id())?;
+            // Inject only the signal error. While stdin is open the leader
+            // is alive, and EPERM must leave cleanup retryable on every OS.
+            let denied = group
+                .signal_group(|_, _| Err(Errno::EPERM))
+                .expect_err("live leader");
+            assert_eq!(denied.raw_os_error(), Some(libc::EPERM));
+            drop(child.stdin.take());
+            let end = Instant::now() + Duration::from_secs(3);
+            while !group.can_poll_leader()? {
+                assert!(Instant::now() < end);
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            let result = group.signal_group(|_, _| Err(Errno::EPERM));
+            let status = group.try_wait(&mut child)?.expect("waitable leader");
+            assert_eq!(status.code(), Some(23));
+            if cfg!(target_os = "macos") && !has_descendant {
+                result?;
+            } else {
+                assert_eq!(
+                    result.expect_err("denied").raw_os_error(),
+                    Some(libc::EPERM)
+                );
+            }
+        }
+        Ok(())
     }
 }
 

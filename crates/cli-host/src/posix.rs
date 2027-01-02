@@ -126,7 +126,8 @@ pub(super) struct PosixPty;
 impl ProcessHost for PosixPty {
     fn own(command: Command) -> CommandWrap {
         let mut wrapped = CommandWrap::from(command);
-        // setpgid(0, 0) before exec. Job owns the TERM/KILL sequence and reap.
+        // ProcessGroup sets CommandExt::process_group(0) once before exec.
+        // Stay in the parent's session. A session leader cannot change groups.
         wrapped.wrap(ProcessGroup::leader());
         wrapped
     }

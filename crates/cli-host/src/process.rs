@@ -99,11 +99,15 @@ impl Drop for Job {
 #[cfg(all(test, unix))]
 #[test]
 fn stop_finishes_reaping_after_the_group_has_been_signalled() -> io::Result<()> {
+    use nix::unistd::{Pid, getpgid, getsid};
     use std::os::unix::process::ExitStatusExt;
 
     let mut command = Command::new("/bin/sleep");
     command.arg("10");
     let mut job = Job::spawn(command)?;
+    let leader = Pid::from_raw(job.child.id() as i32);
+    assert_eq!(getpgid(Some(leader))?, leader);
+    assert_eq!(getsid(Some(leader))?, getsid(None)?);
     assert!(job.try_wait()?.is_none());
     job.group.terminate()?;
     assert!(job.group.needs_cleanup());
