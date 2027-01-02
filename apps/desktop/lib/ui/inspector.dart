@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show setEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
@@ -27,6 +28,7 @@ class FlintInspector extends StatefulWidget {
     this.workspace,
     this.directWorkspace = false,
     this.workspaceRunning = false,
+    this.runningSessionIds = const {},
     this.command,
     this.openPipe,
     this.onBranchChanged,
@@ -47,6 +49,7 @@ class FlintInspector extends StatefulWidget {
   final Workspace? workspace;
   final bool directWorkspace;
   final bool workspaceRunning;
+  final Set<String> runningSessionIds;
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final HistoryPipeOpener? openPipe;
   final VoidCallback? onBranchChanged;
@@ -82,12 +85,17 @@ kInspectorPanels = [
 
 class _FlintInspectorState extends State<FlintInspector> {
   double _tabDir = 1.0;
+  int _activityRevision = 0;
 
   @override
   void didUpdateWidget(FlintInspector oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.tab != widget.tab) {
       _tabDir = widget.tab > oldWidget.tab ? 1.0 : -1.0;
+    }
+    // One session may finish while the workspace is still busy.
+    if (!setEquals(oldWidget.runningSessionIds, widget.runningSessionIds)) {
+      _activityRevision++;
     }
   }
 
@@ -244,10 +252,16 @@ class _FlintInspectorState extends State<FlintInspector> {
         subtitle: '选择工作区后即可查看受管工作树。',
       );
     }
+    // Retire pending reads and connection-bound approvals together, even if
+    // activity changes while a request is in flight.
     return WorktreeCockpit(
-      key: ValueKey(workspace.workspaceId),
+      key: ValueKey((
+        workspace.workspaceId,
+        widget.session?.feed.cursor.sessionId,
+        widget.workspaceRunning,
+        _activityRevision,
+      )),
       workspaceId: workspace.workspaceId,
-      workspaceRunning: widget.workspaceRunning,
       command: widget.command,
       openPipe: widget.openPipe,
     );

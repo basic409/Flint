@@ -1985,10 +1985,15 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         if (entry.value.generating.value != null) entry.key,
     };
 
-    final runningWorkspaces = {
-      for (final id in runningIds)
-        ?(_metaFor(id) ?? _selections[id]?.session)?.workspaceId,
-    };
+    final runningWorkspaces = <int>{};
+    final runningInWorkspace = <String>{};
+    for (final id in runningIds) {
+      final workspaceId =
+          (_metaFor(id) ?? _selections[id]?.session)?.workspaceId;
+      if (workspaceId == null) continue;
+      runningWorkspaces.add(workspaceId);
+      if (workspaceId == activeWs?.workspaceId) runningInWorkspace.add(id);
+    }
 
     // Share the remaining space between the two resizable panes without
     // overwriting the user's preferred widths when the window shrinks.
@@ -2220,9 +2225,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                     child: RepaintBoundary(
                       child: FlintInspector(
                         session: activeCtrl,
-                        workspaceRunning: runningWorkspaces.contains(
-                          activeWs?.workspaceId,
-                        ),
+                        workspaceRunning: runningInWorkspace.isNotEmpty,
+                        runningSessionIds: runningInWorkspace,
                         toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
                         workspace: activeWs,
                         directWorkspace:
