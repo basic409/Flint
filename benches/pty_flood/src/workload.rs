@@ -34,7 +34,11 @@ pub fn main() -> io::Result<ExitCode> {
         Some("probe") => run("relay-probe", Exit::Exited(7)),
         Some("cancel") => run("relay-hold", Exit::Cancelled),
         Some("timeout") => run("relay-hold", Exit::TimedOut),
-        Some("relay-flood") => relay("emit"),
+        Some("relay-flood") => relay("emit-pty"),
+        Some("emit-pty") => {
+            check_console()?;
+            emit(|| Ok(()))
+        }
         Some("relay-probe") => relay("probe-child"),
         Some("relay-hold") => relay("hold-child"),
         Some("probe-child") => {

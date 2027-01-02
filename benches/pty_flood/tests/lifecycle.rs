@@ -38,6 +38,7 @@ fn unknown_commands_and_extra_arguments_are_rejected() -> io::Result<()> {
     for args in [
         vec!["unknown"],
         vec!["probe", "unexpected"],
+        vec!["emit-pty"], // a pipe must not qualify as the measured terminal
         vec!["check", "--min-lines-per-sec", "0"],
         vec!["check", "--json", "--markdown"],
         vec!["check", "--json", "--json"],
@@ -62,8 +63,13 @@ fn producer_emits_exactly_the_declared_ansi_rows() -> io::Result<()> {
     for n in 0..100_000 {
         let row = rows.next().expect("missing ANSI row");
         let label = if n == 99_999 { "end" } else { "row" };
-        assert!(row.starts_with(&format!("\x1b[3{}m{label}-{n:06} ", n % 8)));
-        assert!(row.contains("中文日志") && row.ends_with("\x1b[0m"));
+        assert_eq!(
+            row,
+            format!(
+                "\x1b[3{}m{label}-{n:06} Flint ANSI 0123456789abcdefghijklmnopqrstuvwxyz 中文日志 0123456789abcdefghijklmnopqrstuvwxyz\x1b[0m",
+                n % 8
+            )
+        );
     }
     assert!(rows.next().is_none() && text.ends_with('\n'));
     Ok(())

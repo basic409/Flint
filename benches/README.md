@@ -1,5 +1,7 @@
 # Flint Benchmarks
 
+[简体中文](README.zh-CN.md)
+
 Isolated synthetic workloads for verifying storage query latency, external blob paging, and bounded PTY streaming.
 
 See the [performance gate](perf-gate.md) to run both checks with the workflow thresholds and interpret the results.
@@ -19,10 +21,10 @@ cargo run --release --locked --offline -p seed_heavy_db -- generate target/Heavy
 cargo run --release --locked --offline -p seed_heavy_db -- verify target/HeavyDB-v1
 ```
 
-Run the Criterion recent-history query benchmark:
+Run the Criterion recent-history query benchmark with the following command.
 
 ```bash
-cargo bench --locked -p flint-storage --bench recent_history
+cargo bench --locked --offline -p flint-storage --bench recent_history
 ```
 
 ## PTY Flood (pty_flood)

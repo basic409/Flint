@@ -1,4 +1,4 @@
-use crate::gate;
+use crate::{gate, verify};
 use flint_cli_host::{Exit, FRAME_INTERVAL, Frame, RETAINED_BYTES, Reader, Terminal, terminal};
 use pty_flood::{LINES, timing::MIN_BYTES};
 use std::{
@@ -95,7 +95,8 @@ fn check_boundary(view: &Terminal, first: &Frame) -> io::Result<()> {
 
 // Reconnect from zero after EOF. Every retained byte, including the first
 // page after eviction, must be accounted for exactly once.
-fn backlog(view: &Terminal, end: u64) -> io::Result<(u64, usize)> {
+fn backlog(view: &Terminal, recording: &[u8]) -> io::Result<(u64, usize)> {
+    let end = recording.len() as u64;
     let mut reader = view.subscribe(0)?;
     let mut frame = reader
         .poll()?
@@ -116,6 +117,7 @@ fn backlog(view: &Terminal, end: u64) -> io::Result<(u64, usize)> {
             || (pages > 0 && frame.dropped != 0)
             || frame.bytes.is_empty()
             || next + frame.bytes.len() as u64 != frame.next
+            || recording.get(next as usize..frame.next as usize) != Some(frame.bytes.as_slice())
         {
             return Err(io::Error::other("discontinuous backlog"));
         }
@@ -126,14 +128,14 @@ fn backlog(view: &Terminal, end: u64) -> io::Result<(u64, usize)> {
         };
         frame = more;
     }
-    // The end marker can straddle two drain pages. Read an independent suffix.
+    // Independently resume within the last page, even when the final row
+    // straddles two drain pages.
     let tail = view
         .subscribe(end - 4096)?
         .poll()?
         .ok_or_else(|| io::Error::other("no tail"))?;
-    let text = String::from_utf8_lossy(&tail.bytes);
-    if next != end || tail.next != end || !text.contains("end-099999") || !text.contains("\x1b[") {
-        return Err(io::Error::other("incomplete backlog or missing ANSI tail"));
+    if next != end || tail.next != end || tail.bytes != recording[recording.len() - 4096..] {
+        return Err(io::Error::other("incomplete backlog or incorrect PTY tail"));
     }
     Ok((dropped, pages))
 }
@@ -145,10 +147,14 @@ pub fn check(options: gate::Options, json: bool) -> io::Result<ExitCode> {
     let (capture, view) = terminal();
     let mut reader = view.subscribe(0)?;
     let mut live = Live::default();
+    let mut recording = Vec::with_capacity(12_000_000);
     let mut failure = None;
     let start = Instant::now();
     let outcome = capture.run("relay-flood", start + CAPTURE_TIMEOUT, || {
-        failure = live.poll(&mut reader).err();
+        failure = live
+            .poll(&mut reader)
+            .and_then(|_| verify::record(&view, &mut recording))
+            .err();
         failure.is_some()
     })?;
     let elapsed = start.elapsed();
@@ -162,9 +168,14 @@ pub fn check(options: gate::Options, json: bool) -> io::Result<ExitCode> {
     }
 
     let end = view.end()?;
+    verify::record(&view, &mut recording)?;
+    if recording.len() as u64 != end {
+        return Err(io::Error::other("missing PTY output after relay exit"));
+    }
+    verify::rows(&recording)?;
     check_interval(&view)?;
     let drain = Instant::now();
-    let (dropped, pages) = backlog(&view, end)?;
+    let (dropped, pages) = backlog(&view, &recording)?;
     let drain_us = drain.elapsed().as_micros();
     let ms = elapsed.as_secs_f64() * 1000.0;
     let rate = LINES as f64 / elapsed.as_secs_f64();

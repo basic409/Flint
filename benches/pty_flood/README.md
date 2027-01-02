@@ -1,5 +1,7 @@
 # PTY Flood Benchmark
 
+[简体中文](README.zh-CN.md)
+
 Synthetic high-throughput ConPTY / PTY stress workload for verifying bounded ring-buffer coalescing, overflow accounting, and process-tree cleanup.
 
 Build and run the [performance gate](../perf-gate.md) from the repository root.
@@ -12,7 +14,7 @@ cargo run --release --locked --offline -p pty_flood -- check --json
 | Command | Purpose |
 | --- | --- |
 | `pty_flood emit` | Emit 100,000 UTF-8 ANSI-colored log lines (`row-000000` .. `end-099999`) to stdout |
-| `pty_flood check [--markdown \| --json] [--min-lines-per-sec N]` | Measure capture throughput, verify 33 ms coalescing, and check reconnects immediately before, at and after the 5,000,000-byte retention boundary |
+| `pty_flood check [--markdown \| --json] [--min-lines-per-sec N]` | Measure capture throughput, verify every row and 33 ms coalescing, and check reconnects immediately before, at and after the 5,000,000-byte retention boundary |
 | `pty_flood probe` | Verify UTF-8 / ANSI streaming, disconnect recovery, and non-zero exit-code propagation |
 | `pty_flood cancel` / `timeout` | Verify complete child process-tree termination on cancellation and deadline expiry |
 

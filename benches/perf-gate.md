@@ -1,4 +1,6 @@
-# S15 performance gate
+# Performance gate
+
+[简体中文](perf-gate.zh-CN.md)
 
 Run the two release checks from the workspace root on Windows x64 or Ubuntu x64. The pinned Rust toolchain and locked crate sources must be available locally.
 
@@ -8,7 +10,9 @@ cargo run --release --locked --offline -q -p seed_heavy_db -- --check
 cargo run --release --locked --offline -q -p pty_flood -- check --markdown
 ```
 
-The [Performance gate workflow](../.github/workflows/perf-gate.yml) runs every Monday at 03:00 UTC and on manual dispatch. It reuses the CI workspace test caches for both platforms. An incomplete dependency cache fails the offline build. Each job appends both Markdown reports to its GitHub job summary. After a successful build the PTY check runs even if HeavyDB fails.
+The [Performance gate workflow](../.github/workflows/perf-gate.yml) runs every Monday at 03:00 UTC and on manual dispatch. Successful [CI tests](../.github/workflows/ci.yml) on the default branch cache the Rust toolchain and registry for each platform. The key includes the OS, architecture, `rust-toolchain.toml` and `Cargo.lock`. Checkout and cache restore use GitHub services. The build and checks run offline with automatic toolchain installation disabled. A missing or incomplete cache fails the job. Run the default-branch tests to populate an empty cache.
+
+Both checks write Markdown tables to the GitHub job summary. After a successful build the PTY check runs even if HeavyDB fails.
 
 | Operation | Samples | Default limit | CLI override | Dispatch input |
 | --- | ---: | ---: | --- | --- |
@@ -50,21 +54,23 @@ The three warm queries each have a warm-up on the same read-only connection. Per
 
 ## PTY flood
 
-Capture covers process launch through relay completion. The producer emits 100,000 UTF-8 ANSI rows. VT byte counts can vary between PTY and ConPTY. Live frames must be at least 33 ms apart. A stable backlog also tests suppression of an immediate second poll and delivery after 33 ms.
+Capture covers process launch through relay completion. The producer must run in a real terminal. The timed capture includes copying the stream to a separate, bounded verification buffer before eviction. A gap in this copy fails the check. After capture, the verifier accounts for terminal control sequences and checks the color codes, numbering and text of all 100,000 UTF-8 ANSI rows. VT byte counts can vary between PTY and ConPTY.
 
-A reader reconnecting at offset zero must see a truncation marker and drain exactly the last 5,000,000 bytes through the final ANSI row. Additional readers probe one byte before, exactly at and one byte after the retained start. Only the first of these three readers should see a gap. `dropped` counts bytes lost at reconnect from zero. `skipped` counts bytes missed by the live reader. Post-capture checks and draining are excluded from throughput. A 180-second timeout bounds a stalled capture.
+Live frames must be at least 33 ms apart. A stable backlog also tests suppression of an immediate second poll and delivery after 33 ms.
+
+A reader reconnecting at offset zero must see a truncation marker and drain exactly the last 5,000,000 bytes. Each page must match the recording byte for byte. Additional readers probe one byte before, exactly at and one byte after the retained start. Only the first of these three readers should see a gap. `dropped` counts bytes lost at reconnect from zero. `skipped` counts bytes missed by the live reader. Post-capture checks and draining are excluded from throughput. A 180-second timeout bounds a stalled capture.
 
 ## Local verification
 
-On 2027-01-02, one Windows x64 GNU release run of the JSON commands with default limits returned 0 for both binaries. HeavyDB took 3.045 s including fixture preparation and cleanup. PTY took 1.656 s overall.
+On 2027-01-02, a Windows x64 GNU release run of the workflow's Bash commands returned 0 for both binaries with the default limits.
 
 | Operation | P50 µs | P95 µs | P99 µs |
 | --- | ---: | ---: | ---: |
-| Cold reopen | 2,090.9 | 3,500.4 | 5,725.9 |
-| Recent 50 | 199.9 | 347.5 | 507.1 |
-| Session page | 68.4 | 166.3 | 207.7 |
-| Budget summary | 7,555.8 | 10,418.4 | 13,468.7 |
+| Cold reopen | 1,577.5 | 2,058.7 | 2,270.0 |
+| Recent 50 | 160.2 | 278.2 | 333.1 |
+| Session page | 102.6 | 163.9 | 211.3 |
+| Budget summary | 6,259.6 | 8,286.9 | 8,926.0 |
 
-ConPTY captured 100,000 lines in 1,555.750 ms at 64,277.667 lines/s and 7.585 MB/s. It delivered 41 live frames and drained 5,000,000 bytes in 77 pages after a gap of 6,800,341 bytes.
+ConPTY captured 100,000 lines in 1,029.136 ms at 97,168.916 lines/s and 11.466 MB/s. It delivered 27 live frames and drained 5,000,000 bytes in 77 pages after a gap of 6,800,280 bytes.
 
-Other runs on the same busy host recorded 7,368.801 lines/s and a recent-history P99 of 17,935.7 µs in separate trials. Each miss produced a Markdown failure row and exit 2. Both forced-limit checks also returned 2 in JSON and through the workflow summary pipeline.
+During concurrent tests on the same host, cold reopen reached a P99 of 57,016.6 µs and PTY throughput fell to 4,413.582 lines/s. Both checks reported failure and returned 2. The two forced limits also produced failure rows and exit 2 through the Markdown summary pipeline.
