@@ -82,6 +82,27 @@ pub struct Subscribe {
 pub struct EventPage {
     pub head: WireU64,
     pub events: Vec<EventDelta>,
+    /// Ephemeral desktop state, independent of the durable event cursor.
+    #[serde(default)]
+    pub follow_up_queue: Option<FollowUpQueueSnapshot>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FollowUpQueueSnapshot {
+    pub session_id: String,
+    pub entries: Vec<QueuedFollowUp>,
+    #[serde(default)]
+    pub aborted_reason: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct QueuedFollowUp {
+    /// Also the task and turn ID when dispatched.
+    pub queue_id: String,
+    /// One-based FIFO position.
+    pub position: u32,
+    pub preview: String,
+    pub created_at_ms: WireU64,
 }
 
 /// Trusted launch input, never accepted over the read-only history endpoint.

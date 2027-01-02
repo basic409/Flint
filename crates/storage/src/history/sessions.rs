@@ -151,6 +151,13 @@ fn title(prompt: &str) -> String {
 }
 
 pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
+    // Provenance survives deletion of the parent. Catalog IDs are never reused.
+    if !tx.column_exists(None, "desktop_sessions", "parent_session_id")? {
+        tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN parent_session_id TEXT")?;
+    }
+    if !tx.column_exists(None, "desktop_sessions", "forked_from_turn")? {
+        tx.execute_batch("ALTER TABLE desktop_sessions ADD COLUMN forked_from_turn INTEGER")?;
+    }
     if !tx.column_exists(None, "desktop_workspaces", "alias")? {
         tx.execute_batch("ALTER TABLE desktop_workspaces ADD COLUMN alias TEXT")?;
     }
@@ -340,13 +347,17 @@ impl History {
         )?)
     }
 
-    pub fn rename_session(&self, id: u32, label: &str) -> Result<()> {
+    pub(super) fn validate_title(label: &str) -> Result<&str> {
         if label.trim().is_empty() || label.len() > 128 || label.chars().any(char::is_control) {
             return Err(HistoryError::Invalid("invalid session title"));
         }
+        Ok(label.trim())
+    }
+
+    pub fn rename_session(&self, id: u32, label: &str) -> Result<()> {
         changed(self.db.execute(
             "UPDATE desktop_sessions SET title=?2,custom_title=1 WHERE id=?1",
-            params![id, label.trim()],
+            params![id, Self::validate_title(label)?],
         )?)
     }
 

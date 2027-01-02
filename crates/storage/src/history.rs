@@ -2,6 +2,7 @@ mod ask;
 mod budget;
 mod changes;
 mod desktop;
+mod fork;
 mod git;
 mod images;
 mod mcp;
@@ -582,6 +583,20 @@ impl History {
         Ok(turns)
     }
 
+    // Read-only reports may be opened on a pre-fork store without migrating it.
+    fn usage_ledger(&self) -> Result<&'static str> {
+        Ok(
+            if self
+                .db
+                .column_exists(None, "usage_snapshots", "inherited")?
+            {
+                "(SELECT * FROM usage_snapshots WHERE inherited=0)"
+            } else {
+                "usage_snapshots"
+            },
+        )
+    }
+
     /// The desktop only accepts cursors issued for the selected session.
     pub fn has_usage_sequence(&self, session: &str, sequence: u64) -> Result<bool> {
         let Ok(sequence) = i64::try_from(sequence) else {
@@ -592,9 +607,10 @@ impl History {
         }
         Ok(self
             .db
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM usage_snapshots WHERE session_id=?1 AND sequence=?2)",
-            )?
+            .prepare_cached(&format!(
+                "SELECT EXISTS(SELECT 1 FROM {} WHERE session_id=?1 AND sequence=?2)",
+                self.usage_ledger()?
+            ))?
             .query_row(params![session, sequence], |r| r.get(0))?)
     }
 
@@ -620,15 +636,13 @@ impl History {
         let limit = i64::from(limit);
         match scope {
             UsageScope::Session(session_id) => self.usage_page_query(
-                "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json
-                 FROM usage_snapshots WHERE session_id=?1
+                "WHERE session_id=?1
                    AND sequence <= ?2
                  ORDER BY sequence DESC LIMIT ?3",
                 params![session_id, last, limit],
             ),
             UsageScope::Task(task_id) => self.usage_page_query(
-                "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json
-                 FROM usage_snapshots WHERE task_id=?1
+                "WHERE task_id=?1
                    AND sequence <= ?2
                  ORDER BY sequence DESC LIMIT ?3",
                 params![task_id, last, limit],
@@ -637,8 +651,7 @@ impl History {
                 session_id,
                 turn_no,
             } => self.usage_page_query(
-                "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json
-                 FROM usage_snapshots WHERE session_id=?1 AND turn_no=?2
+                "WHERE session_id=?1 AND turn_no=?2
                    AND sequence <= ?3
                  ORDER BY sequence DESC LIMIT ?4",
                 params![session_id, turn_no, last, limit],
@@ -702,11 +715,7 @@ impl History {
         let totals = if self.schema_version < 3 {
             UsageTotals::empty()
         } else {
-            self.usage_totals_query(
-                &format!("SELECT request_id,snapshot_json FROM usage_snapshots {dated}"),
-                parameters(),
-                visit,
-            )?
+            self.usage_totals_query(dated, parameters(), visit)?
         };
         tx.commit()?;
         Ok(UsageStatistics {
@@ -732,12 +741,12 @@ impl History {
         }
         match scope {
             UsageScope::Session(session_id) => self.usage_totals_query(
-                "SELECT request_id,snapshot_json FROM usage_snapshots WHERE session_id=?1 ORDER BY sequence",
+                "WHERE session_id=?1 ORDER BY sequence",
                 params![session_id],
                 visit,
             ),
             UsageScope::Task(task_id) => self.usage_totals_query(
-                "SELECT request_id,snapshot_json FROM usage_snapshots WHERE task_id=?1 ORDER BY sequence",
+                "WHERE task_id=?1 ORDER BY sequence",
                 params![task_id],
                 visit,
             ),
@@ -745,8 +754,7 @@ impl History {
                 session_id,
                 turn_no,
             } => self.usage_totals_query(
-                "SELECT request_id,snapshot_json FROM usage_snapshots
-                 WHERE session_id=?1 AND turn_no=?2 ORDER BY sequence",
+                "WHERE session_id=?1 AND turn_no=?2 ORDER BY sequence",
                 params![session_id, turn_no],
                 visit,
             ),
@@ -1199,6 +1207,10 @@ impl History {
         let has_prefixes: bool = self.db.prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='desktop_prompt_prefixes')"
         )?.query_row([], |r| r.get(0))?;
+        let sql = format!(
+            "SELECT sequence,request_id,session_id,task_id,turn_no,snapshot_json FROM {} {sql}",
+            self.usage_ledger()?
+        );
         let query = if has_prefixes {
             format!(
                 "SELECT u.*,p.changes FROM ({sql}) u
@@ -1253,7 +1265,10 @@ impl History {
         parameters: P,
         mut visit: impl FnMut(&Usage) -> Result<()>,
     ) -> Result<UsageTotals> {
-        let mut statement = self.db.prepare_cached(sql)?;
+        let mut statement = self.db.prepare_cached(&format!(
+            "SELECT request_id,snapshot_json FROM {} {sql}",
+            self.usage_ledger()?
+        ))?;
         let mut rows = statement.query(parameters)?;
         let mut accumulator = UsageTotalsAccumulator::new();
         while let Some(row) = rows.next()? {

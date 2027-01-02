@@ -65,7 +65,7 @@ enum Read {
     ),
     Head(
         String,
-        oneshot::Sender<std::result::Result<u64, BackendError>>,
+        oneshot::Sender<std::result::Result<(u64, u64), BackendError>>,
     ),
 }
 
@@ -141,7 +141,10 @@ impl SessionHistory {
             .name("flint-history".into())
             .spawn(move || {
                 let mut connection = None;
-                while let Some(read) = queue.blocking_recv() {
+                while let Some(read) = match desktop.as_mut() {
+                    Some(owner) => owner.next_read(&mut queue),
+                    None => queue.blocking_recv(),
+                } {
                     if read.closed() {
                         continue;
                     }
@@ -195,8 +198,13 @@ impl SessionHistory {
                             drop(reply.send((response, None)));
                         }
                         Read::Head(bound_session, reply) => {
+                            let revision = desktop
+                                .as_ref()
+                                .map_or(0, |d| d.queue_revision(&bound_session));
                             let head = db.and_then(|db| {
-                                db.event_head(&bound_session).map_err(|_| unavailable())
+                                db.event_head(&bound_session)
+                                    .map(|head| (head, revision))
+                                    .map_err(|_| unavailable())
                             });
                             drop(reply.send(head));
                         }
@@ -235,7 +243,12 @@ impl SessionHistory {
                             Query::Turns(query) => encode(&page(db, query)?),
                             Query::Events(query) => {
                                 let encoder = encode_events.ok_or_else(rejected)?;
-                                encoder(&event_page(db, query)?)
+                                let snapshot = desktop
+                                    .as_ref()
+                                    .map(|d| d.queue_snapshot(&query.session_id));
+                                let mut page = event_page(db, query)?;
+                                page.follow_up_queue = snapshot;
+                                encoder(&page)
                             }
                         })),
                     }
@@ -412,13 +425,15 @@ impl SessionHistory {
         after: u64,
     ) -> std::result::Result<(), BackendError> {
         let until = tokio::time::Instant::now() + Duration::from_secs(1);
+        let mut initial = None;
         while tokio::time::Instant::now() < until {
             let (reply, response) = oneshot::channel();
             self.input
                 .send(Read::Head(session.to_owned(), reply))
                 .await
                 .map_err(|_| unavailable())?;
-            if response.await.map_err(|_| unavailable())?? != after {
+            let (head, revision) = response.await.map_err(|_| unavailable())??;
+            if head != after || *initial.get_or_insert(revision) != revision {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -472,6 +487,7 @@ fn event_page(db: &History, query: EventQuery) -> std::result::Result<EventPage,
     Ok(EventPage {
         head: WireU64(head),
         events,
+        follow_up_queue: None,
     })
 }
 

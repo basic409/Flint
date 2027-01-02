@@ -332,6 +332,13 @@ impl SessionBackend {
         active.as_ref().map_or(Ok(0), |job| job.trim.request())
     }
 
+    pub(crate) async fn wait_finished(&self) {
+        let mut changes = self.changes.clone();
+        // The worker publishes Some(head) only after its terminal commit.
+        // Channel closure also wakes the owner on panic or recovery failure.
+        let _ = changes.wait_for(Option::is_some).await;
+    }
+
     pub(crate) fn busy(&self) -> Result<bool> {
         if self.worker.is_finished() {
             return Ok(false);
@@ -936,8 +943,7 @@ impl AgentBackend for SessionBackend {
             if request.session_id != self.session
                 || !valid_id(&request.task_id)
                 || !valid_id(&request.turn_id)
-                || request.prompt.len() > 64 * 1024
-                || request.prompt.trim().is_empty()
+                || !Self::valid_prompt(&request.prompt)
             {
                 return Err(rejected());
             }
@@ -999,5 +1005,11 @@ impl AgentBackend for SessionBackend {
                 _ => Err(rejected()),
             }
         })
+    }
+}
+
+impl SessionBackend {
+    pub(crate) fn valid_prompt(prompt: &str) -> bool {
+        prompt.len() <= 64 * 1024 && !prompt.trim().is_empty()
     }
 }

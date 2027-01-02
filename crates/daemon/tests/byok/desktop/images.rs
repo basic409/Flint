@@ -1,9 +1,9 @@
 use super::*;
 
-const PNG: &str =
+pub(super) const PNG: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYGAAAAAEAAHI6uv5AAAAAElFTkSuQmCC";
 
-fn upload(id: &str, off: u32, total: u32, chunk: &str) -> Command {
+pub(super) fn upload(id: &str, off: u32, total: u32, chunk: &str) -> Command {
     Command::UploadImage {
         session_id: "chat-1".into(),
         turn_id: "turn".into(),

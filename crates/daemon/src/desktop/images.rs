@@ -21,6 +21,24 @@ struct Upload {
 #[derive(Default)]
 pub(super) struct Uploads(Vec<Upload>);
 
+/// Move validated files out of the mutable upload area. Queue delays must
+/// neither expire them nor let a reused client ID swap in different bytes.
+pub(super) struct Reserved {
+    uploads: Uploads,
+    turn: String,
+    ids: Vec<String>,
+}
+
+impl Reserved {
+    pub fn len(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub fn load(&mut self, session: &str) -> Result<Vec<TurnImage>> {
+        self.uploads.load(session, &self.turn, &self.ids)
+    }
+}
+
 pub(super) struct Chunk {
     pub mime_type: String,
     pub offset: u32,
@@ -37,6 +55,38 @@ fn valid_id(id: &str) -> bool {
 }
 
 impl Uploads {
+    pub fn selection(
+        attachments: Vec<flint_protocol::FollowUpAttachment>,
+    ) -> Result<(String, Vec<String>)> {
+        let turn = attachments
+            .first()
+            .ok_or_else(|| rejected("缺少图片"))?
+            .turn_id
+            .clone();
+        if attachments.iter().any(|item| item.turn_id != turn) {
+            return Err(rejected("图片必须来自同一轮上传"));
+        }
+        Ok((
+            turn,
+            attachments.into_iter().map(|item| item.image_id).collect(),
+        ))
+    }
+
+    pub fn reserve(&mut self, session: &str, turn: String, ids: Vec<String>) -> Result<Reserved> {
+        self.load(session, &turn, &ids)?;
+        let files = self
+            .0
+            .extract_if(.., |item| {
+                item.session == session && item.turn == turn && ids.contains(&item.id)
+            })
+            .collect();
+        Ok(Reserved {
+            uploads: Uploads(files),
+            turn,
+            ids,
+        })
+    }
+
     pub fn expire(&mut self) {
         self.0
             .retain(|item| item.touched.elapsed() < Duration::from_secs(600));
@@ -53,6 +103,7 @@ impl Uploads {
     pub fn append(
         &mut self,
         store: &Path,
+        reserved: usize,
         session: String,
         turn: String,
         id: String,
@@ -86,7 +137,7 @@ impl Uploads {
         {
             Some(index) => index,
             None if offset == 0
-                && self.0.len() < 16
+                && self.0.len() + reserved < 16
                 && self
                     .0
                     .iter()

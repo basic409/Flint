@@ -2780,8 +2780,12 @@ fn approval_mode_switch_restores_delete_approval_and_preserves_write_guards() ->
     };
     assert_eq!(sessions[0].mode, Some(AgentMode::SandboxAuto));
     assert_eq!(fs::read_to_string(&target)?, "original");
+    client.command(&super::follow_up::queue(
+        &session,
+        "do not continue after denial",
+    ))?;
     client.command(&Command::Control {
-        session_id: session,
+        session_id: session.clone(),
         command: BackendControl::Reply {
             task_id: "supervised".into(),
             request_id: ticket.expect("delete approval"),
@@ -2789,6 +2793,14 @@ fn approval_mode_switch_restores_delete_approval_and_preserves_write_guards() ->
         },
     })?;
     workflow(&mut client, &mut cursor, failed)?;
+    let snapshot = super::follow_up::snapshot(&mut client, &session)?;
+    assert!(snapshot.entries.is_empty());
+    assert!(
+        snapshot
+            .aborted_reason
+            .as_deref()
+            .is_some_and(|s| s.contains("拒绝"))
+    );
     worker.join().expect("mock provider");
     assert_eq!(fs::read_to_string(&target)?, "original");
     drop(client);
