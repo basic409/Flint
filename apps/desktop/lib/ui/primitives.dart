@@ -788,6 +788,7 @@ class FlintButton extends StatefulWidget {
     this.showLockBadge = false,
     this.icon,
     this.trailingIcon,
+    this.keyHint,
     this.focusNode,
     this.primary = false,
     this.tonal = false,
@@ -813,6 +814,7 @@ class FlintButton extends StatefulWidget {
   final bool showLockBadge;
   final FlintGlyph? icon;
   final FlintGlyph? trailingIcon;
+  final String? keyHint;
   final FocusNode? focusNode;
   final bool primary;
   final bool tonal;
@@ -963,6 +965,28 @@ class _FlintButtonState extends State<FlintButton> {
                       weight: widget.primary
                           ? FontWeight.w600
                           : FontWeight.w500,
+                    ),
+                  ),
+                ),
+              if (widget.keyHint case final hint? when enabled)
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    border: p.hairline,
+                    borderRadius: BorderRadius.circular(4),
+                  ),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: 1,
+                    ),
+                    child: Text(
+                      hint,
+                      style: FlintText.style(
+                        size: 10,
+                        monospace: true,
+                        color: fg(_states.value),
+                        height: 1.25,
+                      ),
                     ),
                   ),
                 ),
@@ -2008,13 +2032,20 @@ class FlintField extends StatelessWidget {
 /// The composer owns focus after its transient menus close. Standalone
 /// pickers (e.g. in settings) keep normal keyboard traversal on the trigger.
 class FlintMenuFocus extends InheritedWidget {
-  const FlintMenuFocus({super.key, required this.target, required super.child});
+  const FlintMenuFocus({
+    super.key,
+    required this.resolve,
+    required super.child,
+  });
 
-  final FocusNode? target;
+  // Inline editing can start or end without rebuilding the workbench.
+  final FocusNode? Function() resolve;
+
+  static FlintMenuFocus? of(BuildContext context) =>
+      context.getInheritedWidgetOfExactType<FlintMenuFocus>();
 
   static void restore(BuildContext context, FocusNode trigger, bool keyboard) {
-    final scope = context.getInheritedWidgetOfExactType<FlintMenuFocus>();
-    if (scope?.target case final target?) {
+    if (of(context)?.resolve() case final target?) {
       target.requestFocus();
     } else if (keyboard) {
       trigger.requestFocus();
@@ -2025,7 +2056,7 @@ class FlintMenuFocus extends InheritedWidget {
 
   @override
   bool updateShouldNotify(FlintMenuFocus oldWidget) =>
-      oldWidget.target != target;
+      oldWidget.resolve != resolve;
 }
 
 /// Content-fitted, trigger-anchored popover menu with animated

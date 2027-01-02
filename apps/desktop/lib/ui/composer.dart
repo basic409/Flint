@@ -107,6 +107,7 @@ class FlintComposer extends StatefulWidget {
     required this.session,
     required this.onSend,
     required this.onStop,
+    this.onApprovalKey,
     required this.onSelectModel,
     this.onSelectEffort,
     required this.onSelectCli,
@@ -132,6 +133,7 @@ class FlintComposer extends StatefulWidget {
 
   final TextEditingController controller;
   final FocusNode focusNode;
+  final bool Function(KeyEvent event)? onApprovalKey;
   final DesktopSettings settings;
   final BudgetSummary? budgetSummary;
   final List<Workspace> workspaces;
@@ -219,6 +221,7 @@ class _FlintComposerState extends State<FlintComposer> {
   List<PendingQuote> _lastQuotes = const [];
   List<PendingImage> _lastImages = const [];
   late final _pasteAction = _PasteAction(_paste);
+  final _editMenu = GlobalKey<_EditMenuState>();
   bool get _blocked =>
       widget.syncing || widget.sending || widget.onResync != null;
 
@@ -299,38 +302,42 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 
   Widget _contextMenu(BuildContext context, EditableTextState editor) {
-    if (Theme.of(context).platform != TargetPlatform.windows ||
-        widget.useCli ||
-        widget.onPasteImage == null) {
+    final platform = Theme.of(context).platform;
+    if (platform != TargetPlatform.windows &&
+        platform != TargetPlatform.macOS &&
+        platform != TargetPlatform.linux) {
       return AdaptiveTextSelectionToolbar.editableText(
         editableTextState: editor,
       );
     }
-    // Flutter checks for strings only, so a screenshot can have no Paste item.
     final items = [...editor.contextMenuButtonItems];
-    final index = items.indexWhere(
-      (i) => i.type == ContextMenuButtonType.paste,
-    );
-    final paste = ContextMenuButtonItem(
-      type: ContextMenuButtonType.paste,
-      onPressed: () {
-        editor.hideToolbar();
-        unawaited(
-          _paste(() {
-            if (editor.mounted) editor.pasteText(SelectionChangedCause.toolbar);
-          }),
-        );
-      },
-    );
-    if (index == -1) {
-      items.add(paste);
-    } else {
-      items[index] = paste;
+    if (platform == TargetPlatform.windows &&
+        !widget.useCli &&
+        widget.onPasteImage != null) {
+      // Flutter checks for strings only, so a screenshot can have no Paste item.
+      final index = items.indexWhere(
+        (i) => i.type == ContextMenuButtonType.paste,
+      );
+      final paste = ContextMenuButtonItem(
+        type: ContextMenuButtonType.paste,
+        onPressed: () {
+          editor.hideToolbar();
+          unawaited(
+            _paste(() {
+              if (editor.mounted) {
+                editor.pasteText(SelectionChangedCause.toolbar);
+              }
+            }),
+          );
+        },
+      );
+      if (index == -1) {
+        items.add(paste);
+      } else {
+        items[index] = paste;
+      }
     }
-    return AdaptiveTextSelectionToolbar.buttonItems(
-      anchors: editor.contextMenuAnchors,
-      buttonItems: items,
-    );
+    return _EditMenu(key: _editMenu, editor: editor, items: items);
   }
 
   void _send() {
@@ -437,6 +444,8 @@ class _FlintComposerState extends State<FlintComposer> {
     if (isComposingText(widget.controller.value)) {
       return KeyEventResult.skipRemainingHandlers;
     }
+    final menu = _editMenu.currentState;
+    if (menu != null) return menu.handleKey(event);
     final hw = HardwareKeyboard.instance;
     if (hw.isShiftPressed ||
         hw.isAltPressed ||
@@ -463,6 +472,14 @@ class _FlintComposerState extends State<FlintComposer> {
       } else {
         return KeyEventResult.ignored;
       }
+      return KeyEventResult.handled;
+    }
+    // The shell normally returns focus here. Only an empty editor may
+    // delegate these keys, after IME, context menu and slash navigation.
+    if (widget.controller.text.isEmpty &&
+        widget.attachedImages.isEmpty &&
+        widget.attachedQuotes.isEmpty &&
+        widget.onApprovalKey?.call(event) == true) {
       return KeyEventResult.handled;
     }
     if (!enter) return KeyEventResult.ignored;
@@ -928,7 +945,9 @@ class _FlintComposerState extends State<FlintComposer> {
                                   showExecutor,
                                   showEffort,
                                 )) {
-                                  (true, _) => 136.0,
+                                  (true, _) when bounds.maxWidth < 480 => 144.0,
+                                  (true, true) => 172.0,
+                                  (true, false) => 206.0,
                                   (false, true) when bounds.maxWidth < 610 =>
                                     146.0,
                                   _ => 184.0,
@@ -980,7 +999,7 @@ class _FlintComposerState extends State<FlintComposer> {
                             ),
                           if (showExecutor)
                             ConstrainedBox(
-                              constraints: const BoxConstraints(maxWidth: 124),
+                              constraints: const BoxConstraints(maxWidth: 112),
                               child: FlintButton(
                                 size: FlintButtonSize.toolbar,
                                 key: const ValueKey(
@@ -1044,7 +1063,14 @@ class _FlintComposerState extends State<FlintComposer> {
                               ),
                             ),
                         ],
-                        usage: usage,
+                        usage: showExecutor
+                            ? ConstrainedBox(
+                                constraints: const BoxConstraints(
+                                  maxWidth: 106,
+                                ),
+                                child: usage,
+                              )
+                            : usage,
                         send: ListenableBuilder(
                           listenable: Listenable.merge([
                             widget.controller,
@@ -1193,6 +1219,102 @@ class _FlintComposerState extends State<FlintComposer> {
             ),
         ],
       ),
+    );
+  }
+}
+
+// Moving focus to the overlay would dismiss EditableText's toolbar and
+// collapse its selection. Route navigation from the focused field instead.
+class _EditMenu extends StatefulWidget {
+  const _EditMenu({super.key, required this.editor, required this.items});
+
+  final EditableTextState editor;
+  final List<ContextMenuButtonItem> items;
+
+  @override
+  State<_EditMenu> createState() => _EditMenuState();
+}
+
+class _EditMenuState extends State<_EditMenu> {
+  static const _keys = {
+    ContextMenuButtonType.copy: LogicalKeyboardKey.keyC,
+    ContextMenuButtonType.cut: LogicalKeyboardKey.keyX,
+    ContextMenuButtonType.paste: LogicalKeyboardKey.keyV,
+    ContextMenuButtonType.selectAll: LogicalKeyboardKey.keyA,
+  };
+  int? _index;
+
+  KeyEventResult handleKey(KeyEvent event) {
+    final key = event.logicalKey;
+    final items = widget.items;
+    if (key == LogicalKeyboardKey.escape) {
+      widget.editor.hideToolbar();
+    } else if (key == LogicalKeyboardKey.enter ||
+        key == LogicalKeyboardKey.numpadEnter) {
+      if (event is KeyDownEvent) {
+        final index = _index;
+        if (index == null || index >= items.length) {
+          widget.editor.hideToolbar();
+        } else {
+          items[index].onPressed?.call();
+        }
+      }
+    } else if (items.isNotEmpty &&
+        (key == LogicalKeyboardKey.arrowDown ||
+            key == LogicalKeyboardKey.arrowUp)) {
+      final down = key == LogicalKeyboardKey.arrowDown;
+      setState(() {
+        _index = ((_index ?? (down ? -1 : 0)) + (down ? 1 : -1)) % items.length;
+      });
+    } else {
+      // Let the field perform keyboard edits, including the image paste action.
+      if (_keys.containsValue(key) &&
+          (HardwareKeyboard.instance.isControlPressed ||
+              HardwareKeyboard.instance.isMetaPressed)) {
+        widget.editor.hideToolbar();
+      }
+      return KeyEventResult.ignored;
+    }
+    return KeyEventResult.handled;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    final prefix = Theme.of(context).platform == TargetPlatform.macOS
+        ? '⌘'
+        : 'Ctrl+';
+    return AdaptiveTextSelectionToolbar(
+      anchors: widget.editor.contextMenuAnchors,
+      children: [
+        for (final (i, item) in widget.items.indexed)
+          ColoredBox(
+            color: i == _index ? p.popoverActive : Colors.transparent,
+            child: DesktopTextSelectionToolbarButton(
+              onPressed: item.onPressed,
+              child: Row(
+                spacing: 16,
+                children: [
+                  Expanded(
+                    child: Text(
+                      AdaptiveTextSelectionToolbar.getButtonLabel(
+                        context,
+                        item,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (_keys[item.type] case final key?)
+                    Text(
+                      '$prefix${key.keyLabel}',
+                      style: FlintText.style(size: 12, color: p.muted),
+                    ),
+                ],
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

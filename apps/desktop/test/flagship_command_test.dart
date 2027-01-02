@@ -1,0 +1,455 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
+
+import 'package:flint/generated/protocol.dart';
+import 'package:flint/ipc/session_feed.dart';
+import 'package:flint/session_controller.dart';
+import 'package:flint/ui/composer.dart';
+import 'package:flint/ui/inspector.dart';
+import 'package:flint/ui/line_delta.dart';
+import 'package:flint/ui/prompt_snippets.dart';
+import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/sidebar.dart';
+import 'package:flint/ui/tokens.dart';
+import 'package:flint/ui/transcript.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+const _planner = ModelRef(providerId: 'local', modelId: 'atlas');
+const _executor = ModelRef(providerId: 'local', modelId: 'core');
+const _settings = DesktopSettings(
+  providers: [
+    ProviderConfig(
+      id: 'local',
+      name: '本地',
+      enabled: true,
+      format: ByokFormat.openAiCompatible,
+      baseUrl: '',
+    ),
+  ],
+  models: [
+    ModelConfig(
+      providerId: 'local',
+      modelId: 'atlas',
+      displayName: '本地 Atlas Pro',
+      enabled: true,
+      supportsReasoning: false,
+      contextLimit: 128000,
+      multiplier: '1',
+    ),
+    ModelConfig(
+      providerId: 'local',
+      modelId: 'core',
+      displayName: 'Core 3.2',
+      enabled: true,
+      supportsReasoning: false,
+      contextLimit: 64000,
+      multiplier: '1',
+    ),
+  ],
+  routing: RoleRouting(executor: _executor, planner: _planner),
+  leftWidth: 268,
+  rightWidth: 380,
+);
+
+class _Snippets extends PromptSnippetStore {
+  @override
+  Future<PromptSnippets> load() async => PromptSnippets.defaults;
+}
+
+const _titles = [
+  '优化请求重试策略',
+  '迁移缓存索引',
+  '异步队列压测',
+  '清理过期配置',
+  '对齐导航栏间距',
+  '导出面板布局',
+  '检查通知权限',
+];
+
+FileChange _change(String path, String patch) => FileChange(
+  path: path,
+  turnId: 'edit',
+  number: 1,
+  undone: false,
+  diff: HistoryArtifact(
+    callId: path,
+    kind: ArtifactKind.diff,
+    body: HistoryBodyInline(
+      text: InlineText('--- a/$path\n+++ b/$path\n$patch'),
+    ),
+  ),
+);
+
+final _files = [
+  _change('lib/network/retry_policy.dart', '''@@ -18,4 +18,9 @@
+-  return attempt < 5;
++  if (attempt >= maxRetries) return false;
++  return status == 429 || status == 503;
+ }
+-const delay = Duration(seconds: 1);
++
++Duration nextDelay(int attempt) {
++  final seconds = min(1 << attempt, 8);
++  return Duration(seconds: seconds);
++}
+'''),
+  _change('lib/network/client.dart', '''@@ -42,2 +42,5 @@
+-  await wait(delay);
+-  return send(request);
++  if (!policy.canRetry(response, attempt)) {
++    return response;
++  }
++  await wait(nextDelay(attempt));
++  return send(request, attempt + 1);'''),
+  _change('test/network/retry_policy_test.dart', '''@@ -24,1 +24,6 @@
+-  expect(attempts, 5);
++  expect(attempts, 3);
++  expect(nextDelay(0).inSeconds, 1);
++  expect(nextDelay(1).inSeconds, 2);
++  expect(nextDelay(2).inSeconds, 4);
++  expect(nextDelay(3).inSeconds, 8);
++  expect(nextDelay(4).inSeconds, 8);'''),
+  _change(
+    'lib/network/limits.dart',
+    '@@ -1 +1 @@\n-const maxRetries = 5;\n+const maxRetries = 3;',
+  ),
+  _change('docs/network.md', '@@ -1 +1 @@\n-立即重试\n+指数退避'),
+];
+
+const _boundary = ValueKey('workbench-render');
+Finder _row(int index) => find.descendant(
+  of: find.byType(FlintSidebar),
+  matching: find.text(_titles[index]),
+);
+FlintComposer _composer(WidgetTester tester) =>
+    tester.widget<FlintComposer>(find.byType(FlintComposer));
+ScrollPosition _position(WidgetTester tester) => tester
+    .widget<ListView>(
+      find
+          .descendant(
+            of: find.byType(FlintTranscript),
+            matching: find.byType(ListView),
+          )
+          .first,
+    )
+    .controller!
+    .position;
+
+Future<void> _settle(WidgetTester tester) async {
+  await tester.pump();
+  for (var i = 0; i < 5; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+  expect(tester.takeException(), isNull);
+}
+
+Future<void> _mount(
+  WidgetTester tester,
+  List<DesktopCommand> sent, {
+  Brightness tone = Brightness.light,
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = const Size(1440, 900);
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    RepaintBoundary(
+      key: _boundary,
+      child: MaterialApp(
+        theme: buildFlintTheme(tone),
+        home: FlintShell(
+          dark: tone == Brightness.dark,
+          onToggleTheme: () {},
+          snippetStore: _Snippets(),
+          feedFactory: (meta) {
+            final feed = SessionFeed(
+              '',
+              SessionCursor(sessionId: meta.sessionId),
+            );
+            unawaited(feed.close());
+            return feed;
+          },
+          command: (cmd) async {
+            sent.add(cmd);
+            return switch (cmd) {
+              DesktopCommandSessions() => DesktopReplySessions(
+                settings: _settings,
+                workspaces: const [
+                  Workspace(
+                    workspaceId: 1,
+                    name: 'Atlas SDK',
+                    rootPath: 'atlas',
+                  ),
+                  Workspace(
+                    workspaceId: 2,
+                    name: 'Flint Desktop',
+                    rootPath: 'desktop',
+                  ),
+                ],
+                sessions: [
+                  for (final (i, title) in _titles.indexed)
+                    ChatSession(
+                      sessionId: 's$i',
+                      label: title,
+                      workspaceId: i < 4 ? 1 : 2,
+                      after: WireU64('0'),
+                      model: _executor,
+                      planner: i == 0,
+                      pinned: i == 0,
+                    ),
+                ],
+              ),
+              DesktopCommandWorkspaceStatus() =>
+                const DesktopReplyWorkspaceStatus(branch: 'feat/retry-policy'),
+              DesktopCommandChanges() => DesktopReplyChanges(files: _files),
+              _ => const DesktopReplyAccepted(),
+            };
+          },
+        ),
+      ),
+    ),
+  );
+  await _settle(tester);
+}
+
+Future<SessionController> _select(WidgetTester tester, int i) async {
+  await tester.tap(_row(i));
+  await _settle(tester);
+  return _composer(tester).session!;
+}
+
+void _seed(
+  SessionController session, {
+  bool running = false,
+  int count = 5,
+  String tail = '',
+}) {
+  session.synchronize(
+    HistoryPage(
+      sessionId: session.feed.cursor.sessionId,
+      turns: [
+        if (running)
+          HistoryTurn(
+            number: 2,
+            userText: '再检查一下并发请求，避免多个客户端在同一秒重试。',
+            assistantText: tail,
+            turnId: 'active',
+            taskId: 'task',
+            askState: AskState.streaming,
+            artifacts: const [],
+          ),
+        HistoryTurn(
+          number: 1,
+          turnId: 'edit',
+          askState: AskState.answered,
+          userText: '把网络层的固定间隔重试改成指数退避，补齐边界测试。',
+          assistantText:
+              '已把重试逻辑收进 `RetryPolicy`，调用方只负责发送请求。\n\n'
+              '- **触发条件**   仅对 429 和 503 响应重试，其他错误直接返回。\n'
+              '- **等待时间**   从 1 秒开始，每次翻倍，最长等待 8 秒。\n'
+              '- **重试上限**   每个请求最多重试 3 次，避免无限排队。\n\n'
+              '边界测试已覆盖首轮延迟、间隔上限和重试次数。',
+          artifacts: [for (final file in _files.take(count)) file.diff],
+        ),
+      ],
+    ),
+  );
+  session.setCaughtUp(true);
+}
+
+void _emit(SessionController session, int n, Payload payload) {
+  session.accept(
+    EventDelta(
+      eventId: 'e$n',
+      sessionId: session.feed.cursor.sessionId,
+      taskId: 'task',
+      turnId: 'active',
+      sequence: WireU64('$n'),
+      timestamp: WireU64('${n * 1000}'),
+      payload: payload,
+    ),
+  );
+}
+
+void _request(SessionController session) {
+  _emit(session, 1, const PayloadTaskStateChanged(state: TaskState.running));
+  _emit(
+    session,
+    2,
+    const PayloadApprovalRequested(
+      requestId: 'once',
+      callId: 'edit',
+      operation: 'write_file',
+      target: 'lib/index.dart',
+      arguments: [],
+      impact: '更新索引',
+      risk: '写入文件',
+    ),
+  );
+  _emit(
+    session,
+    3,
+    const PayloadTaskStateChanged(state: TaskState.awaitingApproval),
+  );
+}
+
+void main() {
+  testWidgets('会话状态筛选互斥，草稿和流式阅读位置独立保留', (tester) async {
+    await _mount(tester, []);
+    Finder filter(String id) => find.byKey(ValueKey('filter-$id'));
+    expect(filter('all'), findsNothing);
+    final first = await _select(tester, 0);
+    _seed(first, running: true, tail: '继续分析\n' * 52);
+    await _settle(tester);
+    _composer(tester).controller.value = const TextEditingValue(
+      text: '草稿一',
+      selection: TextSelection(baseOffset: 0, extentOffset: 2),
+    );
+    _position(tester).jumpTo(130);
+    await _settle(tester);
+    final second = await _select(tester, 1);
+    _seed(second, running: true, count: 0);
+    _request(second);
+    _composer(tester).controller.text = '草稿二';
+    await _settle(tester);
+    await tester.tap(filter('pending'));
+    await _settle(tester);
+    expect(_row(1), findsOneWidget);
+    expect(_row(0), findsNothing);
+    await tester.tap(filter('running'));
+    await _settle(tester);
+    expect(_row(0), findsOneWidget);
+    expect(_row(1), findsNothing);
+    await _select(tester, 0);
+    expect(_composer(tester).controller.text, '草稿一');
+    expect(_composer(tester).controller.selection.extentOffset, 2);
+    expect(_position(tester).pixels, closeTo(130, 1));
+    _emit(first, 1, const PayloadTextDelta(text: '继续输出'));
+    await _settle(tester);
+    expect(_position(tester).pixels, closeTo(130, 1));
+    await tester.tap(find.text('回到最新'));
+    await _settle(tester);
+    expect(_position(tester).extentAfter, 0);
+    await tester.tap(filter('all'));
+    await _settle(tester);
+    await _select(tester, 1);
+    expect(_composer(tester).controller.text, '草稿二');
+  });
+
+  for (final allow in [true, false]) {
+    testWidgets('文本编辑和搜索优先，审批键只提交一次 allow=$allow', (tester) async {
+      final commands = <DesktopCommand>[];
+      await _mount(tester, commands);
+      final session = await _select(tester, 1);
+      _seed(session, running: true, count: 0);
+      _request(session);
+      await _settle(tester);
+      expect(find.text('Esc'), findsWidgets);
+      expect(find.text('Enter'), findsWidgets);
+      final key = allow ? LogicalKeyboardKey.enter : LogicalKeyboardKey.escape;
+      final composer = _composer(tester);
+      composer.controller.text = '正在编辑';
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      composer.controller.clear();
+      final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
+      sidebar.searchFocus.requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      final controls = commands.whereType<DesktopCommandControl>();
+      expect(controls, isEmpty);
+      composer.focusNode.requestFocus();
+      await tester.pump();
+      await tester.sendKeyEvent(key);
+      await tester.sendKeyEvent(key);
+      await tester.pump();
+      expect((controls.single.command as BackendControlReply).approved, allow);
+    });
+  }
+
+  testWidgets('文件摘要可展开并定位差异，回退需确认且拒绝过期版本', (tester) async {
+    final commands = <DesktopCommand>[];
+    await _mount(tester, commands);
+    final session = await _select(tester, 0);
+    _seed(session);
+    await _settle(tester);
+    expect(find.text('docs/network.md'), findsNothing);
+    expect(find.byType(LineDeltaLabel), findsNWidgets(2));
+    await tester.tap(find.text('展开其余 1 个文件'));
+    await _settle(tester);
+    expect(find.text('docs/network.md'), findsOneWidget);
+    await tester.tap(find.text(_files.first.path));
+    await _settle(tester);
+    final inspector = tester.widget<FlintInspector>(
+      find.byType(FlintInspector),
+    );
+    expect(inspector.tab, 1);
+    expect(inspector.focusChangePath, _files.first.path);
+    for (final action in ['取消', '过期', '确认']) {
+      await tester.tap(find.text('回退本轮'));
+      await _settle(tester);
+      expect(find.textContaining('回退第 1 轮的 5 个文件'), findsOneWidget);
+      expect(commands.whereType<DesktopCommandUndo>(), isEmpty);
+      if (action == '过期') {
+        _seed(session);
+        await tester.pump();
+      }
+      await tester.tap(find.text(action == '取消' ? '取消' : '确认回退'));
+      await _settle(tester);
+    }
+    expect(commands.whereType<DesktopCommandUndo>().single.turnId, 'edit');
+  });
+
+  if (const bool.fromEnvironment('FLINT_PREVIEW')) {
+    setUpAll(() async {
+      for (final family in ['Segoe UI', 'Noto Sans SC', 'Cascadia Mono']) {
+        final file = File('../../TMP/preview_fonts/$family.ttf');
+        await (FontLoader(
+          family,
+        )..addFont(file.readAsBytes().then(ByteData.sublistView))).load();
+      }
+    });
+    for (final tone in Brightness.values) {
+      testWidgets('1440 × 900 桌面预览 ${tone.name}', (tester) async {
+        await _mount(tester, [], tone: tone);
+        final waiting = await _select(tester, 1);
+        _seed(waiting, running: true, count: 0);
+        _request(waiting);
+        await _settle(tester);
+        final other = await _select(tester, 2);
+        _seed(other, running: true, count: 2);
+        await _settle(tester);
+        final current = await _select(tester, 0);
+        _seed(current, running: true, tail: '分析请求分布与等待时间。\n' * 36);
+        await _settle(tester);
+        _position(tester).jumpTo(0);
+        await _settle(tester);
+        await tester.tap(find.text(_files.first.path));
+        await _settle(tester);
+        _emit(current, 1, const PayloadTextDelta(text: '正在验证并发行为。'));
+        await _settle(tester);
+        expect(find.text('回到最新'), findsOneWidget);
+        expect(find.text('回退本轮'), findsOneWidget);
+        final boundary = tester.renderObject<RenderRepaintBoundary>(
+          find.byKey(_boundary),
+        );
+        await tester.runAsync(() async {
+          final image = await boundary.toImage();
+          expect(image.width, 1440);
+          expect(image.height, 900);
+          final data = await image.toByteData(format: ui.ImageByteFormat.png);
+          image.dispose();
+          final png = File(
+            '../../TMP/ui_preview_shots/flagship_command_${tone.name}.png',
+          );
+          await png.parent.create(recursive: true);
+          await png.writeAsBytes(data!.buffer.asUint8List());
+        });
+      });
+    }
+  }
+}

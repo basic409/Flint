@@ -251,8 +251,21 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   );
   bool _leftOpen = true;
   bool _rightOpen = false;
-  double _leftWidth = 268.0;
-  double _rightWidth = 380.0;
+  static const _defaultLeft = 268;
+  static const _defaultRight = 380;
+
+  late final _leftWidth = AnimationController(
+    vsync: this,
+    lowerBound: _minLeft,
+    upperBound: _maxLeft,
+    value: _defaultLeft.toDouble(),
+  );
+  late final _rightWidth = AnimationController(
+    vsync: this,
+    lowerBound: _minRight,
+    upperBound: _maxRight,
+    value: _defaultRight.toDouble(),
+  );
   int _inspectorTab = 0;
   final List<InspectorFilePreview> _openedFiles = [];
   int _activeFileIndex = 0;
@@ -295,8 +308,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     providers: [],
     models: [],
     routing: RoleRouting(),
-    leftWidth: 268,
-    rightWidth: 380,
+    leftWidth: _defaultLeft,
+    rightWidth: _defaultRight,
   );
   List<Workspace> _workspaces = const [];
   int _aliasRevision = 0;
@@ -348,6 +361,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   bool _draftCli = false;
   String? _draftEngineId;
   final _plannerSessions = <String?>{};
+  final _readingPositions = <String, TranscriptPosition>{};
   final _drafts = <String?, TextEditingValue>{};
   final _draftImages = <String?, List<PendingImage>>{};
   final _draftQuotes = <String?, List<PendingQuote>>{};
@@ -521,16 +535,17 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     _dialogOpen = covered;
   }
 
+  FocusNode? _returnFocus() {
+    if (!mounted || _dialogOpen || _showSettings || _showSearchPalette) {
+      return null;
+    }
+    if (_renamingTopTitle) return _topTitleFocus;
+    return _sidebarKey.currentState?.renameFocus ?? _composerFocus;
+  }
+
   void _restoreComposer() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          _dialogOpen ||
-          _showSettings ||
-          _showSearchPalette ||
-          _renamingTopTitle) {
-        return;
-      }
-      _composerFocus.requestFocus();
+      _returnFocus()?.requestFocus();
     });
   }
 
@@ -560,6 +575,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     _searchFocus.dispose();
     _topTitleCtrl.dispose();
     _topTitleFocus.dispose();
+    _leftWidth.dispose();
+    _rightWidth.dispose();
     _leftDrawer.dispose();
     _rightDrawer.dispose();
     _settingsAnim.dispose();
@@ -703,8 +720,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     final settings = reply.settings;
     setState(() {
       _settings = settings;
-      _leftWidth = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
-      _rightWidth = settings.rightWidth.toDouble().clamp(_minRight, _maxRight);
+      _leftWidth.value = settings.leftWidth.toDouble();
+      _rightWidth.value = settings.rightWidth.toDouble();
       _restoreWorkspaces(reply.workspaces, _aliasRevision);
       _sessions = reply.sessions;
       _restoreSessions(reply.sessions);
@@ -761,6 +778,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       command: _exec,
     );
     ctrl.reviewRevision.addListener(_onControllerReviewChanged);
+    ctrl.artifactRevision.addListener(_onControllerReviewChanged);
     ctrl.compactionFeedback.addListener(_onControllerReviewChanged);
     _controllers[meta.sessionId] = ctrl;
     unawaited(ctrl.follow(onReconnect: () => _reconnect(meta.sessionId)));
@@ -989,7 +1007,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         curve: FlintMotion.easeExit,
       );
     }
-    _composerFocus.requestFocus();
+    _restoreComposer();
   }
 
   void _showSession(ChatSession? session) {
@@ -1250,6 +1268,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       ctrl?.compactionFeedback.removeListener(_onControllerReviewChanged);
       ctrl?.dispose();
       _recentIds.remove(target.sessionId);
+      _readingPositions.remove(target.sessionId);
       _drafts.remove(target.sessionId);
       _draftImages.remove(target.sessionId);
       _draftQuotes.remove(target.sessionId);
@@ -1535,6 +1554,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
             (engineId == null ? !_canUseCli : !_hasEngine(engineId)))) {
       return;
     }
+    _restoreComposer();
     // Selecting the current executor explicitly still exits orchestration.
     // SelectModel alone updates the executor without changing the planner flag.
     final keepPlanner = _orchestrating && effortOnly;
@@ -1694,12 +1714,23 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     _archivedSessions = replace(_archivedSessions);
   }
 
+  void _resetWidth(AnimationController width, int defaultWidth) {
+    if (width.value == defaultWidth) return;
+    width
+        .animateTo(
+          defaultWidth.toDouble(),
+          duration: FlintMotion.resolve(context, FlintMotion.normal),
+          curve: FlintMotion.easeDrawer,
+        )
+        .then((_) => _persistWidths());
+  }
+
   void _persistWidths() {
     unawaited(
       _exec(
         DesktopCommandSetWidths(
-          leftWidth: _leftWidth.round(),
-          rightWidth: _rightWidth.round(),
+          leftWidth: _leftWidth.value.round(),
+          rightWidth: _rightWidth.value.round(),
         ),
       ).catchError((Object _) => const DesktopReplyAccepted()),
     );
@@ -1964,10 +1995,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       child: Focus(
         canRequestFocus: false,
         onKeyEvent: _handleFixedShortcut,
-        child: FlintMenuFocus(
-          target: _showSettings || _showSearchPalette ? null : _composerFocus,
-          child: child,
-        ),
+        child: FlintMenuFocus(resolve: _returnFocus, child: child),
       ),
     ),
   );
@@ -2007,6 +2035,42 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     return KeyEventResult.handled;
   }
 
+  PayloadApprovalRequested? _renderedApproval;
+
+  bool _handleApprovalKey(KeyEvent event) {
+    if (event is! KeyDownEvent ||
+        event.synthesized ||
+        _dialogOpen ||
+        _showSettings ||
+        _showSearchPalette ||
+        _renamingTopTitle ||
+        _confirmingQuit ||
+        _searchFocus.hasFocus ||
+        _sidebarKey.currentState?.renameFocus != null ||
+        editorIsComposing) {
+      return false;
+    }
+    final hw = HardwareKeyboard.instance;
+    final approve =
+        const SingleActivator(LogicalKeyboardKey.enter).accepts(event, hw) ||
+        const SingleActivator(LogicalKeyboardKey.numpadEnter)
+            .accepts(event, hw);
+    if (!approve &&
+        !const SingleActivator(LogicalKeyboardKey.escape).accepts(event, hw)) {
+      return false;
+    }
+    final session = _activeController;
+    final request = _renderedApproval;
+    if (session == null ||
+        request == null ||
+        !identical(session.approval, request) ||
+        session.pendingCount == 0) {
+      return false;
+    }
+    unawaited(session.respond(request, approve));
+    return true;
+  }
+
   KeyEventResult _handleFixedShortcut(FocusNode _, KeyEvent event) {
     if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     if (editorIsComposing) return KeyEventResult.skipRemainingHandlers;
@@ -2033,6 +2097,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       }
       if (_renamingTopTitle) {
         setState(() => _renamingTopTitle = false);
+        _restoreComposer();
         return KeyEventResult.handled;
       }
       if (_confirmingQuit) {
@@ -2044,6 +2109,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         setState(() => _dismissedChoices.add(activeChoice.key));
         return KeyEventResult.handled;
       }
+    }
+    if (!_composerFocus.hasFocus &&
+        focusedEditor == null &&
+        FocusManager.instance.primaryFocus?.context
+                ?.findAncestorWidgetOfExactType<FlintButton>() ==
+            null &&
+        _handleApprovalKey(event)) {
+      return KeyEventResult.handled;
     }
     if (_leftOpen &&
         !_showSettings &&
@@ -2078,6 +2151,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final activeCtrl = _activeController;
+    _renderedApproval = activeCtrl?.approval;
     final activeWs = _activeWorkspace;
     final activeBranch = activeWs == null
         ? null
@@ -2100,11 +2174,18 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     // overwriting the user's preferred widths when the window shrinks.
     const reserve = 448.0 + 2 * 6; // conversation and resize handles
     final available = MediaQuery.sizeOf(context).width - reserve;
-    final extra = _leftWidth + _rightWidth - _minLeft - _minRight;
-    final shrink = extra <= 0
-        ? 0.0
-        : ((_leftWidth + _rightWidth - available) / extra).clamp(0.0, 1.0);
-    final drawers = Listenable.merge([_leftDrawer, _rightDrawer]);
+    double shrink() {
+      final total = _leftWidth.value + _rightWidth.value;
+      final extra = total - _minLeft - _minRight;
+      return extra <= 0 ? 0 : ((total - available) / extra).clamp(0.0, 1.0);
+    }
+
+    final drawers = Listenable.merge([
+      _leftDrawer,
+      _rightDrawer,
+      _leftWidth,
+      _rightWidth,
+    ]);
 
     return _keyboardScope(
       child: Scaffold(
@@ -2124,9 +2205,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                         return const SizedBox.shrink();
                       }
                       final width =
-                          _leftWidth -
-                          (_leftWidth - _minLeft) *
-                              shrink *
+                          _leftWidth.value -
+                          (_leftWidth.value - _minLeft) *
+                              shrink() *
                               _rightDrawer.value.clamp(0.0, 1.0);
                       return ClipRect(
                         child: SizedBox(
@@ -2153,6 +2234,10 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                         selectedSessionId: _selectedSessionId,
                         pendingSessionIds: pendingIds,
                         runningSessionIds: runningIds,
+                        sessionDeltas: {
+                          for (final entry in _controllers.entries)
+                            entry.key: ?recentSessionDelta(entry.value),
+                        },
                         runningWorkspaceIds: runningWorkspaces,
                         processingSessionIds: {
                           ..._sending.whereType<String>(),
@@ -2197,12 +2282,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   ),
                   if (_leftOpen)
                     _ResizeHandle(
-                      onDelta: (dx) => setState(
-                        () => _leftWidth = (_leftWidth + dx).clamp(
-                          _minLeft,
-                          _maxLeft,
-                        ),
-                      ),
+                      onReset: () => _resetWidth(_leftWidth, _defaultLeft),
+                      onStart: _leftWidth.stop,
+                      onDelta: (dx) => _leftWidth.value += dx,
                       onEnd: _persistWidths,
                     ),
                   Expanded(
@@ -2244,6 +2326,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                                     p,
                                     activeCtrl,
                                     activeWs,
+                                    runningWorkspaces.contains(
+                                      activeWs?.workspaceId,
+                                    ),
                                   ),
                                 ),
                                 if (activeCtrl != null &&
@@ -2291,12 +2376,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                   ),
                   if (_rightOpen)
                     _ResizeHandle(
-                      onDelta: (dx) => setState(
-                        () => _rightWidth = (_rightWidth - dx).clamp(
-                          _minRight,
-                          _maxRight,
-                        ),
-                      ),
+                      onReset: () => _resetWidth(_rightWidth, _defaultRight),
+                      onStart: _rightWidth.stop,
+                      onDelta: (dx) => _rightWidth.value -= dx,
                       onEnd: _persistWidths,
                     ),
                   AnimatedBuilder(
@@ -2307,9 +2389,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                         return const SizedBox.shrink();
                       }
                       final width =
-                          _rightWidth -
-                          (_rightWidth - _minRight) *
-                              shrink *
+                          _rightWidth.value -
+                          (_rightWidth.value - _minRight) *
+                              shrink() *
                               _leftDrawer.value.clamp(0.0, 1.0);
                       return ClipRect(
                         child: SizedBox(
@@ -2565,8 +2647,10 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                               border: InputBorder.none,
                               contentPadding: EdgeInsets.symmetric(vertical: 4),
                             ),
-                            onSubmitted: (_) =>
-                                _commitTopTitleRename(activeMeta),
+                            onSubmitted: (_) {
+                              _commitTopTitleRename(activeMeta);
+                              _restoreComposer();
+                            },
                             onTapOutside: (_) =>
                                 _commitTopTitleRename(activeMeta),
                           ),
@@ -2830,6 +2914,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     FlintPalette p,
     SessionController? activeCtrl,
     Workspace? activeWs,
+    bool workspaceRunning,
   ) {
     final stageKey = activeCtrl?.feed.cursor.sessionId ?? 'welcome';
     final Widget content;
@@ -2882,6 +2967,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
             );
           }
           return FlintTranscript(
+            workspaceRunning: workspaceRunning,
+            readingPosition: _readingPositions.putIfAbsent(
+              stageKey,
+              TranscriptPosition.new,
+            ),
             settings: _settings,
             session: activeCtrl,
             orchestrating: _orchestrating,
@@ -3057,6 +3147,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
             _buildChoicePopupSlot(activeCtrl),
             FlintComposer(
               controller: _composerCtrl,
+              onApprovalKey: _handleApprovalKey,
               snippetStore: shell.snippetStore,
               activeFile:
                   _focusChangePath ??
@@ -3130,7 +3221,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     setState(() {
       _draftQuotes[key] = [
         ...current,
-        PendingQuote(id: 'q-${++_quoteSeq}', label: label, text: trimmed),
+        PendingQuote(id: 'q-${++_quoteSeq}', label: label, text: raw),
       ];
     });
     _composerFocus.requestFocus();
@@ -3179,7 +3270,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   void _closeSearchPalette() {
     if (!_showSearchPalette) return;
     setState(() => _showSearchPalette = false);
-    _composerFocus.requestFocus();
+    _restoreComposer();
   }
 
   List<QuickPaletteCommand> _quickPaletteCommands() => [
@@ -3497,7 +3588,15 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
 /// Gesture-locked 0ms horizontal resize handle with persistent `resizeColumn`
 /// cursor and subtle active highlight.
 class _ResizeHandle extends StatefulWidget {
-  const _ResizeHandle({required this.onDelta, required this.onEnd});
+  const _ResizeHandle({
+    required this.onDelta,
+    required this.onEnd,
+    required this.onReset,
+    required this.onStart,
+  });
+
+  final VoidCallback onReset;
+  final VoidCallback onStart;
 
   final ValueChanged<double> onDelta;
   final VoidCallback onEnd;
@@ -3520,13 +3619,18 @@ class _ResizeHandleState extends State<_ResizeHandle> {
       onExit: (_) => setState(() => _hovered = false),
       child: GestureDetector(
         behavior: HitTestBehavior.translucent,
-        onHorizontalDragStart: (_) => setState(() => _dragging = true),
+        onDoubleTap: widget.onReset,
+        onHorizontalDragStart: (_) {
+          widget.onStart();
+          setState(() => _dragging = true);
+        },
         onHorizontalDragUpdate: (d) => widget.onDelta(d.delta.dx),
         onHorizontalDragEnd: (_) {
           setState(() => _dragging = false);
           widget.onEnd();
         },
         onHorizontalDragCancel: () {
+          if (!_dragging) return;
           setState(() => _dragging = false);
           widget.onEnd();
         },
