@@ -39,7 +39,7 @@ pub use permission::{
     OperationClass, PermissionAction, PermissionContext, PermissionDecision, PermissionOperation,
     PermissionReason, evaluate_permission,
 };
-pub use price_book::{EffectivePrice, PriceBook, PriceBookError, PricePriority};
+pub use price_book::{CatalogEntry, EffectivePrice, PriceBook, PriceBookError, PricePriority};
 pub use provider::{ByokError, ByokSseDecoder, ProviderEvent, ProviderFormat, StreamMetadata};
 pub use runtime_env::{
     RuntimeEnvError, WorkspaceRuntimeEnv, build_docker_argv, build_wsl_argv,
@@ -52,7 +52,8 @@ pub use stable_prefix::{
 pub use stop_hook::{
     BudgetReason, CheckCommand, CheckResult, CliObserver, HookLimits, HookOutcome, PinnedCli,
     PinnedVerifier, ProcessCommandRunner, SandboxCheck, SandboxHook, StopHook, StopHookError,
-    StopHookRunContext, StopHookRunIdentity, StopHookRunner, redact_line,
+    StopHookPreset, StopHookRunContext, StopHookRunIdentity, StopHookRunner, SuggestedPreset,
+    redact_line,
 };
 pub use web_tools::{
     BrowserInspectMode, BrowserInspectRequest, BrowserInspectResult, WebFetchRequest,

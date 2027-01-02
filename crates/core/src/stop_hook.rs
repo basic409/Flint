@@ -7,7 +7,6 @@ use flint_storage::{
     History, StopHookCheckRecord, StopHookCheckState, StopHookRunRecord, StopHookRunState,
 };
 use std::{
-    fs,
     io::{self, Read},
     path::{Component, Path},
     process::{Command, Stdio},
@@ -267,25 +266,6 @@ pub struct SuggestedPreset {
     pub enabled: bool,
 }
 
-fn is_regular_marker(root: &Path, name: &'static str) -> io::Result<bool> {
-    match fs::symlink_metadata(root.join(name)) {
-        Ok(meta) => {
-            // Windows reparse points are not necessarily symbolic links.
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
-                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return Ok(false);
-                }
-            }
-            Ok(meta.is_file())
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
-    }
-}
-
 impl StopHook {
     /// Suggest checks from root marker metadata only. Unlike the selectable
     /// sandbox presets, these do not scan subprojects or register any checks.
@@ -307,11 +287,17 @@ impl StopHook {
         ) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
+        // Bind all probes to the same directory even if a parent is renamed.
+        #[cfg(unix)]
+        let has = {
+            use flint_cli_host::unix_fs;
+            let dir = unix_fs::pin(&root)?;
+            move |name: &str| unix_fs::is_regular_file(&dir, name.as_ref())
+        };
+        #[cfg(not(unix))]
         let _guards = crate::path_guard::lock_directories(&root)?;
-        if !fs::symlink_metadata(&root)?.is_dir() {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        let has = |name| is_regular_marker(&root, name);
+        #[cfg(not(unix))]
+        let has = |name: &str| presets::is_regular_marker(&root.join(name));
         let mut suggestions = Vec::new();
         let mut add = |name, description, program, args: &'static [&'static str], trigger_files| {
             suggestions.push(SuggestedPreset {

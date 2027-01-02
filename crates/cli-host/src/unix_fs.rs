@@ -1,8 +1,8 @@
-//! Safe descriptor-relative operations for native edits. Each operation accepts
+//! Safe descriptor-relative operations for workspace files. Each operation accepts
 //! a single component, with no intermediate lookup relative to the process.
 use nix::{
     fcntl::{AtFlags, OFlag, openat, renameat},
-    sys::stat::{Mode, mkdirat},
+    sys::stat::{Mode, SFlag, fstatat, mkdirat},
     unistd::{UnlinkatFlags, linkat, unlinkat},
 };
 use std::{
@@ -34,6 +34,15 @@ pub fn pin(path: &Path) -> io::Result<File> {
         dir = directory(&dir, part.as_os_str())?;
     }
     Ok(dir)
+}
+
+/// Inspect only the directory entry. Never open a marker or follow a link.
+pub fn is_regular_file(parent: &File, name: &OsStr) -> io::Result<bool> {
+    match fstatat(parent, leaf(name)?, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFREG.bits()),
+        Err(nix::errno::Errno::ENOENT) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 pub fn create_directory(parent: &File, name: &OsStr) -> io::Result<File> {

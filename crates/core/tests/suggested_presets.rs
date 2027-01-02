@@ -12,8 +12,10 @@ fn root_only_suggestions_are_inert_and_explain_their_markers() -> io::Result<()>
     fs::write(root.join("yarn.lock"), [])?;
     assert!(StopHook::suggest_presets(root)?.is_empty());
 
+    fs::remove_dir(root.join("package.json"))?;
     for file in [
         "Cargo.toml",
+        "package.json",
         "pyproject.toml",
         "pytest.ini",
         "pubspec.yaml",
@@ -27,6 +29,12 @@ fn root_only_suggestions_are_inert_and_explain_their_markers() -> io::Result<()>
     let expected = [
         ("cargo", &["check"][..], &["Cargo.toml"][..]),
         ("cargo", &["test"], &["Cargo.toml"]),
+        ("yarn", &["test"], &["package.json", "yarn.lock"]),
+        (
+            "yarn",
+            &["run", "tsc", "--noEmit"],
+            &["package.json", "yarn.lock", "tsconfig.json"],
+        ),
         ("pytest", &[], &["pyproject.toml", "pytest.ini"]),
         ("flutter", &["analyze"], &["pubspec.yaml"]),
         ("flutter", &["test"], &["pubspec.yaml"]),
@@ -41,7 +49,7 @@ fn root_only_suggestions_are_inert_and_explain_their_markers() -> io::Result<()>
     }
     fs::remove_file(root.join("pyproject.toml"))?;
     assert_eq!(
-        StopHook::suggest_presets(root)?[2].trigger_files,
+        StopHook::suggest_presets(root)?[4].trigger_files,
         ["pytest.ini"]
     );
     Ok(())

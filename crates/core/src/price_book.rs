@@ -718,7 +718,7 @@ mod tests {
         // Model, context tokens, USD per million input, output, cache read and cache write.
         // A dash means the snapshot must omit the rate, including for unpriced cache reads.
         let cache = |price: &str| (price != "-").then(|| price.to_owned());
-        let cases = [
+        let mut cases = [
             ("gpt-4o", 128_000, "2.5", "10", "1.25", "-"),
             ("gpt-4o-2024-08-06", 128_000, "2.5", "10", "1.25", "-"),
             ("gpt-4o-2024-11-20", 128_000, "2.5", "10", "1.25", "-"),
@@ -962,8 +962,13 @@ mod tests {
             ("grok-4.6", 256_000, "2", "6", "0.5", "-"),
             ("grok-4.1-fast", 256_000, "0.2", "0.5", "0.05", "-"),
         ];
-        assert_eq!(PriceBook::catalog().len(), cases.len());
-        for (model, window, input, output, read, write) in cases {
+        // Compare every ID once. A duplicated fixture must not hide a missing model.
+        assert_eq!(cases.len(), 116);
+        let catalog = PriceBook::catalog();
+        assert_eq!(catalog.len(), cases.len());
+        cases.sort_unstable_by_key(|case| case.0);
+        for (row, (model, window, input, output, read, write)) in catalog.iter().zip(cases) {
+            assert_eq!(row.model, model);
             let tier = match model {
                 "gpt-5.4" | "gpt-5.4-2026-03-05" => Some((272_001, "5", "22.5", "0.5", "-")),
                 "gpt-5.4-pro" => Some((272_001, "60", "270", "-", "-")),
@@ -1043,6 +1048,10 @@ mod tests {
     #[test]
     fn unlisted_models_never_inherit_prices_or_windows_from_a_family() {
         for id in [
+            "unknown-model",
+            "gpt-4o-mini-custom",
+            "gemini-4-titanium",
+            "claude-mythos-5-2",
             "gpt-6",
             "gpt-6.3-custom",
             "deepseek-v4",
@@ -1068,67 +1077,12 @@ mod tests {
     }
 
     #[test]
-    fn references_are_exact_and_never_invent_missing_rates() {
-        for (model, price) in [
-            ("gpt-4o-mini", "0.15"),
-            ("gpt-6.3-astra", "8"),
-            ("openai/gpt-6.3-astra", "8"),
-            ("gpt-6.2-sol", "2"),
-            ("gpt-5.4", "2.5"),
-            ("gpt-5.5", "5"),
-            ("claude-sonnet-4-5", "3"),
-            ("claude-sonnet-5-6", "2"),
-            ("claude-opus-5-6", "4"),
-            ("anthropic/claude-opus-5-6", "4"),
-            ("deepseek-chat", "0.28"),
-            ("deepseek-v4.1-flash", "0.30"),
-            ("deepseek-v4-pro", "1.32"),
-            ("deepseek/deepseek-v4-pro", "1.32"),
-            ("gemini-2.5-pro", "1.25"),
-            ("gemini-3.8-flash", "0.75"),
-            ("gemini-4-hydrogen", "1.5"),
-            ("gemini-helium", "1.5"),
-            ("gemini-4-neon", "3"),
-            ("gemini-4-carbon", "4"),
-            ("gemini-4-argon", "4"),
-            ("qwen-plus", "0.4"),
-            ("qwen3.5-plus", "0.40"),
-            ("glm-5", "1"),
-            ("kimi-k3", "3"),
-            ("grok-4.7", "2"),
-        ] {
-            assert_eq!(
-                PriceBook::reference(model)
-                    .expect("reference")
-                    .input_price
-                    .as_deref(),
-                Some(price),
-                "model={model}"
-            );
+    fn unlisted_suffixes_never_fall_back_to_a_shorter_model_id() {
+        for row in PriceBook::catalog() {
+            let id = format!("{}/{}-unlisted", row.provider, row.model);
+            assert_eq!(PriceBook::reference(&id), None, "{id}");
+            assert_eq!(PriceBook::default_context_limit(&id), None, "{id}");
         }
-        assert_eq!(
-            PriceBook::default_context_limit("deepseek-v4-pro"),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            PriceBook::default_context_limit("openai/gpt-6.3-astra"),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            PriceBook::default_context_limit("claude-opus-5-6"),
-            Some(200_000)
-        );
-        assert_eq!(PriceBook::default_context_limit("kimi-k3"), Some(256_000));
-        assert_eq!(PriceBook::default_context_limit("unknown-model"), None);
-        assert!(PriceBook::reference("gpt-4o-mini-custom").is_none());
-        assert!(PriceBook::reference("gemini-4-titanium").is_none());
-        assert!(PriceBook::reference("claude-mythos-5-2").is_none());
-        assert!(
-            PriceBook::reference("qwen-plus")
-                .expect("qwen")
-                .cache_read_price
-                .is_none()
-        );
     }
 
     fn entry(

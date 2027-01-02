@@ -115,7 +115,7 @@ Future<DesktopReply> _command(DesktopCommand command) async =>
             provider: 'local',
             modelId: 'model',
             inputPrice: '0.1',
-            catalogVersion: 'text-usd-2026-12',
+            catalogVersion: 'text-usd-2027-01',
           ),
         ],
       ),

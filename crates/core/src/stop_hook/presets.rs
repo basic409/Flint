@@ -64,14 +64,19 @@ const TEMPLATES: &[Template] = &[
     },
 ];
 
+pub(super) fn is_regular_marker(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && !redirected(&meta)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 fn marker_path(project: &Path, template: &Template) -> io::Result<Option<PathBuf>> {
     for name in template.markers {
         let path = project.join(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() && !redirected(&meta) => return Ok(Some(path)),
-            Ok(_) => (),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => (),
-            Err(err) => return Err(err),
+        if is_regular_marker(&path)? {
+            return Ok(Some(path));
         }
     }
     Ok(None)

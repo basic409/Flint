@@ -166,6 +166,55 @@ fn one_token_cache_charges_and_unknown_categories_remain_distinct()
 }
 
 #[test]
+fn maximum_token_counts_keep_tier_and_cache_charges_exact() -> Result<(), AccountingError> {
+    let quote = PriceBook::reference("claude-sonnet-4-5").expect("tiered quote");
+    for (read, write, rate) in [(0, 0, "6"), (u32::MAX, 0, "0.6"), (0, u32::MAX, "7.5")] {
+        let counts = usage(u32::MAX, read, write, u32::MAX);
+        let cost = calculate_cost_snapshot(&counts, &quote, &usd())?;
+        let expected = Decimal::from(u32::MAX)
+            * (Decimal::from_str_exact(rate).expect("input") + Decimal::new(225, 1))
+            / Decimal::from(1_000_000);
+        assert_eq!(
+            Decimal::from_str_exact(&cost.original_cost.expect("priced")).expect("exact"),
+            expected
+        );
+    }
+    let mut invalid = usage(u32::MAX, u32::MAX, 0, 0);
+    invalid.cache_write_tokens = Some(1);
+    assert_eq!(
+        calculate_cost_snapshot(&invalid, &quote, &usd()),
+        Err(AccountingError::InconsistentUsage)
+    );
+    Ok(())
+}
+
+#[test]
+fn custom_cache_charges_cannot_silently_round_at_decimal_limits() {
+    let mut prices = PriceBook::reference("gpt-4o-mini").expect("quote");
+    let hit = usage(1, 1, 0, 0);
+    prices.cache_read_price = Some("12345678901234567890123456789.1".into());
+    assert_eq!(
+        calculate_cost_snapshot(&hit, &prices, &usd()),
+        Err(AccountingError::InvalidDecimal("cache read price"))
+    );
+
+    prices.cache_read_price = Some("1.0000000000000000000001".into());
+    let hits = usage(u32::MAX, u32::MAX, 0, 0);
+    assert_eq!(
+        calculate_cost_snapshot(&hits, &prices, &usd()),
+        Err(AccountingError::PrecisionLimit)
+    );
+
+    prices.input_price = Some("1".into());
+    prices.cache_read_price = Some("0.0000000000000000000001".into());
+    let mixed = usage(9_000_001, 1, 0, 0);
+    assert_eq!(
+        calculate_cost_snapshot(&mixed, &prices, &usd()),
+        Err(AccountingError::PrecisionLimit)
+    );
+}
+
+#[test]
 fn tier_threshold_includes_both_cache_categories_and_reprices_the_whole_request()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut prices = PriceBook::reference("claude-haiku-5-5").expect("base");
@@ -326,8 +375,10 @@ fn ignores_external_marker_links_and_redirected_subprojects() -> io::Result<()> 
             .args(["/D", "/C", "mklink", "/J", "redirect", r"..\other"])
             .output()?;
         assert!(result.status.success(), "junction creation failed");
-        assert!(StopHook::detect_presets(&root.join("redirect")).is_err());
-        assert!(StopHook::detect_presets(&root.join("redirect/nested")).is_err());
+        for path in ["redirect", "redirect/nested"] {
+            assert!(StopHook::detect_presets(&root.join(path)).is_err());
+            assert!(StopHook::suggest_presets(&root.join(path)).is_err());
+        }
     }
     let suggestions = StopHook::detect_presets(&root)?;
     assert_eq!(suggestions.len(), 1);
