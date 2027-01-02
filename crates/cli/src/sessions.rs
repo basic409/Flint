@@ -22,6 +22,102 @@ pub(super) fn chat_number(id: &str) -> Option<u32> {
     positive(id.strip_prefix("chat-")?)
 }
 
+pub(super) fn title(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()
+        && !value.starts_with("--")
+        && value.len() <= 128
+        && !value.contains(char::is_control))
+    .then(|| value.trim())
+}
+
+pub(super) struct Fork<'a> {
+    parent: &'a str,
+    turn: Option<u32>,
+    title: Option<&'a str>,
+    json: bool,
+}
+
+pub(super) fn parse_fork<'a>(parent: &'a str, mut args: &[&'a str]) -> Option<Fork<'a>> {
+    chat_number(parent)?;
+    let mut options = Fork {
+        parent,
+        turn: None,
+        title: None,
+        json: false,
+    };
+    while !args.is_empty() {
+        args = match args {
+            ["--turn", value, tail @ ..] if options.turn.is_none() => {
+                options.turn = Some(positive(value)?);
+                tail
+            }
+            ["--title", value, tail @ ..] if options.title.is_none() => {
+                options.title = Some(title(value)?);
+                tail
+            }
+            ["--json", tail @ ..] if !options.json => {
+                options.json = true;
+                tail
+            }
+            _ => return None,
+        };
+    }
+    Some(options)
+}
+
+pub(super) fn fork(
+    client: &mut LocalHistoryClient,
+    options: Fork<'_>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let parent = options.parent;
+    let reply = client.command(&Command::ForkSession {
+        session_id: parent.into(),
+        up_to_turn_number: options.turn,
+        title: options.title.map(str::to_owned),
+    });
+    if let Err(LocalIpcError::Backend(BackendError::Rejected { reason })) = &reply
+        && reason == "只能从已完成的轮次分叉，请检查轮次号"
+    {
+        return Err(failure(1, reason.clone()));
+    }
+    let Reply::Created { session } = reply? else {
+        return Err(LocalIpcError::InvalidFrame.into());
+    };
+    let id = session.session_id;
+    let turn = session
+        .forked_from_turn
+        .ok_or(LocalIpcError::InvalidFrame)?;
+    if chat_number(&id).is_none()
+        || id == parent
+        || session.parent_session_id.as_deref() != Some(parent)
+        || turn == 0
+        || options.turn.is_some_and(|n| n != turn)
+    {
+        return Err(LocalIpcError::InvalidFrame.into());
+    }
+    // Created carries the raw label. Only the report masks configured values.
+    // A failed read after the committed fork must not invite a second fork.
+    let title = match resolve(client, &id) {
+        Ok(chat) if chat.session_id == id && chat.label == session.label => field(chat.label),
+        _ => "[redacted]".into(),
+    };
+    if options.json {
+        return line(
+            out,
+            &serde_json::json!({
+                "ok": true, "session_id": id, "parent_session_id": parent, "forked_from_turn": turn, "title": title
+            }),
+        );
+    }
+    writeln!(
+        out,
+        "SESSION_ID\tPARENT_SESSION_ID\tFORKED_FROM_TURN\tTITLE"
+    )?;
+    writeln!(out, "{id}\t{parent}\t{turn}\t{title}")?;
+    Ok(())
+}
+
 pub(super) struct Catalog {
     archived: bool,
     before: Option<u32>,
