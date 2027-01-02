@@ -8,21 +8,16 @@ import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/session_controller.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/display_prefs.dart';
-import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/markdown.dart';
 import 'package:flint/ui/primitives.dart';
-import 'package:flint/ui/quick_palette.dart';
 import 'package:flint/ui/search_palette.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/shell.dart';
-import 'package:flint/ui/sidebar.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
-
-import 'control_matchers.dart';
 
 final _input = find.byKey(const ValueKey('search-palette-input'));
 final _palette = find.byType(FlintSearchPalette);
@@ -50,42 +45,36 @@ Future<void> _mount(
 
 Future<DisplayPrefs> _shell(
   WidgetTester tester, {
-  File? file,
-  int leftWidth = 248,
-  int rightWidth = 340,
+  Size size = const Size(1120, 800),
+  Brightness brightness = Brightness.light,
 }) async {
   await _mount(
     tester,
     FlintShell(
-      displayFile: file,
-      dark: false,
+      dark: brightness == Brightness.dark,
+      feedFactory: (meta) {
+        final feed = SessionFeed('', SessionCursor(sessionId: meta.sessionId));
+        unawaited(feed.close());
+        return feed;
+      },
       onToggleTheme: () {},
       command: (command) async => switch (command) {
         DesktopCommandSessions() => DesktopReplySessions(
-          settings: DesktopSettings(
-            providers: const [],
-            models: const [],
-            routing: const RoleRouting(),
-            leftWidth: leftWidth,
-            rightWidth: rightWidth,
+          settings: const DesktopSettings(
+            leftWidth: 248,
+            rightWidth: 340,
+            providers: [],
+            models: [],
+            routing: RoleRouting(),
           ),
-          workspaces: const [
-            _workspace,
-            Workspace(
-              workspaceId: 2,
-              name: 'BetaProject',
-              alias: '测试项目',
-              rootPath: 'beta',
-            ),
-          ],
+          workspaces: const [_workspace],
           sessions: [
-            for (final name in ['第一轮', '第二轮'])
-              ChatSession(
-                sessionId: name,
-                label: name,
-                workspaceId: 1,
-                after: WireU64('0'),
-              ),
+            ChatSession(
+              sessionId: 'read',
+              label: '阅读会话',
+              workspaceId: 1,
+              after: WireU64('0'),
+            ),
           ],
         ),
         DesktopCommandSearchHistory() => const DesktopReplySearchResults(
@@ -94,24 +83,17 @@ Future<DisplayPrefs> _shell(
         _ => const DesktopReplyAccepted(),
       },
     ),
+    size: size,
+    brightness: brightness,
   );
   return tester.widget<FlintDisplay>(find.byType(FlintDisplay).first).notifier!;
 }
 
-Future<void> _ctrlK(WidgetTester tester) async {
+Future<void> _ctrl(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
-  await tester.sendKeyEvent(LogicalKeyboardKey.keyK);
+  await tester.sendKeyEvent(key);
   await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
   await tester.pumpAndSettle();
-}
-
-Future<void> _run(WidgetTester tester, String query) async {
-  await _ctrlK(tester);
-  await tester.enterText(_input, query);
-  await tester.pump();
-  await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-  await tester.pumpAndSettle();
-  expect(_palette, findsNothing);
 }
 
 FlintSearchPalette _fixture({
@@ -121,18 +103,12 @@ FlintSearchPalette _fixture({
 }) => FlintSearchPalette(
   activeWorkspace: _workspace,
   commands: [
-    for (final (label, group, workspaceId) in [
-      ('新建会话', PaletteGroup.action, null),
-      ('打开设置', PaletteGroup.action, null),
-      ('项目会话', PaletteGroup.recent, 1),
-      ('其他会话', PaletteGroup.recent, 2),
-      ('Alpha', PaletteGroup.workspace, null),
-    ])
+    for (final label in ['新建会话', '打开设置', '项目会话', '其他会话'])
       QuickPaletteCommand(
         id: label,
         label: label,
-        group: group,
-        workspaceId: workspaceId,
+        shortcut: '',
+        keywords: label,
         icon: FlintGlyph.folder,
         onRun: () => run(label),
       ),
@@ -141,23 +117,6 @@ FlintSearchPalette _fixture({
   onSelectHit: (hit) => run(hit.title),
   onClose: close ?? () {},
 );
-
-void _expectFlat(WidgetTester tester) {
-  for (final box in tester.widgetList<DecoratedBox>(
-    find.byType(DecoratedBox),
-  )) {
-    final d = box.decoration;
-    if (d is BoxDecoration) {
-      expect(d.boxShadow, anyOf(isNull, isEmpty));
-      expect(d.gradient, isNull);
-    }
-  }
-  for (final region in tester.widgetList<MouseRegion>(
-    find.byType(MouseRegion),
-  )) {
-    expect(region.cursor, isControlCursor);
-  }
-}
 
 void _expectFullWidth(WidgetTester tester, Finder text) {
   final box = tester.renderObject<RenderBox>(text);
@@ -206,10 +165,6 @@ Future<DisplayPrefs> _transcript(
   return prefs;
 }
 
-List<String> _segments(PaletteMatch match) => [
-  for (final range in match.ranges) range.textInside(match.text),
-];
-
 void main() {
   group('Display preferences', () {
     late Directory dir;
@@ -221,35 +176,27 @@ void main() {
     });
     tearDown(() => dir.deleteSync(recursive: true));
 
-    test('a missing file uses comfortable and standard without writing', () {
+    test('a missing file uses standard size without writing', () {
       final prefs = DisplayPrefs(file: file);
-      expect(prefs.density, DisplayDensity.comfortable);
+
       expect(prefs.size.scale, 1);
       expect(file.existsSync(), isFalse);
     });
 
-    test(
-      'both fields survive a restart and only preferences are saved',
-      () async {
-        final prefs = DisplayPrefs(file: file)
-          ..update(size: ReadingSize.small, density: DisplayDensity.compact);
-        await prefs.saved;
-        expect(jsonDecode(file.readAsStringSync()), {
-          'density': 'compact',
-          'fontPercent': 92,
-        });
-        final restored = DisplayPrefs(file: file);
-        expect(restored.density, DisplayDensity.compact);
-        expect(restored.size.scale, .92);
-      },
-    );
+    test('only the font percentage is saved and survives a restart', () async {
+      final prefs = DisplayPrefs(file: file)..update(size: ReadingSize.small);
+      await prefs.saved;
+      expect(jsonDecode(file.readAsStringSync()), {'fontPercent': 92});
+      final restored = DisplayPrefs(file: file);
+
+      expect(restored.size.scale, .92);
+    });
 
     test(
       'rapid writes replace old JSON in order without leaving temporary files',
       () async {
         file.writeAsStringSync('{}');
         final prefs = DisplayPrefs(file: file)
-          ..toggleDensity()
           ..stepSize(-1)
           ..stepSize(1)
           ..stepSize(1);
@@ -257,36 +204,32 @@ void main() {
         expect(dir.listSync(), hasLength(1));
         final restored = DisplayPrefs(file: file);
         expect(restored.size.scale, 1.1);
-        expect(restored.density, DisplayDensity.compact);
       },
     );
 
     test('truncated, oversized, invalid UTF-8 and non-object JSON fall back safely', () {
       for (final raw in [
-        utf8.encode('{"density":'),
+        utf8.encode('{"fontPercent":'),
         utf8.encode('[]'),
         utf8.encode('null'),
-        utf8.encode('{"density":"compact"}${' ' * 1100}'),
+        utf8.encode('{"fontPercent":110}${' ' * 1100}'),
         [255, 254],
       ]) {
         file.writeAsBytesSync(raw);
         final prefs = DisplayPrefs(file: file);
-        expect(prefs.density, DisplayDensity.comfortable);
+
         expect(prefs.size, ReadingSize.standard);
       }
     });
 
-    test(
-      'only allowlisted values restore and invalid fields are independent',
-      () {
-        file.writeAsStringSync('{"density":"compact","fontPercent":999}');
-        expect(DisplayPrefs(file: file).size, ReadingSize.standard);
-        expect(DisplayPrefs(file: file).density, DisplayDensity.compact);
-        file.writeAsStringSync('{"density":false,"fontPercent":110}');
-        expect(DisplayPrefs(file: file).density, DisplayDensity.comfortable);
-        expect(DisplayPrefs(file: file).size, ReadingSize.large);
-      },
-    );
+    test('old density values are ignored and only supported sizes restore', () {
+      file.writeAsStringSync('{"density":"compact","fontPercent":999}');
+      expect(DisplayPrefs(file: file).size, ReadingSize.standard);
+
+      file.writeAsStringSync('{"density":false,"fontPercent":110}');
+
+      expect(DisplayPrefs(file: file).size, ReadingSize.large);
+    });
 
     test(
       'write failure preserves the destination, cleans up and can be retried',
@@ -294,15 +237,15 @@ void main() {
         final target = Directory(file.path)..createSync();
         var failed = 0;
         final prefs = DisplayPrefs(file: file, onSaveError: () => failed++)
-          ..toggleDensity();
+          ..stepSize(-1);
         await prefs.saved;
         expect(failed, 1);
         expect(target.existsSync(), isTrue);
         expect(dir.listSync(), hasLength(1));
         target.deleteSync();
-        prefs.stepSize(1);
+        prefs.stepSize(2);
         await prefs.saved;
-        expect(DisplayPrefs(file: file).density, DisplayDensity.compact);
+        expect(DisplayPrefs(file: file).size, ReadingSize.large);
       },
     );
 
@@ -313,42 +256,41 @@ void main() {
         final path = File('${file.path}/prefs.json');
         var failures = 0;
         final prefs = DisplayPrefs(file: path, onSaveError: () => failures++)
-          ..update(size: ReadingSize.large, density: DisplayDensity.compact);
+          ..update(size: ReadingSize.large);
         await prefs.saved;
         expect(failures, 1);
         expect(file.readAsStringSync(), 'existing file');
         expect(prefs.size, ReadingSize.large);
-        expect(prefs.density, DisplayDensity.compact);
+
         final restored = DisplayPrefs(file: path);
         expect(restored.size, ReadingSize.standard);
-        expect(restored.density, DisplayDensity.comfortable);
       },
     );
 
     test(
       'disposal drains pending writes without calling the closed window',
       () async {
-        final prefs = DisplayPrefs(file: file)..toggleDensity();
+        final prefs = DisplayPrefs(file: file)..stepSize(-1);
         final saving = prefs.saved;
-        prefs.stepSize(1);
+        prefs.stepSize(2);
         prefs.dispose();
         await saving;
         final restored = DisplayPrefs(file: file);
         addTearDown(restored.dispose);
-        expect(restored.density, DisplayDensity.compact);
+
         expect(restored.size, ReadingSize.large);
 
         var failures = 0;
         final blocked = DisplayPrefs(
           file: File('${file.path}/prefs.json'),
           onSaveError: () => failures++,
-        )..toggleDensity();
-        final lateToggle = blocked.toggleDensity;
+        )..stepSize(-1);
+        final lateStep = blocked.stepSize;
         blocked.dispose();
         await blocked.saved;
         expect(failures, 0);
-        lateToggle();
-        expect(blocked.density, DisplayDensity.compact);
+        lateStep(1);
+        expect(blocked.size, ReadingSize.small);
       },
     );
 
@@ -365,143 +307,115 @@ void main() {
     });
   });
 
-  group('Local matching', () {
-    test('blank queries do not highlight and metacharacters are literal', () {
-      final blank = matchPalette('打开设置', ' \t\n ')!;
-      expect(blank.ranges, isEmpty);
-      expect(blank.text, '打开设置');
-      for (final query in [r'[.*+?(', r'\', r'^$|{}', '👩‍💻']) {
-        expect(_segments(matchPalette('前缀$query 后缀', query)!), [query]);
-        expect(matchPalette('打开设置', query), isNull);
+  for (final brightness in Brightness.values) {
+    final palette = brightness == Brightness.light
+        ? FlintPalette.light
+        : FlintPalette.dark;
+    for (final viewport in const [Size(960, 680), Size(1440, 900)]) {
+      for (final (size, key) in [
+        (ReadingSize.small, LogicalKeyboardKey.minus),
+        (ReadingSize.standard, LogicalKeyboardKey.digit0),
+        (ReadingSize.large, LogicalKeyboardKey.equal),
+      ]) {
+        testWidgets(
+          'Reading ${size.percent}% keeps the document and composer aligned at $viewport in $brightness',
+          (tester) async {
+            final prefs = await _shell(
+              tester,
+              size: viewport,
+              brightness: brightness,
+            );
+            await tester.tap(find.text('阅读会话'));
+            await tester.pumpAndSettle();
+            final composer = tester.widget<FlintComposer>(
+              find.byType(FlintComposer),
+            );
+            composer.session!.synchronize(
+              const HistoryPage(
+                sessionId: 'read',
+                turns: [
+                  HistoryTurn(
+                    number: 1,
+                    userText: '阅读问题',
+                    assistantText: '回答正文',
+                    artifacts: [],
+                  ),
+                ],
+              ),
+            );
+            await tester.pumpAndSettle();
+            final card = find.byKey(const ValueKey('composer-card'));
+            final original = tester.getRect(card);
+            if (size == ReadingSize.standard) {
+              await _ctrl(tester, LogicalKeyboardKey.equal);
+            }
+            await _ctrl(tester, key);
+            expect(prefs.size, size);
+            final bounds = tester.getRect(card);
+            expect(bounds, original);
+            expect(bounds.bottom, viewport.height - 22);
+            expect(bounds.width, viewport.width == 1440 ? 780 : lessThan(780));
+            final surface =
+                tester.widget<AnimatedContainer>(card).decoration!
+                    as BoxDecoration;
+            expect(surface.border, palette.hairline);
+            final prompt = find.text('阅读问题');
+            final reply = find.text('回答正文');
+            expect(tester.getTopLeft(prompt).dx, bounds.left + 16);
+            expect(tester.getTopLeft(reply).dx, bounds.left);
+            expect(
+              tester.widget<Text>(reply).textSpan!.style!.fontSize,
+              closeTo(15 * size.scale, .001),
+            );
+            expect(tester.takeException(), isNull);
+          },
+        );
       }
-      final paste = 'a' * 100000;
-      expect(matchPalette(paste, paste), isNull);
-      expect(matchPalette('测' * 86, '测' * 86), isNull);
-      expect(matchPalette('字号+', '+')?.text, '字号+');
-    });
-
-    test('English initials recognize camel case and separate words', () {
-      expect(_segments(matchPalette('FlintSearch Panel', 'FsP')!), [
-        'F',
-        'S',
-        'P',
-      ]);
-    });
-
-    test('subsequence uses the original offsets after emoji and groups adjacent matches', () {
-      expect(_segments(matchPalette('🚀Settings', 'Stgs')!), ['S', 't', 'gs']);
-      expect(matchPalette('Settings', 'gst'), isNull);
-    });
-
-    test('literal Chinese outranks scattered characters', () {
-      final direct = matchPalette('界面密度', '密度')!;
-      expect(direct.score, greaterThan(matchPalette('密集程度', '密度')!.score));
-      expect(_segments(direct), ['密度']);
-    });
-
-    test('pinyin and initials map back to Chinese glyphs', () {
-      expect(_segments(matchPalette('切换界面密度', 'Mi Du')!), ['密度']);
-      expect(_segments(matchPalette('打开设置', 'dksz')!), ['打开设置']);
-      expect(_segments(matchPalette('测试项目', 'csxm')!), ['测试项目']);
-    });
-
-    test('aliases match independently and show the actual hit', () {
-      const aliases = ['zoom in', 'larger'];
-      expect(_segments(matchPalette('增大字号', 'zi', aliases: aliases)!), ['字']);
-      expect(_segments(matchPalette('增大字号', 'zoom', aliases: aliases)!), [
-        'zoom',
-      ]);
-      expect(matchPalette('增大字号', 'zoomlarger', aliases: aliases), isNull);
-    });
-  });
-
-  testWidgets(
-    'settings apply to the current sidebar and retain the title bar height',
-    (tester) async {
-      final prefs = await _shell(tester);
-      final bar = find.byKey(const ValueKey('global-search-toggle'));
-      final pill = find.byKey(const ValueKey('sidebar-active-pill'));
-      final oldButton = tester.getSize(bar);
-      double step() =>
-          tester.getCenter(find.text('第二轮')).dy -
-          tester.getCenter(find.text('第一轮')).dy;
-      final before = step();
-      expect(tester.getSize(pill).height, 38);
-      await tester.tap(find.text('设置'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('常规与快捷键'));
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('紧凑'));
-      await tester.pumpAndSettle();
-      expect(prefs.density, DisplayDensity.compact);
-      expect(step(), lessThan(before));
-      expect(tester.getSize(pill).height, 31);
-      await tester.tap(find.text('大 (110%)'));
-      await tester.pumpAndSettle();
-      expect(prefs.size, ReadingSize.large);
-      expect(tester.getSize(bar), oldButton);
-      _expectFlat(tester);
-    },
-  );
-
-  testWidgets('narrow general settings keep the size choices accessible', (
-    tester,
-  ) async {
-    final prefs = DisplayPrefs();
-    addTearDown(prefs.dispose);
-    await _mount(
-      tester,
-      FlintSettings(
-        displayPrefs: prefs,
-        settings: const DesktopSettings(
-          providers: [],
-          models: [],
-          routing: RoleRouting(),
-          leftWidth: 248,
-          rightWidth: 340,
-        ),
-        dark: false,
-        onToggleTheme: () {},
-        onCommand: (_) async => const DesktopReplyAccepted(),
-        onSettingsUpdated: (_) {},
-        onClose: () {},
-      ),
-      size: const Size(480, 520),
-    );
-    await tester.tap(find.text('常规与快捷键'));
-    await tester.pumpAndSettle();
-    final small = find.text('小 (92%)');
-    await tester.ensureVisible(small);
-    await tester.tap(small);
-    await tester.pumpAndSettle();
-    expect(prefs.size, ReadingSize.small);
-    for (final width in [400.0, 580.0, 720.0]) {
-      await tester.binding.setSurfaceSize(Size(width, 540));
-      await tester.pumpAndSettle();
-      for (final label in ['小 (92%)', '标准 (100%)', '大 (110%)']) {
-        _expectFullWidth(tester, find.text(label));
-      }
-      final large = find.text('大 (110%)');
-      await tester.ensureVisible(large);
-      await tester.pumpAndSettle();
-      expect(large.hitTestable(), findsOneWidget);
-      await tester.tap(large);
-      await tester.pumpAndSettle();
-      expect(prefs.size, ReadingSize.large);
     }
-    expect(tester.takeException(), isNull);
-  });
 
-  testWidgets('bubble padding and turn gap shrink immediately', (tester) async {
-    final prefs = await _transcript(tester);
-    double gap() =>
-        tester.getTopLeft(find.text('正文内容')).dy -
-        tester.getTopLeft(find.text('请看这段代码')).dy;
-    final before = gap();
-    prefs.toggleDensity();
-    await tester.pumpAndSettle();
-    expect(gap(), lessThan(before));
-  });
+    testWidgets(
+      'Diff additions and removals retain their colors across reading sizes in $brightness',
+      (tester) async {
+        final prefs = DisplayPrefs();
+        addTearDown(prefs.dispose);
+        await _mount(
+          tester,
+          Scaffold(
+            body: FlintDisplay(
+              notifier: prefs,
+              child: const FlintDiffView(text: '@@ -10,1 +10,1 @@\n-old\n+new'),
+            ),
+          ),
+          brightness: brightness,
+        );
+        for (final size in ReadingSize.values) {
+          prefs.update(size: size);
+          await tester.pumpAndSettle();
+          for (final (line, fg, bg) in [
+            ('-old', palette.diffDelFg, palette.diffDelBg),
+            ('+new', palette.diffAddFg, palette.diffAddBg),
+          ]) {
+            final text = find.text(line);
+            final style = tester.widget<Text>(text).style!;
+            expect(style.color, fg);
+            expect(style.fontSize, closeTo(12 * size.scale, .001));
+            expect(
+              find.ancestor(
+                of: text,
+                matching: find.byWidgetPredicate(
+                  (widget) =>
+                      widget is DecoratedBox &&
+                      widget.decoration == BoxDecoration(color: bg),
+                ),
+              ),
+              findsOneWidget,
+            );
+          }
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+  }
 
   testWidgets('large text keeps list markers and code line numbers intact', (
     tester,
@@ -571,7 +485,7 @@ void main() {
         expect(user.style!.fontSize, closeTo(15 * size.scale, .001));
         expect(
           code.textSpan!.style!.fontSize,
-          closeTo(12.5 * size.scale, .001),
+          closeTo(13.5 * size.scale, .001),
         );
         expect(tester.getSize(copy), before);
         expect(tester.takeException(), isNull);
@@ -579,109 +493,11 @@ void main() {
     },
   );
 
-  testWidgets('Ctrl+K exposes all groups and runs all four reading commands', (
-    tester,
-  ) async {
-    final prefs = await _shell(tester);
-    await _ctrlK(tester);
-    for (final group in PaletteGroup.values) {
-      expect(find.text(group.label), findsOneWidget);
-    }
-    await tester.sendKeyEvent(LogicalKeyboardKey.escape);
-    await tester.pumpAndSettle();
-    await _run(tester, 'midu');
-    expect(prefs.density, DisplayDensity.compact);
-    await _run(tester, '增大字号');
-    expect(prefs.size, ReadingSize.large);
-    await _run(tester, 'zoom out');
-    expect(prefs.size, ReadingSize.standard);
-    await _run(tester, '减小');
-    expect(prefs.size, ReadingSize.small);
-    await _run(tester, '重置字号');
-    expect(prefs.size, ReadingSize.standard);
-  });
-
-  testWidgets(
-    'switching by workspace name selects the alias and keeps the draft',
-    (tester) async {
-      await _shell(tester);
-      final field = find.descendant(
-        of: find.byType(FlintComposer),
-        matching: find.byType(TextField),
-      );
-      await tester.enterText(field, '当前草稿');
-      await _run(tester, 'BetaProject');
-      expect(find.text('在 测试项目 中开始工作'), findsOneWidget);
-      expect(tester.widget<TextField>(field).controller!.text, '当前草稿');
-    },
-  );
-
-  testWidgets(
-    'a pinyin hit highlights the matching fragment, leaving other glyphs plain',
-    (tester) async {
-      await _mount(tester, _fixture(run: (_) {}));
-      await tester.enterText(_input, 'shezhi');
-      await tester.pumpAndSettle();
-      final label = tester.widget<Text>(find.text('打开设置'));
-      final spans = (label.textSpan! as TextSpan).children!
-          .whereType<TextSpan>();
-      expect(
-        spans.where((s) => s.style?.backgroundColor != null).single.text,
-        '设置',
-      );
-      expect(spans.first.text, '打开');
-      expect(find.text('新建会话'), findsNothing);
-    },
-  );
-
-  testWidgets('Up wraps to the last workspace and scrolls it into view', (
-    tester,
-  ) async {
-    String? ran;
-    await _mount(
-      tester,
-      _fixture(run: (value) => ran = value),
-      size: const Size(340, 230),
-    );
-    await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
-    await tester.pumpAndSettle();
-    expect(find.text('Alpha').hitTestable(), findsOneWidget);
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    expect(ran, 'Alpha');
-  });
-
-  testWidgets(
-    'Down wraps across groups and numpad Enter runs the first action',
-    (tester) async {
-      String? ran;
-      await _mount(tester, _fixture(run: (value) => ran = value));
-      for (var i = 0; i < 5; i++) {
-        await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-        await tester.pump();
-      }
-      await tester.sendKeyEvent(LogicalKeyboardKey.numpadEnter);
-      expect(ran, '新建会话');
-    },
-  );
-
-  testWidgets(
-    'navigation skips group headings and activates a recent session',
-    (tester) async {
-      String? ran;
-      await _mount(tester, _fixture(run: (value) => ran = value));
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
-      await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-      expect(ran, '项目会话');
-    },
-  );
-
   testWidgets(
     'Esc closes without running a command and returns to the composer',
     (tester) async {
       await _shell(tester);
-      await _ctrlK(tester);
+      await _ctrl(tester, LogicalKeyboardKey.keyK);
       expect(_input, findsOneWidget);
       await tester.sendKeyEvent(LogicalKeyboardKey.escape);
       await tester.pumpAndSettle();
@@ -698,11 +514,11 @@ void main() {
     tester,
   ) async {
     final prefs = await _shell(tester);
-    await _ctrlK(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
     const composing = TextEditingValue(
-      text: 'midu',
-      selection: TextSelection.collapsed(offset: 4),
-      composing: TextRange(start: 0, end: 4),
+      text: '设置',
+      selection: TextSelection.collapsed(offset: 2),
+      composing: TextRange(start: 0, end: 2),
     );
     tester.testTextInput.updateEditingValue(composing);
     await tester.pump();
@@ -716,10 +532,10 @@ void main() {
       await tester.sendKeyEvent(key);
       await tester.pump();
     }
-    await _ctrlK(tester);
+    await _ctrl(tester, LogicalKeyboardKey.keyK);
     expect(_palette, findsOneWidget);
     expect(tester.widget<TextField>(_input).controller!.value, composing);
-    expect(prefs.density, DisplayDensity.comfortable);
+    expect(prefs.size, ReadingSize.standard);
     tester.testTextInput.updateEditingValue(
       composing.copyWith(composing: TextRange.empty),
     );
@@ -727,34 +543,7 @@ void main() {
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
     await tester.pumpAndSettle();
     expect(_palette, findsNothing);
-    expect(prefs.density, DisplayDensity.compact);
-  });
-
-  testWidgets('workspace scope filters recent sessions and history together', (
-    tester,
-  ) async {
-    int? scope;
-    String? ran;
-    await _mount(
-      tester,
-      _fixture(
-        run: (v) => ran = v,
-        search: (query, id) async {
-          scope = id;
-          return [_hit];
-        },
-      ),
-    );
-    await tester.tap(find.text('全部'));
-    await tester.pumpAndSettle();
-    expect(find.text('其他会话'), findsNothing);
-    expect(find.text('项目会话'), findsOneWidget);
-    await tester.enterText(_input, '没有本地匹配');
-    await tester.pump(const Duration(milliseconds: 180));
-    await tester.pumpAndSettle();
-    expect(scope, 1);
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    expect(ran, '历史命中');
+    expect(find.byType(FlintSettings), findsOneWidget);
   });
 
   testWidgets(
@@ -770,9 +559,7 @@ void main() {
         ),
       );
       await tester.pump();
-      final selected = find.byWidgetPredicate(
-        (w) => w is Semantics && w.properties.selected == true,
-      );
+
       for (final key in [
         LogicalKeyboardKey.arrowDown,
         LogicalKeyboardKey.enter,
@@ -782,8 +569,8 @@ void main() {
         await tester.sendKeyEvent(key);
         await tester.pump();
         expect(
-          find.descendant(of: selected, matching: find.text('新建会话')),
-          findsOneWidget,
+          tester.widget<TextField>(_input).controller!.value.composing,
+          const TextRange(start: 0, end: 2),
         );
         expect(ran, isEmpty);
       }
@@ -898,7 +685,7 @@ void main() {
     await tester.enterText(_input, '不存在的命令');
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pumpAndSettle();
-    expect(find.text('没有找到匹配的内容'), findsOneWidget);
+    expect(find.text('没有匹配的历史记录或命令'), findsOneWidget);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowUp);
     await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
@@ -919,11 +706,11 @@ void main() {
     pending.complete([_hit]);
     await tester.pumpAndSettle();
     expect(find.text('历史命中'), findsNothing);
-    expect(find.text('快捷操作'), findsOneWidget);
+    expect(find.text('快捷命令'), findsOneWidget);
   });
 
   testWidgets(
-    'history arrival leaves the keyboard selection on the same session',
+    'history arrival leaves the keyboard selection on the same command',
     (tester) async {
       final pending = Completer<List<SearchHit>>();
       String? ran;
@@ -942,86 +729,4 @@ void main() {
       expect(ran, '项目会话');
     },
   );
-
-  testWidgets(
-    'the narrow shell restores compact large settings before opening the palette',
-    (tester) async {
-      final dir = Directory('build').createTempSync('display-shell-');
-      addTearDown(() => dir.deleteSync(recursive: true));
-      final file = File('${dir.path}/prefs.json')
-        ..writeAsStringSync('{"density":"compact","fontPercent":110}');
-      final prefs = await _shell(tester, file: file);
-      await tester.binding.setSurfaceSize(const Size(480, 530));
-      await tester.pumpAndSettle();
-      expect(prefs.size, ReadingSize.large);
-      expect(
-        tester
-            .getSize(find.byKey(const ValueKey('sidebar-active-pill')))
-            .height,
-        31,
-      );
-      await _ctrlK(tester);
-      final initialY = tester.getTopLeft(_input).dy;
-      await tester.enterText(_input, '密度');
-      await tester.pumpAndSettle();
-      expect(tester.getTopLeft(_input).dy, initialY);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  testWidgets(
-    'maximal saved panel widths leave room for narrow window commands',
-    (tester) async {
-      final prefs = await _shell(tester, leftWidth: 360, rightWidth: 520);
-      final toggle = find.byKey(const ValueKey('global-search-toggle'));
-      final original = tester.element(toggle);
-      prefs.update(density: DisplayDensity.compact, size: ReadingSize.large);
-      await tester.binding.setSurfaceSize(const Size(480, 550));
-      await tester.pumpAndSettle();
-      expect(tester.takeException(), isNull);
-      await _run(tester, '打开右侧检查器');
-      expect(find.text('检查器').hitTestable(), findsOneWidget);
-      expect(tester.takeException(), isNull);
-      for (final width in [400.0, 1280.0, 800.0, 480.0]) {
-        await tester.binding.setSurfaceSize(Size(width, 550));
-        await tester.pumpAndSettle();
-        expect(tester.element(toggle), same(original));
-        if (width == 1280) {
-          expect(tester.getSize(find.byType(FlintSidebar)).width, 360);
-          expect(tester.getSize(find.byType(FlintInspector)).width, 520);
-        }
-        expect(find.text('检查器').hitTestable(), findsOneWidget);
-        expect(tester.takeException(), isNull);
-      }
-      await _run(tester, '关闭右侧检查器');
-      expect(toggle.hitTestable(), findsOneWidget);
-      expect(tester.takeException(), isNull);
-    },
-  );
-
-  for (final brightness in Brightness.values) {
-    testWidgets(
-      'narrow palette is flat, neutral and overflow-free in $brightness',
-      (tester) async {
-        await _mount(
-          tester,
-          _fixture(run: (_) {}),
-          brightness: brightness,
-          size: const Size(290, 300),
-        );
-        await tester.enterText(_input, '设置');
-        await tester.pumpAndSettle();
-        _expectFlat(tester);
-        for (final box in tester.widgetList<DecoratedBox>(
-          find.descendant(of: _palette, matching: find.byType(DecoratedBox)),
-        )) {
-          if (box.decoration case BoxDecoration(color: final color?)) {
-            expect(color.r, color.g);
-            expect(color.g, color.b);
-          }
-        }
-        expect(tester.takeException(), isNull);
-      },
-    );
-  }
 }

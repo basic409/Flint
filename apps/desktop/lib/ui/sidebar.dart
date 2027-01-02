@@ -182,17 +182,6 @@ class FlintSidebarState extends State<FlintSidebar>
   int _pillFlight = 0;
   bool _hasPill = false;
   bool _pendingFollow = false;
-  bool _compact = false;
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final compact = FlintDisplay.compactOf(context);
-    if (_compact != compact) {
-      _compact = compact;
-      _scheduleMeasure(animate: false);
-    }
-  }
 
   @override
   void initState() {
@@ -540,7 +529,6 @@ class FlintSidebarState extends State<FlintSidebar>
         _ActionItem(
           label: '删除会话',
           icon: FlintGlyph.trash,
-          danger: true,
           availability: (
             changes: _actionRevision,
             reason: () => _sessionReason(s.sessionId, '删除会话'),
@@ -688,7 +676,7 @@ class FlintSidebarState extends State<FlintSidebar>
             left: 0,
             right: 0,
             top: 0,
-            height: FlintDisplay.sessionHeight(context),
+            height: 38,
             child: IgnorePointer(
               child: AnimatedBuilder(
                 animation: _pillY,
@@ -704,8 +692,8 @@ class FlintSidebarState extends State<FlintSidebar>
                       child: Align(
                         alignment: Alignment.centerLeft,
                         child: Container(
-                          width: 3,
-                          height: 18,
+                          width: 2,
+                          height: 14,
                           margin: const EdgeInsets.only(left: 5),
                           decoration: BoxDecoration(
                             color: p.accent,
@@ -847,7 +835,10 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
     return Center(
       child: Material(
         color: p.popover,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: p.divider),
+        ),
         child: SizedBox(
           width: 380,
           child: Padding(
@@ -924,18 +915,16 @@ final class _ActionItem {
     required this.label,
     required this.icon,
     required this.onTap,
-    this.danger = false,
     this.availability,
   });
 
   final String label;
   final FlintGlyph icon;
   final VoidCallback onTap;
-  final bool danger;
   final _ActionAvailability? availability;
 }
 
-/// Anchored, borderless, zero-shadow action popover matching `FlintPopoverMenu`.
+/// Anchored action popover matching `FlintPopoverMenu`.
 void _showFlintActionMenu({
   required BuildContext context,
   required Offset anchor,
@@ -950,6 +939,12 @@ void _showFlintActionMenu({
       items: items,
       onDismiss: () {
         if (entry.mounted) entry.remove();
+        if (context.mounted) {
+          context
+              .getInheritedWidgetOfExactType<FlintMenuFocus>()
+              ?.target
+              ?.requestFocus();
+        }
       },
     ),
   );
@@ -975,8 +970,8 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
     with SingleTickerProviderStateMixin {
   late final AnimationController _anim = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 145),
-    reverseDuration: const Duration(milliseconds: 105),
+    duration: FlintMotion.menuOpen,
+    reverseDuration: FlintMotion.menuClose,
   );
   late final CurvedAnimation _curved = CurvedAnimation(
     parent: _anim,
@@ -1084,9 +1079,7 @@ class _ActionMenuOverlayState extends State<_ActionMenuOverlay>
                 opacity: _curved,
                 child: Material(
                   color: p.popover,
-                  borderRadius: BorderRadius.circular(
-                    FlintButtonSize.radius + 5,
-                  ),
+                  shape: p.popoverShape(FlintButtonSize.radius + 5),
                   clipBehavior: Clip.antiAlias,
                   child: Padding(
                     padding: const EdgeInsets.all(5),
@@ -1150,14 +1143,14 @@ class _ActionMenuRow extends StatelessWidget {
 
   Widget _enabled(BuildContext context) {
     final p = FlintPalette.of(context);
-    final fg = item.danger ? p.dangerFg : p.fg;
+    final fg = p.fg;
     final row = SizedBox(
       height: 32,
       child: TextButton(
         autofocus: autofocus,
         onPressed: onTap,
         style: ButtonStyle(
-          animationDuration: FlintMotion.instant,
+          animationDuration: FlintMotion.resolve(context, FlintMotion.press),
           padding: const WidgetStatePropertyAll(
             EdgeInsets.symmetric(horizontal: 10),
           ),
@@ -1172,7 +1165,6 @@ class _ActionMenuRow extends StatelessWidget {
             if (!pressed && !states.contains(WidgetState.hovered)) {
               return Colors.transparent;
             }
-            if (item.danger) return p.dangerBg;
             return pressed ? p.popoverActive : p.popoverHover;
           }),
           side: const WidgetStatePropertyAll(BorderSide.none),
@@ -1197,7 +1189,7 @@ class _ActionMenuRow extends StatelessWidget {
         ),
       ),
     );
-    return FlintFocusHighlight(radius: 7, child: row);
+    return FlintFocusRing(radius: 7, child: row);
   }
 }
 
@@ -1214,7 +1206,7 @@ class _NewSessionButton extends StatelessWidget {
       child: TextButton(
         onPressed: onPressed,
         style: ButtonStyle(
-          animationDuration: FlintMotion.instant,
+          animationDuration: FlintMotion.resolve(context, FlintMotion.press),
           padding: const WidgetStatePropertyAll(
             EdgeInsets.symmetric(horizontal: 14),
           ),
@@ -1265,7 +1257,7 @@ class _NewSessionButton extends StatelessWidget {
         ),
       ),
     );
-    return FlintFocusHighlight(radius: 10, child: button);
+    return FlintFocusRing(radius: 10, child: button);
   }
 }
 
@@ -1317,7 +1309,7 @@ class _SidebarAction extends StatelessWidget {
     selected: selected,
     expanded: expanded,
     hint: onMenu == null ? null : '按 Shift+F10 打开操作菜单',
-    child: FlintFocusHighlight(
+    child: FlintFocusRing(
       radius: expanded == null ? 9 : 7,
       child: Focus(
         onKeyEvent: _onKey,
@@ -1443,14 +1435,13 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final compact = FlintDisplay.compactOf(context);
     final canCreate = widget.workspace != null && widget.onNewSession != null;
     final hasMenu =
         widget.workspace != null &&
         (widget.onRenameWorkspace != null ||
             widget.onRequestRemoveWorkspace != null);
     return Padding(
-      padding: EdgeInsets.only(bottom: compact ? 6 : 12),
+      padding: const EdgeInsets.only(bottom: 12),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
@@ -1463,11 +1454,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
               onTap: widget.onToggle,
               onMenu: hasMenu || canCreate ? _openWorkspaceMenu : null,
               child: Container(
-                height:
-                    (compact
-                            ? FlintButtonSize.compact
-                            : FlintButtonSize.standard)
-                        .height,
+                height: FlintButtonSize.standard.height,
                 clipBehavior: Clip.antiAlias,
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
@@ -1590,10 +1577,10 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
             expanded: widget.expanded,
             onTick: widget.onAccordionTick,
             child: Padding(
-              padding: EdgeInsets.only(top: compact ? 2 : 5),
+              padding: const EdgeInsets.only(top: 5),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: compact ? 1 : 3,
+                spacing: 3,
                 children: [
                   if (widget.sessions.isEmpty)
                     Padding(
@@ -1681,7 +1668,6 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final compact = FlintDisplay.compactOf(context);
     return Padding(
       padding: const EdgeInsets.only(top: 6, bottom: 6),
       child: Column(
@@ -1695,11 +1681,7 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
               expanded: widget.expanded,
               onTap: widget.onToggle,
               child: Container(
-                height:
-                    (compact
-                            ? FlintButtonSize.compact
-                            : FlintButtonSize.standard)
-                        .height,
+                height: FlintButtonSize.standard.height,
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
@@ -1747,10 +1729,10 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
             expanded: widget.expanded,
             onTick: widget.onAccordionTick,
             child: Padding(
-              padding: EdgeInsets.only(top: compact ? 2 : 5),
+              padding: const EdgeInsets.only(top: 5),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
-                spacing: compact ? 1 : 3,
+                spacing: 3,
                 children: [
                   if (widget.loading)
                     Padding(
@@ -1861,13 +1843,12 @@ class _SessionTileState extends State<_SessionTile> {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final compact = FlintDisplay.compactOf(context);
     if (widget.editing &&
         widget.renameController != null &&
         widget.renameFocus != null) {
       return Container(
-        height: FlintDisplay.sessionHeight(context),
-        padding: EdgeInsets.only(left: compact ? 10 : 16, right: 8),
+        height: 38,
+        padding: const EdgeInsets.only(left: 16, right: 8),
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: p.elevated,
@@ -1891,10 +1872,10 @@ class _SessionTileState extends State<_SessionTile> {
               color: p.fg,
             ),
             cursorColor: p.accent,
-            decoration: InputDecoration(
+            decoration: const InputDecoration(
               isDense: true,
               border: InputBorder.none,
-              contentPadding: EdgeInsets.symmetric(vertical: compact ? 3 : 6),
+              contentPadding: EdgeInsets.symmetric(vertical: 6),
             ),
             onSubmitted: (_) => widget.onCommitRename?.call(),
             onTapOutside: (_) => widget.onCommitRename?.call(),
@@ -1914,7 +1895,7 @@ class _SessionTileState extends State<_SessionTile> {
         onTap: widget.onTap,
         onMenu: hasActions ? _openMenu : null,
         child: Container(
-          height: FlintDisplay.sessionHeight(context),
+          height: 38,
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
             color: !widget.selected && _hovered ? p.hover : null,
@@ -1925,7 +1906,7 @@ class _SessionTileState extends State<_SessionTile> {
             children: [
               Padding(
                 padding: EdgeInsets.only(
-                  left: compact ? 12 : 16,
+                  left: 16,
                   right: _hovered && hasActions
                       ? _actionInset(
                           widget.onQuickArchiveOrRestore == null ? 1 : 2,
@@ -1965,18 +1946,28 @@ class _SessionTileState extends State<_SessionTile> {
                       Padding(
                         padding: const EdgeInsets.only(left: 6, right: 2),
                         child: widget.pending
-                            ? Container(
-                                width: 7,
-                                height: 7,
-                                decoration: BoxDecoration(
-                                  color: p.dangerFg,
-                                  shape: BoxShape.circle,
-                                ),
+                            ? Row(
+                                mainAxisSize: MainAxisSize.min,
+                                spacing: 4,
+                                children: [
+                                  FlintIcon(
+                                    FlintGlyph.shield,
+                                    size: 13,
+                                    color: p.fg,
+                                  ),
+                                  Text(
+                                    '待审批',
+                                    style: FlintText.style(
+                                      size: 12,
+                                      weight: FontWeight.w600,
+                                      color: p.fg,
+                                    ),
+                                  ),
+                                ],
                               )
-                            : FlintSpinner(
-                                size: 12,
-                                strokeWidth: 1.5,
-                                color: p.fg,
+                            : Semantics(
+                                label: '正在运行',
+                                child: FlintPulseDot(color: p.fg),
                               ),
                       ),
                   ],
@@ -2008,7 +1999,7 @@ class _SessionTileState extends State<_SessionTile> {
                     child: ColoredBox(
                       color: overlayBg,
                       child: Padding(
-                        padding: const EdgeInsets.only(left: 4, right: 6),
+                        padding: const EdgeInsets.only(right: 6),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.center,

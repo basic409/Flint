@@ -13,7 +13,7 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'control_matchers.dart';
+import 'visual_matchers.dart';
 
 const _local = DaemonEndpointProfile.local;
 
@@ -897,8 +897,7 @@ void _expectFlatControls(WidgetTester tester, Finder panel) {
   final widgets = tester.widgetList<Widget>(elements);
   void neutral(Color? color) {
     if (color == null) return;
-    expect(color.r, color.g);
-    expect(color.g, color.b);
+    expect(color, isCoolNeutral);
   }
 
   expect(widgets.whereType<Text>(), isNotEmpty);
@@ -913,7 +912,7 @@ void _expectFlatControls(WidgetTester tester, Finder panel) {
       expect(box.gradient, isNull);
       neutral(box.color);
     } else if (widget is MouseRegion) {
-      expect(widget.cursor, isControlCursor);
+      expect(widget.cursor, isDesktopCursor);
     } else if (widget is Text) {
       neutral(widget.style?.color);
     }

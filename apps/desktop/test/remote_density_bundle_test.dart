@@ -16,7 +16,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'control_matchers.dart';
+import 'visual_matchers.dart';
 import 'loopback_test_server.dart';
 import 'settings_navigation.dart';
 
@@ -158,11 +158,13 @@ void _expectFlat(WidgetTester tester, Finder root) {
     if (widget is Material) {
       expect(widget.elevation, 0);
     } else if (widget is MouseRegion) {
-      expect(widget.cursor, isControlCursor);
+      expect(widget.cursor, isDesktopCursor);
     } else if (widget is DecoratedBox) {
       final decoration = widget.decoration;
       if (decoration is BoxDecoration) {
-        expect(decoration.border, isNull);
+        if (decoration.border case final Border border) {
+          expect(border, FlintPalette.of(tester.element(root)).hairline);
+        }
         expect(decoration.boxShadow, anyOf(isNull, isEmpty));
         expect(decoration.gradient, isNull);
       } else if (decoration is ShapeDecoration) {
@@ -190,8 +192,6 @@ void main() {
       FlintGlyph.sidebarLeft,
       FlintGlyph.search,
       FlintGlyph.keyboard,
-      FlintGlyph.moon,
-      FlintGlyph.settings,
       FlintGlyph.sidebarRight,
     ]);
     await store.setActive('dev');
@@ -285,7 +285,7 @@ void main() {
     await _mount(tester, command: null, port: server.port);
     await _until(tester, () => _templatesReceived(tester));
     await tester.enterText(_composer, '重连时保留的草稿');
-    await _run(tester, '切换界面密度');
+
     await openSettingsSection(tester, '连接与远端服务');
     final prefs = _prefs(tester);
     server.peers.single.destroy();
@@ -322,7 +322,6 @@ void main() {
     await _tap(tester, find.text('返回应用'));
     await tester.pumpAndSettle();
     expect(_prefs(tester), same(prefs));
-    expect(prefs.density, DisplayDensity.compact);
     expect(prefs.size, ReadingSize.large);
     expect(tester.widget<TextField>(_composer).controller!.text, '重连时保留的草稿');
     expect(tester.takeException(), isNull);
@@ -368,14 +367,14 @@ void main() {
     );
     await tester.pumpAndSettle();
     final before = server.requests.length;
-    await _run(tester, '切换界面密度');
+
     await _ctrl(tester, LogicalKeyboardKey.equal, shift: true);
     await tester.pumpAndSettle();
     expect(tester.widget<Text>(find.text('查看代码')).style!.fontSize, 16.5);
     final body = tester.widget<Text>(find.text('远端正文'));
     final code = tester.widget<Text>(find.textContaining('final n'));
     expect(body.textSpan!.style!.fontSize, 16.5);
-    expect(code.textSpan!.style!.fontSize, closeTo(13.75, .001));
+    expect(code.textSpan!.style!.fontSize, closeTo(13.5 * 1.1, .001));
     await _ctrl(tester, LogicalKeyboardKey.digit0);
     expect(tester.widget<Text>(find.text('查看代码')).style!.fontSize, 15);
     expect(server.requests, hasLength(before));
@@ -385,7 +384,7 @@ void main() {
     await _until(tester, () => server.peers.isEmpty);
   });
 
-  testWidgets('远端会话切换密度后打开快捷键速查，再通过命令面板读取当前会话的快照', (tester) async {
+  testWidgets('远端会话缩放后打开快捷键速查，再通过命令面板读取当前会话的快照', (tester) async {
     final catalog = DesktopReplySessions(
       settings: _catalog.settings,
       sessions: [
@@ -419,7 +418,7 @@ void main() {
     await _tap(tester, find.text('远端会话'));
     await _until(tester, () => subscriptions == 2);
     await tester.pumpAndSettle();
-    await _run(tester, '切换界面密度');
+    await _ctrl(tester, LogicalKeyboardKey.equal);
     await _ctrl(tester, LogicalKeyboardKey.slash);
     await tester.pumpAndSettle();
     for (final chord in ['Ctrl+=', 'Ctrl+-', 'Ctrl+0']) {
@@ -438,7 +437,7 @@ void main() {
       (r) => r['type'] == 'ListSessionSnapshots',
     );
     expect(requests.single['session_id'], 'remote');
-    expect(_prefs(tester).density, DisplayDensity.compact);
+    expect(_prefs(tester).size, ReadingSize.large);
     expect(server.connections, 2);
     await tester.pumpWidget(const SizedBox.shrink());
     await _until(tester, () => server.peers.isEmpty);
@@ -491,14 +490,13 @@ void main() {
   testWidgets('更换服务保留阅读偏好，清空服务专属的草稿', (tester) async {
     final store = await _mount(tester);
     await tester.enterText(_composer, '仅限当前服务');
-    await _run(tester, '切换界面密度');
+
     await _ctrl(tester, LogicalKeyboardKey.equal);
     final prefs = _prefs(tester);
     for (final id in ['local', 'dev']) {
       await store.setActive(id);
       await tester.pumpAndSettle();
       expect(_prefs(tester), same(prefs));
-      expect(prefs.density, DisplayDensity.compact);
       expect(prefs.size, ReadingSize.large);
       expect(tester.widget<TextField>(_composer).controller!.text, isEmpty);
       expect(find.byType(FlintSettings), findsNothing);
@@ -511,7 +509,7 @@ void main() {
     final file = File('${dir.path}/prefs.json');
     final store = await _mount(tester, file: file);
     await _ctrl(tester, LogicalKeyboardKey.minus);
-    await _run(tester, '切换界面密度');
+
     await store.setActive('local');
     await tester.pumpAndSettle();
     await _ctrl(tester, LogicalKeyboardKey.digit0);
@@ -521,12 +519,11 @@ void main() {
     await _until(tester, () => saved);
     final restored = DisplayPrefs(file: file);
     addTearDown(restored.dispose);
-    expect(restored.density, DisplayDensity.compact);
     expect(restored.size, ReadingSize.large);
     expect(dir.listSync(), hasLength(1));
   });
 
-  testWidgets('设置页切换六种组合，不发送任何服务请求', (tester) async {
+  testWidgets('在设置页缩放阅读字号，不发送任何服务请求', (tester) async {
     final commands = <DesktopCommand>[];
     await _mount(
       tester,
@@ -538,14 +535,14 @@ void main() {
     final count = commands.length;
     final initial = tester.getRect(_inspector);
     await openSettingsSection(tester, '常规与快捷键');
-    for (final density in DisplayDensity.values.reversed) {
-      await _tap(tester, find.text(density.label));
-      for (final size in ReadingSize.values) {
-        await _tap(tester, find.text('${size.label} (${size.percent}%)'));
-        expect(_prefs(tester).density, density);
-        expect(_prefs(tester).size, size);
-        expect(tester.getRect(_inspector), initial);
-      }
+    for (final (key, size) in [
+      (LogicalKeyboardKey.minus, ReadingSize.small),
+      (LogicalKeyboardKey.digit0, ReadingSize.standard),
+      (LogicalKeyboardKey.equal, ReadingSize.large),
+    ]) {
+      await _ctrl(tester, key);
+      expect(_prefs(tester).size, size);
+      expect(tester.getRect(_inspector), initial);
     }
     expect(commands, hasLength(count));
     expect(tester.takeException(), isNull);
@@ -573,61 +570,39 @@ void main() {
     expect(field.controller!.text, '草稿');
     expect(field.focusNode!.hasFocus, isTrue);
     await _ctrlK(tester);
-    expect(find.text('当前 100%'), findsOneWidget);
+    expect(find.text('当前 100%'), findsNothing);
     await _ctrl(tester, LogicalKeyboardKey.minus);
-    expect(find.text('当前 92%'), findsOneWidget);
+    expect(prefs.size, ReadingSize.small);
+    expect(find.text('当前 92%'), findsNothing);
   });
 
-  testWidgets('命令面板打开时刷新偏好不会重置搜索词和选择', (tester) async {
+  testWidgets('命令面板打开时缩放保留查询和当前命令', (tester) async {
     await _mount(tester);
     await _ctrlK(tester);
-    await tester.enterText(_input, '密度');
+    await tester.enterText(_input, 'rollback');
     await tester.pump();
-    _prefs(tester).update(density: DisplayDensity.compact);
-    await tester.pump();
-    expect(find.text('切换到舒适'), findsOneWidget);
-    expect(tester.widget<TextField>(_input).controller!.text, '密度');
+    await _ctrl(tester, LogicalKeyboardKey.equal);
+    expect(_prefs(tester).size, ReadingSize.large);
+    expect(tester.widget<TextField>(_input).controller!.text, 'rollback');
+    expect(tester.widget<TextField>(_input).focusNode!.hasFocus, isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pump();
-    expect(_prefs(tester).density, DisplayDensity.comfortable);
+    await tester.pumpAndSettle();
+    expect(_input, findsNothing);
+    expect(tester.widget<FlintButton>(_inspector).selected, isTrue);
   });
 
-  testWidgets('常规设置、缩放快捷键和 Ctrl+K 同步使用同一字号和密度', (tester) async {
+  testWidgets('常规设置只列出字号快捷键，不重复提供排版控制', (tester) async {
     await _mount(tester);
     await _ctrl(tester, LogicalKeyboardKey.equal);
     await openSettingsSection(tester, '常规与快捷键');
-    final sizeTabs = find.ancestor(
-      of: find.text('大 (110%)'),
-      matching: find.byType(FlintPillTabs),
-    );
-    expect(
-      tester.widget<FlintPillTabs>(sizeTabs).index,
-      ReadingSize.large.index,
-    );
-    await _tap(tester, find.text('小 (92%)'));
-    await _tap(tester, find.text('紧凑'));
-    await _ctrlK(tester);
     await tester.pumpAndSettle();
-    expect(find.text('切换到舒适'), findsOneWidget);
-    expect(find.text('当前 92%'), findsOneWidget);
-    await _tap(tester, find.text('切换界面密度'));
-    await _run(tester, '增大字号');
-    await _tap(tester, find.text('设置'));
-    await tester.pumpAndSettle();
-    await _tap(tester, find.text('常规与快捷键'));
-    await tester.pumpAndSettle();
-    final densityTabs = find.ancestor(
-      of: find.text('舒适'),
-      matching: find.byType(FlintPillTabs),
-    );
-    expect(
-      tester.widget<FlintPillTabs>(densityTabs).index,
-      DisplayDensity.comfortable.index,
-    );
-    expect(
-      tester.widget<FlintPillTabs>(sizeTabs).index,
-      ReadingSize.standard.index,
-    );
+    for (final chord in ['Ctrl+=', 'Ctrl+-', 'Ctrl+0']) {
+      expect(find.text(chord), findsOneWidget);
+    }
+    expect(find.text('界面密度'), findsNothing);
+    expect(find.text('大 (110%)'), findsNothing);
+    await _ctrl(tester, LogicalKeyboardKey.digit0);
+    expect(_prefs(tester).size, ReadingSize.standard);
   });
 
   testWidgets('远端设置读取当前工作区运行环境，MCP 登记和确认共用独立连接', (tester) async {
@@ -737,15 +712,17 @@ void main() {
     await _ctrlK(tester);
     expect(tester.widget<TextField>(_input).controller!.value, _preedit);
     expect(tester.widget<TextField>(_input).focusNode!.hasFocus, isTrue);
-    expect(_prefs(tester).density, DisplayDensity.comfortable);
+    await _ctrl(tester, LogicalKeyboardKey.equal);
+    expect(_prefs(tester).size, ReadingSize.standard);
     expect(searches, isEmpty);
     tester.testTextInput.updateEditingValue(
       _preedit.copyWith(composing: TextRange.empty),
     );
     await tester.pump();
-    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
-    await tester.pump();
-    expect(_prefs(tester).density, DisplayDensity.compact);
+    await tester.pump(const Duration(milliseconds: 160));
+    expect(searches.single.query, _preedit.text);
+    await _ctrl(tester, LogicalKeyboardKey.equal);
+    expect(_prefs(tester).size, ReadingSize.large);
   });
 
   testWidgets('输入区组合态保留焦点，不触发缩放或命令面板', (tester) async {
@@ -762,23 +739,11 @@ void main() {
   });
 
   for (final brightness in Brightness.values) {
-    testWidgets('$brightness 设置中排版与连接使用等宽数字、平面控件和标准尺寸', (tester) async {
+    testWidgets('$brightness 缩放不改变连接设置的微光缘与标准控件尺寸', (tester) async {
       await _mount(tester, brightness: brightness);
       expect(tester.getSize(_inspector).height, 32);
-      await openSettingsSection(tester, '常规与快捷键');
-      final sizes = find.ancestor(
-        of: find.text('小 (92%)'),
-        matching: find.byType(FlintPillTabs),
-      );
-      _expectFlat(tester, sizes);
-      for (final size in ReadingSize.values) {
-        final text = find.text('${size.label} (${size.percent}%)');
-        expect(
-          tester.widget<Text>(text).style?.fontFeatures,
-          contains(const FontFeature.tabularFigures()),
-        );
-      }
-      await _tap(tester, find.text('连接与远端服务'));
+      await _ctrl(tester, LogicalKeyboardKey.equal);
+      await openSettingsSection(tester, '连接与远端服务');
       await tester.pumpAndSettle();
       _expectFlat(tester, find.byType(RemoteDaemonPanel));
       final add = find.ancestor(
@@ -796,7 +761,7 @@ void main() {
         command: (_) async => throw const PipeDisconnected(),
       );
       await _ctrl(tester, LogicalKeyboardKey.equal);
-      await _run(tester, '切换界面密度');
+
       expect(_prefs(tester).size, ReadingSize.large);
       await _tap(tester, _inspector);
       await tester.pumpAndSettle();

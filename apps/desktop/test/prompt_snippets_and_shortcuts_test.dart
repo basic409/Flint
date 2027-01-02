@@ -222,7 +222,7 @@ void main() {
     (tester) async {
       final host = _Host();
       await host.mount(tester);
-      await _tap(tester, _key('top-settings-toggle'));
+      await _tap(tester, find.text('设置'));
       await _tap(tester, find.text('常用提示模板'));
       await _tap(tester, _button('新增模板'));
       await _tap(tester, _button('保存模板'));
@@ -452,7 +452,7 @@ void main() {
     }
 
     await check(_composer);
-    await _tap(tester, _key('top-settings-toggle'));
+    await _tap(tester, find.text('设置'));
     await check(
       find
           .descendant(

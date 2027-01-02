@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../markdown_blocks.dart';
+import 'display_prefs.dart';
 import 'primitives.dart';
 import 'syntax.dart';
 import 'tokens.dart';
@@ -75,14 +76,14 @@ class FlintMarkdown extends StatelessWidget {
     if (blocks.isEmpty) {
       return Text(
         text,
-        style: FlintText.body.copyWith(
-          fontSize: (compact ? 13 : 15) * FlintDisplay.scaleOf(context),
-        ),
+        style:
+            (compact ? FlintText.body.copyWith(fontSize: 13) : FlintText.body)
+                .apply(fontSizeFactor: FlintDisplay.scaleOf(context)),
       );
     }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: compact ? 6 : 10,
+      spacing: compact ? 6 : 14,
       children: [
         for (final block in blocks)
           if (block.kind == BlockKind.code)
@@ -119,52 +120,67 @@ class _CodeBlock extends StatelessWidget {
     final lines = cleanCode.isEmpty ? const [''] : cleanCode.split('\n');
     final lineCount = lines.length;
     final scale = FlintDisplay.scaleOf(context);
-    final fontSize = (compact ? 12.0 : 12.5) * scale;
+    final fontSize = (compact ? 12.0 : 13.5) * scale;
+    final gutterDigits = lineCount.toString().length.clamp(2, 5);
     final gutterWidth =
-        FlintText.lineNumberWidth(
+        FlintDisplay.lineNumberWidth(
           context,
-          lineCount.toString().length,
+          gutterDigits,
           fontSize,
+          digitWidth: 8,
         ) +
         18;
     final label = language.trim().isEmpty ? 'code' : language.trim();
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(10),
-      child: DecoratedBox(
+      child: Container(
         decoration: BoxDecoration(
-          color: dark ? p.bg : p.popover,
+          color: p.sidebar,
           borderRadius: BorderRadius.circular(10),
+          border: p.hairline,
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             DecoratedBox(
-              decoration: BoxDecoration(color: p.surface),
+              decoration: BoxDecoration(
+                color: p.surface,
+                borderRadius: const BorderRadius.vertical(
+                  top: Radius.circular(9),
+                ),
+              ),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
                 child: Row(
                   spacing: 8,
                   children: [
                     Expanded(
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 11.5,
-                          weight: FontWeight.w500,
-                          color: p.fg,
-                          monospace: true,
-                        ),
-                      ),
-                    ),
-                    Text(
-                      '$lineCount 行',
-                      style: FlintText.style(
-                        size: 11,
-                        color: p.muted,
-                        monospace: true,
+                      child: Row(
+                        spacing: 8,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12,
+                                weight: FontWeight.w500,
+                                color: p.fg,
+                                monospace: true,
+                              ),
+                            ),
+                          ),
+                          Text(
+                            '$lineCount 行',
+                            style: FlintText.style(
+                              size: 11,
+                              color: p.muted,
+                              monospace: true,
+                            ),
+                          ),
+                        ],
                       ),
                     ),
                     _CopyChip(text: cleanCode),
@@ -181,15 +197,14 @@ class _CodeBlock extends StatelessWidget {
                     child: Container(
                       width: gutterWidth,
                       padding: const EdgeInsets.only(right: 10),
-                      decoration: BoxDecoration(color: p.surface),
                       child: Text(
                         [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
-                        softWrap: false,
                         textAlign: TextAlign.right,
+                        softWrap: false,
                         style: FlintText.code.copyWith(
                           fontSize: fontSize,
                           height: 1.55,
-                          color: p.muted.withValues(alpha: 0.65),
+                          color: p.muted,
                         ),
                       ),
                     ),
@@ -317,7 +332,15 @@ class _RichParagraphs extends StatelessWidget {
         continue;
       }
       if (trimmed == '---' || trimmed == '***' || trimmed == '___') {
-        widgets.add(const SizedBox(height: 20));
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: ColoredBox(
+              color: p.divider,
+              child: const SizedBox(height: 1),
+            ),
+          ),
+        );
         i++;
         continue;
       }
@@ -388,8 +411,7 @@ class _RichParagraphs extends StatelessWidget {
             margin: const EdgeInsets.symmetric(vertical: 4),
             padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
             decoration: BoxDecoration(
-              color: p.surface,
-              borderRadius: BorderRadius.circular(8),
+              border: Border(left: BorderSide(color: p.active, width: 2)),
             ),
             child: _inlineText(
               context,
@@ -404,23 +426,22 @@ class _RichParagraphs extends StatelessWidget {
       final list = _parseList(raw);
       if (list != null) {
         final (indent, marker, content) = list;
+        final markerWidth = marker == '•' ? 16.0 : 22.0;
+        final label = Text(marker, style: base.copyWith(color: p.muted));
         widgets.add(
           Padding(
             padding: EdgeInsets.only(left: indent * 14.0, top: 1, bottom: 3),
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Container(
-                  constraints: BoxConstraints(
-                    minWidth: marker == '•' ? 16 : 22,
+                if (scale == 1)
+                  SizedBox(width: markerWidth, child: label)
+                else
+                  Container(
+                    constraints: BoxConstraints(minWidth: markerWidth),
+                    padding: const EdgeInsets.only(right: 4),
+                    child: label,
                   ),
-                  padding: const EdgeInsets.only(right: 4),
-                  child: Text(
-                    marker,
-                    softWrap: false,
-                    style: base.copyWith(color: p.muted),
-                  ),
-                ),
                 Expanded(child: _inlineText(context, content, base, p)),
               ],
             ),
@@ -479,11 +500,13 @@ class _MarkdownTable extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final cell = base.copyWith(fontSize: 13 * FlintDisplay.scaleOf(context));
+    final scale = FlintDisplay.scaleOf(context);
+    final cell = base.copyWith(fontSize: 13 * scale);
     final table = ClipRRect(
       borderRadius: BorderRadius.circular(8),
       child: Table(
         defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+        border: TableBorder(horizontalInside: BorderSide(color: p.divider)),
         children: [
           TableRow(
             decoration: BoxDecoration(color: p.surface),
@@ -503,9 +526,8 @@ class _MarkdownTable extends StatelessWidget {
                 ),
             ],
           ),
-          for (final (index, row) in rows.indexed)
+          for (final row in rows)
             TableRow(
-              decoration: BoxDecoration(color: index.isEven ? p.popover : p.bg),
               children: [
                 for (var c = 0; c < header.length; c++)
                   Padding(
@@ -525,7 +547,8 @@ class _MarkdownTable extends StatelessWidget {
         ],
       ),
     );
-    // Keep room for at least three glyphs plus the cell's horizontal padding.
+    if (scale == 1) return table;
+    // Keep at least three glyphs and the horizontal padding in each cell.
     final glyph = MediaQuery.textScalerOf(context).scale(cell.fontSize!);
     final minWidth = header.length * (20 + 3 * glyph);
     return LayoutBuilder(
@@ -801,19 +824,16 @@ class FlintDiffView extends StatelessWidget {
     super.key,
     required this.text,
     this.maxHeight = 260,
-    this.monochrome = false,
     this.includeHeaders = false,
   });
 
   final String text;
   final double maxHeight;
-  final bool monochrome;
   final bool includeHeaders;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final dark = Theme.of(context).brightness == Brightness.dark;
     final scale = FlintDisplay.scaleOf(context);
     final base = FlintText.code.copyWith(
       fontSize: 12 * scale,
@@ -826,25 +846,22 @@ class FlintDiffView extends StatelessWidget {
       if (row.oldLine != null && row.oldLine! > maxNum) maxNum = row.oldLine!;
       if (row.newLine != null && row.newLine! > maxNum) maxNum = row.newLine!;
     }
+    final digits = maxNum.toString().length;
     final colWidth =
-        FlintText.lineNumberWidth(
-          context,
-          maxNum.toString().length,
-          11 * scale,
-        ) +
-        10;
+        FlintDisplay.lineNumberWidth(context, digits, 11 * scale) + 10.0;
     final gutterStyle = FlintText.code.copyWith(
       fontSize: 11 * scale,
       height: 1.5,
-      color: p.muted.withValues(alpha: 0.7),
+      color: p.muted,
     );
 
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
-      child: DecoratedBox(
+      child: Container(
         decoration: BoxDecoration(
-          color: dark ? p.bg : p.popover,
+          color: p.bg,
           borderRadius: BorderRadius.circular(8),
+          border: p.hairline,
         ),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -889,18 +906,14 @@ class FlintDiffView extends StatelessWidget {
     FlintPalette p,
   ) {
     final bg = switch (row.kind) {
-      _DiffRowKind.added => monochrome ? p.active : p.diffAddBg,
-      _DiffRowKind.removed => monochrome ? p.surface : p.diffDelBg,
+      _DiffRowKind.added => p.diffAddBg,
+      _DiffRowKind.removed => p.diffDelBg,
       _DiffRowKind.hunk => p.diffHunkBg,
       _DiffRowKind.context || _DiffRowKind.meta => null,
     };
     final style = switch (row.kind) {
-      _DiffRowKind.added => base.copyWith(
-        color: monochrome ? p.fg : p.diffAddFg,
-      ),
-      _DiffRowKind.removed => base.copyWith(
-        color: monochrome ? p.muted : p.diffDelFg,
-      ),
+      _DiffRowKind.added => base.copyWith(color: p.diffAddFg),
+      _DiffRowKind.removed => base.copyWith(color: p.diffDelFg),
       _DiffRowKind.hunk => base.copyWith(
         color: p.muted,
         fontWeight: FontWeight.w500,
