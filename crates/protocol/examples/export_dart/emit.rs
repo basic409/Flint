@@ -1,7 +1,7 @@
 use super::Result;
 use serde_derive_internals::{
     ast::{Container, Data, Field, Style, Variant},
-    attr::TagType,
+    attr::{Default as SerdeDefault, TagType},
 };
 use std::fmt::Write;
 use syn::{GenericArgument, PathArguments, Type};
@@ -228,8 +228,7 @@ fn record(
         writeln!(out, "final {} {ident};", codec.dart_type())?;
         write!(keys, "'{key}',")?;
         let decoded = codec.decode(&format!("json['{key}']"));
-        // Match Rust defaults only for absent keys. Explicit null is invalid.
-        let default = match (name, key) {
+        let constructor_default = match (name, key) {
             ("DesktopSettings", "budget") => Some("const BudgetConfig()"),
             ("BudgetConfig", "context_warn_percent") => Some("80"),
             ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
@@ -245,17 +244,30 @@ fn record(
                 _ => return Err(format!("unsupported default {name}.{key}").into()),
             },
         };
-        if let Some(value) = default {
+        if let Some(value) = constructor_default {
             write!(params, "this.{ident} = {value},")?;
-            write!(
-                decode,
-                "{ident}: json.containsKey('{key}') ? {decoded} : {value},"
-            )?;
         } else {
             if !matches!(codec, Codec::Optional(_)) {
                 params.push_str("required ");
             }
             write!(params, "this.{ident},")?;
+        }
+        // Keep Docker flags required in Dart. Serde defaults apply only to absent keys.
+        let decode_default = match (&codec, field.attrs.default()) {
+            (Codec::Primitive("bool", _), SerdeDefault::Default) => Some("false"),
+            (Codec::Primitive("bool", _), SerdeDefault::Path(path))
+                if path.path.is_ident("default_network_disabled") =>
+            {
+                Some("true")
+            }
+            _ => constructor_default,
+        };
+        if let Some(value) = decode_default {
+            write!(
+                decode,
+                "{ident}: json.containsKey('{key}') ? {decoded} : {value},"
+            )?;
+        } else {
             write!(decode, "{ident}: {decoded},")?;
         }
         write!(encode, "'{key}': {},", codec.encode(&ident))?;

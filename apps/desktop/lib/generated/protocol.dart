@@ -1701,6 +1701,74 @@ final class DesktopSettings {
   };
 }
 
+sealed class WorkspaceRuntimeEnv {
+  const WorkspaceRuntimeEnv();
+  Map<String, Object?> toJson();
+  factory WorkspaceRuntimeEnv.fromJson(Object? value) =>
+      switch (_object(value)['type']) {
+        'Native' => WorkspaceRuntimeEnvNative._decode(value),
+        'Wsl2' => WorkspaceRuntimeEnvWsl2._decode(value),
+        'Docker' => WorkspaceRuntimeEnvDocker._decode(value),
+        _ => _invalid('WorkspaceRuntimeEnv tag'),
+      };
+}
+
+final class WorkspaceRuntimeEnvNative extends WorkspaceRuntimeEnv {
+  const WorkspaceRuntimeEnvNative();
+  factory WorkspaceRuntimeEnvNative._decode(Object? value) {
+    _object(value, const {'type'});
+    return WorkspaceRuntimeEnvNative();
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'Native'};
+}
+
+final class WorkspaceRuntimeEnvWsl2 extends WorkspaceRuntimeEnv {
+  final String distro;
+  const WorkspaceRuntimeEnvWsl2({required this.distro});
+  factory WorkspaceRuntimeEnvWsl2._decode(Object? value) {
+    final json = _object(value, const {'type', 'distro'});
+    return WorkspaceRuntimeEnvWsl2(distro: _string(json['distro']));
+  }
+  @override
+  Map<String, Object?> toJson() => {'type': 'Wsl2', 'distro': _string(distro)};
+}
+
+final class WorkspaceRuntimeEnvDocker extends WorkspaceRuntimeEnv {
+  final String image;
+  final bool networkDisabled;
+  final bool readOnlyRootfs;
+  const WorkspaceRuntimeEnvDocker({
+    required this.image,
+    required this.networkDisabled,
+    required this.readOnlyRootfs,
+  });
+  factory WorkspaceRuntimeEnvDocker._decode(Object? value) {
+    final json = _object(value, const {
+      'type',
+      'image',
+      'network_disabled',
+      'read_only_rootfs',
+    });
+    return WorkspaceRuntimeEnvDocker(
+      image: _string(json['image']),
+      networkDisabled: json.containsKey('network_disabled')
+          ? _boolean(json['network_disabled'])
+          : true,
+      readOnlyRootfs: json.containsKey('read_only_rootfs')
+          ? _boolean(json['read_only_rootfs'])
+          : false,
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'Docker',
+    'image': _string(image),
+    'network_disabled': _boolean(networkDisabled),
+    'read_only_rootfs': _boolean(readOnlyRootfs),
+  };
+}
+
 enum ExportFormat {
   markdown('Markdown'),
   json('Json');
@@ -1780,6 +1848,10 @@ sealed class DesktopCommand {
         'ResolveGit' => DesktopCommandResolveGit._decode(value),
         'WorktreeSummary' => DesktopCommandWorktreeSummary._decode(value),
         'WorkspaceStatus' => DesktopCommandWorkspaceStatus._decode(value),
+        'GetWorkspaceRuntimeEnv' =>
+          DesktopCommandGetWorkspaceRuntimeEnv._decode(value),
+        'SetWorkspaceRuntimeEnv' =>
+          DesktopCommandSetWorkspaceRuntimeEnv._decode(value),
         'SaveProvider' => DesktopCommandSaveProvider._decode(value),
         'RemoveProvider' => DesktopCommandRemoveProvider._decode(value),
         'TestProvider' => DesktopCommandTestProvider._decode(value),
@@ -2612,6 +2684,44 @@ final class DesktopCommandWorkspaceStatus extends DesktopCommand {
   Map<String, Object?> toJson() => {
     'type': 'WorkspaceStatus',
     'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandGetWorkspaceRuntimeEnv extends DesktopCommand {
+  final int workspaceId;
+  const DesktopCommandGetWorkspaceRuntimeEnv({required this.workspaceId});
+  factory DesktopCommandGetWorkspaceRuntimeEnv._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id'});
+    return DesktopCommandGetWorkspaceRuntimeEnv(
+      workspaceId: _u32(json['workspace_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'GetWorkspaceRuntimeEnv',
+    'workspace_id': _u32(workspaceId),
+  };
+}
+
+final class DesktopCommandSetWorkspaceRuntimeEnv extends DesktopCommand {
+  final int workspaceId;
+  final WorkspaceRuntimeEnv env;
+  const DesktopCommandSetWorkspaceRuntimeEnv({
+    required this.workspaceId,
+    required this.env,
+  });
+  factory DesktopCommandSetWorkspaceRuntimeEnv._decode(Object? value) {
+    final json = _object(value, const {'type', 'workspace_id', 'env'});
+    return DesktopCommandSetWorkspaceRuntimeEnv(
+      workspaceId: _u32(json['workspace_id']),
+      env: WorkspaceRuntimeEnv.fromJson(json['env']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetWorkspaceRuntimeEnv',
+    'workspace_id': _u32(workspaceId),
+    'env': env.toJson(),
   };
 }
 
@@ -3782,6 +3892,7 @@ sealed class DesktopReply {
         'Sessions' => DesktopReplySessions._decode(value),
         'WorkspaceAdded' => DesktopReplyWorkspaceAdded._decode(value),
         'WorkspaceStatus' => DesktopReplyWorkspaceStatus._decode(value),
+        'WorkspaceRuntimeEnv' => DesktopReplyWorkspaceRuntimeEnv._decode(value),
         'Created' => DesktopReplyCreated._decode(value),
         'Settings' => DesktopReplySettings._decode(value),
         'ProviderStatus' => DesktopReplyProviderStatus._decode(value),
@@ -4303,6 +4414,28 @@ final class DesktopReplyWorkspaceStatus extends DesktopReply {
     'type': 'WorkspaceStatus',
     'branch': _optional(branch, _string),
     'direct': _optional(direct, _boolean),
+  };
+}
+
+final class DesktopReplyWorkspaceRuntimeEnv extends DesktopReply {
+  final int workspaceId;
+  final WorkspaceRuntimeEnv env;
+  const DesktopReplyWorkspaceRuntimeEnv({
+    required this.workspaceId,
+    required this.env,
+  });
+  factory DesktopReplyWorkspaceRuntimeEnv._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyWorkspaceRuntimeEnv(
+      workspaceId: _u32(json['workspace_id']),
+      env: WorkspaceRuntimeEnv.fromJson(json['env']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'WorkspaceRuntimeEnv',
+    'workspace_id': _u32(workspaceId),
+    'env': env.toJson(),
   };
 }
 
