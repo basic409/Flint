@@ -112,6 +112,39 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
             .valid::<DesktopReply>(json!({"type":"SessionGoal","chat_id":"chat-1","goal":value}))?;
     }
     cases.valid::<DesktopCommand>(json!({"type":"ServerInfo"}))?;
+    for workspace_id in [Some(7), None] {
+        cases.valid::<DesktopCommand>(json!({"type":"ListPlugins","workspace_id":workspace_id}))?;
+    }
+    cases.valid::<DesktopCommand>(json!({"type":"ListPlugins"}))?;
+    for invalid in [
+        json!({"type":"ListPlugins","workspace_id":-1}),
+        json!({"type":"ListPlugins","path":"."}),
+        json!({"type":"SetPluginEnabled","dir_name":"style"}),
+        json!({"type":"SetPluginEnabled","enabled":true}),
+        json!({"type":"SetPluginEnabled","dir_name":"style","enabled":"false"}),
+        json!({"type":"SetPluginEnabled","dir_name":"style","enabled":true,"workspace_id":7}),
+    ] {
+        cases.invalid::<DesktopCommand>(invalid);
+    }
+    for dir in ["", "../style", r"a\b", ".", "a\n", "插件", &"a".repeat(65)] {
+        cases.invalid::<DesktopCommand>(
+            json!({"type":"SetPluginEnabled","dir_name":dir,"enabled":null}),
+        );
+    }
+    cases.valid::<DesktopCommand>(
+        json!({"type":"SetPluginEnabled","dir_name":"A_9-".repeat(16),"enabled":false}),
+    )?;
+    for enabled in [Some(true), Some(false), None] {
+        cases.valid::<DesktopCommand>(
+            json!({"type":"SetPluginEnabled","dir_name":"style","enabled":enabled}),
+        )?;
+    }
+    cases.valid::<DesktopReply>(json!({
+        "type":"Plugins",
+        "plugins":[{"dir_name":"style","name":"格式","scope":"Workspace","shadows_global":true,
+            "enabled":false,"enabled_override":false,"hooks":1,"skills":2,"rules":3,"mcp":0}],
+        "diagnostics":[{"path":"plugins/broken/plugin.json","reason":"missing plugin.json"}]
+    }))?;
     let mut note = json!({"title":"构建","content":"本地验证","pinned":true,"enabled":false});
     let mut save_note = json!({"type":"UpsertWorkspaceMemory","workspace_id":7,"memory":note});
     cases.valid::<DesktopCommand>(save_note.clone())?;

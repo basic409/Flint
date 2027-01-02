@@ -1173,6 +1173,7 @@ impl Desktop {
         if !matches!(
             command,
             DesktopCommand::ServerInfo {}
+                | DesktopCommand::ListPlugins { .. }
                 | DesktopCommand::ListWorkspaceWorktrees { .. }
                 | DesktopCommand::PreflightMergeWorktree { .. }
                 | DesktopCommand::WorktreeFileDiff { .. }
@@ -1206,6 +1207,15 @@ impl Desktop {
                 db.set_stop_hook_preset(workspace_id, None)
                     .map_err(unavailable)?;
                 self.stop_hook_status(workspace_id)
+            }
+            DesktopCommand::ListPlugins { workspace_id } => {
+                workspace::list_plugins(&self.owner, workspace_id)
+            }
+            DesktopCommand::SetPluginEnabled { dir_name, enabled } => {
+                self.owner
+                    .set_plugin_enabled(&dir_name, enabled)
+                    .map_err(|_| rejected("无法保存插件偏好，请检查插件目录名和个人配置权限"))?;
+                Ok(DesktopReply::Accepted {})
             }
             #[cfg(windows)]
             DesktopCommand::CheckUpdate {} => self.updater.check(),
