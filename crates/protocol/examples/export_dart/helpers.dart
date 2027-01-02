@@ -28,6 +28,9 @@ int _u32(Object? value) => value is int && 0 <= value && value <= 0xffffffff
     ? value
     : _invalid('u32');
 
+// Bounded durations fit a native int. Full-range counters use WireU64.
+int _u64(Object? value) => value is int && 0 <= value ? value : _invalid('u64');
+
 int _i32(Object? value) => value is int && -0x80000000 <= value && value <= 0x7fffffff
     ? value
     : _invalid('i32');

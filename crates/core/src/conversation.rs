@@ -75,6 +75,14 @@ impl ToolConversation {
         self.warm_limit
     }
 
+    pub(crate) fn is_defined(&self, name: &str) -> bool {
+        self.definitions.contains_key(name)
+    }
+
+    pub(crate) fn undefine(&mut self, name: &str) {
+        self.definitions.remove(name);
+    }
+
     pub fn define(&mut self, name: &str, description: &str, parameters: Value) {
         let mut definition = match self.format {
             // Responses must retain the optional fields of native tools.

@@ -15,6 +15,7 @@ final _decoders = <String, Object Function(Object?)>{
   'Subscribe': Subscribe.fromJson,
   'DesktopCommand': DesktopCommand.fromJson,
   'DesktopReply': DesktopReply.fromJson,
+  'WorkspaceRuntimeEnv': WorkspaceRuntimeEnv.fromJson,
   'HistoryQuery': HistoryQuery.fromJson,
   'BackendError': BackendError.fromJson,
   'BackendControl': BackendControl.fromJson,

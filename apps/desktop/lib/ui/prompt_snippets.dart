@@ -14,14 +14,17 @@ final _variable = RegExp(
   r'\{\{\s*([\p{L}\p{N}_.-]{1,64})\s*\}\}',
   unicode: true,
 );
+final _snippetId = RegExp(r'^[\p{L}\p{N}_.-]{1,64}$', unicode: true);
 
 class PromptSnippet {
   const PromptSnippet({
+    this.id,
     required this.title,
     required this.category,
     required this.body,
   });
 
+  final String? id;
   final String title;
   final String category;
   final String body;
@@ -32,20 +35,26 @@ class PromptSnippet {
 
   // Expand exactly once. Pasted code may itself contain template delimiters.
   String expand(Map<String, String> values) {
-    var length = body.length;
+    var byteLength = utf8.encode(body).length;
     return body.replaceAllMapped(_variable, (match) {
       final value = values[match[1]] ?? match[0]!;
-      length += value.length - match[0]!.length;
-      if (length > _maxBytes) throw const FormatException('填充后的内容过长');
+      byteLength += utf8.encode(value).length - utf8.encode(match[0]!).length;
+      if (byteLength > _maxBytes) {
+        throw const FormatException('填充后的内容过长');
+      }
       return value;
     });
   }
 
-  Map<String, String> toJson() => {
-    'title': title,
-    'category': category,
-    'body': body,
-  };
+  Map<String, Object?> toJson() {
+    final json = <String, Object?>{
+      'title': title,
+      'category': category,
+      'body': body,
+    };
+    if (id != null) json['id'] = id;
+    return json;
+  }
 }
 
 class PromptSnippets {
@@ -54,16 +63,19 @@ class PromptSnippets {
 
   static const defaults = PromptSnippets._([
     PromptSnippet(
+      id: 'code-review',
       title: '代码审查',
       category: '质量',
       body: '请审查以下代码，按严重程度列出问题、影响和修复建议，并指出缺少的测试。\n{{selection}}',
     ),
     PromptSnippet(
+      id: 'root-cause',
       title: '定位根因并补回归测试',
       category: '调试',
       body: '请复现问题，定位根因并做最小修复。补充能在修复前失败的回归测试，说明验证结果。',
     ),
     PromptSnippet(
+      id: 'refactor-compatible',
       title: '重构并保持接口兼容',
       category: '重构',
       body: '请重构 {{file}}，保留现有公共接口与行为。简化重复逻辑并用测试确认兼容性。',
@@ -74,7 +86,13 @@ class PromptSnippets {
     final list = List<PromptSnippet>.unmodifiable(items);
     if (list.length > 200) throw const FormatException('最多可保存 200 个模板');
     final names = <(String, String)>{};
+    final ids = <String>{};
     for (final item in list) {
+      if (item.id case final id?) {
+        if (!_snippetId.hasMatch(id) || !ids.add(id)) {
+          throw const FormatException('模板 ID 无效或重复');
+        }
+      }
       if ([item.title, item.category].any(
         (s) =>
             s.trim().isEmpty ||
@@ -129,7 +147,14 @@ class PromptSnippets {
             'category': final String category,
             'body': final String body,
           }) {
+            final hasId = entry.containsKey('id');
+            final id = switch (entry['id']) {
+              null when !hasId => null,
+              String value => value,
+              _ => throw const FormatException('模板 ID 无效'),
+            };
             return PromptSnippet(
+              id: id,
               title: title.trim(),
               category: category.trim(),
               body: body,
@@ -566,6 +591,9 @@ class _PromptSnippetSettingsState extends State<PromptSnippetSettings> {
         submit: (values) {
           final result = _library!.put(
             PromptSnippet(
+              id:
+                  existing?.id ??
+                  'snippet-${DateTime.now().microsecondsSinceEpoch}',
               title: values['名称']!.trim(),
               category: values['分类']!.trim(),
               body: values['正文']!,

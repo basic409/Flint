@@ -14,6 +14,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 const _snippet = PromptSnippet(
+  id: 'review-selection',
   title: '审查选区',
   category: '复核',
   body: '{{file}} · {{ selection }} → {{语言}} / {{语言}}',
@@ -162,6 +163,7 @@ void main() {
       '{"version":2,"snippets":[]}',
       '{"version":1,"snippets":[{"title":"x","body":1}]}',
       '{"version":1,"snippets":[{"title":"x","body":" ","category":"y"}]}',
+      '{"version":1,"snippets":[{"id":"same","title":"a","category":"y","body":"x"},{"id":"same","title":"b","category":"y","body":"x"}]}',
     ]) {
       await file.writeAsString(json);
       expect(() => PromptSnippets.decode(json), throwsFormatException);
@@ -194,6 +196,22 @@ void main() {
           '语言': '中文',
         }),
         'src/a.dart · {{语言}}\n甲 → 中文 / 中文',
+      );
+      expect(
+        PromptSnippet(
+          title: '特殊替换',
+          category: '测试',
+          body: '{{value}}',
+        ).expand({'value': r'$1\path'}),
+        r'$1\path',
+      );
+      expect(
+        () => PromptSnippet(
+          title: '超大替换',
+          category: '测试',
+          body: '{{value}}',
+        ).expand({'value': '界' * 400000}),
+        throwsFormatException,
       );
       expect(snippet.expand({}), snippet.body);
     },
