@@ -8,6 +8,8 @@ pub use desktop::updater::{
     CURRENT as RELEASE_VERSION, cleanup_updater, recover_update, run_updater, uninstall_updates,
 };
 mod history;
+mod reports;
+pub use reports::LocalReport;
 mod ipc;
 pub use history::SessionHistory;
 pub use ipc::{LocalHistoryClient, LocalHistoryEndpoint, LocalHistoryServer, LocalIpcError};

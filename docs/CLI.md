@@ -2,7 +2,9 @@
 
 [Home](../README.md) · **English** · [简体中文](zh-CN/CLI.md)
 
-[Quick start](#quick-start) · [Service](#service) · [Workspaces](#workspaces-and-sessions) · [Sending](#sending-streaming-and-metering) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
+[Quick start](#quick-start) · [Service](#service) · [Workspaces](#workspaces-and-sessions) · [Sending](#sending-streaming-and-metering) · [Usage](#usage-reports) · [Approvals](#approvals-diffs-and-rollback) · [Git](#git-worktree-delivery) · [Settings](#mcp-templates-and-shortcuts) · [Exit codes](#exit-codes)
+
+`flint` connects to the local `flint-daemon` and shares sessions, workspaces, approvals, usage totals and running tasks with the desktop app. Use `--json` for diagnostics and aggregate usage reports in scripts.
 
 ## Quick start
 
@@ -11,9 +13,12 @@
 3. Run `flint new 1` with the returned workspace ID. For chat only, run `flint new`. Replace `chat-1` below with the new session ID. A [configured provider and executor](USER_GUIDE.md#models-and-context) are required to send a model request. The CLI has no provider setup command.
 
 ```sh
+flint doctor --json
 echo "Explain the project layout" | flint send chat-1 --mode ask --text
 flint history chat-1
 flint usage chat-1
+flint sessions export chat-1 --format txt
+flint usage --days 7 --json
 ```
 
 `send` reads one interactive line or up to 65,536 bytes of piped UTF-8. For lists with `next_before`, pass its value to `--before`. Use `flint --help` (or `flint -h`) for the installed syntax and `flint --version` for the CLI package version.
@@ -24,9 +29,12 @@ flint usage chat-1
 
 | Command | Description |
 | --- | --- |
+| `flint doctor [--json]` | Check local storage, SQLite, daemon connectivity, the Git version and the number of configured providers, models and MCP servers. Warnings and errors return exit code 1. |
 | `flint status` | Check daemon connectivity, CLI package version, unarchived session count and workspace count |
 | `flint server-info` | Print the running daemon’s package version, executable path and PID |
 | `flint daemon-stop [--force]` | Stop the daemon. Active tasks block shutdown unless `--force` cancels them. |
+
+`doctor` and aggregate usage reports read local history without starting the daemon or migrating the database. If the daemon is stopped, the connectivity check fails, but you can still get aggregate usage reports.
 
 ### Workspaces and sessions
 
@@ -42,7 +50,12 @@ flint usage chat-1
 | `flint pin <SESSION> [--undo]` | Pin or unpin a session |
 | `flint delete <SESSION> --confirm` | Permanently delete local session history (preserves disk files) |
 | `flint search <QUERY> [--workspace ID] [--limit N] [--text]` | FTS5 full-text search across session titles and messages |
+| `flint sessions export <SESSION> [--format md\|txt\|json] [--output FILE] [--force] [--include-tools] [--include-thinking]` | Export a redacted transcript in chronological order. By default, the CLI writes Markdown to standard output and omits tool summaries and recorded thinking. |
 | `flint export <SESSION> [--format markdown\|json] [--output FILE]` | Export a redacted transcript after the task finishes (default format is Markdown) |
+
+Both commands require a running local daemon and an idle session. Neither contacts a model provider. The daemon checks the text against configured keys. The CLI masks fields containing recognized credentials or private paths. Review the text before sharing, especially if you include tool summaries or recorded thinking.
+
+With `sessions export`, use `--output FILE` to save the transcript. The CLI writes a temporary file in the destination directory so the final path shows only the complete file. Replacing an existing regular file requires `--force`. Use a local path. Windows UNC paths are rejected. The older `export` command overwrites existing files and includes tool summaries by default.
 
 ### Sending, streaming and metering
 
@@ -52,7 +65,8 @@ flint usage chat-1
 | `flint history <SESSION> [--before N]` | Page through recent turns |
 | `flint events <SESSION> [--after N] [--follow]` | Read a JSON page, or stream one event per line with `--follow` |
 | `flint terminal <SESSION> <TURN_ID> [--follow]` | Read or tail hosted terminal output |
-| `flint usage <SESSION>` | Print cumulative session token and cost totals |
+| `flint usage [--days N] [--json]` | Summarize local sessions, messages, requests, tokens and charges. `flint stats` accepts the same options. |
+| `flint usage <SESSION>` | Print cumulative session token and cost totals. Requires the daemon. |
 | `flint cancel <SESSION> <TASK_ID>` | Request cancellation of a running task |
 
 Select the execution route and permission policy separately.
@@ -71,6 +85,14 @@ Select the execution route and permission policy separately.
 With `--text`, reply text goes to standard output and progress and approval notices go to standard error. `--detach` returns a JSON receipt containing `session_id`, `task_id` and `after`, on standard error if combined with `--text`. Disconnecting with `Ctrl+C` after submission leaves the task running. Use `flint cancel` to request cancellation.
 
 If submission was unconfirmed, check events before sending again. Resume with `flint events SESSION --after N --follow` using the last sequence you received. Use task and request IDs from the same pending event for approval.
+
+#### Usage reports
+
+By default, `flint usage` and `flint stats` cover all history, including empty sessions. Set `--days N` to a positive integer to count only turns started in the last N × 24 hours and their sessions. This excludes turns with missing or future start times.
+
+Each nonempty user or assistant message counts once. Each request contributes only its latest usage snapshot. If any request lacks a token count, the JSON total for that category is `null`.
+
+`costs.known` groups charges by original currency and separates reported costs from estimates. Amounts are decimal strings, including `"0"` for a group with no charge. The CLI masks currency labels unless they consist of three ASCII letters. Requests without an amount count separately in `costs.unknown_pricing_requests`.
 
 ### Approvals, diffs and rollback
 
@@ -115,6 +137,6 @@ Finish tasks in overlapping folders before undoing a turn. Preview first. [Resto
 | Code | Meaning |
 | --- | --- |
 | `0` | Success (synchronous `send` completed, or `--detach` accepted) |
-| `1` | Runtime error (daemon unreachable, empty/oversized input, rejected request, busy shutdown) |
+| `1` | A warning or error from `doctor`, or a runtime error such as an unreachable daemon, empty or oversized input, a rejected request or active tasks blocking shutdown |
 | `2` | Invalid arguments or flag combination |
 | `3` | Synchronous `send` ended in `Failed`, `Cancelled`, or `BudgetExceeded` |
