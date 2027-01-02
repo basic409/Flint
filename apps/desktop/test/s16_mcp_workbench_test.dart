@@ -202,10 +202,14 @@ void main() {
     await _tap(tester, '工具列表');
     service.inspection = Completer<DesktopReply>();
     final inspect = _button(tester, '测试连接').onPressed!;
+    final openTemplates = _button(tester, '预设模板').onPressed!;
     await tester.tap(find.text('测试连接'));
     inspect();
+    openTemplates();
     await tester.pumpAndSettle();
     expect(service.inspections, 2);
+    expect(find.text('MCP 预设模板'), findsNothing);
+    expect(_button(tester, '预设模板').onPressed, isNull);
     expect(_button(tester, '测试中…').onPressed, isNull);
     expect(_button(tester, '刷新 MCP 列表').onPressed, isNull);
     expect(_button(tester, '解绑 MCP 服务').onPressed, isNull);
@@ -220,6 +224,7 @@ void main() {
     expect(find.byType(FlintSwitch), findsNothing);
     expect(_button(tester, '测试连接').onPressed, isNotNull);
     expect(_button(tester, '刷新 MCP 列表').onPressed, isNotNull);
+    expect(_button(tester, '预设模板').onPressed, isNotNull);
     expect(service.saved, isEmpty);
   });
 
@@ -236,6 +241,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(service.saved.single, ['archived', 'search']);
     expect(_button(tester, '测试连接').onPressed, isNull);
+    expect(_button(tester, '预设模板').onPressed, isNull);
     expect(_button(tester, '刷新 MCP 列表').onPressed, isNull);
     expect(tester.widget<FlintSwitch>(_tool('search')).value, isFalse);
     expect(tester.widget<FlintSwitch>(_tool('edit')).onChanged, isNull);

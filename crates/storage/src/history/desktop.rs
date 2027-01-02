@@ -594,6 +594,9 @@ impl History {
         settings: &DesktopSettings,
         rotation: Option<(&str, &[u8])>,
     ) -> Result<()> {
+        if !settings.compression.is_valid() {
+            return Err(HistoryError::Invalid("invalid compression threshold"));
+        }
         let data = serde_json::to_string(settings)
             .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
         let tx = self.db.transaction()?;
@@ -805,6 +808,36 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_settings_keep_automatic_compression_and_reopen_with_override() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.db.execute(
+            "INSERT INTO desktop_settings VALUES(1,?1)",
+            [r#"{"providers":[],"models":[],"routing":{},"left_width":250,"right_width":320}"#],
+        )?;
+        let mut settings = db.desktop_settings()?;
+        assert_eq!(
+            settings.compression,
+            flint_protocol::CompressionConfig::default()
+        );
+        settings.compression.auto_enabled = false;
+        settings.compression.threshold_tokens = Some(100_000);
+        db.save_desktop_settings(&settings, None)?;
+        settings.compression.threshold_percent = Some(60);
+        assert!(db.save_desktop_settings(&settings, None).is_err());
+        drop(db);
+        let db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        let saved = db.desktop_settings()?;
+        assert_eq!(saved.left_width, 250);
+        assert!(!saved.compression.auto_enabled);
+        assert_eq!(saved.compression.threshold_tokens, Some(100_000));
+        assert_eq!(saved.compression.threshold_percent, None);
+        Ok(())
+    }
 
     #[test]
     fn planner_migrates_reopens_and_excludes_cli() -> Result<()> {
