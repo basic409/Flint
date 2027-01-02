@@ -208,6 +208,7 @@ impl History {
         super::sessions::migrate(&tx)?;
         super::search::migrate(&tx)?;
         super::images::migrate(&tx)?;
+        super::memory::migrate(&tx)?;
         tx.commit()?;
         self.search_index.replace(super::search::Index::Unchecked);
         self.collect_session_blobs()?;
