@@ -54,7 +54,7 @@ void expectNeutral(WidgetTester tester, Finder root) {
       expect(decoration.boxShadow, isNull);
       expect(decoration.gradient, isNull);
       neutral(decoration.color);
-      neutral(decoration.border?.top.color);
+      expect(decoration.border, isNull);
     }
   }
   for (final text in descendants<Text>()) {

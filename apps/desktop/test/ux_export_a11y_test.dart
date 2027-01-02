@@ -133,7 +133,15 @@ void _checkControls(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(
+      region.cursor,
+      isIn(const <MouseCursor>[
+        MouseCursor.defer,
+        SystemMouseCursors.basic,
+        SystemMouseCursors.click,
+        SystemMouseCursors.text,
+      ]),
+    );
   }
 }
 

@@ -5,7 +5,7 @@ use flint_protocol::{
     AgentMode, ChatSession, CliEngineProfile, DesktopSettings, ModelRef, ReasoningEffort,
     StopHookPresetInfo, WireU64, Workspace, WorkspaceRuntimeEnv,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 /// Local registration only. Never accepted from desktop IPC or model output.
 #[derive(Debug, PartialEq, Eq)]
@@ -527,7 +527,8 @@ impl History {
     pub fn save_cli_engine(&self, profile: &CliEngineProfile, digest: [u8; 32]) -> Result<()> {
         let data = serde_json::to_string(profile)
             .map_err(|_| HistoryError::Invalid("invalid CLI profile"))?;
-        let tx = self.db.unchecked_transaction()?;
+        // Reserve the writer before comparing the digest and invalidating bindings.
+        let tx = rusqlite::Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         let changed = tx.query_row(
             "SELECT NOT ?2 OR EXISTS(SELECT 1 FROM desktop_cli_engines WHERE id=?1 AND
               (digest<>?3 OR profile->>'program'<>?4 OR profile->>'kind'<>?5->>'kind'
@@ -809,7 +810,12 @@ impl History {
         }
         let data = serde_json::to_string(settings)
             .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
-        let tx = self.db.transaction()?;
+        // A turn may still be publishing its awaiting-approval state when the
+        // route changes. A deferred transaction that reads the CLI catalog
+        // first cannot wait for that WAL writer when upgrading to a write.
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         use flint_protocol::ModelRole::*;
         for role in [Planner, Executor, Summarizer] {
             if let (model, Some(id)) = settings.routing.target(role)
@@ -922,7 +928,7 @@ impl History {
             i64::try_from(now_ms).map_err(|_| HistoryError::Invalid("Ask interruption time"))?;
         let tx = self
             .db
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::events::interrupt(
             &tx,
             now,
@@ -1038,6 +1044,54 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cli_catalog_writes_wait_for_the_session_writer_before_reading() -> Result<()> {
+        use std::cell::Cell;
+
+        // Model a workflow event still being written when the desktop receives
+        // a profile or routing change. Release its WAL writer lock on the first
+        // busy callback. A deferred read-to-write upgrade skips this callback.
+        thread_local! {
+            static WRITER: Cell<Option<rusqlite::Connection>> = const { Cell::new(None) };
+        }
+        let tmp = tempfile::tempdir()?;
+        let mut db = History::open(tmp.path())?;
+        db.init_desktop()?;
+        db.db.busy_handler(Some(|_| WRITER.take().is_some()))?;
+        let hold_writer = || -> Result<()> {
+            let writer = History::open(tmp.path())?.db;
+            writer.execute_batch("BEGIN IMMEDIATE")?;
+            WRITER.set(Some(writer));
+            Ok(())
+        };
+        let profile = CliEngineProfile {
+            id: "worker".into(),
+            name: "Worker".into(),
+            kind: flint_protocol::CliEngineKind::Custom,
+            program: "worker".into(),
+            args: vec![],
+            enabled: true,
+            detected_version: None,
+            verified_digest_short: None,
+        };
+        db.save_cli_engine(&profile, [1; 32])?;
+        let mut settings = db.desktop_settings()?;
+        settings.routing.executor_cli = Some(profile.id.clone());
+        hold_writer()?;
+        db.save_desktop_settings(&settings, None)?;
+        assert!(WRITER.take().is_none());
+        assert_eq!(
+            db.desktop_settings()?.routing.executor_cli,
+            Some(profile.id.clone())
+        );
+
+        hold_writer()?;
+        db.save_cli_engine(&profile, [2; 32])?;
+        assert!(WRITER.take().is_none());
+        assert!(db.desktop_settings()?.routing.executor_cli.is_none());
+        Ok(())
+    }
 
     #[test]
     fn profiles_migrate_without_rebinding_legacy_chats() -> Result<()> {
