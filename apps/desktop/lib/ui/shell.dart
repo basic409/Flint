@@ -111,7 +111,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _showSearchPalette = false;
   bool _hideToTray = true;
   bool _confirmingQuit = false;
-  int _quitActiveTasks = 0;
+  bool _checkingQuit = false;
+  int? _quitActiveTasks;
 
   DesktopShortcuts _shortcuts = DesktopShortcuts(null);
   DesktopSettings get _settings => _currentSettings;
@@ -364,7 +365,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _handleWindowCall(MethodCall call) async {
-    if (call.method != 'requestQuit' || !mounted || _updates.applying) return;
+    if (call.method != 'requestQuit' ||
+        !mounted ||
+        _updates.applying ||
+        _checkingQuit ||
+        _confirmingQuit) {
+      return;
+    }
+    _checkingQuit = true;
+    try {
+      await _requestQuit();
+    } finally {
+      _checkingQuit = false;
+    }
+  }
+
+  Future<void> _requestQuit() async {
     if (_hasActiveTasks) {
       _promptQuitConfirm(0);
       return;
@@ -377,16 +393,28 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _promptQuitConfirm(reply.activeTasks);
         return;
       }
-      // Daemon accepted graceful shutdown and is draining/flushing WAL cleanly.
+      if (reply is! DesktopReplyAccepted) {
+        _promptQuitConfirm(null);
+        return;
+      }
+      await _confirmQuit(stopDaemon: false);
+    } on DesktopDaemonMissing {
       await _confirmQuit(stopDaemon: false);
     } on Object {
-      // Daemon unreachable or already closed; let the host perform fallback cleanup.
-      await _confirmQuit(stopDaemon: true);
+      if (!mounted) return;
+      // A lost acknowledgement tells us nothing about active work. Never
+      // signal a running child without an explicit force-quit decision.
+      if (_connected || _connecting) {
+        _promptQuitConfirm(null);
+      } else {
+        await _confirmQuit(stopDaemon: false);
+      }
     }
   }
 
-  void _promptQuitConfirm(int activeTasks) {
+  void _promptQuitConfirm(int? activeTasks) {
     if (_showSettings) _closeSettings();
+    if (_showSearchPalette) _closeSearchPalette();
     setState(() {
       _confirmingQuit = true;
       _quitActiveTasks = activeTasks;
@@ -399,6 +427,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _forceQuitAll() async {
+    if (_checkingQuit || !_confirmingQuit) return;
+    _checkingQuit = true;
+    setState(() => _confirmingQuit = false);
     try {
       await _exec(const DesktopCommandShutdown(force: true))
           .timeout(const Duration(seconds: 2));
@@ -406,10 +437,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       // Pipe may close as the daemon finishes forced drain and exits.
     }
     await _confirmQuit(stopDaemon: true);
+    _checkingQuit = false;
   }
 
   Future<void> _confirmQuit({required bool stopDaemon}) async {
-    if (mounted && _confirmingQuit) {
+    if (!mounted) return;
+    if (_confirmingQuit) {
       setState(() => _confirmingQuit = false);
     }
     try {
@@ -421,6 +454,33 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
+  Future<DesktopReplySessions> _bootstrapSessions() async {
+    const sessions = DesktopCommandSessions();
+    try {
+      return await _readSessions(sessions);
+    } on DesktopDaemonMissing {
+      if (!mounted || Platform.isWindows || widget.command != null) rethrow;
+    }
+    // Only the initial, read-only request may start a bundled daemon. A
+    // shutdown, subscription reconnect or unacknowledged write never does.
+    try {
+      await _windowChannel.invokeMethod<void>('startDaemon');
+    } on PlatformException {
+      throw const DesktopDaemonMissing();
+    }
+    final clock = Stopwatch()..start();
+    while (mounted && clock.elapsed < const Duration(seconds: 5)) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (!mounted) break;
+      try {
+        return await _readSessions(sessions);
+      } on DesktopDaemonMissing {
+        // The child has not bound its socket yet.
+      }
+    }
+    throw const PipeDisconnected();
+  }
+
   Future<void> _bootstrap() async {
     final revision = _aliasRevision;
     setState(() {
@@ -428,7 +488,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _statusMessage = null;
     });
     try {
-      final reply = await _readSessions(const DesktopCommandSessions());
+      final reply = await _bootstrapSessions();
       if (!mounted) return;
       final settings = reply.settings;
       final leftW = settings.leftWidth.toDouble().clamp(_minLeft, _maxLeft);
@@ -459,12 +519,22 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         _statusMessage =
             '检测到另一目录的旧版 Flint 后台仍在运行，请先从右下角系统托盘完全退出旧版 Flint 后点击重试。';
       });
+    } on DesktopDaemonPermissionDenied {
+      if (!mounted) return;
+      setState(() {
+        _connected = false;
+        _connecting = false;
+        _statusMessage =
+            '无法访问本地服务，请检查 ~/.flint 目录（0700）和 history.sock（0600）的所有者与权限后重试。';
+      });
     } on DesktopDaemonMissing {
       if (!mounted) return;
       setState(() {
         _connected = false;
         _connecting = false;
-        _statusMessage = '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。';
+        _statusMessage = Platform.isWindows
+            ? '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。'
+            : '无法启动同目录的 flint-daemon，请检查安装包和执行权限后重试。';
       });
     } on Object {
       if (!mounted) return;
@@ -1127,9 +1197,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           ? await widget.pickWorkspace!()
           : await _windowChannel.invokeMethod<String>('pickWorkspace');
       if (path == null || path.trim().isEmpty || !mounted) return;
-      final reply = await _exec(
-        DesktopCommandAddWorkspace(rootPath: path.trim()),
-      );
+      // A trailing space can be part of the selected directory name on Unix.
+      final reply = await _exec(DesktopCommandAddWorkspace(rootPath: path));
       if (!mounted) return;
       if (reply is DesktopReplyWorkspaceAdded) {
         final ws = reply.workspace;
@@ -2134,7 +2203,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           dark: widget.dark,
                           onToggleTheme: widget.onToggleTheme,
                           hideToTray: _hideToTray,
-                          onToggleHideToTray: _toggleHideToTray,
+                          onToggleHideToTray: Platform.isWindows
+                              ? _toggleHideToTray
+                              : null,
                           workspaces: _workspaces,
                           reviewCommand: widget.command,
                           onCommand: _exec,
@@ -2456,12 +2527,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                 spacing: 8,
                 children: [
                   Expanded(
-                    child: Text(
-                      _quitActiveTasks > 0
-                          ? '后台仍有 $_quitActiveTasks 个任务在运行或等待审批，完全退出将停止后台服务。'
-                          : '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
-                      style: FlintText.style(size: 13, color: p.dangerFg),
-                    ),
+                    child: Text(switch (_quitActiveTasks) {
+                      null => '无法确认后台任务状态，完全退出可能中断正在进行的任务。',
+                      0 => '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
+                      final count => '后台仍有 $count 个任务在运行或等待审批，完全退出将停止后台服务。',
+                    }, style: FlintText.style(size: 13, color: p.dangerFg)),
                   ),
                   FlintButton(
                     label: '继续后台运行',
