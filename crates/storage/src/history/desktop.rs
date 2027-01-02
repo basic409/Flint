@@ -594,13 +594,16 @@ impl History {
         settings: &DesktopSettings,
         rotation: Option<(&str, &[u8])>,
     ) -> Result<()> {
+        if !settings.budget.is_valid() {
+            return Err(HistoryError::Invalid("invalid budget settings"));
+        }
         if !settings.compression.is_valid() {
             return Err(HistoryError::Invalid("invalid compression threshold"));
         }
         let data = serde_json::to_string(settings)
             .map_err(|_| HistoryError::Invalid("invalid desktop settings"))?;
         let tx = self.db.transaction()?;
-        tx.execute("INSERT INTO desktop_settings VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data", [&data])?;
+        tx.execute("INSERT INTO desktop_settings VALUES (1,?1) ON CONFLICT(id) DO UPDATE SET data=excluded.data WHERE data<>excluded.data", [&data])?;
         if let Some((id, protected)) = rotation {
             tx.execute("INSERT INTO desktop_secrets VALUES (?1,?2) ON CONFLICT(provider_id) DO UPDATE SET protected=excluded.protected",params![id,protected])?;
         }
@@ -819,6 +822,8 @@ mod tests {
             [r#"{"providers":[],"models":[],"routing":{},"left_width":250,"right_width":320}"#],
         )?;
         let mut settings = db.desktop_settings()?;
+        assert_eq!(settings.budget, flint_protocol::BudgetConfig::default());
+        settings.budget.daily_budget_usd_micros = Some(123);
         assert_eq!(
             settings.compression,
             flint_protocol::CompressionConfig::default()
@@ -832,6 +837,7 @@ mod tests {
         let db = History::open(tmp.path())?;
         db.init_desktop()?;
         let saved = db.desktop_settings()?;
+        assert_eq!(saved.budget, settings.budget);
         assert_eq!(saved.left_width, 250);
         assert!(!saved.compression.auto_enabled);
         assert_eq!(saved.compression.threshold_tokens, Some(100_000));
