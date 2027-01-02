@@ -23,16 +23,18 @@ Flint supplies the drafts. Choose a trusted MCP server separately and configure 
 ## Review a draft
 
 1. Use a unique service ID of up to 20 ASCII letters, digits or hyphens. Select the intended workspace. Filling the form preserves the current scope, which may be global.
-2. Replace the example target as described below. Keep credentials out of the form. After registration, Flint can connect automatically to discover tools during a turn. The server receives tool arguments. Tool descriptions and results may reach the model.
+2. Replace the program placeholder or verify the loopback address as described below. Keep credentials out of the form. After registration, Flint can connect automatically to discover tools during a turn. The server receives tool arguments. Tool descriptions and results may reach the model.
 3. Keep **声明为只读服务** on only after verifying that the tools have no side effects. It can reduce repeat prompts for eligible calls. It cannot limit file or network access. Turn it off if unsure. Full auto can allow tool calls without another prompt.
-4. Select **发起审批登记**. Check the ID, target, fixed arguments, digest and risk notice. Choose **拒绝** for any mismatch. Correct the draft and request review again.
-5. Choose **批准登记** only after checking the details. Flint rechecks the target before saving. If the connection closes or the request expires, start a new review. Use [`flint mcp list`](CLI.md) to verify registration.
+4. Select **发起审批登记**. Check the ID, scope, read-only setting, target, fixed arguments, BLAKE3 digest and risk notice. Choose **拒绝** for any mismatch. Correct the draft and request review again.
+5. Choose **批准登记** only after checking the details. Flint rechecks the target before saving. A review is valid for two minutes on the same connection. If the connection closes or the request expires, start a new review. Use [`flint mcp list`](CLI.md#mcp-templates-and-shortcuts) to verify registration.
 
 ### Local stdio
 
-Replace the entire placeholder, including the example filename such as `office-mcp.exe`, with the absolute path to a trusted local MCP executable. Keep it outside project directories and Flint's data directory. A Python interpreter or FFmpeg alone cannot serve MCP.
+Replace the entire placeholder, such as `<MCP>/office-mcp.exe`, with the absolute path to a trusted local MCP executable. Use the file itself (`.exe` on Windows). Avoid symbolic links and hard links. Its directory must not overlap project directories, worktrees or Flint's data directory. A Python interpreter or FFmpeg alone cannot serve MCP.
 
-The form splits fixed arguments on whitespace. Keep `--transport stdio` only if the server accepts these two arguments. Otherwise clear the field or enter the required literals. Use letters A–Z or a–z, digits, hyphens, underscores and periods. Do not paste a shell command, a file path or an environment variable into this field.
+Keep `--transport stdio` only if the server accepts these two arguments. Otherwise clear the field or enter the required fixed arguments. Do not paste a shell command, file path or environment variable here.
+
+The form splits arguments on whitespace. Enter up to 32 arguments of up to 256 characters each. Use ASCII letters, digits, hyphens, underscores and periods. An argument cannot equal `..` or contain `token` in any letter case.
 
 Flint calculates the BLAKE3 digest of the executable. Compare it with the digest of a trusted copy before approval. The program runs with your OS permissions. If the binary changes, verify its source again. To reuse the same ID, remove the old registration with **解绑 MCP 服务** and submit the new version for review.
 
@@ -40,9 +42,9 @@ Flint calculates the BLAKE3 digest of the executable. Compare it with the digest
 
 The examples use `http://127.0.0.1:8787/sse` for the monitor and `http://127.0.0.1:8790/sse` for the DevTools bridge. Use the bridge's MCP endpoint. A browser debugging port alone cannot serve MCP.
 
-Bind the service only to loopback. Use HTTP with `127.0.0.1` or `[::1]`, an explicit port and the actual path. Omit credentials, query strings and fragments. Leave the program and arguments empty.
+Bind the service only to loopback. Use `http://` with `127.0.0.1` or `[::1]`, a port from 1 to 65535 and the actual path, including the leading slash. Omit credentials, query strings and fragments. Filling an SSE draft clears the program and arguments.
 
-Registration computes the BLAKE3 digest of the normalized URL without contacting the server. The digest cannot identify the listening process. Check which process owns the port before approval and again after a restart or port change.
+Registration computes the BLAKE3 digest of the normalized URL without contacting the server. The digest cannot identify the listening process. Check which process owns the port before approval, even if you keep the example address. Check again after a restart or port change.
 
 ## Test a connection and limit tools
 

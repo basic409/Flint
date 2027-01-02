@@ -34,12 +34,11 @@ final class FlintMcpTemplate {
   bool get useSse => endpoint.isNotEmpty;
 }
 
-// The angle brackets make this example invalid on Windows. It is not an
-// absolute path on Unix either. Replace the whole field before review.
-const _programPlaceholder = r'X:\<MCP>\';
+// Never point a draft at an executable on the user's machine.
+const _programPlaceholder = '<MCP>/';
 const _stdioArgs = ['--transport', 'stdio'];
 
-/// General-purpose drafts. The picker also includes developer workflows.
+/// All selectable drafts. Access restrictions must be set on the server.
 const kFlintMcpTemplates = <FlintMcpTemplate>[
   FlintMcpTemplate._(
     id: 'office-review',
@@ -84,12 +83,6 @@ const kFlintMcpTemplates = <FlintMcpTemplate>[
     prerequisites: '需安装 FFmpeg 和支持批处理的本地 MCP 服务。',
     safetyNote: '源文件保持只读，仅允许写入独立输出目录，逐次核对目标文件。',
   ),
-];
-
-/// All selectable drafts. Server-side access limits are prerequisites,
-/// independent of the read-only declaration in the registration form.
-const kFlintMcpTemplateCatalog = <FlintMcpTemplate>[
-  ...kFlintMcpTemplates,
   FlintMcpTemplate._(
     id: 'git-search',
     category: 'Git 仓库',
@@ -135,19 +128,19 @@ class FlintMcpTemplatePicker extends StatefulWidget {
 }
 
 class _FlintMcpTemplatePickerState extends State<FlintMcpTemplatePicker> {
-  String _category = kFlintMcpTemplateCatalog.first.category;
+  String _category = kFlintMcpTemplates.first.category;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final categories = {for (final t in kFlintMcpTemplateCatalog) t.category};
+    final categories = {for (final t in kFlintMcpTemplates) t.category};
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       spacing: 12,
       children: [
         Text(
-          '模板仅预填草稿，仍需确认程序信息并逐次人工审阅。',
+          '填充只会生成草稿，不会启动或连接服务。核对作用域和目标后，需单独批准登记。',
           style: FlintText.style(size: 13, color: p.fg),
         ),
         Wrap(
@@ -166,7 +159,7 @@ class _FlintMcpTemplatePickerState extends State<FlintMcpTemplatePicker> {
               ),
           ],
         ),
-        for (final template in kFlintMcpTemplateCatalog)
+        for (final template in kFlintMcpTemplates)
           if (template.category == _category)
             _TemplatePreview(template: template, onSelect: widget.onSelect),
       ],
@@ -212,7 +205,10 @@ class _TemplatePreview extends StatelessWidget {
             Text('程序占位　${template.program}', style: code),
             if (template.args.isNotEmpty)
               Text('示例参数　${template.args.join(' ')}', style: code),
-            Text('替换整个路径并检查参数，审批时核对程序的 BLAKE3 摘要。', style: detail),
+            Text(
+              '请用 MCP 程序的绝对路径替换整行。仅在程序支持时保留示例参数，审批时核对程序的 BLAKE3 摘要。',
+              style: detail,
+            ),
           ],
           Text(template.prerequisites, style: detail),
           Text(template.safetyNote, style: body),

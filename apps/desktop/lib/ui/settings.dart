@@ -12,6 +12,7 @@ import '../session_controller.dart' show CompressionLabel;
 import 'config_template.dart';
 import 'desktop_shortcuts.dart';
 import 'markdown.dart';
+import 'mcp_registration.dart';
 import 'mcp_templates.dart';
 import 'primitives.dart';
 import 'prompt_snippets.dart';
@@ -2683,10 +2684,15 @@ class _FlintSettingsState extends State<FlintSettings> {
     );
     if (!mounted || draft == null || _mcpListLocked) return;
     setState(() {
+      _banner = null;
       _addingMcp = true;
       _mcpUseSse = draft.useSse;
       _mcpId.text = draft.id;
       _mcpProgram.text = draft.program;
+      _mcpProgram.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: draft.program.length,
+      );
       _mcpEndpoint.text = draft.endpoint;
       _mcpArgs.text = draft.args.join(' ');
       _mcpReadOnly = draft.suggestedReadOnly;
@@ -2698,22 +2704,23 @@ class _FlintSettingsState extends State<FlintSettings> {
     // The approval belongs to the open review pipe. A second proposal
     // would close that pipe and invalidate the pending request.
     if (_mcpListLocked) return;
-    final id = _mcpId.text.trim();
-    final program = _mcpUseSse ? '' : _mcpProgram.text.trim();
-    final endpoint = _mcpUseSse ? _mcpEndpoint.text.trim() : null;
-    if (id.isEmpty ||
-        (!_mcpUseSse && program.isEmpty) ||
-        (_mcpUseSse && (endpoint == null || endpoint.isEmpty))) {
-      _flash(
-        _mcpUseSse ? '请填写服务 ID 与本机回环 SSE 地址' : '请填写服务 ID 与本地程序绝对路径',
-        error: true,
-      );
+    final rawArgs = _mcpUseSse ? '' : _mcpArgs.text.trim();
+    final server = McpServer(
+      id: _mcpId.text.trim(),
+      workspaceId: _mcpWorkspaceId,
+      program: _mcpUseSse ? '' : _mcpProgram.text.trim(),
+      arguments: rawArgs.isEmpty ? const [] : rawArgs.split(RegExp(r'\s+')),
+      readOnly: _mcpReadOnly,
+      endpoint: _mcpUseSse ? _mcpEndpoint.text.trim() : null,
+    );
+    if (mcpDraftError(server) case final error?) {
+      _flash(error, error: true);
       return;
     }
-    final rawArgs = _mcpUseSse ? '' : _mcpArgs.text.trim();
-    final args = rawArgs.isEmpty
-        ? const <String>[]
-        : rawArgs.split(RegExp(r'\s+'));
+    if (_mcpServers.any((s) => s.id == server.id)) {
+      _flash('该服务 ID 已登记，请换一个 ID 或刷新列表核对原登记', error: true);
+      return;
+    }
     setState(() {
       _busy = true;
       _banner = null;
@@ -2730,36 +2737,19 @@ class _FlintSettingsState extends State<FlintSettings> {
         return;
       }
       _mcpReviewPipe = pipe;
-      final reply = await pipe.send(
-        DesktopCommandRegisterMcp(
-          server: McpServer(
-            id: id,
-            workspaceId: _mcpWorkspaceId,
-            program: program,
-            arguments: args,
-            readOnly: _mcpReadOnly,
-            endpoint: endpoint,
-          ),
-        ),
-      );
+      final reply = await pipe.send(DesktopCommandRegisterMcp(server: server));
       if (!mounted) {
         await _closeMcpPipe();
         return;
       }
-      if (reply is DesktopReplyMcpApproval) {
-        setState(() {
-          _pendingMcpApproval = reply;
-          _busy = false;
-        });
-        return;
+      if (reply is! DesktopReplyMcpApproval ||
+          !matchesMcpReview(server, reply)) {
+        throw const BackendErrorRejected(reason: '未收到与草稿匹配的 MCP 审批请求，请核对后重新发起');
       }
-      await _closeMcpPipe();
-      if (!mounted) return;
       setState(() {
+        _pendingMcpApproval = reply;
         _busy = false;
-        _addingMcp = false;
       });
-      unawaited(_loadMcpServers());
     } on BackendErrorRejected catch (e) {
       await _closeMcpPipe();
       if (mounted) {
@@ -2775,18 +2765,23 @@ class _FlintSettingsState extends State<FlintSettings> {
     }
   }
 
-  Future<void> _resolveMcpApproval(bool approved) async {
-    final approval = _pendingMcpApproval;
+  Future<void> _resolveMcpApproval(
+    DesktopReplyMcpApproval approval,
+    bool approved,
+  ) async {
     final pipe = _mcpReviewPipe;
-    if (approval == null || pipe == null || _busy) return;
+    if (approval != _pendingMcpApproval || pipe == null || _busy) return;
     setState(() => _busy = true);
     try {
-      await pipe.send(
+      final reply = await pipe.send(
         DesktopCommandResolveMcp(
           requestId: approval.requestId,
           approved: approved,
         ),
       );
+      if (reply is! DesktopReplyAccepted) {
+        throw const BackendErrorRejected(reason: '未能确认 MCP 审批结果，请刷新列表核对登记状态');
+      }
       await _closeMcpPipe();
       if (!mounted) return;
       setState(() {
@@ -3126,8 +3121,9 @@ class _FlintSettingsState extends State<FlintSettings> {
   }
 
   Widget _buildMcpSection(FlintPalette p) {
+    final approval = _pendingMcpApproval;
     final listLocked = _mcpListLocked;
-    final disabledReason = _pendingMcpApproval != null
+    final disabledReason = approval != null
         ? '请先处理待确认的登记'
         : _mcpInFlight.isNotEmpty || _loadingMcp
         ? '正在更新 MCP 服务，请稍候'
@@ -3135,6 +3131,8 @@ class _FlintSettingsState extends State<FlintSettings> {
     final wsNames = {
       for (final w in widget.workspaces) w.workspaceId: w.displayName,
     };
+    String scope(int? id) =>
+        id == null ? '全局（所有项目）' : '${wsNames[id] ?? '工作区'} #$id';
     final scopeLabels = [
       '全局（所有项目）',
       for (final w in widget.workspaces) w.displayName,
@@ -3186,8 +3184,8 @@ class _FlintSettingsState extends State<FlintSettings> {
           ),
         ),
         FlintAccordion(
-          expanded: _pendingMcpApproval != null,
-          child: _pendingMcpApproval == null
+          expanded: approval != null,
+          child: approval == null
               ? const SizedBox.shrink()
               : Container(
                   margin: const EdgeInsets.only(bottom: 14),
@@ -3202,7 +3200,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                     spacing: 10,
                     children: [
                       Text(
-                        '待确认登记 · ${_pendingMcpApproval!.server.id}',
+                        '待确认登记 · ${approval.server.id}',
                         style: FlintText.style(
                           size: 14,
                           weight: FontWeight.w600,
@@ -3210,18 +3208,22 @@ class _FlintSettingsState extends State<FlintSettings> {
                         ),
                       ),
                       Text(
-                        _pendingMcpApproval!.server.endpoint != null
-                            ? '回环 SSE：${_pendingMcpApproval!.server.endpoint}'
-                            : '程序：${_pendingMcpApproval!.server.program}',
+                        '作用域：${scope(approval.server.workspaceId)} · 只读声明：${approval.server.readOnly ? '开启' : '关闭'}',
+                        style: FlintText.style(size: 13, color: p.fg),
+                      ),
+                      Text(
+                        approval.server.endpoint != null
+                            ? '回环 SSE：${approval.server.endpoint}'
+                            : '程序：${approval.server.program}',
                         style: FlintText.style(
                           size: 12,
                           color: p.fg,
                           monospace: true,
                         ),
                       ),
-                      if (_pendingMcpApproval!.server.arguments.isNotEmpty)
+                      if (approval.server.arguments.isNotEmpty)
                         Text(
-                          '参数：${_pendingMcpApproval!.server.arguments.join(' ')}',
+                          '参数：${approval.server.arguments.join(' ')}',
                           style: FlintText.style(
                             size: 12,
                             color: p.muted,
@@ -3229,7 +3231,9 @@ class _FlintSettingsState extends State<FlintSettings> {
                           ),
                         ),
                       Text(
-                        '程序摘要：${_pendingMcpApproval!.digest}',
+                        approval.server.endpoint == null
+                            ? '程序 BLAKE3 摘要：${approval.digest}'
+                            : '回环地址 BLAKE3 摘要：${approval.digest}',
                         style: FlintText.style(
                           size: 12,
                           color: p.fg,
@@ -3237,7 +3241,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                         ),
                       ),
                       Text(
-                        '风险提示：${_pendingMcpApproval!.risk}',
+                        '风险提示：${approval.risk}',
                         style: FlintText.style(
                           size: 12,
                           color: p.fg,
@@ -3254,13 +3258,17 @@ class _FlintSettingsState extends State<FlintSettings> {
                             tonal: true,
                             onPressed: _busy
                                 ? null
-                                : () => unawaited(_resolveMcpApproval(false)),
+                                : () => unawaited(
+                                    _resolveMcpApproval(approval, false),
+                                  ),
                           ),
                           FlintButton(
                             label: '批准登记',
                             onPressed: _busy
                                 ? null
-                                : () => unawaited(_resolveMcpApproval(true)),
+                                : () => unawaited(
+                                    _resolveMcpApproval(approval, true),
+                                  ),
                           ),
                         ],
                       ),
@@ -3269,7 +3277,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ),
         ),
         FlintAccordion(
-          expanded: _addingMcp,
+          expanded: _addingMcp && approval == null,
           child: _SettingsCard(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -3297,7 +3305,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                   child: FlintField(
                     controller: _mcpId,
                     focusNode: _mcpIdFocus,
-                    hint: '例如 docs-helper（小写字母与连字符）',
+                    hint: '最多 20 个字符，限英文字母、数字和连字符',
                     onRail: true,
                   ),
                 ),
@@ -3317,7 +3325,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                     child: FlintField(
                       controller: _mcpProgram,
                       focusNode: _mcpProgramFocus,
-                      hint: r'本地绝对路径，例如 D:\tools\mcp-server.exe',
+                      hint: '可信 MCP 可执行程序的本地绝对路径',
                       onRail: true,
                     ),
                   ),
@@ -3326,7 +3334,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                     child: FlintField(
                       controller: _mcpArgs,
                       focusNode: _mcpArgsFocus,
-                      hint: '可选，按空格分隔的固定字面量参数',
+                      hint: '可留空，按空格分隔，不要填写路径或凭据',
                       onRail: true,
                     ),
                   ),
@@ -3348,7 +3356,7 @@ class _FlintSettingsState extends State<FlintSettings> {
                 ),
                 _ToggleRow(
                   title: '声明为只读服务',
-                  subtitle: '仅对声明为只读且无副作用的工具免去重复确认，其余操作仍需单次审批。',
+                  subtitle: '仅在确认工具无副作用后开启，可减少部分调用的确认提示。此声明无法限制文件或网络访问。',
                   value: _mcpReadOnly,
                   onChanged: () => setState(() => _mcpReadOnly = !_mcpReadOnly),
                 ),

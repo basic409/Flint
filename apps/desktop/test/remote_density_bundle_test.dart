@@ -633,7 +633,7 @@ void main() {
           DesktopCommandRegisterMcp(:final server) => DesktopReplyMcpApproval(
             requestId: 'review',
             server: server,
-            digest: '1234abcd',
+            digest: '1234abcd' * 8,
             risk: '本地程序',
             expiresAtMs: WireU64('9999999999'),
           ),

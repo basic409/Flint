@@ -4236,18 +4236,18 @@ void main() {
             return DesktopReplyMcpApproval(
               requestId: 'mcp-req-1',
               server: server,
-              digest: '1234abcd',
+              digest: '1234abcd' * 8,
               risk: '本地 stdio 可执行文件将在用户上下文运行',
               expiresAtMs: WireU64('9999999999'),
             );
           case DesktopCommandResolveMcp(:final approved):
             if (approved) {
-              mcpServers = const [
+              mcpServers = [
                 McpServer(
                   id: 'docs',
-                  program: r'D:\tools\mcp.exe',
-                  arguments: ['--stdio'],
-                  readOnly: true,
+                  program: Platform.resolvedExecutable,
+                  arguments: const ['--stdio'],
+                  readOnly: false,
                 ),
               ];
             }
@@ -4289,7 +4289,7 @@ void main() {
         matching: find.byType(TextField),
       );
       await tester.enterText(mcpFields.at(1), 'docs');
-      await tester.enterText(mcpFields.at(2), r'D:\tools\mcp.exe');
+      await tester.enterText(mcpFields.at(2), Platform.resolvedExecutable);
       await tester.enterText(mcpFields.at(3), '--stdio');
       await tester.pump();
       await tester.tap(find.text('发起审批登记'));
