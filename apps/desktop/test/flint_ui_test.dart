@@ -1095,6 +1095,21 @@ void main() {
       final label = '思考过程 · ${body.length} 字';
       final title = find.text(label);
       void expectHeader(bool expanded) {
+        final palette = FlintPalette.of(tester.element(title));
+        expect(
+          find.ancestor(
+            of: title,
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is DecoratedBox &&
+                  w.position == DecorationPosition.foreground &&
+                  w.decoration is BoxDecoration &&
+                  (w.decoration as BoxDecoration).border ==
+                      Border.all(color: palette.fg),
+            ),
+          ),
+          findsOneWidget,
+        );
         expect(
           tester.getSemantics(title),
           isSemantics(
@@ -2810,6 +2825,12 @@ void main() {
       // Select existing session so composer + usage button are active.
       await tester.tap(find.text('重构工作台'));
       await tester.pumpAndSettle();
+      final composer = tester.widget<FlintComposer>(find.byType(FlintComposer));
+      composer.session!.synchronize(
+        const HistoryPage(sessionId: 's-main', turns: []),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(FlintTranscript), findsNothing);
 
       // Empty sessions need a transcript surface for command results too.
       await tester.enterText(find.byType(TextField).last, '/compact');
@@ -3725,15 +3746,19 @@ void main() {
               ];
             }
             return const DesktopReplyAccepted();
-          case DesktopCommandExportSession():
+          case DesktopCommandExportSession(:final format):
+            expect(format, ExportFormat.json);
             return const DesktopReplyExported(
-              content: '# Part1\n',
+              content:
+                  '{"session_id":"s-1","title":"对话","turns":['
+                  '{"turn_no":1,"user":"Part1","assistant":"答复","tools":[]}',
               nextAfter: 1,
               through: 2,
             );
           case DesktopCommandContinueExport():
             return const DesktopReplyExported(
-              content: 'Part2\n',
+              content:
+                  ',{"turn_no":2,"user":"Part2","assistant":"完成","tools":[]}]}',
               nextAfter: null,
               through: 2,
             );
@@ -3784,9 +3809,17 @@ void main() {
       await hoverSession('新对话');
       await tester.tap(find.byKey(const ValueKey('session-menu-s-1')));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('导出 Markdown'));
+      await tester.tap(find.text('导出会话'));
       await tester.pumpAndSettle();
-      expect(copiedText, '# Part1\nPart2\n');
+      expect(copiedText, isNull);
+      await tester.tap(find.text('复制到剪贴板'));
+      await tester.pumpAndSettle();
+      expect(copiedText, startsWith('# 对话'));
+      expect(copiedText, contains('Part1'));
+      expect(copiedText, contains('Part2'));
+      expect(find.text('已复制 Markdown'), findsOneWidget);
+      await tester.tap(find.byTooltip('关闭导出窗口'));
+      await tester.pumpAndSettle();
       expect(cmds.whereType<DesktopCommandContinueExport>(), hasLength(1));
 
       // 3. Top-bar double-click inline rename (top bar is outside FlintSidebar).

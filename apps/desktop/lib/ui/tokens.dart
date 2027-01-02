@@ -81,6 +81,9 @@ abstract final class FlintText {
 
 /// Shared motion vocabulary — zero artificial bounce, distinct timing per role.
 abstract final class FlintMotion {
+  static Duration resolve(BuildContext context, Duration duration) =>
+      MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
+
   static const Duration instant = Duration.zero;
   static const Duration fast = Duration(milliseconds: 120);
   static const Duration normal = Duration(milliseconds: 190);
@@ -153,10 +156,6 @@ abstract final class FlintMotion {
     velocity: 0.005,
   );
 }
-
-/// Keyboard-only focus visibility so mouse clicks never leave sticky highlights.
-bool get isKeyboardFocus =>
-    FocusManager.instance.highlightMode == FocusHighlightMode.traditional;
 
 /// Snap coordinates to physical pixels for sharp 96 DPI and fractional scaling.
 double snapToPixel(BuildContext context, double value) {
