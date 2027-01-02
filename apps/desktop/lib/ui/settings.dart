@@ -2465,13 +2465,11 @@ class _FlintSettingsState extends State<FlintSettings> {
           elevation: 0,
           backgroundColor: p.popover,
           surfaceTintColor: Colors.transparent,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
+          shape: p.dialogShape,
           constraints: const BoxConstraints(maxWidth: 520),
           insetPadding: const EdgeInsets.all(16),
           child: SingleChildScrollView(
-            padding: const EdgeInsets.all(16),
+            padding: const EdgeInsets.all(FlintCorners.dialogInset),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               spacing: 12,

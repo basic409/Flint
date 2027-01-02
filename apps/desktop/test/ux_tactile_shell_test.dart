@@ -268,7 +268,7 @@ void main() {
     );
 
     testWidgets(
-      'status stays anchored and switches only unlocked modes $brightness',
+      'status stays anchored and mirrors the composer mode $brightness',
       (tester) async {
         final desktop = DesktopFixture();
         await desktop.mount(tester, brightness: brightness);
@@ -281,25 +281,20 @@ void main() {
           p.sidebar,
         );
         _checkSurface(tester, bar);
-        for (final label in [
-          'Daemon 在线',
-          '工作台  /  feature/desktop',
-          'Ctrl+K',
-          'Ctrl+/',
-          '执行 · 受控审批',
-        ]) {
+        expect(_within(FlintStatusBar, find.byType(InkWell)), findsNothing);
+        for (final label in ['服务在线', '工作台  /  feature/desktop', '执行 · 受控审批']) {
           expect(_within(FlintStatusBar, find.text(label)), findsOneWidget);
         }
-        await _tap(tester, _key('status-mode'));
+        await _tap(tester, _key('approval-mode-picker'));
         expect(
-          tester.getBottomLeft(_key('flint-context-menu')).dy,
-          lessThanOrEqualTo(tester.getTopLeft(bar).dy),
+          tester.getBottomLeft(find.textContaining('自主执行 ·')).dy,
+          lessThanOrEqualTo(tester.getTopLeft(_key('approval-mode-picker')).dy),
         );
         await _tap(tester, find.textContaining('自主执行 ·'));
         expect(_composer(tester).approvalMode, AgentMode.fullAuto);
         expect(desktop.commands.whereType<DesktopCommandSelectMode>(), isEmpty);
         await desktop.select(tester, 'a');
-        await _tap(tester, _key('status-mode'));
+        await _tap(tester, _key('approval-mode-picker'));
         await _tap(tester, find.textContaining('自主执行 ·'));
         final change = desktop.commands
             .whereType<DesktopCommandSelectMode>()
@@ -452,7 +447,12 @@ void main() {
           _within(FlintStatusBar, find.textContaining(text));
       expect(reading('25%'), findsOneWidget);
       expect(reading('USD 0.037'), findsOneWidget);
-      expect(tester.widget<InkWell>(_key('status-mode')).onTap, isNull);
+      expect(
+        tester
+            .widget<FlintPopoverMenu>(_key('approval-mode-picker'))
+            .onSelected,
+        isNull,
+      );
       final reads = desktop.commands.whereType<DesktopCommandReadUsageTotals>();
       final before = reads.length;
       session.meterRevision.value++;
@@ -477,8 +477,8 @@ void main() {
     tester,
   ) async {
     await (DesktopFixture()..offline = true).mount(tester);
-    expect(_within(FlintStatusBar, find.text('Daemon 离线')), findsOneWidget);
-    expect(tester.widget<InkWell>(_key('status-mode')).onTap, isNull);
+    expect(_within(FlintStatusBar, find.text('服务离线')), findsOneWidget);
+    expect(_key('approval-mode-picker'), findsNothing);
   });
 
   testWidgets(
@@ -535,12 +535,12 @@ void main() {
       await _tap(tester, find.text('本地 · two'));
       expect(_composer(tester).selectedModel?.modelId, 'two');
       expectDraft();
-      for (final (key, overlay) in [
-        ('top-settings-toggle', FlintSettings),
-        ('status-search', FlintSearchPalette),
-        ('status-shortcuts', FlintShortcutsOverlay),
+      for (final (trigger, overlay) in [
+        (find.text('设置'), FlintSettings),
+        (_key('global-search-toggle'), FlintSearchPalette),
+        (_key('top-shortcuts-toggle'), FlintShortcutsOverlay),
       ]) {
-        await _tap(tester, _key(key));
+        await _tap(tester, trigger);
         expect(find.byType(overlay), findsOneWidget);
         await _keyPress(tester, LogicalKeyboardKey.escape);
         expect(find.byType(overlay), findsNothing);
@@ -555,11 +555,11 @@ void main() {
     final desktop = DesktopFixture();
     await desktop.mount(tester);
     await desktop.select(tester, 'a');
-    await _tap(tester, _key('status-mode'));
+    await _tap(tester, _key('approval-mode-picker'));
     final sidebar = tester.widget<FlintSidebar>(find.byType(FlintSidebar));
     sidebar.onSelectSession(sidebar.sessions.last);
     await tester.pumpAndSettle();
-    await _tap(tester, find.textContaining('自主执行 ·'));
+    expect(find.textContaining('自主执行 ·'), findsNothing);
     expect(desktop.commands.whereType<DesktopCommandSelectMode>(), isEmpty);
     expect(_composer(tester).session!.feed.cursor.sessionId, 'b');
     expect(_composer(tester).approvalMode, AgentMode.sandboxAuto);
@@ -589,7 +589,10 @@ void main() {
     _composer(tester)
         .onSelectModel(const ModelRef(providerId: 'local', modelId: 'two'));
     await tester.pump();
-    expect(tester.widget<InkWell>(_key('status-mode')).onTap, isNull);
+    expect(
+      tester.widget<FlintPopoverMenu>(_key('approval-mode-picker')).onSelected,
+      isNull,
+    );
     final field = tester
         .widget<FlintSidebar>(find.byType(FlintSidebar))
         .searchFocus;

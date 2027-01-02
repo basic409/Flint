@@ -14,6 +14,7 @@ import 'package:flint/ui/status_bar.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
 import 'package:flutter/gestures.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -161,6 +162,63 @@ Future<void> _escape(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+Finder _edgeOf(Finder child) =>
+    find.ancestor(of: child, matching: find.byType(FlintHairline)).first;
+
+void _expectEdge(
+  WidgetTester tester,
+  Finder target,
+  double radius,
+  Color color,
+) {
+  final frame = _edgeOf(target);
+  expect(tester.widget<FlintHairline>(frame).radius, radius);
+  final paint = tester.widget<DecoratedBox>(
+    find.descendant(of: frame, matching: find.byType(DecoratedBox)).first,
+  );
+  expect(paint.position, DecorationPosition.foreground);
+  final decoration = paint.decoration as BoxDecoration;
+  expect(decoration.border, Border.all(color: color));
+  expect(decoration.borderRadius, BorderRadius.circular(radius));
+}
+
+// Read a straight edge, away from glyphs and the antialiased corner. This
+// catches a border hidden behind the toolbar or painted twice.
+Future<void> _checkPixels(WidgetTester tester, Color edge, Color fill) async {
+  final card = _key('composer-card');
+  final boundary = find
+      .ancestor(of: card, matching: find.byType(RepaintBoundary))
+      .first;
+  final layer = tester.renderObject<RenderRepaintBoundary>(boundary);
+  final origin = tester.getTopLeft(boundary);
+  final rect = tester.getRect(card).shift(-origin);
+  final width = layer.size.width.ceil();
+  final pixels = await tester.runAsync(() async {
+    final image = await layer.toImage();
+    try {
+      return (await image.toByteData())!.buffer.asUint8List();
+    } finally {
+      image.dispose();
+    }
+  });
+  for (final y in [rect.top + 26, rect.bottom - 26]) {
+    final base = (y.floor() * width + rect.left.round()) * 4;
+    final background = y < rect.center.dy
+        ? fill
+        : FlintPalette.of(tester.element(card)).surface;
+    for (final (x, expected) in [
+      Color.alphaBlend(edge, background),
+      background,
+    ].indexed) {
+      final pixel = base + x * 4;
+      expect(pixels![pixel], closeTo(expected.r * 255, 1.5));
+      expect(pixels[pixel + 1], pixels[pixel]);
+      expect(pixels[pixel + 2], pixels[pixel]);
+      expect(pixels[pixel + 3], 255);
+    }
+  }
+}
+
 void _checkSurface(WidgetTester tester) {
   expect(tester.takeException(), isNull);
   for (final element in find.byType(DecoratedBox).evaluate()) {
@@ -173,12 +231,23 @@ void _checkSurface(WidgetTester tester) {
         expect(color.g, color.b);
       }
       if (d.border case final border?) {
-        expect(
-          element.findAncestorWidgetOfExactType<FlintFocusRing>(),
-          isNotNull,
-        );
         expect(box.position, DecorationPosition.foreground);
+        expect(border.isUniform, isTrue);
         expect(border.top.width, 1);
+        final edge = element.findAncestorWidgetOfExactType<FlintHairline>();
+        if (identical(edge?.child, box.child) && edge != null) {
+          final palette = FlintPalette.of(element);
+          expect(
+            border.top.color,
+            isIn([palette.hairline, palette.hairlineFocused]),
+          );
+          expect(d.borderRadius, BorderRadius.circular(edge.radius));
+        } else {
+          expect(
+            element.findAncestorWidgetOfExactType<FlintFocusRing>(),
+            isNotNull,
+          );
+        }
       }
     } else if (box.decoration case final ShapeDecoration d) {
       expect(d.shadows ?? [], isEmpty);
@@ -210,7 +279,11 @@ void main() {
     final user = find.text('给出示例');
     final answer = find.text('结果如下');
     expect(tester.getTopLeft(user).dx, tester.getTopLeft(answer).dx);
-    expect(tester.getSize(_key('prompt-1')).width, 800);
+    final prompt = tester.getRect(_key('prompt-1'));
+    final card = tester.getRect(_key('composer-card'));
+    expect(prompt.width, 800);
+    expect(card.left, prompt.left);
+    expect(card.right, prompt.right);
     final title = find.descendant(
       of: _key('top-bar-menu'),
       matching: find.text('会话 a'),
@@ -246,8 +319,9 @@ void main() {
     slow.complete(const DesktopReplyWorkspaceStatus(branch: 'stale'));
     await tester.pumpAndSettle();
     expect(_status('工作台  /  release'), findsOneWidget);
-    expect(_composer(tester).branch, 'release');
-    await _tap(tester, _key('status-mode'));
+    expect(_inside(FlintComposer, find.text('release')), findsNothing);
+    expect(_status('stale'), findsNothing);
+    await _tap(tester, _key('approval-mode-picker'));
     await _tap(tester, find.textContaining('自主执行 ·'));
     expect(_status('自主执行'), findsOneWidget);
     expect(_composer(tester).approvalMode, AgentMode.fullAuto);
@@ -270,12 +344,12 @@ void main() {
     );
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 55));
-    expect(_status('Daemon 在线'), findsOneWidget);
+    expect(_status('服务在线'), findsOneWidget);
     expect(_status('USD 0.037'), findsOneWidget);
     expect(_status('37.5%'), findsOneWidget);
     session.disconnected();
     await tester.pump();
-    expect(_status('Daemon 重连中'), findsOneWidget);
+    expect(_status('服务重连中'), findsOneWidget);
     expect(_status('USD 0.037'), findsNothing);
     await tester.tap(_key('session-row-b'));
     await tester.pump();
@@ -344,7 +418,10 @@ void main() {
     expect(find.byType(FlintApprovalCard), findsNWidgets(2));
     expect(find.text('将覆盖原文件'), findsNWidgets(2));
     expect(find.textContaining(RegExp(r'\bL[1-3]\b')), findsNothing);
-    expect(tester.widget<InkWell>(_key('status-mode')).onTap, isNull);
+    expect(
+      tester.widget<FlintPopoverMenu>(_key('approval-mode-picker')).onSelected,
+      isNull,
+    );
     _checkSurface(tester);
     await tester.pumpWidget(const SizedBox.shrink());
   });
@@ -381,6 +458,67 @@ void main() {
   });
 
   for (final brightness in Brightness.values) {
+    testWidgets('光缘只在独立交互面上绘制，聚焦不挤压布局 $brightness', (tester) async {
+      final project = _Project();
+      await project.mount(tester, brightness: brightness);
+      await project.select(tester, 'a');
+      _load(tester);
+      await tester.pumpAndSettle();
+      final card = _key('composer-card');
+      final bounds = tester.getRect(card);
+      final p = FlintPalette.of(tester.element(card));
+      final dark = brightness == Brightness.dark;
+      final channel = dark ? 255 : 0;
+      expect(
+        p.hairline,
+        Color.fromRGBO(channel, channel, channel, dark ? 0.08 : 0.07),
+      );
+      expect(
+        p.hairlineFocused,
+        Color.fromRGBO(channel, channel, channel, dark ? 0.16 : 0.14),
+      );
+      expect(find.byType(FlintHairline), findsNWidgets(2));
+      _expectEdge(tester, _key('code-toolbar'), 10, p.hairline);
+      _expectEdge(tester, _key('code-body'), 10, p.hairline);
+      final field = _composer(tester).focusNode;
+      field.unfocus();
+      await tester.pumpAndSettle();
+      _expectEdge(tester, card, 16, p.hairline);
+      await _checkPixels(tester, p.hairline, p.surface);
+      field.requestFocus();
+      await tester.pumpAndSettle();
+      expect(tester.getRect(card), bounds);
+      _expectEdge(tester, card, 16, p.hairlineFocused);
+      await _checkPixels(tester, p.hairlineFocused, p.elevated);
+
+      await _tap(tester, _key('composer-model'));
+      final option = find.text('本地 · two');
+      _expectEdge(tester, option, 12, p.hairlineFocused);
+      final list = find
+          .ancestor(of: option, matching: find.byType(ListView))
+          .first;
+      final frame = tester.getRect(_edgeOf(option));
+      expect(tester.getRect(list).left - frame.left, 6);
+      expect(tester.getRect(list).top - frame.top, 6);
+      await _escape(tester);
+      expect(field.hasPrimaryFocus, isTrue);
+      await _tap(tester, find.byType(FlintUsageButton));
+      _expectEdge(tester, _key('context-popover'), 14, p.hairlineFocused);
+      await _escape(tester);
+      expect(field.hasPrimaryFocus, isTrue);
+      await _tap(tester, _key('global-search-toggle'));
+      final input = _key('search-palette-input');
+      _expectEdge(tester, input, 12, p.hairlineFocused);
+      final palette = tester.getRect(_edgeOf(input));
+      final close = tester.getRect(find.byTooltip('关闭 (Esc)'));
+      expect(palette.right - close.right, 6);
+      expect(close.top - palette.top, 6);
+      expect(tester.getRect(_key('palette-row-0')).left - palette.left, 6);
+      await _escape(tester);
+      expect(field.hasPrimaryFocus, isTrue);
+      _checkSurface(tester);
+    });
+
     for (final size in const [
       Size(960, 640),
       Size(1280, 800),
@@ -418,11 +556,11 @@ void main() {
           await project.select(tester, 'a');
           _load(tester);
           await tester.pumpAndSettle();
-          await _tap(tester, _key('status-search'));
+          await _tap(tester, _key('global-search-toggle'));
           expect(find.byType(FlintSearchPalette), findsOneWidget);
           _checkSurface(tester);
           await _escape(tester);
-          await _tap(tester, _key('status-shortcuts'));
+          await _tap(tester, _key('top-shortcuts-toggle'));
           expect(find.byType(FlintShortcutsOverlay), findsOneWidget);
           _checkSurface(tester);
           await _escape(tester);
@@ -442,7 +580,7 @@ void main() {
           expect(_inside(FlintDiffView, find.text('--- a/x')), findsOneWidget);
           expect(_inside(FlintDiffView, find.text('+++ b/x')), findsOneWidget);
           _checkSurface(tester);
-          await _tap(tester, _key('top-settings-toggle'));
+          await _tap(tester, find.text('设置'));
           expect(find.byType(FlintSettings), findsOneWidget);
           _checkSurface(tester);
           for (final label in [

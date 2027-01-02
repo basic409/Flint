@@ -658,7 +658,7 @@ class FlintSidebarState extends State<FlintSidebar>
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 10, 12, 10),
+            padding: const EdgeInsets.fromLTRB(16, 8, 12, 8),
             child: Row(
               spacing: 8,
               children: [
@@ -825,7 +825,7 @@ class FlintSidebarState extends State<FlintSidebar>
                     child: DecoratedBox(
                       decoration: BoxDecoration(
                         color: p.active,
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(FlintCorners.tight),
                       ),
                     ),
                   ),
@@ -970,11 +970,11 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
     return Center(
       child: Material(
         color: p.popover,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+        shape: p.dialogShape,
         child: SizedBox(
           width: 380,
           child: Padding(
-            padding: const EdgeInsets.all(20),
+            padding: const EdgeInsets.all(FlintCorners.dialogInset),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1007,7 +1007,7 @@ class _WorkspaceAliasDialogState extends State<_WorkspaceAliasDialog> {
                     hintStyle: FlintText.style(size: 14, color: p.muted),
                     border: OutlineInputBorder(
                       borderSide: BorderSide.none,
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(FlintCorners.tight),
                     ),
                     isDense: true,
                   ),
@@ -1104,7 +1104,7 @@ class _NewSessionButton extends StatelessWidget {
         ),
       ),
     );
-    return FlintFocusRing(radius: 10, child: button);
+    return FlintFocusRing(child: button);
   }
 }
 
@@ -1157,7 +1157,7 @@ class _SidebarAction extends StatelessWidget {
     expanded: expanded,
     hint: onMenu == null ? null : '按 Shift+F10 打开操作菜单',
     child: FlintFocusRing(
-      radius: expanded == null ? 9 : 7,
+      radius: FlintCorners.tight,
       child: Focus(
         onKeyEvent: _onKey,
         child: Builder(
@@ -1284,7 +1284,7 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                 clipBehavior: Clip.antiAlias,
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
-                  borderRadius: BorderRadius.circular(7),
+                  borderRadius: BorderRadius.circular(FlintCorners.tight),
                 ),
                 child: Stack(
                   fit: StackFit.expand,
@@ -1365,7 +1365,9 @@ class _WorkspaceGroupState extends State<_WorkspaceGroup> {
                             child: ColoredBox(
                               color: p.hover,
                               child: Padding(
-                                padding: const EdgeInsets.only(right: 6),
+                                padding: const EdgeInsets.only(
+                                  right: FlintCorners.tightInset,
+                                ),
                                 child: Row(
                                   mainAxisSize: MainAxisSize.min,
                                   crossAxisAlignment: CrossAxisAlignment.center,
@@ -1478,7 +1480,7 @@ class _ArchivedGroupState extends State<_ArchivedGroup> {
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 decoration: BoxDecoration(
                   color: _hovered ? p.hover : null,
-                  borderRadius: BorderRadius.circular(7),
+                  borderRadius: BorderRadius.circular(FlintCorners.tight),
                 ),
                 child: Row(
                   spacing: 6,
@@ -1633,7 +1635,7 @@ class _SessionTileState extends State<_SessionTile> {
         alignment: Alignment.centerLeft,
         decoration: BoxDecoration(
           color: p.elevated,
-          borderRadius: BorderRadius.circular(9),
+          borderRadius: BorderRadius.circular(FlintCorners.tight),
         ),
         child: Focus(
           onKeyEvent: (_, event) {
@@ -1702,7 +1704,7 @@ class _SessionTileState extends State<_SessionTile> {
                 : active
                 ? p.elevated
                 : null,
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(FlintCorners.tight),
           ),
           child: Stack(
             fit: StackFit.expand,
@@ -1788,7 +1790,7 @@ class _SessionTileState extends State<_SessionTile> {
               if (hasActions)
                 Positioned(
                   right: 0,
-                  top: 4,
+                  top: FlintCorners.tightInset,
                   child: ValueListenableBuilder<bool>(
                     valueListenable: widget.pillMoving,
                     builder: (context, moving, child) {
@@ -1808,7 +1810,9 @@ class _SessionTileState extends State<_SessionTile> {
                     child: ColoredBox(
                       color: overlayBg,
                       child: Padding(
-                        padding: const EdgeInsets.only(right: 6),
+                        padding: const EdgeInsets.only(
+                          right: FlintCorners.tightInset,
+                        ),
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           crossAxisAlignment: CrossAxisAlignment.center,
@@ -1848,7 +1852,8 @@ class _SessionTileState extends State<_SessionTile> {
 
 // Reserve matching insets for the hover controls and the session label.
 double _actionInset(int count) =>
-    6 + count * (FlintButtonSize.compact.height + FlintButtonSize.toolbarGap);
+    FlintCorners.tightInset +
+    count * (FlintButtonSize.compact.height + FlintButtonSize.toolbarGap);
 
 class _MiniIconAction extends StatefulWidget {
   const _MiniIconAction({

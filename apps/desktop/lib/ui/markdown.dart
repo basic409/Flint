@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -256,118 +257,126 @@ class _CodeBlock extends StatelessWidget {
             onSelected: () => open(cleanCode, info.language, info.path),
           ),
       ],
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(10),
-        child: ColoredBox(
-          key: const ValueKey('code-body'),
-          color: p.surface,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              SelectionContainer.disabled(
-                child: ColoredBox(
-                  key: const ValueKey('code-toolbar'),
-                  color: p.elevated,
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
-                    child: Row(
-                      spacing: 8,
-                      children: [
-                        Flexible(
-                          flex: 2,
-                          child: Text(
-                            info.language,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
+      child: FlintHairline(
+        radius: FlintCorners.tight,
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(FlintCorners.tight),
+          child: ColoredBox(
+            key: const ValueKey('code-body'),
+            color: p.surface,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SelectionContainer.disabled(
+                  child: ColoredBox(
+                    key: const ValueKey('code-toolbar'),
+                    color: p.elevated,
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(
+                        12,
+                        FlintCorners.tightInset,
+                        FlintCorners.tightInset,
+                        FlintCorners.tightInset,
+                      ),
+                      child: Row(
+                        spacing: 8,
+                        children: [
+                          Flexible(
+                            flex: 2,
+                            child: Text(
+                              info.language,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: FlintText.style(
+                                size: 12,
+                                weight: FontWeight.w600,
+                                color: p.fg,
+                                monospace: true,
+                              ),
+                            ),
+                          ),
+                          if (info.path case final path?)
+                            Expanded(
+                              flex: 5,
+                              child: Tooltip(
+                                message: path,
+                                child: Text(
+                                  path,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: FlintText.style(
+                                    size: 12,
+                                    color: p.fg,
+                                    monospace: true,
+                                  ),
+                                ),
+                              ),
+                            )
+                          else
+                            const Spacer(flex: 5),
+                          Text(
+                            '$lineCount 行',
                             style: FlintText.style(
-                              size: 12,
-                              weight: FontWeight.w600,
-                              color: p.fg,
+                              size: 11.5,
+                              color: p.muted,
                               monospace: true,
                             ),
                           ),
-                        ),
-                        if (info.path case final path?)
-                          Expanded(
-                            flex: 5,
-                            child: Tooltip(
-                              message: path,
-                              child: Text(
-                                path,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FlintText.style(
-                                  size: 12,
-                                  color: p.fg,
-                                  monospace: true,
-                                ),
-                              ),
+                          _CopyChip(text: cleanCode),
+                          if (open != null)
+                            FlintButton(
+                              size: FlintButtonSize.compact,
+                              icon: FlintGlyph.sidebarRight,
+                              tooltip: '在检查器中打开',
+                              onPressed: () =>
+                                  open(cleanCode, info.language, info.path),
                             ),
-                          )
-                        else
-                          const Spacer(flex: 5),
-                        Text(
-                          '$lineCount 行',
-                          style: FlintText.style(
-                            size: 11.5,
-                            color: p.muted,
-                            monospace: true,
-                          ),
-                        ),
-                        _CopyChip(text: cleanCode),
-                        if (open != null)
-                          FlintButton(
-                            size: FlintButtonSize.compact,
-                            icon: FlintGlyph.sidebarRight,
-                            tooltip: '在检查器中打开',
-                            onPressed: () =>
-                                open(cleanCode, info.language, info.path),
-                          ),
-                      ],
+                        ],
+                      ),
                     ),
                   ),
                 ),
-              ),
-              Padding(
-                padding: const EdgeInsets.symmetric(vertical: 10),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    SelectionContainer.disabled(
-                      child: Container(
-                        width: gutterWidth,
-                        padding: const EdgeInsets.only(right: 10),
-                        child: Text(
-                          [for (var i = 1; i <= lineCount; i++) '$i']
-                              .join('\n'),
-                          textAlign: TextAlign.right,
-                          strutStyle: strut,
-                          style: style.copyWith(color: p.muted),
-                        ),
-                      ),
-                    ),
-                    Expanded(
-                      child: SingleChildScrollView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        child: Text.rich(
-                          buildHighlightedCodeSpan(
-                            cleanCode,
-                            language: info.language,
-                            dark: dark,
-                            palette: p,
-                            fontSize: fontSize,
-                            height: 1.6,
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 10),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      SelectionContainer.disabled(
+                        child: Container(
+                          width: gutterWidth,
+                          padding: const EdgeInsets.only(right: 10),
+                          child: Text(
+                            [for (var i = 1; i <= lineCount; i++) '$i']
+                                .join('\n'),
+                            textAlign: TextAlign.right,
+                            strutStyle: strut,
+                            style: style.copyWith(color: p.muted),
                           ),
-                          strutStyle: strut,
-                          softWrap: false,
                         ),
                       ),
-                    ),
-                  ],
+                      Expanded(
+                        child: SingleChildScrollView(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: Text.rich(
+                            buildHighlightedCodeSpan(
+                              cleanCode,
+                              language: info.language,
+                              dark: dark,
+                              palette: p,
+                              fontSize: fontSize,
+                              height: 1.6,
+                            ),
+                            strutStyle: strut,
+                            softWrap: false,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),
@@ -385,64 +394,31 @@ class _CopyChip extends StatefulWidget {
 
 class _CopyChipState extends State<_CopyChip> {
   bool _copied = false;
-  bool _hovered = false;
+  Timer? _reset;
+
+  @override
+  void dispose() {
+    _reset?.cancel();
+    super.dispose();
+  }
 
   Future<void> _copy() async {
     await Clipboard.setData(ClipboardData(text: widget.text));
     if (!mounted) return;
+    _reset?.cancel();
     setState(() => _copied = true);
-    await Future<void>.delayed(const Duration(milliseconds: 1200));
-    if (mounted) setState(() => _copied = false);
+    _reset = Timer(const Duration(milliseconds: 1200), () {
+      setState(() => _copied = false);
+    });
   }
 
   @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    return SelectionContainer.disabled(
-      child: MouseRegion(
-        cursor: SystemMouseCursors.click,
-        onEnter: (_) => setState(() => _hovered = true),
-        onExit: (_) => setState(() => _hovered = false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: _copy,
-          child: AnimatedContainer(
-            duration: FlintMotion.fast,
-            height: FlintButtonSize.compact.height,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            decoration: BoxDecoration(
-              color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
-              borderRadius: BorderRadius.circular(7),
-            ),
-            child: AnimatedSwitcher(
-              duration: FlintMotion.fast,
-              transitionBuilder: (child, anim) =>
-                  FadeTransition(opacity: anim, child: child),
-              child: Row(
-                key: ValueKey(_copied),
-                mainAxisSize: MainAxisSize.min,
-                spacing: 5,
-                children: [
-                  FlintIcon(
-                    _copied ? FlintGlyph.check : FlintGlyph.copy,
-                    size: 13,
-                    color: _copied || _hovered ? p.fg : p.muted,
-                  ),
-                  Text(
-                    _copied ? '已复制' : '复制',
-                    style: FlintText.style(
-                      size: 12,
-                      color: _copied || _hovered ? p.fg : p.muted,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget build(BuildContext context) => FlintButton(
+    size: FlintButtonSize.compact,
+    icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
+    label: _copied ? '已复制' : '复制',
+    onPressed: _copy,
+  );
 }
 
 class _RichParagraphs extends StatelessWidget {
