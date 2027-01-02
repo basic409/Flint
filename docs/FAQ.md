@@ -2,7 +2,9 @@
 
 [Home](../README.md) · **English** · [简体中文](zh-CN/FAQ.md)
 
-[Startup](#why-cant-the-cli-connect) · [Windows 10](#why-does-private-storage-fail-on-windows-10) · [Data](#where-are-my-data-and-keys) · [Models](#why-cant-i-fetch-or-use-a-model) · [Approvals](#why-is-a-task-waiting) · [Performance](#why-is-a-long-session-slow) · [Diagnostics](#how-do-i-export-diagnostics) · [Updates](#why-is-an-update-blocked)
+[Startup](#why-cant-the-cli-connect) · [Remote](#why-does-a-reachable-port-fail-to-load-sessions) · [Windows 10](#why-does-private-storage-fail-on-windows-10) · [Data](#where-are-my-data-and-keys) · [Search](#why-cant-i-find-a-session) · [Models](#why-cant-i-fetch-or-use-a-model) · [Context](#why-is-context-missing)
+
+[Approvals](#why-is-a-task-waiting) · [Plugins](#why-did-a-plugin-hook-stay-silent) · [Worktrees](#does-a-successful-preflight-mean-i-can-merge) · [Snapshots](#why-cant-i-restore-a-file) · [Performance](#why-is-a-long-session-slow) · [Diagnostics](#how-do-i-export-diagnostics) · [Updates](#why-is-an-update-blocked)
 
 ## Why can't the CLI connect?
 
@@ -11,6 +13,12 @@
 3. Check the executable path and PID in `flint server-info`. Its version and `flint --version` report package versions, which may differ from the release number in **设置 → 应用更新**. If several builds are installed, finish work and fully exit the old one before launching the intended copy.
 
 Run [`flint doctor --json`](CLI.md#service) to separate connection errors from storage problems. If only the daemon check fails, try `flint usage --days 7 --json` to read local totals while the service is stopped. If SQLite cannot open, preserve the complete store before attempting recovery.
+
+## Why does a reachable port fail to load sessions?
+
+**检测连通性** only opens a connection. Check that the SSH tunnel leads to the intended daemon's IPC endpoint and that **当前连接** shows the right profile. Use `::1` for an IPv6-only forward. Flint maps `localhost` to IPv4. Direct remote hostnames are rejected. Once the tunnel is ready, choose **立即重连** if available. Save drafts before [switching connections](USER_GUIDE.md#remote-connections).
+
+The standalone CLI uses its local daemon. To check a remote task with the CLI, run it on the daemon host under the same user account. Check the session events before resending an interrupted request.
 
 ## Why does private storage fail on Windows 10?
 
@@ -30,21 +38,52 @@ On Windows 10 build 19045, opening a drive root could report `STATUS_REPARSE_POI
 
 The store includes `history.sqlite3`, settings, snapshots and external data in `blobs`. Treat the entire directory as sensitive. Both Windows distributions share it. Follow the [backup steps](USER_GUIDE.md#updates-and-backups) before migrating. A copied database alone is incomplete.
 
+## Why can't I find a session?
+
+Use `Ctrl+K` on the daemon that holds the conversation. If **正在准备历史索引** appears, keep the search open while Flint retries. Select **全部工作区** and **全部标签**, clear **仅收藏**, then try a short phrase from a message. Archived sessions can appear in the results.
+
+FTS5 searches titles, conversation text and summaries. It treats input as a phrase, so typing a query operator will not combine alternatives. Use the [tag filter](USER_GUIDE.md#session-search-and-tags) to match a tag. Sensitive fields can be omitted from search. For a project path, use `@` in the composer.
+
 ## Why can't I fetch or use a model?
 
 Check the [protocol and base URL](PROTOCOLS.md#supported-protocols). Use HTTPS or loopback HTTP and keep credentials out of the URL. After changing the protocol or destination, enter the key again. Check that the OS credential service is available in this account.
 
 If the gateway lacks a model catalog, add the exact model ID manually, enable it and select an executor. The Linux/macOS CLI bundle has no provider setup command. A successful `flint status` confirms service connectivity only.
 
+## Why is context missing?
+
+- **File references.** An `@` selection supplies a path. Check that the session has the right workspace, the file is visible under its ignore rules and the task checkout contains it. Ask the model to read the file if needed.
+- **Images.** Direct CLI sessions and CLI planners accept text only. Remove the image or select an API model that supports images.
+- **Local skills.** Open `/skills`, refresh and check the source. A same-name workspace skill takes priority. Start the draft with `/skill:name` and add the task after it. Text in a prior reply cannot invoke a skill. See [commands and references](USER_GUIDE.md#slash-commands-and-references).
+- **Goals and memory.** A goal belongs to one conversation. For shared project guidance, check the workspace and **启用** on the note. Context limits can exclude notes even when enabled. Pin the most useful ones. See [goals and project memory](USER_GUIDE.md#session-goals-and-project-memory).
+
 ## Why is a task waiting?
 
 Open the same session's **审批** tab and review the target and effect. Approve only the expected request or deny it. A different session's mode cannot resolve this request. After reconnecting, check `flint events SESSION` before submitting again. Interrupted approvals may no longer be valid. See [approval rules](SECURITY.md#approvals).
+
+With [cross-engine routing](ARCHITECTURE.md#cross-engine-routing), a local CLI can require another launch for execution or review. Each launch needs its own approval, even in full auto. Verify the executable and role before deciding. If the planner never delegates, check the executor selection, workspace and read-only mode.
+
+## Why did a plugin hook stay silent?
+
+Check that this is a desktop BYOK workspace turn. Run `flint plugins list --json` at the project root on the daemon host. A disabled or invalid workspace bundle can shadow a global one. Review diagnostics, the event and any tool matcher. Enabling the plugin alone cannot authorize its commands.
+
+Check the [workspace and file grants](HOOKS.md#authorize-a-workspace-or-plugin) against the current configuration. A changed file needs fresh review. Start a new turn after making changes. `SessionStart` runs only on the first workspace turn of a chat.
+
+## Does a successful preflight mean I can merge?
+
+No. A completed [read-only preflight](USER_GUIDE.md#check-a-worktree-before-merging) can exit with code `0` even with conflicts. Read `merge_check` and the reported paths. `Unavailable` gives no forecast. `Clean` applies to the reported target commit and excludes uncommitted changes in the primary checkout. Recheck after either side changes. Merging needs a separate decision.
+
+## Why can't I restore a file?
+
+Finish workspace tasks and resolve pending approvals. Open **快照**, refresh and preview the file. Restore is disabled if the current file already matches. If the task checkout, branch or base changed, verify the original worktree. Flint will not redirect the restore to the primary checkout. Review committed changes in Git.
+
+If confirmation was lost, check the file and the safety backup before retrying. For a confirmed restore, use **撤销本次恢复** to return to the previous state. See [file and turn recovery](USER_GUIDE.md#review-a-turn).
 
 ## Why is a long session slow?
 
 - If the response is still streaming, check the context meter and pending tools. Trim eligible results or start a smaller session. Supply only the relevant files and images.
 - If scrolling pauses, use the down arrow to resume following. Load older changes as needed. The terminal retains a bounded tail, so missing early lines can indicate truncation.
-- For repeatable storage and terminal checks, developers can run the [performance gate](../benches/perf-gate.md). Its thresholds measure synthetic workloads. Provider latency and desktop frame rate are outside the measurements.
+- The [performance gate](../benches/perf-gate.md) uses one 120 Hz frame as the storage budget for reading recent history or a session page. It measures synthetic database and terminal workloads. Desktop frame rate and provider response time are outside these checks.
 
 ## How do I export diagnostics?
 
