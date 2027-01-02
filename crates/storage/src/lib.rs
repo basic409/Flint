@@ -13,6 +13,7 @@ pub use history::{
     UsageWrite, WriteBatch,
 };
 pub use history::{CliAdapter, CodePlan, CodeStep, TurnImage, WorktreeRecord, mcp_binding};
+pub use history::{SnapshotRow, snapshot_diff};
 
 /// A desktop chat's objective and ordered acceptance checklist.
 /// Convert to JSON with `serde_json::Value::from(&goal)` and back with

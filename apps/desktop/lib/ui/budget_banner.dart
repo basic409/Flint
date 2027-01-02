@@ -30,13 +30,12 @@ class FlintBudgetBanner extends StatelessWidget {
         alert.suggestCompact &&
             (onCompact != null || compactDisabledTooltip != null)
         ? FlintButton(
+            size: FlintButtonSize.compact,
             label: '立即压缩',
             onPressed: onCompact,
             disabledTooltip: compactDisabledTooltip,
             showLockBadge: true,
             tonal: true,
-            height: 30,
-            fontSize: 13,
           )
         : null;
 
@@ -47,14 +46,13 @@ class FlintBudgetBanner extends StatelessWidget {
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
         decoration: BoxDecoration(
           color: p.popover,
-          border: Border.all(color: p.active),
           borderRadius: BorderRadius.circular(12),
         ),
         child: LayoutBuilder(
           builder: (context, constraints) {
             final narrow = constraints.maxWidth < 380;
             return Row(
-              spacing: 10,
+              spacing: 8,
               children: [
                 SizedBox.square(
                   dimension: 20,
@@ -97,11 +95,10 @@ class FlintBudgetBanner extends StatelessWidget {
                 if (!narrow && compact != null) compact,
                 if (onDismiss != null)
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     icon: FlintGlyph.close,
                     tooltip: '本轮不再提醒',
                     onPressed: onDismiss,
-                    height: 28,
-                    iconSize: 14,
                   ),
               ],
             );
@@ -170,6 +167,7 @@ class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
             Wrap(
               alignment: WrapAlignment.end,
               spacing: 8,
+              runSpacing: 8,
               children: [
                 if (widget.limit != null)
                   FlintButton(
@@ -237,10 +235,7 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
       elevation: 0,
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(16),
-        side: BorderSide(color: p.active),
-      ),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       constraints: const BoxConstraints(maxWidth: 380),
       insetPadding: const EdgeInsets.all(20),
       child: SingleChildScrollView(
@@ -271,13 +266,11 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
                 FlintButton(
                   label: '取消',
                   tonal: true,
-                  fontSize: 13,
                   onPressed: () => Navigator.of(context).pop(false),
                 ),
                 FlintButton(
                   label: '继续发送',
                   primary: true,
-                  fontSize: 13,
                   onPressed: () => Navigator.of(context).pop(true),
                 ),
               ],

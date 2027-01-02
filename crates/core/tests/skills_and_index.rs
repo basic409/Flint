@@ -1,5 +1,8 @@
 use flint_core::{
-    skills::{SkillError, SkillSource, discover_skills, load_discovered_skill, load_skill_body},
+    skills::{
+        SkillError, SkillSource, discover_skills, discover_user_skills, load_discovered_skill,
+        load_skill_body,
+    },
     workspace_index::search_workspace_entries,
 };
 use std::{fs, io, path::Path};
@@ -223,6 +226,10 @@ fn body_identifier_is_one_folder_and_a_fixed_leaf() -> TestResult {
         "C:good/SKILL.md",
         "good/SKILL.md:stream",
         "good./SKILL.md",
+        "good /SKILL.md",
+        "good:stream/SKILL.md",
+        "..\\good/SKILL.md",
+        ".GiT/SKILL.md",
     ] {
         assert!(
             matches!(
@@ -407,12 +414,15 @@ fn hard_exclusions_survive_negated_rules() -> TestResult {
     put(&root.join(".gitignore"), "!*\n!**/*\n")?;
     for dir in [
         ".git",
+        ".GiT",
         "target",
         "node_modules",
         "build",
         "dist",
         ".venv",
         concat!(".s", "sh"),
+        concat!(".E", "nv.local"),
+        concat!("sign.P", "EM"),
     ] {
         put(&root.join("src").join(dir).join("inside"), "")?;
     }
@@ -435,6 +445,57 @@ fn hard_exclusions_survive_negated_rules() -> TestResult {
     let mut hits = paths(root, "")?;
     hits.sort_unstable();
     assert_eq!(hits, [".gitignore", "src", "src/safe.rs"]);
+    Ok(())
+}
+
+#[test]
+fn protected_folders_stay_out_of_skill_catalogs_and_explicit_reads() -> TestResult {
+    let temp = fixture()?;
+    let root = temp.path();
+    let skills = root.join(".flint/skills");
+    put(&skills.join("allowed/SKILL.md"), HEADER)?;
+    for name in [".GiT", concat!(".s", "sh"), concat!(".E", "NV.test")] {
+        let id = format!("{name}/SKILL.md");
+        put(&skills.join(&id), HEADER.replace("review", name))?;
+        for source in [SkillSource::Workspace, SkillSource::User] {
+            assert!(matches!(
+                load_skill_body(root, Some(&skills), source, &id),
+                Err(SkillError::InvalidPath)
+            ));
+        }
+        let nested = skills.join(name).join("nested");
+        put(&nested.join(".flint/skills/item/SKILL.md"), HEADER)?;
+        assert_eq!(
+            paths(&nested, "").expect_err("protected ancestor").kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(discover_skills(&nested, None).is_err());
+        assert!(load_skill_body(&nested, None, SkillSource::Workspace, "item/SKILL.md").is_err());
+        let user = nested.join(".flint/skills");
+        assert!(discover_user_skills(&user)?.skills.is_empty());
+        assert!(load_skill_body(root, Some(&user), SkillSource::User, "item/SKILL.md").is_err());
+    }
+    for catalog in [discover_skills(root, None)?, discover_user_skills(&skills)?] {
+        assert_eq!(catalog.skills.len(), 1);
+        assert_eq!(catalog.skills[0].relative_path, "allowed/SKILL.md");
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn index_does_not_offer_ambiguous_portable_paths() -> TestResult {
+    let temp = fixture()?;
+    for path in [
+        "ok.rs",
+        "..\\outside",
+        ".git\\config",
+        "C:alias",
+        ".Git. /hidden",
+    ] {
+        put(&temp.path().join(path), "")?;
+    }
+    assert_eq!(paths(temp.path(), "")?, ["ok.rs"]);
     Ok(())
 }
 
@@ -499,6 +560,7 @@ fn replacement_links_and_linked_roots_are_rejected_at_both_stages() -> TestResul
     let meta = &found.skills[0];
     fs::rename(dir.join("local"), base.join("old"))?;
     link_directory(base, "work/.flint/skills/local", "outside")?;
+    assert!(load_discovered_skill(&root, None, meta).is_err());
     fs::create_dir(dir.join("alias"))?;
     link_file(&outside, dir.join("alias/SKILL.md"))?;
     fs::create_dir(dir.join("hard"))?;
@@ -564,5 +626,13 @@ fn index_skips_file_directory_and_ignore_links_even_when_negated() -> TestResult
     hits.sort_unstable();
     assert_eq!(hits, [".gitignore", "src", "src/keep.rs"]);
     assert!(paths(&root.join("escape"), "").is_err());
+    put(
+        &base.join("outside/nested/.flint/skills/item/SKILL.md"),
+        HEADER,
+    )?;
+    let linked = root.join("escape/nested");
+    assert!(paths(&linked, "").is_err());
+    assert!(discover_skills(&linked, None).is_err());
+    assert!(load_skill_body(&linked, None, SkillSource::Workspace, "item/SKILL.md").is_err());
     Ok(())
 }

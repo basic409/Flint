@@ -377,70 +377,74 @@ class _ComposerMenuState extends State<_ComposerMenu> {
     final items = _options;
     return FlintAccordion(
       expanded: items.isNotEmpty || _notice != null,
-      child: TextFieldTapRegion(
-        child: Container(
-          padding: const EdgeInsets.all(4),
-          decoration: BoxDecoration(
-            color: p.popover,
-            border: Border.all(color: p.divider),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: items.isEmpty
-              ? Padding(
-                  padding: const EdgeInsets.all(8),
-                  child: Text(
-                    _notice ?? '',
-                    style: FlintText.style(size: 13, color: p.muted),
-                  ),
-                )
-              : SizedBox(
-                  height: math.min(
-                    items.length * _height,
-                    math.min(
-                      6 * _height,
-                      MediaQuery.sizeOf(context).height * .28,
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: TextFieldTapRegion(
+          child: Container(
+            width: FlintButtonSize.compact.maxWidth + 8,
+            padding: const EdgeInsets.all(4),
+            decoration: BoxDecoration(
+              color: p.popover,
+              borderRadius: BorderRadius.circular(12),
+            ),
+            child: items.isEmpty
+                ? Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Text(
+                      _notice ?? '',
+                      style: FlintText.style(size: 13, color: p.muted),
+                    ),
+                  )
+                : SizedBox(
+                    height: math.min(
+                      items.length * _height,
+                      math.min(
+                        6 * _height,
+                        MediaQuery.sizeOf(context).height * .28,
+                      ),
+                    ),
+                    child: ListView.builder(
+                      controller: _scroll,
+                      itemExtent: _height,
+                      itemCount: items.length,
+                      itemBuilder: (context, index) {
+                        final item = items[index];
+                        final reason = _disabledReason(item.id);
+                        final selected = index == _selected % items.length;
+                        final button = FlintButton(
+                          key: ValueKey(item.id),
+                          label: item.label,
+                          icon: item.icon,
+                          tooltip: item.label,
+                          selected: selected,
+                          alignment: Alignment.centerLeft,
+                          size: FlintButtonSize.compact,
+                          disabledTooltip: reason,
+                          showLockBadge: reason != null,
+                          onPressed: reason == null ? item.apply : null,
+                        );
+                        // Arrow keys move the active option while the editor
+                        // keeps the caret, IME and sole keyboard tab stop.
+                        return Padding(
+                          padding: const EdgeInsets.symmetric(
+                            vertical: _gap / 2,
+                          ),
+                          child: ExcludeFocus(
+                            child: Semantics(
+                              selected: selected,
+                              child: selected
+                                  ? FlintFocusRing(
+                                      focusNode: composer.focusNode,
+                                      child: button,
+                                    )
+                                  : button,
+                            ),
+                          ),
+                        );
+                      },
                     ),
                   ),
-                  child: ListView.builder(
-                    controller: _scroll,
-                    itemExtent: _height,
-                    itemCount: items.length,
-                    itemBuilder: (context, index) {
-                      final item = items[index];
-                      final reason = _disabledReason(item.id);
-                      final selected = index == _selected % items.length;
-                      final button = FlintButton(
-                        key: ValueKey(item.id),
-                        label: item.label,
-                        icon: item.icon,
-                        expand: true,
-                        selected: selected,
-                        alignment: Alignment.centerLeft,
-                        fontSize: 13,
-                        size: FlintButtonSize.compact,
-                        disabledTooltip: reason,
-                        showLockBadge: reason != null,
-                        onPressed: reason == null ? item.apply : null,
-                      );
-                      // Arrow keys move the active option while the editor
-                      // keeps the caret, IME and sole keyboard tab stop.
-                      return Padding(
-                        padding: const EdgeInsets.symmetric(vertical: _gap / 2),
-                        child: ExcludeFocus(
-                          child: Semantics(
-                            selected: selected,
-                            child: selected
-                                ? FlintFocusRing(
-                                    focusNode: composer.focusNode,
-                                    child: button,
-                                  )
-                                : button,
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-                ),
+          ),
         ),
       ),
     );

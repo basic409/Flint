@@ -6,12 +6,16 @@ import 'package:flint/ipc/session_feed.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/inspector.dart';
 import 'package:flint/ui/primitives.dart';
+import 'package:flint/ui/prompt_snippets.dart';
 import 'package:flint/ui/shell.dart';
+import 'package:flint/ui/shortcuts_overlay.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+import 'control_matchers.dart';
 
 final _field = find.descendant(
   of: find.byType(FlintComposer),
@@ -20,6 +24,11 @@ final _field = find.descendant(
 Finder _key(String value) => find.byKey(ValueKey(value));
 TextEditingController _input(WidgetTester tester) =>
     tester.widget<TextField>(_field).controller!;
+
+class _Snippets extends PromptSnippetStore {
+  @override
+  Future<PromptSnippets> load() async => PromptSnippets.defaults;
+}
 
 class _Workbench {
   final commands = <DesktopCommand>[];
@@ -162,6 +171,7 @@ class _Workbench {
         home: FlintShell(
           dark: false,
           onToggleTheme: () {},
+          snippetStore: _Snippets(),
           command: command,
           feedFactory: (meta) {
             final feed = SessionFeed(
@@ -195,14 +205,7 @@ Future<void> _tap(WidgetTester tester, Finder target) async {
 }
 
 void main() {
-  final ring = find.byWidgetPredicate(
-    (w) =>
-        w is DecoratedBox &&
-        w.position == DecorationPosition.foreground &&
-        w.decoration is BoxDecoration &&
-        (w.decoration as BoxDecoration).border ==
-            Border.all(color: FlintPalette.light.fg),
-  );
+  final ring = keyboardHighlight(FlintPalette.light.fg);
   for (final size in [const Size(960, 640), const Size(1440, 900)]) {
     testWidgets('工作台 $size 实测按钮尺寸、键盘焦点与无溢出', (tester) async {
       final app = _Workbench();
@@ -225,14 +228,27 @@ void main() {
         for (final region in tester.widgetList<MouseRegion>(
           find.byType(MouseRegion),
         )) {
-          expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+          expect(region.cursor, isIn(desktopCursors));
         }
         expect(tester.takeException(), isNull);
+      }
+
+      void surface(Finder child, Color color) {
+        final boxes = tester.widgetList<Container>(
+          find.ancestor(of: child, matching: find.byType(Container)),
+        );
+        final decoration = boxes
+            .map((box) => box.decoration)
+            .whereType<BoxDecoration>()
+            .firstWhere((decoration) => decoration.color == color);
+        expect(decoration.border, isNull);
+        expect(decoration.boxShadow, isNull);
       }
 
       await _type(tester, '@src');
       await _press(tester, LogicalKeyboardKey.arrowDown);
       height('mention-src/app.dart', 28);
+      surface(_key('mention-src/app.dart'), FlintPalette.light.popover);
       expect(
         find.ancestor(of: _key('mention-src/app.dart'), matching: ring),
         findsOneWidget,
@@ -253,6 +269,7 @@ void main() {
         findsOneWidget,
       );
       height('goal-save', 36);
+      surface(_key('goal-save'), FlintPalette.light.surface);
       await tester.enterText(_key('goal-title'), '发布工作台');
       await _tap(tester, find.text('添加验收项'));
       expect(tester.getSize(find.byTooltip('移除验收项')).height, 28);
@@ -262,6 +279,10 @@ void main() {
       height('goal-clear', 32);
       final id = app.goals['c']!.criteria.single.id;
       height('goal-check-$id', 28);
+      expect(
+        tester.widget<Checkbox>(_key('goal-check-$id')).side,
+        BorderSide.none,
+      );
       await _tap(tester, _key('goal-check-$id'));
       expect(
         find.ancestor(of: _key('goal-check-$id'), matching: ring),
@@ -441,6 +462,37 @@ void main() {
     expect(_input(tester).text, '请审阅变更');
     expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
   });
+
+  testWidgets('斜杠补全与快捷键速查、提示模板库分别处理输入和退出', (tester) async {
+    final app = _Workbench();
+    await app.mount(tester);
+    await _type(tester, '/rev');
+    final option = _key('slash-tpl-review');
+    expect(option, findsOneWidget);
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.slash);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pumpAndSettle();
+    expect(find.byType(FlintShortcutsOverlay), findsOneWidget);
+    expect(_input(tester).text, '/rev');
+    await _press(tester, LogicalKeyboardKey.escape);
+    expect(find.byType(FlintShortcutsOverlay), findsNothing);
+    expect(option, findsOneWidget);
+    await _press(tester, LogicalKeyboardKey.tab);
+    expect(_input(tester).text, '请审阅变更');
+
+    await _type(tester, '/goal');
+    await _tap(tester, _key('composer-snippets'));
+    expect(find.text('插入提示模板'), findsOneWidget);
+    await _press(tester, LogicalKeyboardKey.escape);
+    expect(_input(tester).text, '/goal');
+    expect(_key('slash-goal'), findsOneWidget);
+    await _press(tester, LogicalKeyboardKey.escape);
+    expect(_key('slash-goal'), findsNothing);
+    expect(_key('goal-title'), findsNothing);
+    expect(app.commands.whereType<DesktopCommandSend>(), isEmpty);
+    expect(app.commands.whereType<DesktopCommandCreate>(), isEmpty);
+  }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 
   testWidgets('损坏的目标可重新设置，保存前不覆盖原记录', (tester) async {
     final app = _Workbench()..damagedGoal = true;

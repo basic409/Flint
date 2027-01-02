@@ -354,16 +354,7 @@ impl Restore {
     fn apply(self) -> Result<(), NativeToolError> {
         let Some(bytes) = self.original.content else {
             if let Some(handle) = self.handle {
-                require_single_link(&handle)?;
-                #[cfg(windows)]
-                arcforge_platform_fs::discard_open_file(&handle)?;
-                #[cfg(not(windows))]
-                {
-                    if !same_file_path(&self.target, &handle)? {
-                        return Err(NativeToolError::TargetChanged);
-                    }
-                    fs::remove_file(&self.target)?;
-                }
+                discard(&self.target, &handle)?;
             }
             return Ok(());
         };
@@ -386,4 +377,18 @@ impl Restore {
         handle.sync_all()?;
         Ok(())
     }
+}
+
+pub(super) fn discard(_target: &Path, handle: &File) -> Result<(), NativeToolError> {
+    require_single_link(handle)?;
+    #[cfg(windows)]
+    arcforge_platform_fs::discard_open_file(handle)?;
+    #[cfg(not(windows))]
+    {
+        if !same_file_path(_target, handle)? {
+            return Err(NativeToolError::TargetChanged);
+        }
+        fs::remove_file(_target)?;
+    }
+    Ok(())
 }

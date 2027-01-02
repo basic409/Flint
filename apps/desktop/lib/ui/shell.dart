@@ -19,9 +19,11 @@ import 'desktop_shortcuts.dart';
 import 'goal_card.dart';
 import 'inspector.dart';
 import 'primitives.dart';
+import 'prompt_snippets.dart';
 import 'search_palette.dart';
 import 'session_export.dart';
 import 'settings.dart';
+import 'shortcuts_overlay.dart';
 import 'sidebar.dart';
 import 'tokens.dart';
 import 'transcript.dart';
@@ -33,7 +35,7 @@ import 'updates.dart';
 /// - Seamless borderless top bar with ONE single Inspector toggle button
 /// - Spacious borderless `FlintWelcome` <-> `FlintTranscript` via `FlintFadeIn`
 /// - Full keyboard shortcuts (`Ctrl+N`, `Ctrl+K`, `Ctrl+B`, `Ctrl+Alt+B`,
-///   `Ctrl+,`, `Ctrl+1..9`, `Alt+Up/Down`, `Esc`)
+///   `Ctrl+,`, `Ctrl+/`, `Ctrl+1..9`, `Alt+Up/Down`, `Esc`)
 class FlintShell extends StatefulWidget {
   const FlintShell({
     super.key,
@@ -42,10 +44,12 @@ class FlintShell extends StatefulWidget {
     this.command,
     this.feedFactory,
     this.pickWorkspace,
+    this.snippetStore = const PromptSnippetStore(),
   });
 
   final bool dark;
   final VoidCallback onToggleTheme;
+  final PromptSnippetStore snippetStore;
   final Future<DesktopReply> Function(DesktopCommand)? command;
   final SessionFeed Function(ChatSession)? feedFactory;
   final Future<String?> Function()? pickWorkspace;
@@ -107,6 +111,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _goalEditing = false;
   final _goalFocus = FocusNode();
   final _failedGoalDrafts = <String, SessionGoal>{};
+  int _shortcutRequest = 0;
   late final _updates = FlintUpdates(
     _exec,
     () => _hasActiveTasks,
@@ -753,9 +758,24 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
-  void _openSettings({SettingsPage page = SettingsPage.providers}) {
+  Future<void> _showShortcuts() async {
+    final customize = await showShortcutsOverlay(context, _shortcuts);
+    if (!mounted || customize != true) return;
+    if (_showSearchPalette) _closeSearchPalette();
+    if (_showSettings) {
+      setState(() => _shortcutRequest++);
+    } else {
+      _openSettings(shortcuts: true);
+    }
+  }
+
+  void _openSettings({
+    SettingsPage page = SettingsPage.providers,
+    bool shortcuts = false,
+  }) {
     if (_showSettings) return;
     _settingsPage = page;
+    _shortcutRequest = shortcuts ? 1 : 0;
     setState(() => _showSettings = true);
     if (MediaQuery.disableAnimationsOf(context)) {
       _settingsAnim.value = 1.0;
@@ -977,7 +997,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     } on BackendErrorRejected catch (e) {
       if (mounted) setState(() => _sendError = e.reason);
     } on Object {
-      if (mounted) setState(() => _sendError = '重命名失败，请检查 Daemon 连接');
+      if (mounted) setState(() => _sendError = '重命名失败，请检查本地服务连接');
     }
   }
 
@@ -1097,10 +1117,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (mounted) _showNotice(e.reason, aliasNoticeFor: target.workspaceId);
     } on Object {
       if (mounted) {
-        _showNotice(
-          '更新工作区别名失败，请检查 Daemon 连接',
-          aliasNoticeFor: target.workspaceId,
-        );
+        _showNotice('更新工作区别名失败，请检查本地服务连接', aliasNoticeFor: target.workspaceId);
       }
     } finally {
       _renamingWorkspaces.remove(target.workspaceId);
@@ -1806,6 +1823,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (event is KeyUpEvent || event.synthesized) return KeyEventResult.ignored;
     if (editorIsComposing) return KeyEventResult.skipRemainingHandlers;
     final hw = HardwareKeyboard.instance;
+    if (shortcutHelpKey.accepts(event, hw)) {
+      unawaited(_showShortcuts());
+      return KeyEventResult.handled;
+    }
     if (const SingleActivator(LogicalKeyboardKey.escape).accepts(event, hw)) {
       if (_showSearchPalette) {
         _closeSearchPalette();
@@ -1876,6 +1897,16 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         ?(_metaFor(id) ?? _selections[id]?.session)?.workspaceId,
     };
 
+    // Share the remaining space between the two resizable panes without
+    // overwriting the user's preferred widths when the window shrinks.
+    const reserve = 448.0 + 2 * 6; // conversation and resize handles
+    final available = MediaQuery.sizeOf(context).width - reserve;
+    final extra = _leftWidth + _rightWidth - _minLeft - _minRight;
+    final shrink = extra <= 0
+        ? 0.0
+        : ((_leftWidth + _rightWidth - available) / extra).clamp(0.0, 1.0);
+    final drawers = Listenable.merge([_leftDrawer, _rightDrawer]);
+
     return _keyboardScope(
       child: Scaffold(
         backgroundColor: p.bg,
@@ -1887,19 +1918,24 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   AnimatedBuilder(
-                    animation: _leftDrawer,
+                    animation: drawers,
                     builder: (context, child) {
                       final t = _leftDrawer.value.clamp(0.0, 1.0);
                       if (t <= 0.001 && !_leftOpen) {
                         return const SizedBox.shrink();
                       }
+                      final width =
+                          _leftWidth -
+                          (_leftWidth - _minLeft) *
+                              shrink *
+                              _rightDrawer.value.clamp(0.0, 1.0);
                       return ClipRect(
                         child: SizedBox(
-                          width: snapToPixel(context, _leftWidth * t),
+                          width: snapToPixel(context, width * t),
                           child: OverflowBox(
                             alignment: Alignment.centerRight,
-                            minWidth: _leftWidth,
-                            maxWidth: _leftWidth,
+                            minWidth: width,
+                            maxWidth: width,
                             child: child,
                           ),
                         ),
@@ -2069,19 +2105,24 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       onEnd: _persistWidths,
                     ),
                   AnimatedBuilder(
-                    animation: _rightDrawer,
+                    animation: drawers,
                     builder: (context, child) {
                       final t = _rightDrawer.value.clamp(0.0, 1.0);
                       if (t <= 0.001 && !_rightOpen) {
                         return const SizedBox.shrink();
                       }
+                      final width =
+                          _rightWidth -
+                          (_rightWidth - _minRight) *
+                              shrink *
+                              _leftDrawer.value.clamp(0.0, 1.0);
                       return ClipRect(
                         child: SizedBox(
-                          width: snapToPixel(context, _rightWidth * t),
+                          width: snapToPixel(context, width * t),
                           child: OverflowBox(
                             alignment: Alignment.centerLeft,
-                            minWidth: _rightWidth,
-                            maxWidth: _rightWidth,
+                            minWidth: width,
+                            maxWidth: width,
                             child: child,
                           ),
                         ),
@@ -2171,6 +2212,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                       child: RepaintBoundary(
                         child: FlintSettings(
                           key: ValueKey(_settingsPage),
+                          shortcutRequest: _shortcutRequest,
+                          snippetStore: widget.snippetStore,
                           updates: _updates,
                           initialPage: _settingsPage,
                           workspaceId: activeWs?.workspaceId,
@@ -2237,158 +2280,173 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       height: 48,
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14),
-        child: Row(
-          spacing: 10,
-          children: [
-            FlintButton(
-              icon: FlintGlyph.sidebarLeft,
-              tooltip:
-                  '${_leftOpen ? '收起' : '展开'}左侧栏 (${_shortcuts[FlintShortcut.toggleLeft]})',
-              height: 32,
-              iconSize: 16,
-              onPressed: () => _setLeftOpen(!_leftOpen),
-            ),
-            Expanded(
-              child: Row(
-                spacing: 6,
-                children: [
-                  if (wsName != null) ...[
-                    Flexible(
-                      child: Text(
-                        wsName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: FlintText.style(
-                          size: 13,
-                          weight: FontWeight.w500,
-                          color: p.muted,
-                        ),
-                      ),
+        child: NavigationToolbar(
+          middleSpacing: 8,
+          leading: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: FlintButtonSize.toolbarGap,
+            children: [
+              FlintButton(
+                size: FlintButtonSize.toolbar,
+                icon: FlintGlyph.sidebarLeft,
+                tooltip:
+                    '${_leftOpen ? '收起' : '展开'}左侧栏 (${_shortcuts[FlintShortcut.toggleLeft]})',
+                onPressed: () => _setLeftOpen(!_leftOpen),
+              ),
+              FlintButton(
+                size: FlintButtonSize.toolbar,
+                key: const ValueKey('global-search-toggle'),
+                icon: FlintGlyph.search,
+                tooltip: '全局搜索与快捷命令 (${_shortcuts[FlintShortcut.search]})',
+                selected: _showSearchPalette,
+                onPressed: _openSearchPalette,
+              ),
+              FlintButton(
+                key: const ValueKey('top-shortcuts-toggle'),
+                size: FlintButtonSize.toolbar,
+                icon: FlintGlyph.keyboard,
+                tooltip: '快捷键速查 (Ctrl+/)',
+                onPressed: _showShortcuts,
+              ),
+            ],
+          ),
+          middle: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: FlintButtonSize.toolbarGap,
+            children: [
+              if (wsName != null) ...[
+                Flexible(
+                  child: Text(
+                    wsName,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: FlintText.style(
+                      size: 13,
+                      weight: FontWeight.w500,
+                      color: p.muted,
                     ),
-                    Text(
-                      '/',
-                      style: FlintText.style(
-                        size: 13,
-                        color: p.muted.withValues(alpha: 0.5),
-                      ),
-                    ),
-                  ],
-                  Flexible(
-                    child:
-                        _renamingTopTitle &&
-                            activeMeta != null &&
-                            activeMeta.archived != true
-                        ? ConstrainedBox(
-                            constraints: const BoxConstraints(maxWidth: 320),
-                            child: Container(
-                              height: 30,
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                              ),
-                              alignment: Alignment.centerLeft,
-                              decoration: BoxDecoration(
-                                color: p.surface,
-                                borderRadius: BorderRadius.circular(8),
-                              ),
-                              child: TextField(
-                                key: const ValueKey('top-title-editor'),
-                                controller: _topTitleCtrl,
-                                focusNode: _topTitleFocus,
-                                style: FlintText.style(
-                                  size: 14,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
-                                ),
-                                cursorColor: p.fg,
-                                decoration: const InputDecoration(
-                                  isDense: true,
-                                  border: InputBorder.none,
-                                  contentPadding: EdgeInsets.symmetric(
-                                    vertical: 4,
-                                  ),
-                                ),
-                                onSubmitted: (_) =>
-                                    _commitTopTitleRename(activeMeta),
-                                onTapOutside: (_) =>
-                                    _commitTopTitleRename(activeMeta),
-                              ),
+                  ),
+                ),
+                Text(
+                  '/',
+                  style: FlintText.style(
+                    size: 13,
+                    color: p.muted.withValues(alpha: 0.5),
+                  ),
+                ),
+              ],
+              Flexible(
+                child:
+                    _renamingTopTitle &&
+                        activeMeta != null &&
+                        activeMeta.archived != true
+                    ? ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 320),
+                        child: Container(
+                          height: FlintButtonSize.toolbar.height,
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          alignment: Alignment.centerLeft,
+                          decoration: BoxDecoration(
+                            color: p.surface,
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: TextField(
+                            key: const ValueKey('top-title-editor'),
+                            controller: _topTitleCtrl,
+                            focusNode: _topTitleFocus,
+                            style: FlintText.style(
+                              size: 14,
+                              weight: FontWeight.w600,
+                              color: p.fg,
                             ),
-                          )
-                        : GestureDetector(
-                            behavior: HitTestBehavior.opaque,
-                            onDoubleTap:
-                                activeMeta != null &&
-                                    activeMeta.archived != true
-                                ? () => _beginTopTitleRename(activeMeta)
-                                : null,
-                            child: Tooltip(
-                              message:
-                                  activeMeta != null &&
-                                      activeMeta.archived != true
-                                  ? '双击重命名会话'
-                                  : '',
-                              waitDuration: const Duration(milliseconds: 600),
-                              child: Text(
-                                sessionTitle,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: FlintText.style(
-                                  size: 14,
-                                  weight: FontWeight.w600,
-                                  color: p.fg,
-                                ),
-                              ),
+                            cursorColor: p.fg,
+                            decoration: const InputDecoration(
+                              isDense: true,
+                              border: InputBorder.none,
+                              contentPadding: EdgeInsets.symmetric(vertical: 4),
+                            ),
+                            onSubmitted: (_) =>
+                                _commitTopTitleRename(activeMeta),
+                            onTapOutside: (_) =>
+                                _commitTopTitleRename(activeMeta),
+                          ),
+                        ),
+                      )
+                    : GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onDoubleTap:
+                            activeMeta != null && activeMeta.archived != true
+                            ? () => _beginTopTitleRename(activeMeta)
+                            : null,
+                        child: Tooltip(
+                          message:
+                              activeMeta != null && activeMeta.archived != true
+                              ? '双击重命名会话'
+                              : '',
+                          waitDuration: const Duration(milliseconds: 600),
+                          child: Text(
+                            sessionTitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: FlintText.style(
+                              size: 14,
+                              weight: FontWeight.w600,
+                              color: p.fg,
                             ),
                           ),
-                  ),
-                  if (activeMeta?.archived == true)
-                    FlintButton(
-                      label: '已归档 · 恢复',
-                      tonal: true,
-                      height: 30,
-                      fontSize: 12.5,
-                      padding: const EdgeInsets.symmetric(horizontal: 10),
-                      onPressed: () =>
-                          unawaited(_archiveSession(activeMeta!, false)),
-                    ),
-                ],
+                        ),
+                      ),
               ),
-            ),
-            FlintPresence(
-              visible: pending > 0,
-              collapseWidth: true,
-              child: FlintButton(
-                icon: FlintGlyph.shield,
-                label: '${pending > 0 ? pending : _lastPending} 待审批',
-                danger: true,
-                height: 30,
-                fontSize: 12.5,
-                iconSize: 14,
-                onPressed: () => _setRightOpen(true, tab: 2),
+              if (activeMeta?.archived == true)
+                FlintButton(
+                  size: FlintButtonSize.toolbar,
+                  label: '已归档 · 恢复',
+                  tonal: true,
+                  onPressed: () =>
+                      unawaited(_archiveSession(activeMeta!, false)),
+                ),
+              FlintPresence(
+                visible: pending > 0,
+                collapseWidth: true,
+                child: FlintButton(
+                  size: FlintButtonSize.toolbar,
+                  icon: FlintGlyph.shield,
+                  label: '${pending > 0 ? pending : _lastPending} 待审批',
+                  danger: true,
+                  onPressed: () => _setRightOpen(true, tab: 2),
+                ),
               ),
-            ),
-            // Global FTS5 search & quick commands trigger (Ctrl+K).
-            FlintButton(
-              key: const ValueKey('global-search-toggle'),
-              icon: FlintGlyph.search,
-              tooltip: '全局搜索与快捷命令 (${_shortcuts[FlintShortcut.search]})',
-              selected: _showSearchPalette,
-              height: 32,
-              iconSize: 15,
-              onPressed: _openSearchPalette,
-            ),
-            // ONE single clean Inspector toggle button (opens & closes cleanly).
-            FlintButton(
-              key: const ValueKey('inspector-toggle'),
-              icon: FlintGlyph.sidebarRight,
-              tooltip:
-                  '${_rightOpen ? '关闭' : '打开'}检查器 (${_shortcuts[FlintShortcut.toggleRight]})',
-              selected: _rightOpen,
-              height: 32,
-              iconSize: 16,
-              onPressed: () => _setRightOpen(!_rightOpen),
-            ),
-          ],
+            ],
+          ),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: FlintButtonSize.toolbarGap,
+            children: [
+              FlintButton(
+                key: const ValueKey('top-theme-toggle'),
+                size: FlintButtonSize.toolbar,
+                icon: widget.dark ? FlintGlyph.sun : FlintGlyph.moon,
+                tooltip: widget.dark ? '亮色主题' : '暗色主题',
+                onPressed: widget.onToggleTheme,
+              ),
+              FlintButton(
+                key: const ValueKey('top-settings-toggle'),
+                size: FlintButtonSize.toolbar,
+                icon: FlintGlyph.settings,
+                tooltip: '打开设置 (${_shortcuts[FlintShortcut.openSettings]})',
+                onPressed: _openSettings,
+              ),
+              FlintButton(
+                size: FlintButtonSize.toolbar,
+                key: const ValueKey('inspector-toggle'),
+                icon: FlintGlyph.sidebarRight,
+                tooltip:
+                    '${_rightOpen ? '关闭' : '打开'}检查器 (${_shortcuts[FlintShortcut.toggleRight]})',
+                selected: _rightOpen,
+                onPressed: () => _setRightOpen(!_rightOpen),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -2426,10 +2484,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     ),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     label: '重试连接',
                     tonal: true,
-                    height: 30,
-                    fontSize: 12.5,
                     onPressed: () => unawaited(_bootstrap()),
                   ),
                 ],
@@ -2465,10 +2522,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     ),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     icon: FlintGlyph.close,
                     tooltip: '关闭提示',
-                    height: 30,
-                    iconSize: 14,
                     onPressed: () => setState(() {
                       _selectionErrors.remove(_selectedSessionId);
                       _sendError = null;
@@ -2507,17 +2563,15 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     }, style: FlintText.style(size: 13, color: p.dangerFg)),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     label: '继续后台运行',
                     tonal: true,
-                    height: 30,
-                    fontSize: 12.5,
                     onPressed: () => setState(() => _confirmingQuit = false),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     label: '仍要完全退出',
                     danger: true,
-                    height: 30,
-                    fontSize: 12.5,
                     onPressed: () => unawaited(_forceQuitAll()),
                   ),
                 ],
@@ -2552,10 +2606,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                     ),
                   ),
                   FlintButton(
+                    size: FlintButtonSize.compact,
                     icon: FlintGlyph.close,
                     tooltip: '关闭通知',
-                    height: 28,
-                    iconSize: 13.5,
                     onPressed: () {
                       _noticeTimer?.cancel();
                       setState(() => _notice = null);
@@ -2580,6 +2633,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (activeCtrl == null) {
       content = _FlintWelcome(
         key: ValueKey(stageKey),
+        composerHeight: _composerHeight,
         workspace: activeWs,
         hasModels: _settings.availableModels.isNotEmpty,
         onPrompt: (text) {
@@ -2605,6 +2659,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               activeCtrl.status == SessionStatus.online &&
               !activeCtrl.pageFailed) {
             return _FlintWelcome(
+              composerHeight: _composerHeight,
               workspace: activeWs,
               hasModels: _settings.availableModels.isNotEmpty,
               onPrompt: (text) {
@@ -2780,6 +2835,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
             _buildChoicePopupSlot(activeCtrl),
             FlintComposer(
               controller: _composerCtrl,
+              snippetStore: widget.snippetStore,
+              activeFile:
+                  _focusChangePath ??
+                  _openedFiles.elementAtOrNull(_activeFileIndex)?.path,
               focusNode: _composerFocus,
               settings: _settings,
               budgetSummary: _budgetSummary,
@@ -2948,6 +3007,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       icon: FlintGlyph.sidebarRight,
       keywords: 'inspector diff terminal 右侧 检查器 终端',
       onRun: () => _setRightOpen(!_rightOpen),
+    ),
+    QuickPaletteCommand(
+      id: 'snapshots',
+      label: '打开快照与回滚',
+      shortcut: '',
+      icon: FlintGlyph.archive,
+      keywords: 'snapshots restore rollback 快照 恢复 备份 时间线',
+      onRun: () => _setRightOpen(true, tab: snapshotTab),
     ),
   ];
 
@@ -3268,12 +3335,14 @@ class _FlintWelcome extends StatelessWidget {
   const _FlintWelcome({
     super.key,
     required this.workspace,
+    required this.composerHeight,
     required this.hasModels,
     required this.onPrompt,
     required this.onOpenSettings,
   });
 
   final Workspace? workspace;
+  final ValueNotifier<double> composerHeight;
   final bool hasModels;
   final ValueChanged<String> onPrompt;
   final VoidCallback onOpenSettings;
@@ -3299,77 +3368,80 @@ class _FlintWelcome extends StatelessWidget {
       ),
     ];
 
-    return Center(
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(28, 28, 28, 180),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 680),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 48,
-                height: 48,
-                decoration: BoxDecoration(
-                  color: p.accentSurface,
-                  borderRadius: BorderRadius.circular(14),
-                ),
-                alignment: Alignment.center,
-                child: FlintIcon(FlintGlyph.logo, size: 22, color: p.accent),
+    return ValueListenableBuilder(
+      valueListenable: composerHeight,
+      builder: (context, height, child) => Center(
+        child: SingleChildScrollView(
+          padding: EdgeInsets.fromLTRB(28, 28, 28, height + 16),
+          child: child,
+        ),
+      ),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 680),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 48,
+              height: 48,
+              decoration: BoxDecoration(
+                color: p.accentSurface,
+                borderRadius: BorderRadius.circular(14),
               ),
-              const SizedBox(height: 16),
-              Text(
-                workspace != null
-                    ? '在 ${workspace!.displayName} 中开始工作'
-                    : '准备就绪',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: FlintText.style(
-                  size: 22,
-                  weight: FontWeight.w600,
-                  color: p.fg,
-                ),
+              alignment: Alignment.center,
+              child: FlintIcon(FlintGlyph.logo, size: 22, color: p.accent),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              workspace != null ? '在 ${workspace!.displayName} 中开始工作' : '准备就绪',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: FlintText.style(
+                size: 22,
+                weight: FontWeight.w600,
+                color: p.fg,
               ),
-              const SizedBox(height: 6),
-              Text(
-                workspace != null
-                    ? workspace!.rootPath
-                    : '选择本地项目工作区即可直接分析代码、安全修改并按轮撤销。',
-                textAlign: TextAlign.center,
-                style: FlintText.style(size: 14, color: p.muted),
-              ),
-              const SizedBox(height: 24),
-              if (!hasModels)
-                FlintButton(
-                  icon: FlintGlyph.settings,
-                  label: '前往设置添加模型',
-                  primary: true,
-                  height: 36,
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  onPressed: onOpenSettings,
-                )
-              else
-                LayoutBuilder(
-                  builder: (context, bounds) {
-                    final wide = bounds.maxWidth >= 560;
-                    if (!wide) {
-                      return Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        spacing: 8,
-                        children: [
-                          for (final c in cards)
-                            _WelcomeCard(
-                              title: c.title,
-                              subtitle: c.subtitle,
-                              onTap: () => onPrompt(c.prompt),
-                            ),
-                        ],
-                      );
-                    }
-                    return Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      spacing: 10,
+            ),
+            const SizedBox(height: 6),
+            Text(
+              workspace != null
+                  ? workspace!.rootPath
+                  : '选择本地项目工作区即可直接分析代码、安全修改并按轮撤销。',
+              textAlign: TextAlign.center,
+              style: FlintText.style(size: 14, color: p.muted),
+            ),
+            const SizedBox(height: 24),
+            if (!hasModels)
+              FlintButton(
+                icon: FlintGlyph.settings,
+                label: '前往设置添加模型',
+                primary: true,
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                onPressed: onOpenSettings,
+              )
+            else
+              LayoutBuilder(
+                builder: (context, bounds) {
+                  final wide = bounds.maxWidth >= 560;
+                  if (!wide) {
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 12,
+                      children: [
+                        for (final c in cards)
+                          _WelcomeCard(
+                            title: c.title,
+                            subtitle: c.subtitle,
+                            onTap: () => onPrompt(c.prompt),
+                          ),
+                      ],
+                    );
+                  }
+                  return IntrinsicHeight(
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      spacing: 12,
                       children: [
                         for (final c in cards)
                           Expanded(
@@ -3380,11 +3452,11 @@ class _FlintWelcome extends StatelessWidget {
                             ),
                           ),
                       ],
-                    );
-                  },
-                ),
-            ],
-          ),
+                    ),
+                  );
+                },
+              ),
+          ],
         ),
       ),
     );
@@ -3413,7 +3485,7 @@ class _WelcomeCard extends StatelessWidget {
         tapTargetSize: MaterialTapTargetSize.shrinkWrap,
         visualDensity: VisualDensity.standard,
         textStyle: WidgetStatePropertyAll(DefaultTextStyle.of(context).style),
-        padding: const WidgetStatePropertyAll(EdgeInsets.all(14)),
+        padding: const WidgetStatePropertyAll(EdgeInsets.all(16)),
         shape: WidgetStatePropertyAll(
           RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         ),
@@ -3662,17 +3734,15 @@ class _FloatingTaskCardState extends State<_FloatingTaskCard> {
                           children: [
                             if (!active)
                               FlintButton(
+                                size: FlintButtonSize.compact,
                                 label: '隐藏',
-                                height: 26,
-                                fontSize: 11.5,
                                 onPressed: () =>
                                     setState(() => _dismissed = live),
                               ),
                             FlintButton(
+                              size: FlintButtonSize.compact,
                               label: '查看详情',
                               tonal: true,
-                              height: 26,
-                              fontSize: 11.5,
                               onPressed: widget.onOpenPlan,
                             ),
                           ],

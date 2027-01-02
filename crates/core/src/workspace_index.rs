@@ -1,12 +1,12 @@
 //! Bounded, synchronous workspace completion. Results are display paths, never
 //! permission to open a file. Consumers must revalidate paths on use.
-use crate::path_guard::{lock_directories, open_regular};
+use crate::path_guard::lock_directories;
 use glob::{MatchOptions, Pattern};
 use std::{
     collections::BinaryHeap,
     fs::{self, File},
     io::{self, Read},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_ENTRIES: usize = 100_000;
@@ -26,13 +26,13 @@ pub struct WorkspaceEntry {
 /// a junction or symlink. Keep the guards alive while accessing the directory.
 pub fn guarded_root(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     // Windows resolves parent components in absolute(), before the first lock.
-    if path.components().any(|c| c.as_os_str() == "..") {
+    if path.components().any(|c| c == Component::ParentDir) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
     let root = std::path::absolute(path)?;
     #[cfg(windows)]
     {
-        use std::path::{Component, Prefix};
+        use std::path::Prefix;
         if !matches!(root.components().next(), Some(Component::Prefix(p))
             if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
         {
@@ -43,10 +43,27 @@ pub fn guarded_root(path: &Path) -> io::Result<(PathBuf, Vec<File>)> {
     if root.ancestors().nth(256).is_some() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    check_root_components(&root)?;
     let guards = lock_directories(&root)?;
     #[cfg(windows)]
-    let root = fs::canonicalize(root)?;
+    let root = {
+        // Also check long names when the caller supplied a DOS short path.
+        let resolved = fs::canonicalize(root)?;
+        check_root_components(&resolved)?;
+        resolved
+    };
     Ok((root, guards))
+}
+
+fn check_root_components(root: &Path) -> io::Result<()> {
+    for component in root.components() {
+        if let Component::Normal(name) = component
+            && name.to_str().is_some_and(protected_name)
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(())
 }
 
 // Directory enumeration on Windows doesn't provide a link count. Ask for
@@ -85,7 +102,20 @@ pub(crate) fn open_local_file(path: &Path) -> io::Result<File> {
     if !before.is_file() || is_link(&before) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let file = open_regular(File::options().read(true), path)?;
+    #[cfg(not(unix))]
+    let file = crate::path_guard::open_regular(File::options().read(true), path)?;
+    #[cfg(unix)]
+    let file = {
+        // Bind each component without following links, even if a directory
+        // changes between the metadata check and opening the fixed leaf.
+        use flint_cli_host::unix_fs;
+        let parent = unix_fs::pin(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+        unix_fs::open_file(
+            &parent,
+            path.file_name().ok_or(io::ErrorKind::InvalidInput)?,
+            false,
+        )?
+    };
     #[cfg(windows)]
     if winapi_util::file::information(&file)?.number_of_links() != 1 {
         return Err(io::ErrorKind::PermissionDenied.into());
@@ -105,33 +135,16 @@ pub(crate) fn open_local_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-fn excluded(name: &str, directory: bool) -> bool {
-    let name = name.to_ascii_lowercase();
-    if name == ".git" {
-        return true;
-    }
-    if directory {
-        return matches!(
-            name.as_str(),
-            "target"
-                | "node_modules"
-                | "build"
-                | "dist"
-                | "out"
-                | ".venv"
-                | "__pycache__"
-                | ".next"
-                | ".dart_tool"
-                | ".gradle"
-                | ".cache"
-                | "coverage"
-                | concat!(".s", "sh")
-                | concat!(".a", "ws")
-                | concat!(".g", "nupg")
-                | concat!(".ku", "be")
-        );
-    }
+// Apply to both files and directories, independently of ignore rules. This
+// includes explicit skill identifiers and roots below a protected directory.
+pub(crate) fn protected_name(name: &str) -> bool {
+    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
     const NAMES: &[&str] = &[
+        ".git",
+        concat!(".s", "sh"),
+        concat!(".a", "ws"),
+        concat!(".g", "nupg"),
+        concat!(".ku", "be"),
         concat!(".e", "nv"),
         concat!(".e", "nvrc"),
         concat!(".net", "rc"),
@@ -166,6 +179,26 @@ fn excluded(name: &str, directory: bool) -> bool {
     NAMES.contains(&name.as_str())
         || PREFIXES.iter().any(|p| name.starts_with(p))
         || SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+fn excluded(name: &str, directory: bool) -> bool {
+    protected_name(name)
+        || (directory
+            && matches!(
+                name.to_ascii_lowercase().as_str(),
+                "target"
+                    | "node_modules"
+                    | "build"
+                    | "dist"
+                    | "out"
+                    | ".venv"
+                    | "__pycache__"
+                    | ".next"
+                    | ".dart_tool"
+                    | ".gradle"
+                    | ".cache"
+                    | "coverage"
+            ))
 }
 
 // As in native discovery, rules are scoped to their directory and searched
@@ -352,6 +385,7 @@ impl Search {
             if is_link(&meta)
                 || !(is_dir || meta.is_file())
                 || excluded(&name, is_dir)
+                || name.contains(['\\', ':'])
                 || name.chars().any(char::is_control)
             {
                 continue;

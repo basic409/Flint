@@ -634,7 +634,6 @@ class _ExportDialogState extends State<_ExportDialog> {
           color: p.popover,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(16),
-            side: BorderSide(color: p.divider),
           ),
           child: SizedBox(
             width: 488,
@@ -661,9 +660,9 @@ class _ExportDialogState extends State<_ExportDialog> {
                         ),
                       ),
                       FlintButton(
+                        size: FlintButtonSize.toolbar,
                         icon: FlintGlyph.close,
                         tooltip: '关闭导出窗口',
-                        size: FlintButtonSize.toolbar,
                         onPressed: () {
                           if (_active) Navigator.of(context).pop();
                         },
@@ -755,20 +754,18 @@ class _ExportDialogState extends State<_ExportDialog> {
                           icon: FlintGlyph.download,
                           tooltip: '选择文件夹并保存为 .${_format.extension} 文件',
                           tonal: true,
-                          size: FlintButtonSize.regular,
                           onPressed: _busy ? null : () => _export(save: true),
                         ),
                         FlintButton(
                           label: '复制到剪贴板',
                           icon: FlintGlyph.copy,
                           primary: true,
-                          size: FlintButtonSize.regular,
                           onPressed: _busy ? null : () => _export(save: false),
                         ),
                       ] else if (_feedback != null)
                         FlintButton(
                           label: '重试',
-                          size: FlintButtonSize.regular,
+                          size: FlintButtonSize.standard,
                           tonal: true,
                           onPressed: _load,
                         ),

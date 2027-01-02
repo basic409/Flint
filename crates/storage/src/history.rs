@@ -8,11 +8,15 @@ mod mcp;
 pub use mcp::mcp_binding;
 mod search;
 mod sessions;
+mod snapshots;
 pub use desktop::CliAdapter;
 pub use images::TurnImage;
+pub use snapshots::SnapshotRow;
 mod summary;
 pub use ask::{AskOutcome, AskState, AskWriter};
-pub use changes::{BeforeImage, ChangeRow, PendingChange, RedoFile, RedoImage, UndoFile};
+pub use changes::{
+    BeforeImage, ChangeRow, PendingChange, RedoFile, RedoImage, UndoFile, snapshot_diff,
+};
 pub use summary::SummaryBatch;
 mod effects;
 pub use effects::{NativeEffect, UnconfirmedNativeEffect};

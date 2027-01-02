@@ -181,6 +181,7 @@ class _StopHookSectionState extends State<_StopHookSection> {
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               FlintButton(
+                size: FlintButtonSize.toolbar,
                 label: _title(preset),
                 tooltip: '填充预设。${preset.descriptionZh}',
                 selected: _draft?.id == preset.id,
@@ -240,6 +241,7 @@ class _StopHookSectionState extends State<_StopHookSection> {
                     style: note,
                   ),
                   FlintButton(
+                    size: FlintButtonSize.toolbar,
                     label: '关闭已保存的预设',
                     onPressed: _busy || index < 0
                         ? null

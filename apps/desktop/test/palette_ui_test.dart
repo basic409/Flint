@@ -538,7 +538,8 @@ void main() {
       expect(ink('危险'), p.dangerFg);
       await mouse.moveTo(tester.getCenter(find.text('危险')));
       await tester.pumpAndSettle();
-      expect(fill('危险').r, greaterThan(fill('危险').g));
+      expect(fill('危险'), Color.lerp(p.dangerBg, p.dangerFg, 0.06));
+      expect(fill('危险'), isNot(p.dangerBg));
       expect(ink('危险'), p.dangerFg);
       check('危险');
     });
@@ -556,9 +557,20 @@ void main() {
       expect(custom.diffHunkBg, p.diffHunkBg);
       expect(custom.dangerFg, p.dangerFg);
       expect(custom.dangerBg, p.dangerBg);
-      expect(p.diffAddFg.g, greaterThan(p.diffAddFg.r));
-      expect(p.diffDelFg.r, greaterThan(p.diffDelFg.g));
-      expect(p.dangerFg.r, greaterThan(p.dangerFg.g));
+      for (final (ink, fill) in [
+        (p.diffAddFg, p.diffAddBg),
+        (p.diffDelFg, p.diffDelBg),
+        (p.dangerFg, p.dangerBg),
+      ]) {
+        for (final color in [ink, fill]) {
+          expect(color.r, color.g);
+          expect(color.g, color.b);
+        }
+        expect(_contrast(ink, fill), greaterThanOrEqualTo(4.5));
+      }
+      expect({p.diffAddFg, p.diffDelFg, p.dangerFg}, hasLength(3));
+      expect({p.diffAddBg, p.diffDelBg, p.dangerBg}, hasLength(3));
+      expect(_contrast(p.diffAddBg, p.diffDelBg), greaterThan(1.1));
       expect(p.diffAddFg, isNot(p.accent));
     });
 

@@ -128,9 +128,8 @@ class _GoalCardState extends State<GoalCard> {
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
-        color: p.bg,
+        color: p.surface,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: p.divider),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -146,7 +145,7 @@ class _GoalCardState extends State<GoalCard> {
           if (!_loaded && !(_damaged && widget.editing)) ...[
             FlintButton(
               label: _busy ? '正在读取目标…' : '重新读取目标',
-              size: FlintButtonSize.regular,
+              size: FlintButtonSize.standard,
               icon: FlintGlyph.refresh,
               onPressed: _busy
                   ? null
@@ -156,7 +155,7 @@ class _GoalCardState extends State<GoalCard> {
               FlintButton(
                 key: const ValueKey('goal-repair'),
                 label: '重新设置目标',
-                size: FlintButtonSize.regular,
+                size: FlintButtonSize.standard,
                 onPressed: _busy ? null : () => edit(true),
               ),
           ] else if (widget.editing)
@@ -175,7 +174,7 @@ class _GoalCardState extends State<GoalCard> {
               icon: FlintGlyph.plus,
               alignment: Alignment.centerLeft,
               expand: true,
-              size: FlintButtonSize.regular,
+              size: FlintButtonSize.standard,
               fontSize: 13,
               onPressed: () => edit(true),
             )
@@ -237,9 +236,13 @@ class _GoalCardState extends State<GoalCard> {
                           overlayColor: const WidgetStatePropertyAll(
                             Colors.transparent,
                           ),
-                          activeColor: p.fg,
-                          checkColor: p.bg,
-                          side: BorderSide(color: p.muted),
+                          fillColor: WidgetStateProperty.resolveWith(
+                            (states) => states.contains(WidgetState.selected)
+                                ? p.fg
+                                : p.popover,
+                          ),
+                          checkColor: p.surface,
+                          side: BorderSide.none,
                           materialTapTargetSize:
                               MaterialTapTargetSize.shrinkWrap,
                           value: item.done,
@@ -355,9 +358,12 @@ class _GoalEditorState extends State<_GoalEditor> {
           decoration: InputDecoration(
             hintText: hint,
             filled: true,
-            fillColor: p.surface,
+            fillColor: p.popover,
             isDense: true,
             border: border,
+            enabledBorder: border,
+            disabledBorder: border,
+            errorBorder: border,
             focusedBorder: border,
             focusedErrorBorder: border,
             errorStyle: FlintText.style(size: 12, color: p.muted),
@@ -457,14 +463,14 @@ class _GoalEditorState extends State<_GoalEditor> {
             children: [
               FlintButton(
                 label: '取消',
-                size: FlintButtonSize.regular,
+                size: FlintButtonSize.standard,
                 fontSize: 13,
                 onPressed: widget.busy ? null : widget.onCancel,
               ),
               FlintButton(
                 key: const ValueKey('goal-save'),
                 label: '保存目标',
-                size: FlintButtonSize.regular,
+                size: FlintButtonSize.standard,
                 primary: true,
                 fontSize: 13,
                 onPressed: widget.busy ? null : _save,

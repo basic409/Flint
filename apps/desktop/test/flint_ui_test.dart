@@ -22,6 +22,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
+import 'control_matchers.dart';
+
 DesktopSettings _sampleSettings({bool withPlanner = true}) => DesktopSettings(
   providers: const [
     ProviderConfig(
@@ -439,20 +441,21 @@ void main() {
         position.jumpTo(position.maxScrollExtent - 121);
         await advance();
         expect(jump, findsOneWidget);
-        final ring = tester
+        final jumpSurface = tester
             .widgetList<DecoratedBox>(
               find.ancestor(of: jump, matching: find.byType(DecoratedBox)),
             )
             .map((box) => box.decoration)
             .whereType<BoxDecoration>()
             .singleWhere(
-              (box) => box.shape == BoxShape.circle && box.border != null,
+              (box) => box.shape == BoxShape.circle && box.color != null,
             );
-        expect(ring.border!.top.width, 1);
-        final color = ring.border!.top.color;
+        expect(jumpSurface.border, isNull);
+        final color = jumpSurface.color!;
+        expect(color, FlintPalette.of(tester.element(jump)).elevated);
         expect(color.r, color.g);
         expect(color.g, color.b);
-        expect(ring.boxShadow, isNull);
+        expect(jumpSurface.boxShadow, isNull);
         position.jumpTo(200);
         await advance();
         expect(find.text('最新提问'), findsNothing);
@@ -1097,17 +1100,7 @@ void main() {
       void expectHeader(bool expanded) {
         final palette = FlintPalette.of(tester.element(title));
         expect(
-          find.ancestor(
-            of: title,
-            matching: find.byWidgetPredicate(
-              (w) =>
-                  w is DecoratedBox &&
-                  w.position == DecorationPosition.foreground &&
-                  w.decoration is BoxDecoration &&
-                  (w.decoration as BoxDecoration).border ==
-                      Border.all(color: palette.fg),
-            ),
-          ),
+          find.ancestor(of: title, matching: keyboardHighlight(palette.fg)),
           findsOneWidget,
         );
         expect(
@@ -2918,10 +2911,16 @@ void main() {
         ),
       );
       final menu = tester.widget<FlintPillTabs>(tabs);
-      expect(menu.labels, containsAll(['工作区运行环境', '预算与上下文', '本地技能', '项目验证']));
-      expect(menu.itemHeight, 32);
+      expect(
+        menu.labels,
+        containsAll(['工作区运行环境', '预算与上下文', '本地技能', '项目验证', '常用提示模板']),
+      );
+      expect(menu.itemHeight, FlintButtonSize.compact.height);
       // Four pixels between rows and three on each outer edge.
-      expect(tester.getSize(tabs).height, menu.labels.length * 36 + 2);
+      expect(
+        tester.getSize(tabs).height,
+        menu.labels.length * (FlintButtonSize.compact.height + 4) + 2,
+      );
 
       // Editing an existing provider expands downward directly below its card.
       final providerText = find.text('DeepSeek');
@@ -4096,7 +4095,7 @@ void main() {
   );
 
   testWidgets(
-    'T8 Git inspector loads branches and remotes, discloses full L3 push approval, resolves on same review session, and reports compareUrl',
+    'T8 Git inspector loads branches and remotes, discloses full push approval, resolves on same review session, and reports compareUrl',
     (tester) async {
       final cmds = <DesktopCommand>[];
       await _pumpShell(tester, (cmd) async {
@@ -4141,7 +4140,7 @@ void main() {
               'abc12345',
             ],
             impact: '推送 1 个本地提交到 origin/main',
-            risk: 'L3 远端写入：将更新远端分支',
+            risk: '远端写入：将更新远端分支',
             expiresAtMs: WireU64('9999999999'),
             commits: const [
               GitCommit(hash: 'abc123456789', subject: 'feat: desktop polish'),
@@ -4167,14 +4166,14 @@ void main() {
       expect(find.text('main'), findsOneWidget);
       expect(find.text('https://github.com/example/flint.git'), findsOneWidget);
 
-      // Expand push form and trigger L3 push approval.
+      // Expand push form and trigger push approval.
       await tester.tap(find.text('推送分支'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('发起推送审批'));
       await tester.pumpAndSettle();
 
       expect(find.text('待审批 · git_push'), findsOneWidget);
-      expect(find.textContaining('L3 远端写入'), findsOneWidget);
+      expect(find.textContaining('远端写入'), findsOneWidget);
       expect(find.textContaining('feat: desktop polish'), findsOneWidget);
 
       // Approve execution -> sends ResolveGit(approved: true) and displays Compare PR copy button.

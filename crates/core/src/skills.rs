@@ -1,9 +1,6 @@
 //! Local SKILL.md discovery. Callers opt into user skills by passing the
 //! user's skills directory explicitly. Never consult the process home directory.
-use crate::{
-    path_guard::lock_parent,
-    workspace_index::{guarded_root, is_link, open_local_file},
-};
+use crate::workspace_index::{guarded_root, is_link, open_local_file, protected_name};
 use std::{
     collections::BTreeMap,
     fs,
@@ -75,6 +72,7 @@ fn folder_name(relative: &str) -> Result<&str, SkillError> {
         || name.ends_with(['.', ' '])
         || name.contains(['/', '\\', ':'])
         || name.chars().any(char::is_control)
+        || protected_name(name)
     {
         return Err(SkillError::InvalidPath);
     }
@@ -220,12 +218,13 @@ fn load_skill(
     source: SkillSource,
     relative_path: &str,
 ) -> Result<(SkillMeta, String), SkillError> {
-    let local = workspace_root.join(".flint").join("skills");
-    let dir = match source {
-        SkillSource::Workspace => local.as_path(),
-        SkillSource::User => user_skills_dir.ok_or(SkillError::InvalidPath)?,
+    let (root, _guards) = match source {
+        SkillSource::Workspace => {
+            let (workspace, _locks) = guarded_root(workspace_root)?;
+            guarded_root(&workspace.join(".flint").join("skills"))?
+        }
+        SkillSource::User => guarded_root(user_skills_dir.ok_or(SkillError::InvalidPath)?)?,
     };
-    let (root, _guards) = guarded_root(dir)?;
     read_skill(&root, source, relative_path, true)
 }
 
@@ -243,9 +242,8 @@ fn read_skill(
     relative: &str,
     body_requested: bool,
 ) -> Result<(SkillMeta, String), SkillError> {
-    let path = root.join(folder_name(relative)?).join("SKILL.md");
-    let _guards = lock_parent(&path)?;
-    let file = open_local_file(&path)?;
+    let (folder, _guards) = guarded_root(&root.join(folder_name(relative)?))?;
+    let file = open_local_file(&folder.join("SKILL.md"))?;
     let size_bytes = file.metadata()?.len();
     if size_bytes > MAX_BYTES {
         return Err(SkillError::TooLarge);

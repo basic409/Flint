@@ -16,6 +16,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
+import 'control_matchers.dart';
+
 SessionController _session() {
   final session = SessionController(
     '会话',
@@ -135,17 +137,9 @@ void _checkControls(WidgetTester tester) {
   for (final region in tester.widgetList<MouseRegion>(
     find.byType(MouseRegion),
   )) {
-    expect(region.cursor, isNot(SystemMouseCursors.forbidden));
+    expect(region.cursor, isIn(desktopCursors));
   }
 }
-
-Finder _ring(Color color) => find.byWidgetPredicate(
-  (w) =>
-      w is DecoratedBox &&
-      w.position == DecorationPosition.foreground &&
-      w.decoration is BoxDecoration &&
-      (w.decoration as BoxDecoration).border == Border.all(color: color),
-);
 
 Future<void> _key(WidgetTester tester, LogicalKeyboardKey key) async {
   await tester.sendKeyEvent(key);
@@ -303,7 +297,7 @@ void main() {
     _checkControls(tester);
     final focused = find.descendant(
       of: find.byType(FlintSwitch).first,
-      matching: _ring(FlintPalette.light.bg),
+      matching: keyboardHighlight(FlintPalette.light.bg),
     );
     // A scrollable dialog can have an extra tab stop for the viewport.
     for (var i = 0; i < 5 && focused.evaluate().isEmpty; i++) {
@@ -799,8 +793,8 @@ void main() {
     await tester.pumpWidget(_host(_dialog(), Brightness.light));
     await tester.tap(find.text('打开'), kind: PointerDeviceKind.mouse);
     await tester.pumpAndSettle();
-    final ring = _ring(FlintPalette.light.fg);
-    final inverse = _ring(FlintPalette.light.bg);
+    final ring = keyboardHighlight(FlintPalette.light.fg);
+    final inverse = keyboardHighlight(FlintPalette.light.bg);
     expect(ring, findsNothing);
     await _key(tester, LogicalKeyboardKey.tab);
     expect(
@@ -866,7 +860,7 @@ void main() {
     );
     await tester.pumpWidget(host('更新前'));
     await _key(tester, LogicalKeyboardKey.tab);
-    final ring = _ring(FlintPalette.light.fg);
+    final ring = keyboardHighlight(FlintPalette.light.fg);
     expect(ring, findsOneWidget);
     await tester.pumpWidget(host('更新后'));
     await tester.pumpAndSettle();
@@ -989,7 +983,7 @@ void main() {
         ),
       );
       _checkControls(tester);
-      final ring = _ring(p.fg);
+      final ring = keyboardHighlight(p.fg);
       expect(ring, findsNothing);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
@@ -1067,7 +1061,7 @@ void main() {
       await tester.pumpAndSettle();
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.ancestor(of: find.text('自由对话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('自由对话'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowLeft);
@@ -1075,12 +1069,12 @@ void main() {
       await _key(tester, LogicalKeyboardKey.arrowRight);
       await _key(tester, LogicalKeyboardKey.tab);
       expect(
-        find.ancestor(of: find.text('会话 1'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 1'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(
-        find.ancestor(of: find.text('会话 2'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 2'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.enter);
@@ -1091,13 +1085,13 @@ void main() {
       expect(find.text('导出会话'), findsOneWidget);
       await _key(tester, LogicalKeyboardKey.arrowDown);
       expect(
-        find.ancestor(of: find.text('导出会话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('导出会话'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.escape);
       expect(find.text('导出会话'), findsNothing);
       expect(
-        find.ancestor(of: find.text('会话 2'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('会话 2'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.contextMenu);
@@ -1106,11 +1100,11 @@ void main() {
       expect(exported, sessions.last);
       await tester.tap(find.text('会话 1'), kind: PointerDeviceKind.mouse);
       await tester.pumpAndSettle();
-      expect(_ring(p.fg), findsNothing);
+      expect(keyboardHighlight(p.fg), findsNothing);
       expect(selected, sessions.first);
       await _key(tester, LogicalKeyboardKey.contextMenu);
       expect(
-        find.ancestor(of: find.text('置顶会话'), matching: _ring(p.fg)),
+        find.ancestor(of: find.text('置顶会话'), matching: keyboardHighlight(p.fg)),
         findsOneWidget,
       );
       await _key(tester, LogicalKeyboardKey.arrowDown);

@@ -127,16 +127,12 @@ class _CodeBlock extends StatelessWidget {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(10),
-          border: Border.all(color: p.divider),
         ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             DecoratedBox(
-              decoration: BoxDecoration(
-                color: p.surface,
-                border: Border(bottom: BorderSide(color: p.divider)),
-              ),
+              decoration: BoxDecoration(color: p.surface),
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
                 child: Row(
@@ -174,9 +170,7 @@ class _CodeBlock extends StatelessWidget {
                     child: Container(
                       width: gutterWidth,
                       padding: const EdgeInsets.only(right: 10),
-                      decoration: BoxDecoration(
-                        border: Border(right: BorderSide(color: p.divider)),
-                      ),
+                      decoration: BoxDecoration(color: p.surface),
                       child: Text(
                         [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
                         textAlign: TextAlign.right,
@@ -248,8 +242,8 @@ class _CopyChipState extends State<_CopyChip> {
           onTap: _copy,
           child: AnimatedContainer(
             duration: FlintMotion.fast,
-            height: 28,
-            padding: const EdgeInsets.symmetric(horizontal: 9),
+            height: FlintButtonSize.compact.height,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             decoration: BoxDecoration(
               color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
               borderRadius: BorderRadius.circular(7),
@@ -385,9 +379,10 @@ class _RichParagraphs extends StatelessWidget {
         widgets.add(
           Container(
             margin: const EdgeInsets.symmetric(vertical: 4),
-            padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
-              border: Border(left: BorderSide(color: p.active, width: 2)),
+              color: p.surface,
+              borderRadius: BorderRadius.circular(8),
             ),
             child: _inlineText(
               context,
@@ -474,7 +469,6 @@ class _MarkdownTable extends StatelessWidget {
       borderRadius: BorderRadius.circular(8),
       child: Table(
         defaultVerticalAlignment: TableCellVerticalAlignment.middle,
-        border: TableBorder(horizontalInside: BorderSide(color: p.divider)),
         children: [
           TableRow(
             decoration: BoxDecoration(color: p.surface),
@@ -494,8 +488,11 @@ class _MarkdownTable extends StatelessWidget {
                 ),
             ],
           ),
-          for (final row in rows)
+          for (final (index, row) in rows.indexed)
             TableRow(
+              decoration: BoxDecoration(
+                color: index.isEven ? p.popover : p.surface,
+              ),
               children: [
                 for (var c = 0; c < header.length; c++)
                   Padding(
@@ -712,7 +709,7 @@ final class _DiffRow {
   final int? newLine;
 }
 
-List<_DiffRow> _parseDiffRows(String text) {
+List<_DiffRow> _parseDiffRows(String text, {bool includeHeaders = false}) {
   final rawLines = text.split('\n');
   final filtered = [
     for (final line in rawLines)
@@ -721,7 +718,9 @@ List<_DiffRow> _parseDiffRows(String text) {
           !line.startsWith('diff --git '))
         line,
   ];
-  final lines = filtered.any((l) => l.trim().isNotEmpty) ? filtered : rawLines;
+  final lines = !includeHeaders && filtered.any((l) => l.trim().isNotEmpty)
+      ? filtered
+      : rawLines;
   // Trim single trailing empty element produced by a final newline.
   final end = lines.length > 1 && lines.last.isEmpty
       ? lines.length - 1
@@ -741,8 +740,8 @@ List<_DiffRow> _parseDiffRows(String text) {
       continue;
     }
     if (line.startsWith('diff --git') ||
-        line.startsWith('--- ') ||
-        line.startsWith('+++ ') ||
+        (oldCur == null && line.startsWith('--- ')) ||
+        (newCur == null && line.startsWith('+++ ')) ||
         line.startsWith(r'\ No newline')) {
       rows.add(_DiffRow(kind: _DiffRowKind.meta, text: line));
       continue;
@@ -774,10 +773,18 @@ List<_DiffRow> _parseDiffRows(String text) {
 /// background highlights (painted behind text so selection stays visible), and
 /// non-wrapping horizontal scrolling.
 class FlintDiffView extends StatelessWidget {
-  const FlintDiffView({super.key, required this.text, this.maxHeight = 260});
+  const FlintDiffView({
+    super.key,
+    required this.text,
+    this.maxHeight = 260,
+    this.monochrome = false,
+    this.includeHeaders = false,
+  });
 
   final String text;
   final double maxHeight;
+  final bool monochrome;
+  final bool includeHeaders;
 
   @override
   Widget build(BuildContext context) {
@@ -788,7 +795,7 @@ class FlintDiffView extends StatelessWidget {
       height: 1.5,
       color: p.fg,
     );
-    final rows = _parseDiffRows(text);
+    final rows = _parseDiffRows(text, includeHeaders: includeHeaders);
     var maxNum = 99;
     for (final row in rows) {
       if (row.oldLine != null && row.oldLine! > maxNum) maxNum = row.oldLine!;
@@ -807,7 +814,6 @@ class FlintDiffView extends StatelessWidget {
         decoration: BoxDecoration(
           color: dark ? p.bg : p.popover,
           borderRadius: BorderRadius.circular(8),
-          border: Border.all(color: p.divider),
         ),
         child: ConstrainedBox(
           constraints: BoxConstraints(maxHeight: maxHeight),
@@ -852,14 +858,18 @@ class FlintDiffView extends StatelessWidget {
     FlintPalette p,
   ) {
     final bg = switch (row.kind) {
-      _DiffRowKind.added => p.diffAddBg,
-      _DiffRowKind.removed => p.diffDelBg,
+      _DiffRowKind.added => monochrome ? p.active : p.diffAddBg,
+      _DiffRowKind.removed => monochrome ? p.surface : p.diffDelBg,
       _DiffRowKind.hunk => p.diffHunkBg,
       _DiffRowKind.context || _DiffRowKind.meta => null,
     };
     final style = switch (row.kind) {
-      _DiffRowKind.added => base.copyWith(color: p.diffAddFg),
-      _DiffRowKind.removed => base.copyWith(color: p.diffDelFg),
+      _DiffRowKind.added => base.copyWith(
+        color: monochrome ? p.fg : p.diffAddFg,
+      ),
+      _DiffRowKind.removed => base.copyWith(
+        color: monochrome ? p.muted : p.diffDelFg,
+      ),
       _DiffRowKind.hunk => base.copyWith(
         color: p.muted,
         fontWeight: FontWeight.w500,
