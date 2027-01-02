@@ -22,90 +22,40 @@ class FlintBudgetBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (alert.severity == FlintBudgetSeverity.none) {
+    // Estimates belong to the usage meter. Only offer an inline action
+    // when the current context is full and compaction is available.
+    if (alert.severity != FlintBudgetSeverity.contextHigh ||
+        alert.ratio < 1 ||
+        (onCompact == null && compactDisabledTooltip == null)) {
       return const SizedBox.shrink();
     }
     final p = FlintPalette.of(context);
-    final compact =
-        alert.suggestCompact &&
-            (onCompact != null || compactDisabledTooltip != null)
-        ? FlintButton(
+    return Row(
+      spacing: 8,
+      children: [
+        Expanded(
+          child: Text(
+            alert.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: FlintText.style(size: 12, color: p.muted),
+          ),
+        ),
+        FlintButton(
+          size: FlintButtonSize.compact,
+          label: '立即压缩',
+          onPressed: onCompact,
+          disabledTooltip: compactDisabledTooltip,
+          showLockBadge: true,
+        ),
+        if (onDismiss != null)
+          FlintButton(
             size: FlintButtonSize.compact,
-            label: '立即压缩',
-            onPressed: onCompact,
-            disabledTooltip: compactDisabledTooltip,
-            showLockBadge: true,
-            tonal: true,
-          )
-        : null;
-
-    return FlintFadeIn(
-      offsetY: 2,
-      duration: FlintMotion.fast,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        decoration: BoxDecoration(
-          color: p.popover,
-          border: p.hairline,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final narrow = constraints.maxWidth < 380;
-            return Row(
-              spacing: 8,
-              children: [
-                SizedBox.square(
-                  dimension: 20,
-                  child: CircularProgressIndicator(
-                    value: alert.ratio,
-                    semanticsLabel: alert.shouldConfirmNextTurn
-                        ? '预算使用率'
-                        : '上下文占用',
-                    color: p.fg,
-                    backgroundColor: p.active,
-                    strokeWidth: 2.5,
-                  ),
-                ),
-                Expanded(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    spacing: 3,
-                    children: [
-                      Text(
-                        alert.title,
-                        style: FlintText.style(
-                          size: 13,
-                          weight: FontWeight.w600,
-                          color: p.fg,
-                        ),
-                      ),
-                      Text(
-                        alert.subtitle,
-                        style: FlintText.style(
-                          size: 12,
-                          height: 1.4,
-                          color: p.muted,
-                        ),
-                      ),
-                      if (narrow && compact != null) compact,
-                    ],
-                  ),
-                ),
-                if (!narrow && compact != null) compact,
-                if (onDismiss != null)
-                  FlintButton(
-                    size: FlintButtonSize.compact,
-                    icon: FlintGlyph.close,
-                    tooltip: '本轮不再提醒',
-                    onPressed: onDismiss,
-                  ),
-              ],
-            );
-          },
-        ),
-      ),
+            icon: FlintGlyph.close,
+            tooltip: '本轮不再提醒',
+            onPressed: onDismiss,
+          ),
+      ],
     );
   }
 }
@@ -141,7 +91,8 @@ class _FlintCostReminderDialogState extends State<FlintCostReminderDialog> {
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
       constraints: const BoxConstraints(maxWidth: 380),
-      shape: p.popoverShape(16),
+      shadowColor: Colors.transparent,
+      shape: p.popoverShape(10),
       child: SingleChildScrollView(
         padding: const EdgeInsets.all(20),
         child: Column(
@@ -212,7 +163,9 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
     required BuildContext context,
     required FlintBudgetAlert alert,
   }) async {
-    if (!alert.shouldConfirmNextTurn) return true;
+    // Respect an existing send confirmation only at an actual configured
+    // limit. Near-cap estimates never interrupt a turn.
+    if (alert.severity != FlintBudgetSeverity.costExceeded) return true;
     final dark = Theme.of(context).brightness == Brightness.dark;
     final result = await showDialog<bool>(
       context: context,
@@ -236,7 +189,8 @@ class FlintNextTurnBudgetDialog extends StatelessWidget {
       elevation: 0,
       backgroundColor: p.popover,
       surfaceTintColor: Colors.transparent,
-      shape: p.popoverShape(16),
+      shadowColor: Colors.transparent,
+      shape: p.popoverShape(10),
       constraints: const BoxConstraints(maxWidth: 380),
       insetPadding: const EdgeInsets.all(20),
       child: SingleChildScrollView(

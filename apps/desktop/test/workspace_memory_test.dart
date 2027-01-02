@@ -110,9 +110,9 @@ void main() {
     });
     await tester.enterText(_field('搜索设置'), '记忆');
     await tester.pumpAndSettle();
-    await _tap(tester, find.text('工作区设置'));
     expect(sent, isEmpty);
-    await _tap(tester, find.text('项目记忆'));
+    await _tap(tester, find.text('工作区'));
+    expect(find.text('项目记忆'), findsOneWidget);
     expect((sent.single as DesktopCommandListWorkspaceMemories).workspaceId, 7);
     expect(find.text('乙项目'), findsOneWidget);
     expect(find.text('暂无项目记忆'), findsOneWidget);
@@ -188,7 +188,7 @@ void main() {
           memories: [if (saves == 2) note],
         );
       });
-      await _tap(tester, find.text('工作区设置'));
+      await _tap(tester, find.text('工作区'));
       await _tap(tester, find.text('项目记忆'));
       await _tap(tester, find.text('添加记忆'));
       await tester.enterText(_field('例如「构建步骤」'), note.title);
@@ -220,7 +220,7 @@ void main() {
       }
 
       await _settings(tester, null, send);
-      await _tap(tester, find.text('工作区设置'));
+      await _tap(tester, find.text('工作区'));
       await _tap(tester, find.text('项目记忆'));
       expect(ids, isEmpty);
       expect(find.text('尚未选择工作区'), findsOneWidget);
@@ -264,7 +264,7 @@ void main() {
           memories: [if (deleted == null) _note(6, '[redacted]', '[redacted]')],
         );
       });
-      await _tap(tester, find.text('工作区设置'));
+      await _tap(tester, find.text('工作区'));
       await _tap(tester, find.text('项目记忆'));
       expect(find.text('其他项目'), findsNothing);
       expect(find.text('添加记忆'), findsNothing);

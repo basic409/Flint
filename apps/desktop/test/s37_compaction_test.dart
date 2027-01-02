@@ -96,7 +96,7 @@ FlintComposer _composer(SessionController session, VoidCallback send) {
 }
 
 void main() {
-  testWidgets('80% 水位按轮提醒，在对话栏压缩并保留草稿', (tester) async {
+  testWidgets('仅在上下文已满时按轮提醒，在对话栏压缩并保留草稿', (tester) async {
     final calls = <DesktopCommand>[];
     final session = _session((cmd) async {
       calls.add(cmd);
@@ -158,8 +158,11 @@ void main() {
     expect(banner, findsNothing);
     usage(1, 80);
     await tester.pumpAndSettle();
-    expect(banner, findsOneWidget);
-    expect(find.textContaining('上下文已用 80%'), findsOneWidget);
+    expect(tester.getSize(banner).height, 0);
+    expect(find.text('立即压缩'), findsNothing);
+    usage(1, 100);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('上下文已用 100%'), findsOneWidget);
     expect(
       tester.getBottomLeft(banner).dy,
       lessThan(
@@ -168,11 +171,11 @@ void main() {
     );
     await tester.tap(find.byTooltip('本轮不再提醒'));
     await tester.pumpAndSettle();
-    usage(1, 82);
+    usage(1, 101);
     await tester.pumpAndSettle();
     expect(banner, findsNothing);
     turn(2);
-    usage(2, 90);
+    usage(2, 102);
     await tester.pumpAndSettle();
     expect(banner, findsOneWidget);
     await tester.enterText(find.byType(TextField), '下一轮草稿');
@@ -249,7 +252,7 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(reads, 1);
-    expect(find.text('本次会话费用接近上限'), findsOneWidget);
+    expect(find.text('本次会话费用接近上限'), findsNothing);
     expect(find.text('立即压缩'), findsNothing);
     await session.compactContext();
     await tester.pumpAndSettle();
@@ -292,7 +295,9 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('编排与路由'));
+      await tester.tap(find.text('角色编排'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('高级压缩设置'));
       await tester.pumpAndSettle();
       expect(find.text('上下文压缩'), findsOneWidget);
       for (final k in [64, 100, 200]) {

@@ -319,62 +319,51 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      final target = _tab('常规与快捷键');
+      final target = find.byKey(const ValueKey('settings-page-4'));
       final rect = tester.getRect(target);
       final mouse = await _hover(tester, target);
-      expect(_fillBehind(target, p.hover), findsWidgets);
-      expect(tester.getRect(target), rect);
-      final edge = Offset(
-        tester.getRect(find.byType(FlintPillTabs)).right - 10,
-        rect.center.dy,
+      Finder fill(Color color) => find.descendant(
+        of: target,
+        matching: find.byWidgetPredicate(
+          (w) => w is Material && w.color == color,
+        ),
       );
+      expect(fill(p.hover), findsOneWidget);
+      expect(tester.getRect(target), rect);
+      final edge = Offset(rect.right - 10, rect.center.dy);
       await mouse.moveTo(edge);
       await tester.pumpAndSettle();
-      expect(_fillBehind(target, p.hover), findsWidgets);
+      expect(fill(p.hover), findsOneWidget);
       await mouse.moveTo(Offset.zero);
       await tester.pumpAndSettle();
-      expect(_fillBehind(target, p.hover), findsNothing);
+      expect(fill(p.hover), findsNothing);
       await mouse.down(edge);
       await mouse.up();
       await tester.pumpAndSettle();
+      expect(fill(p.active), findsOneWidget);
       expect(find.text('暗色外观'), findsOneWidget);
-      expect(tester.widget<FlintPillTabs>(find.byType(FlintPillTabs)).index, 4);
       expect(tester.getRect(target), rect);
-      expect(tester.getRect(pill), tester.getRect(_tabSurface('常规与快捷键')));
-      await mouse.moveTo(tester.getCenter(find.text('暗色外观')));
-      await tester.pumpAndSettle();
-      expect(_fillBehind(find.text('暗色外观'), p.surface), findsWidgets);
-      expect(_fillBehind(find.text('暗色外观'), p.elevated), findsNothing);
       final search = find.byType(TextField).first;
-      await mouse.moveTo(tester.getCenter(search));
       await tester.enterText(search, '模型');
       await tester.pumpAndSettle();
-      expect(pill, findsNothing);
+      expect(target, findsNothing);
       await tester.enterText(search, '无匹配分类');
       await tester.pumpAndSettle();
-      expect(
-        find.descendant(
-          of: find.byType(FlintPillTabs),
-          matching: find.byType(TextButton),
-        ),
-        findsNothing,
-      );
+      expect(find.text('未找到相关设置'), findsOneWidget);
       await tester.enterText(search, '常规');
       await tester.pumpAndSettle();
-      expect(tester.getRect(pill), tester.getRect(_tabSurface('常规与快捷键')));
-      expect(_fillBehind(find.text('暗色外观'), p.elevated), findsNothing);
+      expect(fill(p.active), findsOneWidget);
       await tester.enterText(search, '');
       await tester.pumpAndSettle();
-      expect(tester.getRect(pill), tester.getRect(_tabSurface('常规与快捷键')));
-      await tester.enterText(search, '费率');
+      expect(tester.getRect(target), rect);
+      await tester.enterText(search, 'model');
       await tester.pumpAndSettle();
-      await tester.tap(_tab('模型与费率'));
+      await tester.tap(find.text('模型与引擎'));
       await tester.pumpAndSettle();
       expect(find.text('添加模型'), findsOneWidget);
-      expect(tester.getRect(pill), tester.getRect(_tabSurface('模型与费率')));
       await tester.enterText(search, '');
       await tester.pumpAndSettle();
-      expect(tester.getRect(pill), tester.getRect(_tabSurface('模型与费率')));
+      expect(find.text('可用模型'), findsOneWidget);
     });
 
     testWidgets('Horizontal hover, exit and selection in $brightness', (

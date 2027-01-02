@@ -31,19 +31,6 @@ const _flutter = StopHookPresetInfo(
   timeoutSecs: 180,
   relativeWorkdir: 'apps/desktop',
 );
-const _catalog = DesktopReplyPriceCatalog(
-  entries: [
-    PriceCatalogEntry(
-      provider: 'openai',
-      modelId: 'gpt-4o-mini',
-      inputPrice: '0.15',
-      outputPrice: '0.6',
-      cacheReadPrice: '0.075',
-      catalogVersion: 'text-usd-2027-01',
-    ),
-  ],
-);
-
 Future<void> _open(
   WidgetTester tester,
   String tab,
@@ -96,6 +83,7 @@ Future<void> _open(
     ),
   );
   await tester.pumpAndSettle();
+  if (tab == '项目验证') await _tap(tester, '工作区');
   await _tap(tester, tab);
 }
 
@@ -105,13 +93,6 @@ Future<void> _tap(WidgetTester tester, String label) async {
   await tester.tap(target);
   await tester.pumpAndSettle();
 }
-
-Finder _field(String hint) => find.byWidgetPredicate(
-  (widget) => widget is FlintField && widget.hint == hint,
-);
-
-String _value(WidgetTester tester, String hint) =>
-    tester.widget<FlintField>(_field(hint)).controller.text;
 
 void _expectFlat(WidgetTester tester) {
   final boxes = tester
@@ -158,7 +139,10 @@ void main() {
         _ => throw StateError('Unexpected command'),
       };
     });
-    expect(calls.single, isA<DesktopCommandGetStopHook>());
+    expect(calls, [
+      isA<DesktopCommandGetWorkspaceRuntimeEnv>(),
+      isA<DesktopCommandGetStopHook>(),
+    ]);
     expect(find.textContaining('预设默认关闭，点击后仅填充到表单，保存后生效'), findsOneWidget);
     await _tap(tester, '检测项目验证预设');
     expect((calls.last as DesktopCommandDetectStopHookPresets).workspaceId, 7);
@@ -170,12 +154,12 @@ void main() {
     expect(find.text('flutter'), findsOneWidget);
     expect(find.text('test'), findsOneWidget);
     expect(find.text('180'), findsOneWidget);
-    expect(calls, hasLength(2));
+    expect(calls, hasLength(3));
     _expectFlat(tester);
     final timeout = find.widgetWithText(TextField, '180');
     await tester.enterText(timeout, '0');
     await _tap(tester, '保存验证预设');
-    expect(calls, hasLength(2));
+    expect(calls, hasLength(3));
     await tester.enterText(find.widgetWithText(TextField, '0'), '240');
     await _tap(tester, '保存验证预设');
     final save = calls.last as DesktopCommandSaveStopHook;
@@ -213,7 +197,7 @@ void main() {
       await tester.enterText(find.widgetWithText(TextField, previous), invalid);
       await _tap(tester, '保存验证预设');
       expect(find.textContaining('超时时间应为'), findsOneWidget);
-      expect(calls, hasLength(1));
+      expect(calls, hasLength(2));
       previous = invalid;
     }
     await _tap(tester, '检测项目验证预设');
@@ -223,7 +207,7 @@ void main() {
     _expectFlat(tester);
     await _tap(tester, '关闭已保存的预设');
     expect((calls.last as DesktopCommandClearStopHook).workspaceId, 7);
-    expect(calls, hasLength(3));
+    expect(calls, hasLength(4));
     expect(find.textContaining('已保存 · Rust'), findsNothing);
   });
 
@@ -261,145 +245,74 @@ void main() {
     expect(find.textContaining('未在项目根目录'), findsOneWidget);
   });
 
-  testWidgets('精确匹配厂商和模型，点击后仅填入目录中的十进制单价', (tester) async {
+  testWidgets('添加模型不读取参考价，默认使用兼容的空计价字段', (tester) async {
     final calls = <DesktopCommand>[];
-    await _open(tester, '模型与费率', (command) async {
+    await _open(tester, '模型选择', (command) async {
       calls.add(command);
-      return _catalog;
+      return const DesktopReplyAccepted();
     });
     await _tap(tester, '添加模型');
-    final toggleRow = find
-        .ancestor(of: find.text('自定义单价与倍率'), matching: find.byType(Row))
-        .first;
-    final toggle = find.descendant(
-      of: toggleRow,
-      matching: find.byType(FlintSwitch),
+    final id = find.byWidgetPredicate(
+      (w) => w is FlintField && (w.hint?.contains('deepseek-chat') ?? false),
     );
-    await tester.ensureVisible(toggle);
-    await tester.tap(toggle);
-    await tester.pumpAndSettle();
-    final model = find.descendant(
-      of: _field('例如 deepseek-chat / gpt-5.4 / claude-sonnet-4-6'),
-      matching: find.byType(TextField),
-    );
-    for (final id in [
-      'gpt-4o-mini-next',
-      'other/gpt-4o-mini',
-      'unknown',
-      'openai /gpt-4o-mini',
-      'openai/openai/gpt-4o-mini',
-    ]) {
-      await tester.enterText(model, id);
+    for (final name in ['mini', 'gpt-4o-mini', 'gpt-4o-mini-next']) {
+      await tester.enterText(
+        find.descendant(of: id, matching: find.byType(TextField)),
+        name,
+      );
       await tester.pumpAndSettle();
+      expect(find.text('自定义单价与倍率'), findsNothing);
       expect(find.text('填入参考价'), findsNothing);
-      expect(find.textContaining('内置参考价（'), findsNothing);
-      expect(_value(tester, r'输入 $/1M'), isEmpty);
+      expect(calls, isEmpty);
     }
-    await tester.enterText(model, 'OpenAI/GPT-4O-MINI');
-    await tester.pumpAndSettle();
-    expect(find.text(r'内置参考价（2027-01）：输入 $0.15 / 输出 $0.6'), findsOneWidget);
-    expect(_value(tester, r'输入 $/1M'), isEmpty);
-    await _tap(tester, '填入参考价');
-    expect(_value(tester, r'输入 $/1M'), '0.15');
-    expect(_value(tester, r'输出 $/1M'), '0.6');
-    expect(_value(tester, r'缓存读 $/1M'), '0.075');
-    expect(_value(tester, r'缓存写 $/1M'), isEmpty);
-    expect(calls.single, isA<DesktopCommandGetPriceCatalog>());
-    _expectFlat(tester);
-    await tester.enterText(model, 'gpt-4o-mini');
-    await tester.pumpAndSettle();
-    expect(_value(tester, r'输入 $/1M'), '0.15');
-    await tester.enterText(
-      find.descendant(of: _field(r'输出 $/1M'), matching: find.byType(TextField)),
-      '3.25',
-    );
-    await tester.tap(find.text('OpenAI').last);
-    await tester.pumpAndSettle();
-    await _tap(tester, 'Other');
-    expect(find.text('填入参考价'), findsNothing);
-    expect(_value(tester, r'输入 $/1M'), isEmpty);
-    expect(_value(tester, r'输出 $/1M'), '3.25');
-    expect(_value(tester, r'缓存读 $/1M'), isEmpty);
+    await _tap(tester, '保存模型');
+    final model = (calls.single as DesktopCommandSaveModel).model;
+    expect(model.providerId, 'p-local');
+    expect(model.modelId, 'gpt-4o-mini-next');
+    expect(model.inputPrice, isNull);
+    expect(model.outputPrice, isNull);
+    expect(model.multiplier, '1');
   });
 
-  testWidgets('旧版定价可继续编辑，未收录的缓存写入价不会被清空', (tester) async {
-    ModelConfig? saved;
-    await _open(
-      tester,
-      '模型与费率',
-      (command) async {
-        if (command is DesktopCommandSaveModel) {
-          saved = command.model;
-          return const DesktopReplyAccepted();
-        }
-        return _catalog;
-      },
-      models: const [
-        ModelConfig(
-          providerId: 'p-local',
-          modelId: 'gpt-4o-mini',
-          displayName: 'Mini',
-          cacheWritePrice: '0.125',
-          multiplier: '1',
-          enabled: true,
+  for (final custom in [null, false, true]) {
+    testWidgets('编辑模型保留旧版单价、倍率及阶梯，customPricing=$custom', (tester) async {
+      final calls = <DesktopCommand>[];
+      final original = ModelConfig(
+        providerId: 'p-local',
+        modelId: 'gpt-4o-mini',
+        displayName: 'Mini',
+        customPricing: custom,
+        supportsReasoning: true,
+        inputPrice: '3.00',
+        outputPrice: '0.600',
+        cacheReadPrice: '0.075',
+        cacheWritePrice: '0.125',
+        multiplier: '2.0',
+        enabled: true,
+        inputTier: const InputPriceTier(
+          startsAt: 64000,
+          inputPrice: '6.01',
+          outputPrice: '1.2',
         ),
-      ],
-    );
-    await _tap(tester, '编辑');
-    await _tap(tester, '填入参考价');
-    expect(_value(tester, r'缓存写 $/1M'), '0.125');
-    final model = find.descendant(
-      of: _field('例如 deepseek-chat / gpt-5.4 / claude-sonnet-4-6'),
-      matching: find.byType(TextField),
-    );
-    await tester.enterText(model, 'gpt-4o-mini-next');
-    await tester.pumpAndSettle();
-    expect(find.text('填入参考价'), findsNothing);
-    expect(_value(tester, r'输入 $/1M'), isEmpty);
-    expect(_value(tester, r'输出 $/1M'), isEmpty);
-    expect(_value(tester, r'缓存读 $/1M'), isEmpty);
-    await _tap(tester, '保存模型');
-    expect(saved?.customPricing, isTrue);
-    expect(saved?.cacheWritePrice, '0.125');
-    expect(saved?.inputPrice, isNull);
-    expect(saved?.modelId, 'gpt-4o-mini-next');
-  });
-
-  testWidgets('编辑已有模型时保留手填价格和倍率，直到用户选择参考价', (tester) async {
-    ModelConfig? saved;
-    await _open(
-      tester,
-      '模型与费率',
-      (command) async {
-        if (command is DesktopCommandSaveModel) {
-          saved = command.model;
+      );
+      await _open(
+        tester,
+        '模型选择',
+        (cmd) async {
+          calls.add(cmd);
           return const DesktopReplyAccepted();
-        }
-        return _catalog;
-      },
-      models: const [
-        ModelConfig(
-          providerId: 'p-local',
-          modelId: 'gpt-4o-mini',
-          displayName: 'Mini',
-          customPricing: true,
-          inputPrice: '3',
-          multiplier: '2',
-          enabled: true,
-        ),
-      ],
-    );
-    await _tap(tester, '编辑');
-    expect(_value(tester, r'输入 $/1M'), '3');
-    await _tap(tester, '填入参考价');
-    expect(_value(tester, r'输入 $/1M'), '0.15');
-    expect(_value(tester, '倍率 1'), '2');
-    expect(saved, isNull);
-    await _tap(tester, '保存模型');
-    expect(saved?.inputPrice, '0.15');
-    expect(saved?.outputPrice, '0.6');
-    expect(saved?.cacheReadPrice, '0.075');
-    expect(saved?.cacheWritePrice, isNull);
-    expect(saved?.multiplier, '2');
-  });
+        },
+        models: [original],
+        dark: custom == true,
+      );
+      await _tap(tester, '编辑');
+      expect(find.text('填入参考价'), findsNothing);
+      expect(find.textContaining('定价'), findsNothing);
+      expect(calls, isEmpty);
+      _expectFlat(tester);
+      await _tap(tester, '保存模型');
+      final saved = (calls.single as DesktopCommandSaveModel).model;
+      expect(saved.toJson(), original.toJson());
+    });
+  }
 }

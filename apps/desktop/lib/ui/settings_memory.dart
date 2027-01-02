@@ -216,6 +216,11 @@ class _WorkspaceMemoriesState extends State<_WorkspaceMemories> {
           value: _enabled,
           onChanged: _busy ? null : () => setState(() => _enabled = !_enabled),
         ),
+        Divider(
+          height: 1,
+          thickness: 1,
+          color: FlintPalette.of(context).divider,
+        ),
         _ToggleRow(
           title: '置顶',
           subtitle: '上下文空间有限时优先使用。',

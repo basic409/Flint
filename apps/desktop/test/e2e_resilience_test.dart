@@ -408,7 +408,7 @@ void main() {
   }, variant: platforms);
 
   for (final entry in ['立即压缩', '/compact']) {
-    testWidgets('达到 80% 水位后执行 $entry，后台完成只更新所属会话的内联提示', (tester) async {
+    testWidgets('上下文已满后执行 $entry，后台完成只更新所属会话的内联提示', (tester) async {
       final desktop = _Desktop();
       await desktop.open(tester);
       final session = _composer(tester).session!;
@@ -438,8 +438,9 @@ void main() {
       await usage(1, 79);
       expect(banner, findsNothing);
       await usage(2, 80);
-      expect(banner, findsOneWidget);
-      expect(find.textContaining('上下文已用 80%'), findsOneWidget);
+      expect(tester.getSize(banner).height, 0);
+      await usage(3, 100);
+      expect(find.textContaining('上下文已用 100%'), findsOneWidget);
       expect(find.text('立即压缩'), findsOneWidget);
       final slash = entry == '/compact';
       await tester.enterText(_field, slash ? entry : '甲的草稿');
@@ -652,6 +653,7 @@ void main() {
     await desktop.open(tester, select: false);
     Future<void> tap(String text) => _tap(tester, find.text(text));
     await tap('设置');
+    await tap('扩展与工具');
     await tap('MCP 服务');
     final preset = kFlintMcpTemplates.firstWhere((t) => t.useSse);
     await tap('预设模板');
@@ -661,7 +663,7 @@ void main() {
     expect(find.text(preset.endpoint), findsOneWidget);
     expect(find.text('发起审批登记'), findsOneWidget);
     expect(desktop.commands.whereType<DesktopCommandRegisterMcp>(), isEmpty);
-    await tap('厂商与密钥');
+    await tap('模型与引擎');
     await tap('导入 / 导出模板');
     await tap('导入模板');
     final template = FlintConfigTemplate.exportJson(_configured);
