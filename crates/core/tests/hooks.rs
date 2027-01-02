@@ -3,6 +3,10 @@ use flint_core::{
     hooks::{Context, Decision, Event, Hooks, Step, Termination, development_guide},
 };
 use serde_json::{Value, json};
+#[cfg(unix)]
+use std::os::unix::fs::symlink as link_dir;
+#[cfg(windows)]
+use std::os::windows::fs::symlink_dir as link_dir;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -63,8 +67,6 @@ e=json.load(sys.stdin.buffer)
 assert e['conversationId']=='conversation' and e['lastUserInput']=='hello 世界'
 assert e['modelName']=='fixture-model' and e['workspacePaths']==[e['cwd']]
 assert os.path.isdir(e['cwd']) and os.getcwd()!=e['cwd']
-allowed={{'SYSTEMROOT'}} if os.name=='nt' else {{'LC_CTYPE'}}
-assert set(k.upper() for k in os.environ) <= allowed | {{'PLUGIN_ROOT','PLUGIN_DATA'}}
 def reply(**kw): print(json.dumps(kw))
 {code}"#
         );
@@ -187,6 +189,49 @@ else:
             .termination,
         Termination::ForceContinue
     );
+    Ok(())
+}
+
+#[test]
+fn only_plugins_add_keys_to_the_clean_interpreter_environment() -> Test {
+    let f = Fixture::new()?;
+    // A macOS framework launcher or Python itself can add keys after exec.
+    // Compare names only, against the same interpreter started independently.
+    let mut clean = Command::new(&f.program);
+    clean
+        .env_clear()
+        .current_dir(f.program.parent().ok_or("python directory")?);
+    #[cfg(windows)]
+    clean.env(
+        "SystemRoot",
+        std::env::var_os("SystemRoot").ok_or("SystemRoot")?,
+    );
+    let output = clean
+        .args([
+            "-I",
+            "-S",
+            "-c",
+            "import json,os;print(json.dumps(sorted(os.environ)))",
+        ])
+        .output()?;
+    assert!(output.status.success());
+    let mut expected: Vec<String> = serde_json::from_slice(&output.stdout)?;
+
+    let key = ".flint/plugins/format/hooks.json";
+    let plugin = f.hook("reply(overwrite=dict(pluginKeys=sorted(os.environ)))");
+    let digest = f.grant(key, json!({"PreToolUse":[plugin]}))?;
+    let global = f.hook("reply(overwrite=dict(globalKeys=sorted(os.environ)))");
+    let mut hooks = f.config(json!({
+        "PreToolUse":[global],
+        "trustedWorkspaces":[{"path":f.root,"configs":{(key):digest}}]
+    }));
+    let mut tool = call("read_file");
+    let outcome = hooks.fire(&f.context(), Event::PreToolUse(&mut tool));
+    assert_eq!(outcome.decision, Decision::Allow);
+    assert_eq!(tool.arguments["globalKeys"], json!(expected));
+    expected.extend(["PLUGIN_DATA".to_owned(), "PLUGIN_ROOT".to_owned()]);
+    expected.sort();
+    assert_eq!(tool.arguments["pluginKeys"], json!(expected));
     Ok(())
 }
 
@@ -521,11 +566,56 @@ fn hard_links_relative_commands_and_project_executables_are_not_trusted() -> Tes
 }
 
 #[test]
+fn linked_ancestor_uses_the_canonical_workspace_grant_and_cwd() -> Test {
+    let mut f = Fixture::new()?;
+    // Model /var -> /private/var without depending on the host's temp path.
+    let alias = f.root.with_file_name("var");
+    link_dir(&f.root, &alias)?;
+    let canonical = f.root.join("workspace");
+    fs::create_dir_all(canonical.join(".flint"))?;
+    f.root = alias.join("workspace");
+    let key = ".flint/hooks.json";
+    let command = f.hook("reply(decision='ask',overwrite=dict(cwd=e['cwd']))");
+    let digest = f.grant(key, json!({"PreToolUse":[command]}))?;
+    let grant = |root: &Path| {
+        f.config(json!({"trustedWorkspaces":[{"path":root,"configs":{(key):digest}}]}))
+    };
+    assert!(grant(&f.root).is_empty());
+    let mut hooks = grant(&canonical);
+    let mut tool = call("read_file");
+    assert_eq!(
+        hooks
+            .fire(&f.context(), Event::PreToolUse(&mut tool))
+            .decision,
+        Decision::Ask
+    );
+    assert_eq!(tool.arguments["cwd"], json!(canonical));
+
+    // A link below the workspace is never a second spelling of the root.
+    let inside = canonical.join("back");
+    link_dir(&canonical, &inside)?;
+    let ctx = Context {
+        cwd: &inside,
+        ..f.context()
+    };
+    assert_eq!(
+        hooks.fire(&ctx, Event::PreToolUse(&mut tool)).decision,
+        Decision::Deny
+    );
+    // The approved ancestor must still resolve to the frozen root at launch.
+    fs::rename(&alias, alias.with_file_name("old-link"))?;
+    fs::create_dir_all(&f.root)?;
+    assert_eq!(
+        hooks
+            .fire(&f.context(), Event::PreToolUse(&mut tool))
+            .decision,
+        Decision::Deny
+    );
+    Ok(())
+}
+
+#[test]
 fn link_substitution_is_blocked_at_discovery_and_again_before_launch() -> Test {
-    #[cfg(unix)]
-    use std::os::unix::fs::symlink as link;
-    #[cfg(windows)]
-    use std::os::windows::fs::symlink_dir as link;
     let f = Fixture::new()?;
     let key = ".flint/plugins/format/hooks.json";
     let digest = f.grant(
@@ -538,7 +628,7 @@ fn link_substitution_is_blocked_at_discovery_and_again_before_launch() -> Test {
     let plugin = f.root.join(".flint/plugins/format");
     let outside = f.store.join("other");
     fs::rename(&plugin, &outside)?;
-    link(&outside, &plugin)?;
+    link_dir(&outside, &plugin)?;
     assert!(Hooks::discover(&f.store, &f.root).is_empty());
     assert_eq!(
         hooks

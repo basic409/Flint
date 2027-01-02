@@ -236,6 +236,7 @@ pub struct Outcome {
 #[derive(Default)]
 pub struct Hooks {
     root: PathBuf,
+    root_alias: Option<PathBuf>,
     trust: trust::Trust,
     handlers: Vec<config::Handler>,
     injected: usize,
@@ -257,6 +258,17 @@ impl Hooks {
     pub fn fire(&mut self, ctx: &Context<'_>, mut event: Event<'_>) -> Outcome {
         let mut out = Outcome::default();
         let kind = event.kind();
+        // Only substitute the exact spelling passed to discover. A different
+        // cwd (including an isolated worktree) must pass its own path guards.
+        let canonical = Context {
+            cwd: &self.root,
+            ..*ctx
+        };
+        let ctx = if self.root_alias.as_deref() == Some(ctx.cwd) {
+            &canonical
+        } else {
+            ctx
+        };
         for handler in &self.handlers {
             if handler.kind != kind
                 || handler.matcher.as_ref().is_some_and(|matcher| {

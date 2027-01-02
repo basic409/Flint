@@ -31,6 +31,11 @@ impl Handler {
         let root = &hooks.root;
         let expected = hooks.trust.expected(&self.program)?;
         let _project = lock_directories(root)?;
+        if let Some(alias) = &hooks.root_alias
+            && fs::canonicalize(alias)? != *root
+        {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let _cwd = lock_directories(ctx.cwd)?;
         let _locks = lock_parent(&self.program)?;
         #[cfg(windows)]

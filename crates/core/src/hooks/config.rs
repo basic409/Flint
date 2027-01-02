@@ -59,9 +59,13 @@ impl Hooks {
 
     fn load(store: &Path, workspace: &Path) -> io::Result<Self> {
         let _store_guard = lock_directories(store)?;
-        let _root_guard = lock_directories(workspace)?;
         let store = fs::canonicalize(store)?;
+        // Resolve host aliases (such as macOS /var) only at the workspace
+        // boundary. Walk every config and plugin below it without following links.
+        local_path(workspace)?;
         let root = fs::canonicalize(workspace)?;
+        local_path(&root)?;
+        let _root_guard = lock_directories(&root)?;
         if overlaps(&root, &store) {
             return Err(invalid());
         }
@@ -71,6 +75,7 @@ impl Hooks {
             .map(Value::take)
             .unwrap_or_default();
         let mut hooks = Self {
+            root_alias: (workspace != root).then(|| workspace.to_owned()),
             root,
             trust: Trust { private, files },
             ..Self::default()
