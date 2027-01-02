@@ -1,0 +1,266 @@
+//! Self-contained shell completions. Only static CLI vocabulary is emitted.
+use std::io::{self, Write};
+
+// Completed words after "flint" required before offering each set of choices.
+// The group names and flags are literals, never paths or local catalog entries.
+const RULES: &[(&str, usize, &str)] = &[
+    (
+        "root",
+        0,
+        "status server-info daemon-stop daemon workspaces add-workspace sessions search rename archive pin delete remove-workspace export new history changes undo approve check-worktree git prompts shortcuts mcp terminal usage stats doctor events send cancel completions --help -h --version",
+    ),
+    ("daemon", 1, "stop"),
+    ("daemon stop", 2, "--force"),
+    ("daemon-stop", 1, "--force"),
+    ("sessions", 1, "list show export --archived --before"),
+    ("sessions --archived", 2, "--before"),
+    ("sessions list", 2, "--workspace --limit --archived --json"),
+    ("sessions show", 3, "--json"),
+    (
+        "sessions export",
+        3,
+        "--format --output --force --include-tools --include-thinking",
+    ),
+    ("export", 2, "--format --output"),
+    ("search", 2, "--workspace --limit --text"),
+    ("archive", 2, "--undo"),
+    ("pin", 2, "--undo"),
+    ("delete", 2, "--confirm"),
+    ("remove-workspace", 2, "--confirm"),
+    ("history", 2, "--before"),
+    ("changes", 2, "--before"),
+    ("undo", 3, "--confirm"),
+    ("approve", 4, "--allow-once --deny"),
+    (
+        "git",
+        1,
+        "branches remotes summary switch commit merge discard push",
+    ),
+    ("git switch", 4, "--create --approve --deny"),
+    ("git commit", 4, "--message"),
+    ("git commit reviewed", 6, "--approve --deny"),
+    ("git merge", 5, "--approve --deny"),
+    ("git discard", 4, "--confirm"),
+    ("git discard reviewed", 5, "--approve --deny"),
+    ("git push", 6, "--approve --deny"),
+    ("prompts", 1, "--workspace"),
+    ("shortcuts", 1, "set reset"),
+    ("mcp", 1, "list register remove"),
+    (
+        "mcp register",
+        4,
+        "--workspace --read-only --arg --approve --deny",
+    ),
+    ("mcp remove", 3, "--confirm"),
+    ("terminal", 3, "--follow"),
+    ("usage", 1, "--days --json"),
+    ("stats", 1, "--days --json"),
+    ("doctor", 1, "--json --strict"),
+    ("events", 2, "--after --follow"),
+    (
+        "send",
+        2,
+        "--planner --cli --mode --full-auto --detach --text",
+    ),
+    ("completions", 1, "bash zsh fish powershell"),
+    ("sessions export --format", 4, "md txt markdown json"),
+    ("export --format", 3, "markdown json"),
+    ("send --mode", 3, "ask plan sandbox-auto full-auto"),
+];
+
+pub(super) fn generate(shell: &str, out: &mut dyn Write) -> Option<io::Result<()>> {
+    let template = match shell {
+        "bash" | "zsh" => {
+            let (head, emit, end) = if shell == "bash" {
+                (
+                    BASH,
+                    r#"[[ $word == "$cur"* ]] && COMPREPLY+=("$word")"#,
+                    "complete -o default -F _flint flint",
+                )
+            } else {
+                (
+                    ZSH,
+                    r#"compadd -- "$word""#,
+                    r#"if [[ $funcstack[1] == _flint ]]; then
+    _flint "$@"
+else
+    compdef _flint flint
+fi"#,
+                )
+            };
+            format!("{head}{}\n{end}\n", SHARED.replace("@emit@", emit))
+        }
+        "fish" => FISH.to_owned(),
+        "powershell" => POWERSHELL.to_owned(),
+        _ => return None,
+    };
+    let mut cases = String::new();
+    for &(key, min, words) in RULES {
+        cases.push_str(&match shell {
+            "fish" => format!(
+                "        case '{key}'\n            test $n -ge {min}; and set choices {words}\n"
+            ),
+            "powershell" => format!(
+                "        '{key}' {{ if ($n -ge {min}) {{ $choices = '{words}'.Split(' ') }} }}\n"
+            ),
+            _ => format!("        '{key}') (( n >= {min} )) && choices=({words}) ;;\n"),
+        });
+    }
+    Some(out.write_all(template.replace("@rules@", cases.trim_end()).as_bytes()))
+}
+
+const BASH: &str = r#"_flint() {
+    local n=$((COMP_CWORD - 1)) cur="${COMP_WORDS[COMP_CWORD]}"
+    local first="${COMP_WORDS[1]-}" second="${COMP_WORDS[2]-}"
+    local prev="${COMP_WORDS[COMP_CWORD-1]}" used=" ${COMP_WORDS[*]:0:COMP_CWORD} "
+    if (( n >= 6 )) && [[ $first == mcp && ${COMP_WORDS[COMP_CWORD-2]} == --arg ]]; then
+        prev=
+    fi
+    COMPREPLY=()
+"#;
+
+const ZSH: &str = r#"#compdef flint
+_flint() {
+    emulate -L zsh
+    local n=$((CURRENT - 2)) first="${words[2]-}" second="${words[3]-}"
+    local prev="${words[CURRENT-1]}" used=" ${(j: :)words[1,CURRENT-1]} "
+    if (( n >= 6 )) && [[ $first == mcp && $words[CURRENT-2] == --arg ]]; then
+        prev=
+    fi
+    if [[ $prev == --output || $first == add-workspace ]]; then
+        _files
+        return
+    fi
+"#;
+
+const SHARED: &str = r#"    local key="$first" word
+    local -a choices
+    if (( n == 0 )); then
+        key=root
+    elif (( n >= 2 )); then
+        case "$first" in
+            sessions|git|mcp|shortcuts|daemon) key="$first $second" ;;
+            usage) [[ $second == --* ]] || return 0 ;;
+            completions) return 0 ;;
+        esac
+    fi
+    case "$prev" in
+        --mode|--format) key="$key $prev" ;;
+        --message|--arg|--days|--before|--after|--limit|--workspace|--output|--approve|--deny|--allow-once|--follow) return 0 ;;
+    esac
+    if [[ $key == 'git commit' && $used == *' --message '* ]] ||
+       [[ $key == 'git discard' && $used == *' --confirm '* ]]; then
+        key="$key reviewed"
+    fi
+    case "$key" in
+@rules@
+    esac
+    for word in "${choices[@]}"; do
+        [[ $word == --* && $word != --arg && $used == *" $word "* ]] && continue
+        case "$word" in
+            --cli) [[ $used == *' --planner '* || $used == *' --mode '* || $used == *' --full-auto '* ]] && continue ;;
+            --planner) [[ $used == *' --cli '* ]] && continue ;;
+            --mode|--full-auto) [[ $used == *' --cli '* || $used == *' --mode '* || $used == *' --full-auto '* ]] && continue ;;
+        esac
+        @emit@
+    done
+    return 0
+}"#;
+
+const FISH: &str = r#"function __flint_candidates
+    set -l words (commandline -opc)
+    set -e words[1]
+    set -l n (count $words)
+    set -l key root
+    if test $n -gt 0
+        set key $words[1]
+    end
+    if test $n -ge 2
+        switch $key
+            case sessions git mcp shortcuts daemon
+                set key "$key $words[2]"
+            case usage
+                string match -q -- '--*' $words[2]; or return
+            case completions
+                return
+        end
+    end
+    if test $n -gt 0
+        set -l prev $words[-1]
+        if test "$key" = 'mcp register'; and test $n -ge 6; and test "$words[-2]" = --arg
+            set prev ''
+        end
+        switch "$prev"
+            case --mode --format
+                set key "$key $words[-1]"
+            case --message --arg --days --before --after --limit --workspace --output --approve --deny --allow-once --follow
+                return
+        end
+    end
+    if test "$key" = 'git commit'; and contains -- --message $words
+        set key "$key reviewed"
+    else if test "$key" = 'git discard'; and contains -- --confirm $words
+        set key "$key reviewed"
+    end
+    set -l choices
+    switch "$key"
+@rules@
+    end
+    for word in $choices
+        if string match -q -- '--*' $word; and test "$word" != --arg; and contains -- $word $words
+            continue
+        end
+        switch $word
+            case --cli
+                contains -- --planner $words; and continue
+                contains -- --mode $words; and continue
+                contains -- --full-auto $words; and continue
+            case --planner
+                contains -- --cli $words; and continue
+            case --mode --full-auto
+                contains -- --cli $words; and continue
+                contains -- --mode $words; and continue
+                contains -- --full-auto $words; and continue
+        end
+        printf '%s\n' "$word"
+    end
+end
+complete -c flint -f -a '(__flint_candidates)'
+complete -c flint -F -n 'string match -q -- --output (commandline -opc)[-1]; or __fish_seen_subcommand_from add-workspace'
+"#;
+
+const POWERSHELL: &str = r#"Register-ArgumentCompleter -Native -CommandName flint -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $words = @($commandAst.CommandElements | Select-Object -Skip 1 |
+        Where-Object { $_.Extent.EndOffset -lt $cursorPosition } |
+        ForEach-Object { $_.Extent.Text })
+    $n = $words.Count
+    $key = 'root'
+    if ($n -gt 0) { $key = $words[0] }
+    if ($n -ge 2) {
+        if ($key -in 'sessions','git','mcp','shortcuts','daemon') { $key += ' ' + $words[1] }
+        elseif ($key -eq 'completions' -or ($key -eq 'usage' -and $words[1] -notlike '--*')) { return }
+    }
+    if ($n -gt 0 -and -not ($key -eq 'mcp register' -and $n -ge 6 -and $words[-2] -eq '--arg')) {
+        $prev = $words[-1]
+        if ($prev -in '--mode','--format') { $key += ' ' + $prev }
+        elseif ($prev -in '--message','--arg','--days','--before','--after','--limit','--workspace','--output','--approve','--deny','--allow-once','--follow') { return }
+    }
+    if (($key -eq 'git commit' -and $words -contains '--message') -or
+        ($key -eq 'git discard' -and $words -contains '--confirm')) { $key += ' reviewed' }
+    $choices = @()
+    switch ($key) {
+@rules@
+    }
+    foreach ($word in $choices) {
+        if ($word -like '--*' -and $word -ne '--arg' -and $words -contains $word) { continue }
+        if ($word -eq '--cli' -and $words -contains '--planner') { continue }
+        if ($word -in '--planner','--mode','--full-auto' -and $words -contains '--cli') { continue }
+        if ($word -in '--cli','--mode','--full-auto' -and
+            ($words -contains '--mode' -or $words -contains '--full-auto')) { continue }
+        if ($word.StartsWith($wordToComplete, [StringComparison]::OrdinalIgnoreCase)) {
+            [System.Management.Automation.CompletionResult]::new($word, $word, 'ParameterValue', $word)
+        }
+    }
+}
+"#;

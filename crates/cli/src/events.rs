@@ -1,6 +1,7 @@
 //! Demand-driven journal reads. Never send a control or a prompt on reconnect.
 use super::{
-    Command, LocalHistoryClient, LocalHistoryEndpoint, LocalIpcError, Reply, Result, display, line,
+    LocalHistoryClient, LocalHistoryEndpoint, LocalIpcError, Result, display, line,
+    sessions::Catalog,
 };
 use flint_protocol::{
     EventDelta, EventPage, EventQuery, Payload, SessionCursor, Subscribe, TaskState, WireU64,
@@ -11,28 +12,12 @@ type ReadResult<T> = std::result::Result<T, LocalIpcError>;
 
 /// Sessions.after precedes the latest turn, not necessarily the journal head.
 pub(super) fn sync(client: &mut LocalHistoryClient, id: &str) -> ReadResult<WireU64> {
-    for archived in [None, Some(true)] {
-        let mut seen = std::collections::HashSet::new();
-        let mut before = None;
-        loop {
-            let Reply::Sessions {
-                sessions,
-                next_before,
-                ..
-            } = client.command(&Command::Sessions { before, archived })?
-            else {
-                return Err(LocalIpcError::InvalidFrame);
-            };
-            if let Some(chat) = sessions.iter().find(|s| s.session_id == id) {
+    for archived in [false, true] {
+        let mut catalog = Catalog::new(archived);
+        while let Some(page) = catalog.next(client)? {
+            if let Some(chat) = page.sessions.iter().find(|s| s.session_id == id) {
                 return Ok(chat.after);
             }
-            let Some(next) = next_before else {
-                break;
-            };
-            if next == 0 || !seen.insert(next) {
-                return Err(LocalIpcError::InvalidFrame);
-            }
-            before = Some(next);
         }
     }
     Err(LocalIpcError::Backend(
@@ -78,18 +63,53 @@ pub(super) fn page(
     id: &str,
     after: WireU64,
 ) -> ReadResult<EventPage> {
+    read_page(client, id, after, 32)
+}
+
+fn read_page(
+    client: &mut LocalHistoryClient,
+    id: &str,
+    after: WireU64,
+    limit: u32,
+) -> ReadResult<EventPage> {
     let mut page = read(
         client,
         &EventQuery {
             session_id: id.into(),
             after,
-            limit: 32,
+            limit,
         },
     )?;
-    if !contiguous(&mut page, id, after)? {
+    if !contiguous(&mut page, id, after)? || page.events.len() > limit as usize {
         return Err(LocalIpcError::InvalidFrame);
     }
     Ok(page)
+}
+
+/// Freeze the head on the first read and seek directly to it. Never replay
+/// the whole journal for a list row, even if a new turn is streaming.
+pub(super) fn updated_at(
+    client: &mut LocalHistoryClient,
+    chat: &flint_protocol::ChatSession,
+) -> ReadResult<Option<u64>> {
+    let first = read_page(client, &chat.session_id, chat.after, 1)?;
+    let Some(event) = first.events.first() else {
+        return if first.head.0 == 0 {
+            Ok(None)
+        } else {
+            Err(LocalIpcError::InvalidFrame)
+        };
+    };
+    if event.sequence == first.head {
+        return Ok(Some(event.timestamp.0));
+    }
+    let last = read_page(client, &chat.session_id, WireU64(first.head.0 - 1), 1)?;
+    let event = last
+        .events
+        .first()
+        .filter(|event| event.sequence == first.head)
+        .ok_or(LocalIpcError::InvalidFrame)?;
+    Ok(Some(event.timestamp.0))
 }
 
 fn next(client: &mut LocalHistoryClient, request: &Subscribe) -> ReadResult<EventPage> {
@@ -158,7 +178,7 @@ fn follow_with(
                     match state {
                         TaskState::Completed => return Ok(ExitCode::SUCCESS),
                         TaskState::Failed | TaskState::Cancelled | TaskState::BudgetExceeded => {
-                            return Ok(ExitCode::from(3));
+                            return Ok(ExitCode::FAILURE);
                         }
                         _ => {}
                     }
