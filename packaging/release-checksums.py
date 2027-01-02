@@ -23,7 +23,10 @@ DESKTOP = {
 
 def digest(path: Path) -> str:
     info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1:
+    if (
+        not stat.S_ISREG(info.st_mode) or not info.st_size or info.st_nlink != 1
+        or RENDERER["is_link"](path)
+    ):
         raise ValueError(f"missing, linked or empty artifact: {path.name}")
     sha = hashlib.sha256()
     with path.open("rb") as stream:
@@ -58,7 +61,7 @@ def process(args: argparse.Namespace) -> None:
         path = directory / "SHA256SUMS.txt"
 
     # Never select files using paths from a supplied checksum list.
-    if path.is_symlink() or (path.exists() and path.stat().st_nlink != 1):
+    if RENDERER["is_link"](path) or (path.exists() and path.stat().st_nlink != 1):
         raise ValueError(f"linked checksum file: {path.name}")
     expected = None
     if args.verify or path.exists():
@@ -68,8 +71,12 @@ def process(args: argparse.Namespace) -> None:
         if not extending and set(expected) != names:
             raise ValueError(f"unexpected or missing entries in {path.name}")
 
+    # Windows and most macOS volumes can open a differently cased name.
+    present = {entry.name for entry in directory.iterdir()}
     actual = {}
     for name in sorted(names):
+        if name not in present:
+            raise ValueError(f"missing artifact with exact filename: {name}")
         actual[name] = digest(directory / name)
         if expected is not None and name in expected and actual[name] != expected[name]:
             raise ValueError(f"SHA256 mismatch: {name}")
@@ -81,7 +88,7 @@ def process(args: argparse.Namespace) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--version", required=True, type=RENDERER["parse_version"])
-    parser.add_argument("--artifact-dir", type=RENDERER["local_path"], default=ROOT.parent / "dist")
+    parser.add_argument("--artifact-dir", type=RENDERER["local_path"], default=str(ROOT.parent / "dist"))
     parser.add_argument("--verify", action="store_true", help="check the exact inventory and file contents")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--include-manifests", action="store_true", help="include the fifth release file")

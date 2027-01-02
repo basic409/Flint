@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import re
 import runpy
+import stat
 import sys
 import xml.etree.ElementTree as ET
 from xml.parsers.expat import ExpatError
@@ -196,13 +197,38 @@ def check_macos(root: Path) -> None:
     )
 
 
+def check_payload(path: Path, app_root: Path | None = None) -> None:
+    """Check everything copied by cp or ditto, including optional plugins."""
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        # macOS frameworks use relative links such as Versions/Current.
+        if app_root and not path.readlink().anchor:
+            try:
+                target = path.resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise ValueError(f"broken bundle link: {path.name}") from exc
+            if target.is_relative_to(app_root):
+                return
+        raise ValueError(f"unsafe bundle link: {path.name}")
+    if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f"unexpected reparse point: {path.name}")
+    if stat.S_ISDIR(info.st_mode):
+        for child in path.iterdir():
+            check_payload(child, app_root)
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"linked or special bundle file: {path.name}")
+
+
 def check_bundle(bundle: Path, version: str) -> None:
-    if bundle.suffix != ".app" or bundle.is_symlink() or not bundle.is_dir():
+    if bundle.suffix != ".app" or RENDERER["is_link"](bundle) or not bundle.is_dir():
         raise ValueError("expected a local .app directory")
+    check_payload(bundle, bundle.resolve())
     contents = bundle / "Contents"
     for path in (contents, contents / "MacOS", contents / "Resources", contents / "Info.plist"):
         if path.is_symlink():
             raise ValueError("linked bundle input")
+    if not (contents / "Info.plist").is_file():
+        raise ValueError("expected a regular Info.plist")
     plist = check_plist(contents / "Info.plist", version)
     if plist.get("CFBundleIconFile") not in ("AppIcon", "AppIcon.icns"):
         raise ValueError("Info.plist: unexpected CFBundleIconFile")
@@ -215,12 +241,16 @@ def check_bundle(bundle: Path, version: str) -> None:
 
 
 def check_staging(bundle: Path, output: Path, *, macos: bool) -> None:
-    if bundle.is_symlink() or not bundle.is_dir():
+    if RENDERER["is_link"](bundle) or not bundle.is_dir():
         raise ValueError("expected a local bundle directory")
-    if output.is_symlink() or (output.exists() and not output.is_dir()):
+    if RENDERER["is_link"](output) or (output.exists() and not output.is_dir()):
         raise ValueError("invalid output directory")
     # Copying into a source subtree would recursively package the staging area.
     sources = (bundle,) if macos else (bundle / "lib", bundle / "data")
+    if not macos:
+        for path in (bundle / "flint", bundle / "flint-daemon", *sources):
+            if RENDERER["is_link"](path) or path.exists():
+                check_payload(path)
     if any(output.resolve().is_relative_to(source.resolve()) for source in sources):
         raise ValueError("output directory overlaps the bundle payload")
 

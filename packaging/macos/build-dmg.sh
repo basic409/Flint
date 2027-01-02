@@ -107,6 +107,11 @@ stage_dir="$(mktemp -d "$OUT_DIR/.flint-dmg.XXXXXX")"
 trap 'rm -rf -- "$stage_dir"' EXIT
 mkdir "$stage_dir/payload"
 ditto "$APP_BUNDLE" "$stage_dir/payload/flint.app"
+# Preserve executable framework binaries, drop special bits and group/world writes.
+find "$stage_dir/payload" -type d -exec chmod 0755 {} +
+find "$stage_dir/payload" -type f -perm -0100 -exec chmod 0755 {} +
+find "$stage_dir/payload" -type f ! -perm -0100 -exec chmod 0644 {} +
+chmod 0644 "$stage_dir/payload/flint.app/Contents/"{Info.plist,Resources/AppIcon.icns}
 if [[ -n "$identity" ]]; then
   codesign --verify --deep --strict "$stage_dir/payload/flint.app"
 fi
@@ -119,6 +124,7 @@ hdiutil create \
 if [[ -n "$identity" ]]; then
   codesign --sign "$identity" --timestamp=none "$stage_dir/$DMG_NAME"
 fi
+chmod 0644 "$stage_dir/$DMG_NAME"
 "$python" "$SCRIPT_DIR/../release-checksums.py" --version "$VERSION" --artifact-dir "$stage_dir" --desktop dmg
 bash "$SCRIPT_DIR/verify-dmg.sh" --version "$VERSION" --out-dir "$stage_dir"
 mv "$stage_dir/$DMG_NAME" "$stage_dir/$DMG_NAME.sha256" "$OUT_DIR/"

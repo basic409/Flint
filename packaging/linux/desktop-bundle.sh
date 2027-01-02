@@ -53,9 +53,6 @@ desktop_inputs() {
   for file in lib/libflutter_linux_gtk.so lib/libapp.so data/icudtl.dat data/flutter_assets/AssetManifest.bin; do
     [[ -f "$BINARY_DIR/$file" && -s "$BINARY_DIR/$file" ]] || die "missing Flutter file: $file"
   done
-  local unexpected
-  unexpected="$(find "$BINARY_DIR/lib" "$BINARY_DIR/data" ! -type f ! -type d -print -quit)"
-  [[ -z "$unexpected" ]] || die "linked or special file in Flutter bundle"
 }
 
 stage_desktop() {

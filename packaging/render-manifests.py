@@ -8,6 +8,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +35,7 @@ VERSION_PATTERN = re.compile(
 )
 SHA256_PATTERN = re.compile(r"[0-9a-fA-F]{64}")
 CHECKSUM_ENTRY = re.compile(rf"({SHA256_PATTERN.pattern}) [ *](.*)")
+DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", re.IGNORECASE)
 
 
 class ManifestError(ValueError):
@@ -62,13 +64,33 @@ def parse_digest(value: str) -> str:
     return value.lower()
 
 
+def is_link(path: Path) -> bool:
+    # Path.is_symlink() alone misses Windows directory junctions on Python 3.10.
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def local_path(value: str) -> Path:
+    parts = re.split(r"[\\/]", value)
     if (
-        not value.strip() or not value.isprintable() or value.startswith(("//", "\\\\"))
-        or ".." in re.split(r"[\\/]", value)
+        not value.strip() or not value.isprintable() or re.match(r"[\\/]{2}", value)
+        or any(part != "." and part.endswith((" ", ".")) for part in parts)
+        or any(DEVICE_NAME.fullmatch(part.partition(".")[0].rstrip()) for part in parts)
+        or ":" in re.sub(r"^[a-zA-Z]:(?=[\\/])", "", value)
     ):
         raise argparse.ArgumentTypeError("expected a local path without traversal or controls")
-    return Path(value)
+    path = Path(value)
+    try:
+        if any(is_link(parent) for parent in (*reversed(path.parents), path)):
+            raise argparse.ArgumentTypeError("linked path component")
+    except OSError as exc:
+        raise argparse.ArgumentTypeError(f"inaccessible path: {exc}") from exc
+    return path
 
 
 def release_names(version: str) -> dict[str, str]:
@@ -76,12 +98,15 @@ def release_names(version: str) -> dict[str, str]:
 
 
 def parse_checksums(path: Path) -> dict[str, str]:
-    if path.is_symlink() or not path.is_file():
-        raise ManifestError(f"expected a regular checksum file: {path}")
+    if is_link(path) or not path.is_file() or path.stat().st_nlink != 1:
+        raise ManifestError(f"expected a regular, unlinked checksum file: {path}")
     result: dict[str, str] = {}
     seen = set()
     # Accept LF or CRLF only. splitlines() also treats control characters as new lines.
-    text = path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+    data = path.read_bytes()
+    # Windows PowerShell 5.1 redirects formatted lines as UTF-16LE with a BOM.
+    encoding = "utf-16" if data.startswith(b"\xff\xfe") else "utf-8-sig"
+    text = data.decode(encoding).replace("\r\n", "\n")
     for number, line in enumerate(text.split("\n"), 1):
         if not line:
             continue
@@ -91,7 +116,7 @@ def parse_checksums(path: Path) -> dict[str, str]:
         name = entry[2].removeprefix("./")
         if (
             not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", name) or name.endswith(".")
-            or re.fullmatch(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", name.partition(".")[0].upper())
+            or DEVICE_NAME.fullmatch(name.partition(".")[0])
         ):
             raise ManifestError(f"invalid filename in {path} line {number}: {name!r}")
         if name.lower() in seen:
@@ -361,7 +386,7 @@ def split_winget(files: dict[Path, str]) -> None:
 
 def check_destinations(output: Path, files: dict[Path, str], verify_output: bool) -> None:
     # The workflow archives these three subdirectories in full.
-    if output.is_symlink() or (output.exists() and not output.is_dir()):
+    if is_link(output) or (output.exists() and not output.is_dir()):
         raise ManifestError("unsafe output directory")
     root = output.resolve()
     if root == ROOT:
@@ -369,7 +394,7 @@ def check_destinations(output: Path, files: dict[Path, str], verify_output: bool
     for path in files:
         target = root / path
         if (
-            target.parent.is_symlink() or target.is_symlink() or target.resolve() != target
+            is_link(target.parent) or is_link(target) or target.resolve() != target
             or (target.parent.exists() and not target.parent.is_dir())
             or (target.exists() and (not target.is_file() or target.stat().st_nlink != 1))
         ):
@@ -433,10 +458,16 @@ def main(argv: list[str] | None = None) -> int:
 
         output = args.output_dir or Path(tempfile.mkdtemp(prefix="flint-manifests-"))
         check_destinations(output, files, args.verify_output)
+        if not output.exists():
+            output.mkdir(parents=True)
+            output.chmod(0o755)
         for path, text in files.items():
             destination = output / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
+            if not destination.parent.exists():
+                destination.parent.mkdir()
+                destination.parent.chmod(0o755)
             destination.write_text(text, encoding="utf-8", newline="\n")
+            destination.chmod(0o644)
         if args.verify_output:
             for path, text in files.items():
                 if (output / path).read_bytes() != text.encode("utf-8"):

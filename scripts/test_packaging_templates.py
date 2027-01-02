@@ -169,6 +169,39 @@ class TemplateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "flint-daemon"):
             checker["check_bundle"](app, "1.2.3")
 
+    def test_app_framework_links_must_stay_in_the_bundle(self):
+        app = self.root / "flint.app"
+        macos_bundle(app)
+        framework = app / "Contents/Frameworks/Plugin.framework"
+        versions = framework / "Versions"
+        (versions / "A").mkdir(parents=True)
+        current = versions / "Current"
+        try:
+            current.symlink_to("A", target_is_directory=True)
+        except OSError as exc:
+            self.skipTest(f"directory symlinks unavailable: {exc}")
+        checker["check_bundle"](app, "1.2.3")
+        current.unlink()
+        current.symlink_to(os.path.relpath(self.root, versions), target_is_directory=True)
+        with self.assertRaisesRegex(ValueError, "unsafe bundle link"):
+            checker["check_bundle"](app, "1.2.3")
+
+    def test_bundle_payload_rejects_hardlinks_in_optional_assets(self):
+        external = self.root / "original"
+        external.write_bytes(b"fixture")
+        for macos in (True, False):
+            bundle = self.root / ("flint.app" if macos else "bundle")
+            if macos:
+                macos_bundle(bundle)
+            assets = bundle / ("Contents/Resources" if macos else "data")
+            assets.mkdir(exist_ok=True, parents=True)
+            (assets / "extra").hardlink_to(external)
+            with self.assertRaisesRegex(ValueError, "linked or special"):
+                if macos:
+                    checker["check_bundle"](bundle, "1.2.3")
+                else:
+                    checker["check_staging"](bundle, self.root / "out", macos=False)
+
 
 @unittest.skipUnless(BASH, "requires Bash")
 class LinuxStagingTests(unittest.TestCase):
@@ -358,6 +391,8 @@ fi''',
         result = self.invoke("build", "--dry-run", identity="Local Test")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("sign the image", result.stdout)
+        for identity in ("--help", " ", "invalid\nidentity"):
+            self.assertNotEqual(self.invoke(identity=identity).returncode, 0)
         for options in (("--version", "1.2.3/other"), ("--out-dir", self.app.as_posix()),
                         ("--app-bundle", ""), ("--version",), ("--out-dir", "--dry-run")):
             with self.subTest(options=options):

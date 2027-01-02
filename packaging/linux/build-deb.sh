@@ -40,4 +40,5 @@ EOF
 chmod 0644 "$PACKAGE_ROOT/DEBIAN/control"
 
 dpkg-deb --build --root-owner-group "$PACKAGE_ROOT" "$DEB_PATH"
+chmod 0644 "$DEB_PATH"
 "$PYTHON" "$SCRIPT_DIR/../release-checksums.py" --version "$VERSION" --artifact-dir "$OUT_DIR" --desktop deb
