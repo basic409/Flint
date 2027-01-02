@@ -49,238 +49,424 @@ pub struct CatalogEntry {
     pub prices: PriceSnapshot,
 }
 
-// Exact model IDs, input, output, cache read, cache write.
-// Only explicitly listed versions share a quote. Preserve the decimal scale.
-type RateGroup = (
-    &'static [&'static str],
+// Input, output, cache read and cache write in USD per million text tokens.
+// Keep the decimal literals intact through the snapshot. Accounting parses
+// them as Decimal. Unpriced categories must remain None, even in a tier.
+type Rates = (
     &'static str,
     &'static str,
     Option<&'static str>,
     Option<&'static str>,
 );
 
+struct RateGroup {
+    models: &'static [&'static str],
+    context_limit: u32,
+    base: Rates,
+    tier: Option<(u32, Rates)>,
+}
+
+const fn group(models: &'static [&'static str], context_limit: u32, base: Rates) -> RateGroup {
+    RateGroup {
+        models,
+        context_limit,
+        base,
+        tier: None,
+    }
+}
+
+impl RateGroup {
+    const fn tier_from(mut self, starts_at: u32, rates: Rates) -> Self {
+        self.tier = Some((starts_at, rates));
+        self
+    }
+
+    fn snapshot(&self) -> PriceSnapshot {
+        let (input, output, read, write) = self.base;
+        PriceSnapshot {
+            source: "flint-reference".into(),
+            version: PriceBook::catalog_version().into(),
+            effective_from_ms: None,
+            currency: "USD".into(),
+            input_price: Some(input.into()),
+            output_price: Some(output.into()),
+            cache_read_price: read.map(String::from),
+            cache_write_price: write.map(String::from),
+            input_tier: self.tier.map(|(starts_at, (input, output, read, write))| {
+                Box::new(flint_protocol::InputPriceTier {
+                    starts_at,
+                    input_price: Some(input.into()),
+                    output_price: Some(output.into()),
+                    cache_read_price: read.map(String::from),
+                    cache_write_price: write.map(String::from),
+                })
+            }),
+        }
+    }
+}
+
+// Offline reference estimates. Only the exact IDs in a group share a window
+// and a price schedule. Thresholds include cached input and are inclusive.
 const REFERENCE_RATES: &[(&str, &[RateGroup])] = &[
     (
         "openai",
         &[
-            (
+            group(
                 &["gpt-4o", "gpt-4o-2024-08-06", "gpt-4o-2024-11-20"],
-                "2.5",
-                "10",
-                Some("1.25"),
-                None,
+                128_000,
+                ("2.5", "10", Some("1.25"), None),
             ),
-            (
+            group(
                 &["gpt-4o-mini", "gpt-4o-mini-2024-07-18"],
-                "0.15",
-                "0.6",
-                Some("0.075"),
-                None,
+                128_000,
+                ("0.15", "0.6", Some("0.075"), None),
             ),
-            (
-                &["gpt-4.1", "gpt-4.1-2025-04-14", "o3"],
-                "2",
-                "8",
-                Some("0.5"),
-                None,
+            group(
+                &["gpt-4.1", "gpt-4.1-2025-04-14"],
+                1_047_576,
+                ("2", "8", Some("0.5"), None),
             ),
-            (
+            group(
                 &["gpt-4.1-mini", "gpt-4.1-mini-2025-04-14"],
-                "0.4",
-                "1.6",
-                Some("0.1"),
-                None,
+                1_047_576,
+                ("0.4", "1.6", Some("0.1"), None),
             ),
-            (
+            group(
                 &["gpt-4.1-nano", "gpt-4.1-nano-2025-04-14"],
-                "0.1",
-                "0.4",
-                Some("0.025"),
-                None,
+                1_047_576,
+                ("0.1", "0.4", Some("0.025"), None),
             ),
-            (&["o4-mini"], "1.1", "4.4", Some("0.275"), None),
-            (
-                &["gpt-5", "gpt-5-codex", "gpt-5.1", "gpt-5.1-codex"],
-                "1.25",
-                "10",
-                Some("0.125"),
-                None,
+            group(
+                &["o3", "o3-2025-04-16"],
+                200_000,
+                ("2", "8", Some("0.5"), None),
             ),
-            (&["gpt-5-mini"], "0.25", "2", Some("0.025"), None),
-            (&["gpt-5-nano"], "0.05", "0.4", Some("0.005"), None),
-            (
-                &["gpt-5.2", "gpt-5.2-codex", "gpt-5.3-codex", "gpt-5.4"],
-                "1.75",
-                "14",
-                Some("0.175"),
-                None,
+            group(
+                &["o3-mini", "o3-mini-2025-01-31"],
+                200_000,
+                ("1.1", "4.4", Some("0.55"), None),
             ),
-            (&["gpt-5.5", "gpt-5.6-sol"], "5", "30", Some("0.5"), None),
-            (&["gpt-6-luna"], "0.1", "0.5", Some("0.01"), None),
-            (&["gpt-6.1-terra"], "1", "5", Some("0.05"), None),
-            (
+            group(
+                &["o3-pro", "o3-pro-2025-06-10"],
+                200_000,
+                ("20", "80", None, None),
+            ),
+            group(
+                &["o4-mini", "o4-mini-2025-04-16"],
+                200_000,
+                ("1.1", "4.4", Some("0.275"), None),
+            ),
+            group(
+                &[
+                    "gpt-5",
+                    "gpt-5-2025-08-07",
+                    "gpt-5-codex",
+                    "gpt-5.1",
+                    "gpt-5.1-2025-11-13",
+                    "gpt-5.1-codex",
+                    "gpt-5.1-codex-max",
+                ],
+                400_000,
+                ("1.25", "10", Some("0.125"), None),
+            ),
+            group(
+                &["gpt-5-mini", "gpt-5-mini-2025-08-07", "gpt-5.1-codex-mini"],
+                400_000,
+                ("0.25", "2", Some("0.025"), None),
+            ),
+            group(
+                &["gpt-5-nano", "gpt-5-nano-2025-08-07"],
+                400_000,
+                ("0.05", "0.4", Some("0.005"), None),
+            ),
+            group(
+                &["gpt-5-pro", "gpt-5-pro-2025-10-06"],
+                400_000,
+                ("15", "120", None, None),
+            ),
+            group(
+                &[
+                    "gpt-5.2",
+                    "gpt-5.2-2025-12-11",
+                    "gpt-5.2-codex",
+                    "gpt-5.3-codex",
+                ],
+                400_000,
+                ("1.75", "14", Some("0.175"), None),
+            ),
+            group(
+                &["gpt-5.2-pro", "gpt-5.2-pro-2025-12-11"],
+                400_000,
+                ("21", "168", None, None),
+            ),
+            group(
+                &["gpt-5.4", "gpt-5.4-2026-03-05"],
+                1_050_000,
+                ("2.5", "15", Some("0.25"), None),
+            )
+            .tier_from(272_001, ("5", "22.5", Some("0.5"), None)),
+            group(
+                &["gpt-5.4-mini"],
+                400_000,
+                ("0.75", "4.5", Some("0.075"), None),
+            ),
+            group(
+                &["gpt-5.4-nano"],
+                400_000,
+                ("0.2", "1.25", Some("0.02"), None),
+            ),
+            group(&["gpt-5.4-pro"], 1_050_000, ("30", "180", None, None))
+                .tier_from(272_001, ("60", "270", None, None)),
+            group(&["gpt-5.5"], 1_050_000, ("5", "30", Some("0.5"), None))
+                .tier_from(272_001, ("10", "45", Some("1"), None)),
+            group(&["gpt-5.6-sol"], 400_000, ("5", "30", Some("0.5"), None)),
+            group(
+                &["gpt-6-luna"],
+                1_000_000,
+                ("0.1", "0.5", Some("0.01"), None),
+            ),
+            group(
+                &["gpt-6.1-terra"],
+                1_000_000,
+                ("1", "5", Some("0.05"), None),
+            ),
+            group(
                 &["gpt-6.1-sol", "gpt-6.2-sol"],
-                "2",
-                "10",
-                Some("0.1"),
-                None,
+                1_000_000,
+                ("2", "10", Some("0.1"), None),
             ),
-            (&["gpt-6-astra"], "10", "50", Some("1"), None),
-            (
+            group(&["gpt-6-astra"], 1_000_000, ("10", "50", Some("1"), None)),
+            group(
                 &["gpt-6.2-astra", "gpt-6.3-astra"],
-                "8",
-                "40",
-                Some("0.4"),
-                None,
+                1_000_000,
+                ("8", "40", Some("0.4"), None),
             ),
         ],
     ),
+    // Anthropic cache writes use the five-minute rate. Sonnet 4/4.5
+    // can exceed the default window when extended context is enabled.
     (
         "anthropic",
         &[
-            (
+            group(
                 &[
+                    "claude-sonnet-4",
                     "claude-sonnet-4-20250514",
                     "claude-sonnet-4-5",
                     "claude-sonnet-4-5-20250929",
-                    "claude-sonnet-4-6",
-                    "claude-3-7-sonnet-20250219",
-                    "claude-3-5-sonnet-20241022",
                 ],
-                "3",
-                "15",
-                Some("0.3"),
-                Some("3.75"),
+                200_000,
+                ("3", "15", Some("0.3"), Some("3.75")),
+            )
+            .tier_from(200_001, ("6", "22.5", Some("0.6"), Some("7.5"))),
+            group(
+                &["claude-sonnet-4-6"],
+                1_000_000,
+                ("3", "15", Some("0.3"), Some("3.75")),
             ),
-            (
+            group(
+                &["claude-3-7-sonnet-20250219", "claude-3-5-sonnet-20241022"],
+                200_000,
+                ("3", "15", Some("0.3"), Some("3.75")),
+            ),
+            group(
+                &["claude-opus-4-5", "claude-opus-4-5-20251101"],
+                200_000,
+                ("5", "25", Some("0.5"), Some("6.25")),
+            ),
+            group(
+                &["claude-opus-4-6"],
+                1_000_000,
+                ("5", "25", Some("0.5"), Some("6.25")),
+            ),
+            group(
                 &[
-                    "claude-opus-4-5",
-                    "claude-opus-4-5-20251101",
-                    "claude-opus-4-6",
+                    "claude-opus-4",
+                    "claude-opus-4-20250514",
+                    "claude-opus-4-1",
+                    "claude-opus-4-1-20250805",
                 ],
-                "5",
-                "25",
-                Some("0.5"),
-                Some("6.25"),
+                200_000,
+                ("15", "75", Some("1.5"), Some("18.75")),
             ),
-            (
-                &["claude-opus-4-20250514", "claude-opus-4-1-20250805"],
-                "15",
-                "75",
-                Some("1.5"),
-                Some("18.75"),
-            ),
-            (
+            group(
                 &["claude-haiku-4-5", "claude-haiku-4-5-20251001"],
-                "1",
-                "5",
-                Some("0.1"),
-                Some("1.25"),
+                200_000,
+                ("1", "5", Some("0.1"), Some("1.25")),
             ),
-            (
+            group(
                 &["claude-haiku-5-5"],
-                "0.1",
-                "0.5",
-                Some("0.01"),
-                Some("0.125"),
+                200_000,
+                ("0.1", "0.5", Some("0.01"), Some("0.125")),
             ),
-            (
+            group(
                 &["claude-sonnet-5-5", "claude-sonnet-5-6"],
-                "2",
-                "10",
-                Some("0.1"),
-                Some("2.5"),
+                200_000,
+                ("2", "10", Some("0.1"), Some("2.5")),
             ),
-            (
+            group(
                 &["claude-opus-5-5", "claude-opus-5-6"],
-                "4",
-                "20",
-                Some("0.2"),
-                Some("5"),
+                200_000,
+                ("4", "20", Some("0.2"), Some("5")),
             ),
-            (&["claude-fable-5-2"], "8", "40", Some("0.2"), Some("10")),
+            group(
+                &["claude-fable-5-2"],
+                200_000,
+                ("8", "40", Some("0.2"), Some("10")),
+            ),
         ],
     ),
+    // The original V3 and R1 schedules are distinct from the rolling
+    // chat/reasoner aliases. Do not infer one from the other.
     (
         "deepseek",
         &[
-            (
-                &["deepseek-chat", "deepseek-reasoner"],
-                "0.28",
-                "0.42",
-                Some("0.028"),
-                None,
+            group(
+                &["deepseek-v3", "deepseek-v3-0324"],
+                128_000,
+                ("0.27", "1.10", Some("0.07"), None),
             ),
-            (
+            group(
+                &["deepseek-r1", "deepseek-r1-0528"],
+                128_000,
+                ("0.55", "2.19", Some("0.14"), None),
+            ),
+            group(
+                &["deepseek-chat", "deepseek-reasoner", "deepseek-v3.2"],
+                128_000,
+                ("0.28", "0.42", Some("0.028"), None),
+            ),
+            group(
                 &["deepseek-v4.1-flash", "deepseek-flash"],
-                "0.30",
-                "1.20",
-                Some("0.006"),
-                None,
+                1_000_000,
+                ("0.30", "1.20", Some("0.006"), None),
             ),
-            (&["deepseek-v4-pro"], "1.32", "3.96", Some("0.132"), None),
+            group(
+                &["deepseek-v4-pro"],
+                1_000_000,
+                ("1.32", "3.96", Some("0.132"), None),
+            ),
         ],
     ),
     (
         "google",
         &[
-            (&["gemini-2.5-flash"], "0.30", "2.5", Some("0.03"), None),
-            (&["gemini-2.5-flash-lite"], "0.1", "0.4", Some("0.01"), None),
-            (&["gemini-2.5-pro"], "1.25", "10", Some("0.125"), None),
-            (&["gemini-3.8-flash"], "0.75", "3.75", Some("0.075"), None),
-            (
-                &["gemini-4-hydrogen", "gemini-helium", "gemini-4-helium"],
-                "1.5",
-                "7.5",
-                Some("0.075"),
-                Some("1.875"),
+            group(
+                &["gemini-2.5-flash"],
+                1_048_576,
+                ("0.30", "2.5", Some("0.03"), None),
             ),
-            (&["gemini-4-neon"], "3", "15", Some("0.15"), Some("3.75")),
-            (
+            group(
+                &["gemini-2.5-flash-lite"],
+                1_048_576,
+                ("0.1", "0.4", Some("0.01"), None),
+            ),
+            group(
+                &["gemini-2.5-pro"],
+                1_048_576,
+                ("1.25", "10", Some("0.125"), None),
+            )
+            .tier_from(200_001, ("2.5", "15", Some("0.25"), None)),
+            group(
+                &["gemini-3-flash", "gemini-3-flash-preview"],
+                1_048_576,
+                ("0.50", "3", Some("0.05"), None),
+            ),
+            group(
+                &[
+                    "gemini-3-pro",
+                    "gemini-3-pro-preview",
+                    "gemini-3.1-pro-preview",
+                ],
+                1_048_576,
+                ("2", "12", Some("0.2"), None),
+            )
+            .tier_from(200_001, ("4", "18", Some("0.4"), None)),
+            group(
+                &["gemini-3.1-flash-lite", "gemini-3.1-flash-lite-preview"],
+                1_048_576,
+                ("0.25", "1.5", Some("0.025"), None),
+            ),
+            group(
+                &["gemini-3.8-flash"],
+                1_000_000,
+                ("0.75", "3.75", Some("0.075"), None),
+            ),
+            group(
+                &["gemini-4-hydrogen", "gemini-helium", "gemini-4-helium"],
+                1_000_000,
+                ("1.5", "7.5", Some("0.075"), Some("1.875")),
+            ),
+            group(
+                &["gemini-4-neon"],
+                1_000_000,
+                ("3", "15", Some("0.15"), Some("3.75")),
+            ),
+            group(
                 &["gemini-4-carbon", "gemini-4-argon"],
-                "4",
-                "20",
-                Some("0.2"),
-                Some("5"),
+                1_000_000,
+                ("4", "20", Some("0.2"), Some("5")),
             ),
         ],
     ),
     (
         "qwen",
         &[
-            (&["qwen3.5-397b"], "0.60", "3.60", Some("0.06"), None),
-            (&["qwen3.5-plus"], "0.40", "2.40", Some("0.04"), None),
-            (&["qwen3.5-flash"], "0.10", "0.40", Some("0.01"), None),
-            (&["qwen-plus"], "0.4", "1.2", None, None),
-            (&["qwen-turbo"], "0.05", "0.2", None, None),
-            (&["qwen-max"], "1.6", "6.4", None, None),
+            group(
+                &["qwen3.5-397b"],
+                1_000_000,
+                ("0.60", "3.60", Some("0.06"), None),
+            ),
+            group(
+                &["qwen3.5-plus"],
+                1_000_000,
+                ("0.40", "2.40", Some("0.04"), None),
+            ),
+            group(
+                &["qwen3.5-flash"],
+                1_000_000,
+                ("0.10", "0.40", Some("0.01"), None),
+            ),
+            group(&["qwen-plus"], 128_000, ("0.4", "1.2", None, None)),
+            group(&["qwen-turbo"], 128_000, ("0.05", "0.2", None, None)),
+            group(&["qwen-max"], 128_000, ("1.6", "6.4", None, None)),
         ],
     ),
     (
         "zhipu",
         &[
-            (&["glm-5"], "1", "3.2", Some("0.2"), None),
-            (&["glm-5.3-flash"], "0.15", "0.5", Some("0.03"), None),
+            group(&["glm-5"], 200_000, ("1", "3.2", Some("0.2"), None)),
+            group(
+                &["glm-5.3-flash"],
+                200_000,
+                ("0.15", "0.5", Some("0.03"), None),
+            ),
         ],
     ),
     (
         "moonshot",
         &[
-            (&["kimi-k3"], "3", "15", Some("0.3"), None),
-            (
+            group(&["kimi-k3"], 256_000, ("3", "15", Some("0.3"), None)),
+            group(
                 &["kimi-k2.7-code", "kimi-k2.6"],
-                "0.95",
-                "4",
-                Some("0.095"),
-                None,
+                256_000,
+                ("0.95", "4", Some("0.095"), None),
             ),
         ],
     ),
     (
         "xai",
         &[
-            (&["grok-4.7", "grok-4.6"], "2", "6", Some("0.5"), None),
-            (&["grok-4.1-fast"], "0.2", "0.5", Some("0.05"), None),
+            group(
+                &["grok-4.7", "grok-4.6"],
+                256_000,
+                ("2", "6", Some("0.5"), None),
+            ),
+            group(
+                &["grok-4.1-fast"],
+                256_000,
+                ("0.2", "0.5", Some("0.05"), None),
+            ),
         ],
     ),
 ];
@@ -288,23 +474,13 @@ const REFERENCE_RATES: &[(&str, &[RateGroup])] = &[
 fn build_catalog() -> Vec<CatalogEntry> {
     let mut entries = Vec::new();
     for &(provider, groups) in REFERENCE_RATES {
-        for &(models, input, output, read, write) in groups {
-            for &model in models {
+        for group in groups {
+            for &model in group.models {
                 entries.push(CatalogEntry {
                     provider,
                     model,
-                    context_limit: PriceBook::default_context_limit(model),
-                    prices: PriceSnapshot {
-                        source: "flint-reference".into(),
-                        input_tier: None,
-                        version: PriceBook::catalog_version().into(),
-                        effective_from_ms: None,
-                        currency: "USD".into(),
-                        input_price: Some(input.into()),
-                        output_price: Some(output.into()),
-                        cache_read_price: read.map(String::from),
-                        cache_write_price: write.map(String::from),
-                    },
+                    context_limit: Some(group.context_limit),
+                    prices: group.snapshot(),
                 });
             }
         }
@@ -335,7 +511,7 @@ fn split_model(key: &str) -> Option<(Option<&str>, &str)> {
 impl PriceBook {
     /// Version of the built-in catalog, independent of any user overrides.
     pub const fn catalog_version() -> &'static str {
-        "text-usd-2026-12"
+        "text-usd-2027-01"
     }
 
     /// Read-only catalog ordered by model ID, including dated IDs.
@@ -381,51 +557,9 @@ impl PriceBook {
             .map(|entry| entry.prices.clone())
     }
 
-    /// Family defaults may be available even when there is no exact quote.
+    /// Require the same exact model and matching vendor as a price lookup.
     pub fn default_context_limit(model: &str) -> Option<u32> {
-        let lower = model.trim().to_ascii_lowercase();
-        let (_, key) = split_model(&lower)?;
-        // Match the family, its minor versions and named variants, never
-        // a longer major version such as gpt-60 for gpt-6.
-        let family = |name: &str| {
-            key.strip_prefix(name).is_some_and(|suffix| {
-                suffix.is_empty()
-                    || suffix.strip_prefix('-').is_some_and(|s| !s.is_empty())
-                    || suffix
-                        .strip_prefix('.')
-                        .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
-            })
-        };
-        let limit = match key {
-            m if family("deepseek-v4")
-                || m == "deepseek-flash"
-                || m.starts_with("gemini-4-")
-                || m == "gemini-helium"
-                || m.starts_with("gemini-3.8-")
-                || m.starts_with("gemini-2.5-")
-                || m.starts_with("qwen3.5-")
-                || family("gpt-6")
-                || family("gpt-4.1") =>
-            {
-                1_000_000
-            }
-            _ if family("gpt-5") => 400_000,
-            m if family("kimi-k3") || m.starts_with("kimi-k2.") || family("grok-4") => 256_000,
-            m if m.starts_with("claude-") || family("glm-5") || m == "o3" || m == "o4-mini" => {
-                200_000
-            }
-            m if family("gpt-4o")
-                || m == "deepseek-chat"
-                || m == "deepseek-reasoner"
-                || m == "qwen-plus"
-                || m == "qwen-turbo"
-                || m == "qwen-max" =>
-            {
-                128_000
-            }
-            _ => return None,
-        };
-        Some(limit)
+        Self::lookup(model)?.context_limit
     }
 
     /// Validate the entire schedule, including tiers not yet reached. Present
@@ -547,7 +681,6 @@ mod tests {
     fn catalog_is_unique_and_every_quote_round_trips_through_the_book() -> Result<(), PriceBookError>
     {
         let rows = PriceBook::catalog();
-        assert_eq!(rows.len(), 80);
         assert!(rows.windows(2).all(|pair| pair[0].model < pair[1].model));
         for row in rows {
             assert_eq!(row.prices.version, PriceBook::catalog_version());
@@ -581,11 +714,11 @@ mod tests {
     }
 
     #[test]
-    fn december_2026_text_rates_and_default_windows_cover_all_reference_ids() {
+    fn january_2027_text_rates_and_default_windows_cover_all_reference_ids() {
         // Model, context tokens, USD per million input, output, cache read and cache write.
         // A dash means the snapshot must omit the rate, including for unpriced cache reads.
         let cache = |price: &str| (price != "-").then(|| price.to_owned());
-        for (model, window, input, output, read, write) in [
+        let mut cases = [
             ("gpt-4o", 128_000, "2.5", "10", "1.25", "-"),
             ("gpt-4o-2024-08-06", 128_000, "2.5", "10", "1.25", "-"),
             ("gpt-4o-2024-11-20", 128_000, "2.5", "10", "1.25", "-"),
@@ -598,39 +731,67 @@ mod tests {
                 "0.075",
                 "-",
             ),
-            ("gpt-4.1", 1_000_000, "2", "8", "0.5", "-"),
-            ("gpt-4.1-2025-04-14", 1_000_000, "2", "8", "0.5", "-"),
-            ("gpt-4.1-mini", 1_000_000, "0.4", "1.6", "0.1", "-"),
+            ("gpt-4.1", 1_047_576, "2", "8", "0.5", "-"),
+            ("gpt-4.1-2025-04-14", 1_047_576, "2", "8", "0.5", "-"),
+            ("gpt-4.1-mini", 1_047_576, "0.4", "1.6", "0.1", "-"),
             (
                 "gpt-4.1-mini-2025-04-14",
-                1_000_000,
+                1_047_576,
                 "0.4",
                 "1.6",
                 "0.1",
                 "-",
             ),
-            ("gpt-4.1-nano", 1_000_000, "0.1", "0.4", "0.025", "-"),
+            ("gpt-4.1-nano", 1_047_576, "0.1", "0.4", "0.025", "-"),
             (
                 "gpt-4.1-nano-2025-04-14",
-                1_000_000,
+                1_047_576,
                 "0.1",
                 "0.4",
                 "0.025",
                 "-",
             ),
             ("o3", 200_000, "2", "8", "0.5", "-"),
+            ("o3-2025-04-16", 200_000, "2", "8", "0.5", "-"),
+            ("o3-mini", 200_000, "1.1", "4.4", "0.55", "-"),
+            ("o3-mini-2025-01-31", 200_000, "1.1", "4.4", "0.55", "-"),
+            ("o3-pro", 200_000, "20", "80", "-", "-"),
+            ("o3-pro-2025-06-10", 200_000, "20", "80", "-", "-"),
+            ("o4-mini-2025-04-16", 200_000, "1.1", "4.4", "0.275", "-"),
             ("o4-mini", 200_000, "1.1", "4.4", "0.275", "-"),
             ("gpt-5", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5-2025-08-07", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5.1-2025-11-13", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5.1-codex-max", 400_000, "1.25", "10", "0.125", "-"),
+            ("gpt-5.1-codex-mini", 400_000, "0.25", "2", "0.025", "-"),
+            ("gpt-5-mini-2025-08-07", 400_000, "0.25", "2", "0.025", "-"),
+            (
+                "gpt-5-nano-2025-08-07",
+                400_000,
+                "0.05",
+                "0.4",
+                "0.005",
+                "-",
+            ),
+            ("gpt-5-pro", 400_000, "15", "120", "-", "-"),
+            ("gpt-5-pro-2025-10-06", 400_000, "15", "120", "-", "-"),
             ("gpt-5-codex", 400_000, "1.25", "10", "0.125", "-"),
             ("gpt-5.1", 400_000, "1.25", "10", "0.125", "-"),
             ("gpt-5.1-codex", 400_000, "1.25", "10", "0.125", "-"),
             ("gpt-5-mini", 400_000, "0.25", "2", "0.025", "-"),
             ("gpt-5-nano", 400_000, "0.05", "0.4", "0.005", "-"),
             ("gpt-5.2", 400_000, "1.75", "14", "0.175", "-"),
+            ("gpt-5.2-2025-12-11", 400_000, "1.75", "14", "0.175", "-"),
+            ("gpt-5.2-pro", 400_000, "21", "168", "-", "-"),
+            ("gpt-5.2-pro-2025-12-11", 400_000, "21", "168", "-", "-"),
             ("gpt-5.2-codex", 400_000, "1.75", "14", "0.175", "-"),
             ("gpt-5.3-codex", 400_000, "1.75", "14", "0.175", "-"),
-            ("gpt-5.4", 400_000, "1.75", "14", "0.175", "-"),
-            ("gpt-5.5", 400_000, "5", "30", "0.5", "-"),
+            ("gpt-5.4", 1_050_000, "2.5", "15", "0.25", "-"),
+            ("gpt-5.4-2026-03-05", 1_050_000, "2.5", "15", "0.25", "-"),
+            ("gpt-5.4-mini", 400_000, "0.75", "4.5", "0.075", "-"),
+            ("gpt-5.4-nano", 400_000, "0.2", "1.25", "0.02", "-"),
+            ("gpt-5.4-pro", 1_050_000, "30", "180", "-", "-"),
+            ("gpt-5.5", 1_050_000, "5", "30", "0.5", "-"),
             ("gpt-5.6-sol", 400_000, "5", "30", "0.5", "-"),
             ("gpt-6-luna", 1_000_000, "0.1", "0.5", "0.01", "-"),
             ("gpt-6.1-terra", 1_000_000, "1", "5", "0.05", "-"),
@@ -647,6 +808,9 @@ mod tests {
                 "0.3",
                 "3.75",
             ),
+            ("claude-sonnet-4", 200_000, "3", "15", "0.3", "3.75"),
+            ("claude-opus-4", 200_000, "15", "75", "1.5", "18.75"),
+            ("claude-opus-4-1", 200_000, "15", "75", "1.5", "18.75"),
             ("claude-sonnet-4-5", 200_000, "3", "15", "0.3", "3.75"),
             (
                 "claude-sonnet-4-5-20250929",
@@ -656,7 +820,7 @@ mod tests {
                 "0.3",
                 "3.75",
             ),
-            ("claude-sonnet-4-6", 200_000, "3", "15", "0.3", "3.75"),
+            ("claude-sonnet-4-6", 1_000_000, "3", "15", "0.3", "3.75"),
             (
                 "claude-3-7-sonnet-20250219",
                 200_000,
@@ -682,7 +846,7 @@ mod tests {
                 "0.5",
                 "6.25",
             ),
-            ("claude-opus-4-6", 200_000, "5", "25", "0.5", "6.25"),
+            ("claude-opus-4-6", 1_000_000, "5", "25", "0.5", "6.25"),
             (
                 "claude-opus-4-20250514",
                 200_000,
@@ -714,6 +878,11 @@ mod tests {
             ("claude-opus-5-5", 200_000, "4", "20", "0.2", "5"),
             ("claude-opus-5-6", 200_000, "4", "20", "0.2", "5"),
             ("claude-fable-5-2", 200_000, "8", "40", "0.2", "10"),
+            ("deepseek-v3", 128_000, "0.27", "1.10", "0.07", "-"),
+            ("deepseek-v3-0324", 128_000, "0.27", "1.10", "0.07", "-"),
+            ("deepseek-r1", 128_000, "0.55", "2.19", "0.14", "-"),
+            ("deepseek-r1-0528", 128_000, "0.55", "2.19", "0.14", "-"),
+            ("deepseek-v3.2", 128_000, "0.28", "0.42", "0.028", "-"),
             ("deepseek-chat", 128_000, "0.28", "0.42", "0.028", "-"),
             ("deepseek-reasoner", 128_000, "0.28", "0.42", "0.028", "-"),
             (
@@ -726,16 +895,44 @@ mod tests {
             ),
             ("deepseek-flash", 1_000_000, "0.30", "1.20", "0.006", "-"),
             ("deepseek-v4-pro", 1_000_000, "1.32", "3.96", "0.132", "-"),
-            ("gemini-2.5-flash", 1_000_000, "0.30", "2.5", "0.03", "-"),
+            ("gemini-2.5-flash", 1_048_576, "0.30", "2.5", "0.03", "-"),
             (
                 "gemini-2.5-flash-lite",
-                1_000_000,
+                1_048_576,
                 "0.1",
                 "0.4",
                 "0.01",
                 "-",
             ),
-            ("gemini-2.5-pro", 1_000_000, "1.25", "10", "0.125", "-"),
+            ("gemini-2.5-pro", 1_048_576, "1.25", "10", "0.125", "-"),
+            ("gemini-3-flash", 1_048_576, "0.50", "3", "0.05", "-"),
+            (
+                "gemini-3-flash-preview",
+                1_048_576,
+                "0.50",
+                "3",
+                "0.05",
+                "-",
+            ),
+            ("gemini-3-pro", 1_048_576, "2", "12", "0.2", "-"),
+            ("gemini-3-pro-preview", 1_048_576, "2", "12", "0.2", "-"),
+            ("gemini-3.1-pro-preview", 1_048_576, "2", "12", "0.2", "-"),
+            (
+                "gemini-3.1-flash-lite",
+                1_048_576,
+                "0.25",
+                "1.5",
+                "0.025",
+                "-",
+            ),
+            (
+                "gemini-3.1-flash-lite-preview",
+                1_048_576,
+                "0.25",
+                "1.5",
+                "0.025",
+                "-",
+            ),
             ("gemini-3.8-flash", 1_000_000, "0.75", "3.75", "0.075", "-"),
             (
                 "gemini-4-hydrogen",
@@ -764,12 +961,41 @@ mod tests {
             ("grok-4.7", 256_000, "2", "6", "0.5", "-"),
             ("grok-4.6", 256_000, "2", "6", "0.5", "-"),
             ("grok-4.1-fast", 256_000, "0.2", "0.5", "0.05", "-"),
-        ] {
+        ];
+        // Compare every ID once. A duplicated fixture must not hide a missing model.
+        assert_eq!(cases.len(), 116);
+        let catalog = PriceBook::catalog();
+        assert_eq!(catalog.len(), cases.len());
+        cases.sort_unstable_by_key(|case| case.0);
+        for (row, (model, window, input, output, read, write)) in catalog.iter().zip(cases) {
+            assert_eq!(row.model, model);
+            let tier = match model {
+                "gpt-5.4" | "gpt-5.4-2026-03-05" => Some((272_001, "5", "22.5", "0.5", "-")),
+                "gpt-5.4-pro" => Some((272_001, "60", "270", "-", "-")),
+                "gpt-5.5" => Some((272_001, "10", "45", "1", "-")),
+                "claude-sonnet-4"
+                | "claude-sonnet-4-20250514"
+                | "claude-sonnet-4-5"
+                | "claude-sonnet-4-5-20250929" => Some((200_001, "6", "22.5", "0.6", "7.5")),
+                "gemini-2.5-pro" => Some((200_001, "2.5", "15", "0.25", "-")),
+                "gemini-3-pro" | "gemini-3-pro-preview" | "gemini-3.1-pro-preview" => {
+                    Some((200_001, "4", "18", "0.4", "-"))
+                }
+                _ => None,
+            };
             let expected = PriceSnapshot {
                 source: "flint-reference".into(),
-                version: "text-usd-2026-12".into(),
+                version: "text-usd-2027-01".into(),
                 currency: "USD".into(),
-                input_tier: None,
+                input_tier: tier.map(|(starts_at, input, output, read, write)| {
+                    Box::new(flint_protocol::InputPriceTier {
+                        starts_at,
+                        input_price: Some(input.into()),
+                        output_price: Some(output.into()),
+                        cache_read_price: cache(read),
+                        cache_write_price: cache(write),
+                    })
+                }),
                 effective_from_ms: None,
                 input_price: Some(input.into()),
                 output_price: Some(output.into()),
@@ -820,22 +1046,23 @@ mod tests {
     }
 
     #[test]
-    fn family_windows_never_assign_prices_or_match_unrelated_versions() {
+    fn unlisted_models_never_inherit_prices_or_windows_from_a_family() {
         for id in [
+            "unknown-model",
+            "gpt-4o-mini-custom",
+            "gemini-4-titanium",
+            "claude-mythos-5-2",
             "gpt-6",
             "gpt-6.3-custom",
             "deepseek-v4",
             "gemini-4-custom",
             "qwen3.5-custom",
-        ] {
-            assert_eq!(
-                PriceBook::default_context_limit(id),
-                Some(1_000_000),
-                "{id}"
-            );
-            assert_eq!(PriceBook::reference(id), None, "{id}");
-        }
-        for id in [
+            "claude-sonnet-4-5-20990101",
+            "gemini-3-pro-experimental",
+            "deepseek-r1-custom",
+            "gpt-5.4-next",
+            "google/o3",
+            "openai/claude-opus-4",
             "gpt-60",
             "gpt-4.10",
             "deepseek-v40",
@@ -850,67 +1077,12 @@ mod tests {
     }
 
     #[test]
-    fn references_are_exact_and_never_invent_missing_rates() {
-        for (model, price) in [
-            ("gpt-4o-mini", "0.15"),
-            ("gpt-6.3-astra", "8"),
-            ("openai/gpt-6.3-astra", "8"),
-            ("gpt-6.2-sol", "2"),
-            ("gpt-5.4", "1.75"),
-            ("gpt-5.5", "5"),
-            ("claude-sonnet-4-5", "3"),
-            ("claude-sonnet-5-6", "2"),
-            ("claude-opus-5-6", "4"),
-            ("anthropic/claude-opus-5-6", "4"),
-            ("deepseek-chat", "0.28"),
-            ("deepseek-v4.1-flash", "0.30"),
-            ("deepseek-v4-pro", "1.32"),
-            ("deepseek/deepseek-v4-pro", "1.32"),
-            ("gemini-2.5-pro", "1.25"),
-            ("gemini-3.8-flash", "0.75"),
-            ("gemini-4-hydrogen", "1.5"),
-            ("gemini-helium", "1.5"),
-            ("gemini-4-neon", "3"),
-            ("gemini-4-carbon", "4"),
-            ("gemini-4-argon", "4"),
-            ("qwen-plus", "0.4"),
-            ("qwen3.5-plus", "0.40"),
-            ("glm-5", "1"),
-            ("kimi-k3", "3"),
-            ("grok-4.7", "2"),
-        ] {
-            assert_eq!(
-                PriceBook::reference(model)
-                    .expect("reference")
-                    .input_price
-                    .as_deref(),
-                Some(price),
-                "model={model}"
-            );
+    fn unlisted_suffixes_never_fall_back_to_a_shorter_model_id() {
+        for row in PriceBook::catalog() {
+            let id = format!("{}/{}-unlisted", row.provider, row.model);
+            assert_eq!(PriceBook::reference(&id), None, "{id}");
+            assert_eq!(PriceBook::default_context_limit(&id), None, "{id}");
         }
-        assert_eq!(
-            PriceBook::default_context_limit("deepseek-v4-pro"),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            PriceBook::default_context_limit("openai/gpt-6.3-astra"),
-            Some(1_000_000)
-        );
-        assert_eq!(
-            PriceBook::default_context_limit("claude-opus-5-6"),
-            Some(200_000)
-        );
-        assert_eq!(PriceBook::default_context_limit("kimi-k3"), Some(256_000));
-        assert_eq!(PriceBook::default_context_limit("unknown-model"), None);
-        assert!(PriceBook::reference("gpt-4o-mini-custom").is_none());
-        assert!(PriceBook::reference("gemini-4-titanium").is_none());
-        assert!(PriceBook::reference("claude-mythos-5-2").is_none());
-        assert!(
-            PriceBook::reference("qwen-plus")
-                .expect("qwen")
-                .cache_read_price
-                .is_none()
-        );
     }
 
     fn entry(

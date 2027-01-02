@@ -18,6 +18,8 @@ pub(crate) struct Forecast {
     pub files: Vec<MergeFile>,
     pub merge_check: MergeCheck,
     pub conflicts: Vec<String>,
+    pub diff: Option<String>,
+    pub merged_tree: String,
 }
 
 struct Preview<'a> {
@@ -47,6 +49,46 @@ fn index_bytes(path: &Path) -> Result<Vec<u8>> {
         return Err(Workspace);
     }
     Ok(bytes)
+}
+
+/// Verify the actual files against a fresh index, independent of saved stat
+/// data, assume-unchanged flags and the fsmonitor cache in the real index.
+pub(crate) fn verify_clean_checkout(
+    root: &Path,
+    head: &str,
+    store: &Path,
+    deadline: Instant,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let scratch = tempfile::Builder::new()
+        .prefix("verify-checkout-")
+        .tempdir_in(store)?;
+    let index = scratch.path().join("index");
+    for args in [
+        &["read-tree", "--", head][..],
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    ] {
+        let (status, output) = git_output(
+            root,
+            args,
+            deadline
+                .checked_duration_since(Instant::now())
+                .ok_or(Workspace)?,
+            cancelled,
+            Some(GitObjects::Index(&index)),
+        )?;
+        if status != 0 || !output.is_empty() {
+            return Err(Workspace);
+        }
+    }
+    Ok(())
 }
 
 impl<'a> Preview<'a> {
@@ -268,6 +310,7 @@ impl Worktree {
     pub(crate) fn forecast(
         &self,
         target: &str,
+        path: Option<&str>,
         store: &Path,
         deadline: Instant,
         cancelled: &dyn Fn() -> bool,
@@ -327,6 +370,29 @@ impl Worktree {
         args.extend(["--", target, &source]);
         let (code, result) = preview.run(&args)?;
         let (merge_check, conflicts) = cockpit::merge_result(code, &result).ok_or(Workspace)?;
+        let merged_tree = result.split('\0').next().ok_or(Workspace)?.to_owned();
+        let diff = if let Some(path) = path {
+            let conflict = conflicts.iter().any(|p| p == path);
+            if !conflict && !changes.files.iter().any(|file| file.path == path) {
+                return Err(Workspace);
+            }
+            // For conflicts show the two competing versions, including
+            // target-only paths. Never interpret a file name as a pathspec.
+            Some(preview.checked(&[
+                "--literal-pathspecs",
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                "--no-color",
+                if conflict { target } else { &merge_base },
+                &source,
+                "--",
+                path,
+            ])?)
+        } else {
+            None
+        };
         if dirty_files != 0 {
             preview.checked(&[
                 "diff-files",
@@ -354,6 +420,8 @@ impl Worktree {
             files: changes.files,
             merge_check,
             conflicts,
+            diff,
+            merged_tree,
         })
     }
 }

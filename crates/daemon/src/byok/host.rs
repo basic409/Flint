@@ -646,7 +646,12 @@ fn run_job(
             let tools =
                 flint_core::NativeTools::open(root, flint_storage::History::open(&owner.store)?)?;
             tools.verify_root(root)?;
-            Ok((harness::Workspace::select(root, task.mode), tools))
+            let workspace = if owner.history.pending_checkout(&task.session_id)?.is_some() {
+                harness::Workspace::PendingGit(root)
+            } else {
+                harness::Workspace::select(root, task.mode)
+            };
+            Ok((workspace, tools))
         })
         .transpose()?;
     let capacity = config

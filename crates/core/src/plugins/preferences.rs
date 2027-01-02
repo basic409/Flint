@@ -11,13 +11,16 @@ use std::{
 const CONFIG: &str = "config.json";
 const LOCK: &str = ".plugins.lock";
 
-// Windows can report either a sharing violation on open or access denied on
-// replacement while a reader holds the previous file. Never retry parse errors.
+// Unix readers can lose the opened inode to an atomic rename before fstat.
+// Windows can report a sharing violation on open or access denied on replace.
+// Always reopen through the original path checks. Never retry parse errors.
 fn with_config_access<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
-    #[cfg(windows)]
     for delay in [1, 2, 4, 8, 16, 32] {
         match operation() {
-            Err(e) if matches!(e.raw_os_error(), Some(5 | 32)) => {
+            Err(e)
+                if e.kind() == io::ErrorKind::Interrupted
+                    || (cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))) =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(delay));
             }
             result => return result,
@@ -172,4 +175,24 @@ fn publish(store: &Path, bytes: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(store.join(stage));
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interrupted_config_reads_reopen_but_invalid_data_fails_immediately() {
+        let mut attempts = 0;
+        let result = with_config_access(|| {
+            attempts += 1;
+            match attempts {
+                1 => Err(io::ErrorKind::Interrupted.into()),
+                2 => Err(io::ErrorKind::InvalidData.into()),
+                _ => Ok(()),
+            }
+        });
+        assert!(result.is_err_and(|e| e.kind() == io::ErrorKind::InvalidData));
+        assert_eq!(attempts, 2);
+    }
 }

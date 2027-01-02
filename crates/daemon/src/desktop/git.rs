@@ -100,6 +100,7 @@ impl Plan {
         match command {
             Cmd::GitSwitchBranch { branch, create, .. } => self.switch(branch, *create),
             Cmd::WorktreeCommit { message, .. } => self.commit(desktop, message, cancelled),
+            Cmd::MergeWorktreeBack { .. } => self.merge_back(desktop, command, cancelled),
             Cmd::WorktreeMerge { target_branch, .. } => {
                 self.merge(desktop, target_branch, cancelled)
             }
@@ -187,6 +188,11 @@ impl Desktop {
                 "operator".into(),
             ),
             Cmd::WorktreeCommit {
+                session_id,
+                turn_id,
+                ..
+            }
+            | Cmd::MergeWorktreeBack {
                 session_id,
                 turn_id,
                 ..

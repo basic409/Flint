@@ -23,8 +23,9 @@ fn catalog_preserves_all_quotes_and_unknown_cache_rates() -> Test {
     let Reply::PriceCatalog { entries } = client.command(&Command::GetPriceCatalog {})? else {
         return Err("expected price catalog".into());
     };
-    assert_eq!(entries.len(), 80);
-    for (entry, source) in entries.iter().zip(PriceBook::catalog()) {
+    let catalog = PriceBook::catalog();
+    assert_eq!(entries.len(), catalog.len());
+    for (entry, source) in entries.iter().zip(catalog) {
         assert_eq!(entry.provider, source.provider);
         assert_eq!(entry.model_id, source.model);
         assert_eq!(entry.catalog_version, PriceBook::catalog_version());

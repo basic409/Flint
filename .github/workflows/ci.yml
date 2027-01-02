@@ -334,6 +334,52 @@ jobs:
           if (Test-Path $arp) { throw "Registry should not be written for drive root" }
           Write-Host 'NSIS silent install/uninstall smoke tests (default, empty custom, non-empty, invalid drive, root) passed.'
 
+  linux-desktop-runner:
+    name: Ubuntu x64 (Flutter GTK runner)
+    needs: changes
+    if: ${{ needs.changes.outputs.flutter == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check runner contracts and PNG limits
+        run: |
+          cmake -S apps/desktop/linux/test -B "$RUNNER_TEMP/runner-tests"
+          cmake --build "$RUNNER_TEMP/runner-tests"
+          ctest --test-dir "$RUNNER_TEMP/runner-tests" --output-on-failure
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Prepare GTK and the CI-only virtual desktop
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev ninja-build xvfb xauth openbox wmctrl
+          # The runner builds the bundled daemon with --offline --locked.
+          cargo fetch --locked
+
+      - name: Build and exercise the Linux runner
+        working-directory: apps/desktop
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter test --no-pub -r compact test/cross_platform_runner_test.dart test/clipboard_paste_test.dart
+          flutter build linux --release --no-pub
+          # Flutter regenerates the Linux registrant and plugin lists from pubspec.
+          git diff --exit-code -- linux/flutter/generated_*
+          bundle=build/linux/x64/release/bundle
+          test -x "$bundle/flint-daemon"
+          test -s "$bundle/share/applications/flint.desktop"
+          test -s "$bundle/share/icons/hicolor/scalable/apps/flint.svg"
+          timeout 45s xvfb-run -a -s "-screen 0 1440x900x24" \
+            bash linux/test/smoke.sh "$bundle/flint"
+
   unix-cross-check:
     name: ${{ matrix.name }} (Rust workspace and Dart protocol)
     needs: changes

@@ -24,8 +24,9 @@ struct Tree {
 impl Fixture {
     fn new() -> Fallible<Self> {
         let temp = tempfile::tempdir()?;
-        let store = temp.path().join("store");
-        let repo = temp.path().join("主 仓库");
+        let base = dunce::canonicalize(temp.path())?;
+        let store = base.join("store");
+        let repo = base.join("主 仓库");
         fs::create_dir(&repo)?;
         git(&repo, &["init", "-q", "-b", "main"])?;
         fs::write(repo.join("src.txt"), "base\n")?;
@@ -164,6 +165,25 @@ fn projects_staged_unstaged_and_new_files_without_writing_indexes_objects_or_ref
     assert_eq!(item["stats"]["behind"], 1);
     assert_eq!(item["merge_check"], "Conflicts");
     let result = f.request(preflight(&tree))?;
+    let mut file = preflight(&tree);
+    file["type"] = json!("WorktreeFileDiff");
+    file["target_head"] = result["target_head"].clone();
+    file["source_head"] = result["stats"]["head"].clone();
+    file["path"] = json!("src.txt");
+    let diff = f.request(file.clone())?;
+    assert!(
+        diff["diff"]
+            .as_str()
+            .is_some_and(|s| s.contains("-target") && s.contains("+working"))
+    );
+    file["path"] = json!("-新增 file");
+    assert!(
+        f.request(file.clone())?["diff"]
+            .as_str()
+            .is_some_and(|s| s.contains("+new"))
+    );
+    file["path"] = json!("../src.txt");
+    assert!(f.request(file).is_err());
     assert_eq!(result["conflicts"], json!(["src.txt"]));
     assert_eq!(result["stats"], item["stats"]);
     assert_eq!(result["stats"]["insertions"], 3);
@@ -380,6 +400,29 @@ fn directory_link(link: &Path, target: &Path) -> Test {
 }
 
 #[test]
+fn creation_rejects_redirected_checkout_pool_and_git_metadata() -> Test {
+    for location in ["pool", "worktrees", "refs/heads/flint"] {
+        let mut f = Fixture::new()?;
+        let outside = f.store.with_file_name("redirect");
+        fs::create_dir(&outside)?;
+        let link = if location == "pool" {
+            f.store.with_file_name("FlintWorktrees")
+        } else {
+            f.repo.join(".git").join(location)
+        };
+        directory_link(&link, &outside)?;
+        assert!(
+            f.request(json!({"type":"CreateWorktreeSession","workspace_id":1}))
+                .is_err()
+        );
+        assert_eq!(fs::read_dir(&outside)?.count(), 0);
+        assert!(git(&f.repo, &["branch", "--list", "flint/*"])?.is_empty());
+        f.server.shutdown()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn preflight_ignores_the_main_index_and_includes_force_added_ignored_files() -> Test {
     let mut f = Fixture::new()?;
     let tree = f.tree(false)?;
@@ -506,6 +549,12 @@ fn redirects_inside_checkout_and_git_markers_fail_even_when_destination_is_valid
     assert!(f.request(preflight(&tree)).is_err());
     assert!(f.approve(&prompt).is_err());
     assert_eq!(fs::read(outside.join("private"))?, b"keep");
+    // A dangling entry is still a redirect, even under an ignored name.
+    fs::remove_file(outside.join("private"))?;
+    fs::remove_dir(&outside)?;
+    assert!(fs::symlink_metadata(&nested).is_ok());
+    assert!(f.request(preflight(&tree)).is_err());
+    assert!(f.propose(&tree).is_err());
     let second = f.tree(false)?;
     let admin = PathBuf::from(git(&second.path, &["rev-parse", "--absolute-git-dir"])?);
     let alias = f.repo.with_file_name("alias");

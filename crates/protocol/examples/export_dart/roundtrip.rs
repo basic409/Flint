@@ -163,7 +163,7 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(json!({"type":"GetPriceCatalog"}))?;
     cases.valid::<DesktopReply>(json!({"type":"PriceCatalog","entries":[{
         "provider":"openai","model_id":"gpt-4o","input_price":"2.5","output_price":"10",
-        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2026-12"
+        "cache_read_price":"1.25","cache_write_price":null,"catalog_version":"text-usd-2027-01"
     }]}))?;
     for command in ["DetectStopHookPresets", "GetStopHook", "ClearStopHook"] {
         cases.valid::<DesktopCommand>(json!({"type":command,"workspace_id":7}))?;
@@ -215,6 +215,15 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     )?;
     cases.valid::<DesktopCommand>(
         json!({"type":"WorktreeCommit","session_id":"chat-1","turn_id":"t","message":"修复"}),
+    )?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"CreateWorktreeSession","workspace_id":1,"base_branch":"main"}),
+    )?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"MergeWorktreeBack","workspace_id":1,"session_id":"chat-1","turn_id":"t","target_branch":"main","target_head":"a","source_head":"b","strategy":"Squash"}),
+    )?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"WorktreeFileDiff","workspace_id":1,"session_id":"chat-1","turn_id":"t","target_branch":"main","target_head":"a","source_head":"b","path":"file"}),
     )?;
     cases.valid::<DesktopCommand>(
         json!({"type":"WorktreeMerge","session_id":"chat-1","turn_id":"t","target_branch":"main"}),
