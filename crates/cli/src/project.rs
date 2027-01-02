@@ -1,7 +1,7 @@
 //! Project views use the desktop owner's inventory and Git approvals exclusively.
 use super::{
     Command, LocalIpcError, MISSING, Reply, Result, display, failure, line, normalized_path,
-    positive, review,
+    positive, review, sessions,
 };
 use flint_protocol::{MergeCheck, PruneStatus, Workspace, WorktreeStats};
 use serde::Serialize;
@@ -29,6 +29,27 @@ enum View {
     Memory,
 }
 
+pub(super) fn message(error: &(dyn std::error::Error + 'static)) -> String {
+    match error.downcast_ref::<LocalIpcError>() {
+        Some(LocalIpcError::Backend(flint_protocol::BackendError::Rejected { reason })) => {
+            // Only fixed owner diagnostics are safe to repeat on stderr.
+            match reason.as_str() {
+                "会话仍在运行，不能回收"
+                | "工作树含未提交、未跟踪或忽略文件，不能回收"
+                | "任务未完成，不能回收"
+                | "工作树已锁定或仍有 Git 操作，不能回收"
+                | "Git 审批已失效，请刷新并重新审阅"
+                | "目标本地分支不存在"
+                | "项目目录不可用，请检查路径与访问权限" => reason.clone(),
+                _ => "服务拒绝了项目请求，请核对工作区、工作树状态和审批条件".into(),
+            }
+        }
+        Some(_) => "无法核验项目响应，请运行 flint doctor 检查服务版本".into(),
+        None if error.is::<serde_json::Error>() => "无法写入项目结果，请检查标准输出".into(),
+        None => super::report_message(error),
+    }
+}
+
 pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
     let (mut view, mut rest) = match args {
         ["worktrees", "list", rest @ ..] => (View::Worktrees, rest),
@@ -36,11 +57,15 @@ pub(super) fn parse<'a>(args: &[&'a str]) -> Option<Options<'a>> {
         ["worktrees", "preflight", id, rest @ ..] => {
             let (workspace, owner) = id.split_once(':')?;
             let (session, turn) = owner.split_once(':')?;
+            sessions::chat_number(session)?;
+            if !review::valid_turn_id(turn) {
+                return None;
+            }
             (
                 View::Preflight {
                     workspace_id: positive(workspace)?,
-                    session_id: review::session_id(session)?,
-                    turn_id: review::turn_id(turn)?,
+                    session_id: session.into(),
+                    turn_id: turn.into(),
                 },
                 rest,
             )
@@ -118,6 +143,9 @@ fn workspace_id(exchange: &mut Exchange<'_>, selector: Option<&str>) -> Result<u
         return Err(missing());
     }
     let path = fs::canonicalize(directory).map_err(|_| missing())?;
+    if !path.is_dir() {
+        return Err(missing());
+    }
     let path = normalized_path(path.to_str().ok_or_else(missing)?);
     let rows = workspaces(exchange)?;
     // Only implicit lookup can walk upwards. An explicit typo must never
@@ -125,7 +153,7 @@ fn workspace_id(exchange: &mut Exchange<'_>, selector: Option<&str>) -> Result<u
     rows.iter()
         .filter(|w| {
             let root = normalized_path(&w.root_path);
-            root == path || (selector.is_none() && path.starts_with(root))
+            root.is_absolute() && (root == path || (selector.is_none() && path.starts_with(root)))
         })
         .max_by_key(|w| normalized_path(&w.root_path).components().count())
         .map(|w| w.workspace_id)
@@ -209,6 +237,20 @@ fn managed(branch: &str) -> bool {
     })
 }
 
+fn valid_owner(session: Option<&str>, turn: Option<&str>) -> bool {
+    match (session, turn) {
+        (Some(s), Some(t)) => sessions::chat_number(s).is_some() && review::valid_turn_id(t),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+// A shortened ID could select a different turn when copied into preflight.
+fn worktree_id(workspace: u32, session: &str, turn: &str) -> Option<String> {
+    let id = format!("{workspace}:{session}:{turn}");
+    (display::plain(&id) == id).then_some(id)
+}
+
 // The cursor may advance even when all checkouts on a page have disappeared.
 // Finish and validate the full preview before allowing any approval.
 fn pages<T>(
@@ -266,7 +308,17 @@ fn list(exchange: &mut Exchange<'_>, id: u32, json: bool, out: &mut dyn Write) -
                 return Err(LocalIpcError::InvalidFrame.into());
             };
             let current = (target_branch, target_head);
-            if workspace_id != id || target.as_ref().is_some_and(|old| old != &current) {
+            if workspace_id != id
+                || !review::object_id(&current.1)
+                || target.as_ref().is_some_and(|old| old != &current)
+                || worktrees.iter().any(|tree| {
+                    !valid_owner(tree.session_id.as_deref(), tree.turn_id.as_deref())
+                        || tree
+                            .stats
+                            .as_ref()
+                            .is_some_and(|s| !review::object_id(&s.head))
+                })
+            {
                 return Err(LocalIpcError::InvalidFrame.into());
             }
             target = Some(current);
@@ -282,7 +334,7 @@ fn list(exchange: &mut Exchange<'_>, id: u32, json: bool, out: &mut dyn Write) -
             let worktree_id = tree
                 .session_id
                 .zip(tree.turn_id)
-                .map(|(session, turn)| display::plain(&format!("{id}:{session}:{turn}")));
+                .and_then(|(session, turn)| worktree_id(id, &session, &turn));
             Tree {
                 worktree_id,
                 branch: tree.branch,
@@ -293,7 +345,9 @@ fn list(exchange: &mut Exchange<'_>, id: u32, json: bool, out: &mut dyn Write) -
         })
         .collect();
     if json {
-        return display::json(
+        // The generic disclosure formatter shortens 64-digit hashes. These
+        // validated Git object IDs must agree with the preflight response.
+        return line(
             out,
             &json!({
                 "workspace_id": id, "target_branch": target_branch, "target_head": target_head,
@@ -301,10 +355,14 @@ fn list(exchange: &mut Exchange<'_>, id: u32, json: bool, out: &mut dyn Write) -
             }),
         );
     }
-    writeln!(out, "WORKSPACE {id}  TARGET {target_branch}")?;
     writeln!(
         out,
-        "WORKTREE_ID\tBRANCH\tDIRTY\tLINES\tAHEAD\tBEHIND\tMERGE"
+        "WORKSPACE {id}  TARGET {}",
+        display::clip(&target_branch, 48)
+    )?;
+    writeln!(
+        out,
+        "WORKTREE_ID\tBRANCH\tACTIVE\tDIRTY\tLINES\tAHEAD\tBEHIND\tMERGE"
     )?;
     for tree in worktrees {
         let stats = match tree.stats {
@@ -316,9 +374,10 @@ fn list(exchange: &mut Exchange<'_>, id: u32, json: bool, out: &mut dyn Write) -
         };
         writeln!(
             out,
-            "{}\t{}\t{stats}\t{:?}",
+            "{}\t{}\t{}\t{stats}\t{:?}",
             tree.worktree_id.as_deref().unwrap_or("-"),
             tree.branch,
+            tree.active,
             tree.merge_check
         )?;
     }
@@ -356,6 +415,7 @@ fn preflight(
         || session_id != session
         || turn_id != turn
         || !managed(&branch)
+        || !review::object_id(&target_head)
         || !matches!(
             (merge_check, conflicts.is_empty()),
             (MergeCheck::Conflicts, false) | (MergeCheck::Clean | MergeCheck::Unavailable, true)
@@ -369,7 +429,7 @@ fn preflight(
         return line(
             out,
             &json!({
-                "workspace_id": id, "worktree_id": display::plain(&format!("{id}:{session}:{turn}")),
+                "workspace_id": id, "worktree_id": worktree_id(id, &session, &turn),
                 "branch": branch, "target_branch": target_branch, "target_head": target_head,
                 "merge_check": merge_check, "conflicts": conflicts,
             }),
@@ -378,7 +438,8 @@ fn preflight(
     writeln!(out, "BRANCH\tTARGET\tMERGE\tCONFLICTS")?;
     writeln!(
         out,
-        "{branch}\t{target_branch}\t{merge_check:?}\t{}",
+        "{branch}\t{}\t{merge_check:?}\t{}",
+        display::clip(&target_branch, 48),
         conflicts.len()
     )?;
     for path in conflicts {
@@ -407,7 +468,13 @@ fn prune(
                 dry_run: true,
                 candidates,
                 next_after,
-            } if workspace_id == id => Ok((candidates, next_after)),
+            } if workspace_id == id
+                && candidates
+                    .iter()
+                    .all(|c| valid_owner(c.session_id.as_deref(), c.turn_id.as_deref())) =>
+            {
+                Ok((candidates, next_after))
+            }
             _ => Err(LocalIpcError::InvalidFrame.into()),
         },
         |c| &c.branch,

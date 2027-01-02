@@ -68,20 +68,22 @@ flint usage --days 7 --json
 
 ### 工作树与项目记忆
 
-以下命令默认输出表格，加 `--json` 后向标准输出写入一个 JSON 对象。`--workspace` 接受 `flint workspaces` 中的数字 ID 或已登记的项目根目录，例如在项目根目录使用 `--workspace .`。省略时，从当前目录向上查找最近的已登记工作区。找不到时退出码为 4。
+以下命令默认输出表格，加 `--json` 后在成功时向标准输出写入一个 JSON 对象。`list` 和 `prune` 的 `--workspace` 接受 `flint workspaces` 中的数字 ID 或指向已登记根目录的相对或绝对路径，例如在项目根目录使用 `--workspace .`。仅省略该选项时才从当前目录向上查找最近的已登记工作区。路径不存在或未匹配时退出码为 4。
 
 | 命令 | 结果 |
 | --- | --- |
-| `flint worktrees list [--workspace ID\|PATH] [--json]` | 列出全部受管工作树、分支及合入本地默认分支的预检状态。`worktrees[]` 各项包含 `worktree_id`，以及 `stats` 下的脏文件数 `dirty_files`、增删行数 `insertions` 和 `deletions`、领先与落后提交数 `ahead` 和 `behind`。无法统计时 `stats` 为 `null`。 |
+| `flint worktrees list [--workspace ID\|PATH] [--json]` | `worktrees[]` 各项包含受管工作树的 `worktree_id`、分支 `branch`、活跃状态 `active` 和合入本地默认分支的预检状态 `merge_check`。`stats` 包含当前提交 `head`、脏文件数 `dirty_files`、增删行数 `insertions` 和 `deletions`、领先与落后提交数 `ahead` 和 `behind`。无法统计时 `stats` 为 `null`。 |
 | `flint worktrees preflight <WORKTREE_ID> [--json]` | 只读预检，返回目标分支 `target_branch`、目标提交 `target_head`、合入状态 `merge_check` 和冲突文件的精确相对路径 `conflicts`。 |
 | `flint worktrees prune [--workspace ID\|PATH] [--apply] [--json]` | 默认预览全部候选项 `candidates` 及受保护原因。仅 `--apply` 申请清理。`pruned` 数组列出已确认回收的工作树分支名。 |
-| `flint memory list [--workspace ID\|PATH] [--json]` | 只读查看已保存的项目记忆，包含已停用条目。`memories[]` 仅含 `id`、脱敏标题 `title`、置顶状态 `pinned` 和启用状态 `enabled`。表格最多显示标题前 48 个 Unicode 字符，JSON 保留完整脱敏标题。 |
+| `flint memory list [--workspace ID\|PATH] [--json]` | 包含已停用条目。`memories[]` 仅含 `id`、脱敏标题 `title`、置顶状态 `pinned` 和启用状态 `enabled`。表格最多显示标题前 48 个 Unicode 字符，JSON 保留完整脱敏标题。两种格式均不输出正文。列表为空时返回 0，表格仅显示表头，JSON 中的 `memories` 为空数组。 |
 
-从列表复制 `worktree_id` 即可在任意目录预检，例如 `flint worktrees preflight 1:chat-2:edit --json`。ID 依次标识工作区、会话和轮次。删除会话后保留的工作树 ID 为 `null`，无法单独预检。
+从列表复制 `worktree_id` 即可在任意目录预检，例如 `flint worktrees preflight 1:chat-2:edit --json`。ID 依次标识工作区、会话和轮次。会话已删除或轮次 ID 需脱敏时，列表中的 ID 为 `null`。列表和预检表格最多显示目标分支的前 48 个字符，JSON 保留完整脱敏分支名 `target_branch` 和完整目标提交 ID `target_head`。
 
 预检将任务工作树中已暂存、未暂存及未被忽略的未跟踪文件纳入计算，目标为本地分支已提交的版本，不含主工作区的未提交修改。增删行数（`+N -M`）从合并基点算起，领先和落后只统计提交。即使发现冲突，预检完成也返回 0。脚本应读取 `merge_check` 的 `Clean`、`Conflicts` 或 `Unavailable` 状态。预检通过不会授权合并。
 
-先运行 `flint worktrees prune --workspace 1` 预览。加 `--apply` 后，CLI 重新预览，向标准错误逐棵披露 `Eligible` 项并在同一后台连接上分别批准。后台服务会复核清理条件，保留分支和提交。`Active`、`Dirty`、`Incomplete`、`Locked` 和 `Unverified` 项均跳过。审批失败或结果未确认时，命令停止并返回非零退出码。此前已完成的清理仍然生效，重试前请重新预览。
+先运行 `flint worktrees prune --workspace 1` 只读预览（`dry_run: true`）。**传入 `--apply` 即授权回收，脚本和交互终端均不再询问。** CLI 重新预览，向标准错误逐棵披露 `Eligible` 项并在同一后台连接上分别批准。后台服务会复核清理条件，保留分支和提交。`Active`、`Dirty`、`Incomplete`、`Locked` 和 `Unverified` 项均跳过。
+
+审批被拒绝或结果未确认时停止整批操作。拒绝返回 1，连接中断返回 3。CLI 向标准错误报告已确认的回收数量，标准输出不写入部分 JSON。此前已完成的清理仍然生效，重试前请重新预览。
 
 ### 发送、流式订阅与计量
 

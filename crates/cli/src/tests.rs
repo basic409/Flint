@@ -577,6 +577,7 @@ mod windows {
         assert_eq!(item["stats"]["dirty_files"], 1);
         assert_eq!(item["stats"]["insertions"], 1);
         let table = String::from_utf8(invoke(&server, &list[..4], "")?)?;
+        assert!(table.contains("BRANCH\tACTIVE\tDIRTY") && table.contains("\tfalse\t1\t"));
         assert!(table.contains(id) && table.contains("+1 -0\t0\t0"));
         let check = ["worktrees", "preflight", id, "--json"];
         assert_eq!(query(&server, &check)?["merge_check"], "Clean");
@@ -631,9 +632,12 @@ mod windows {
             ],
             true,
         )?;
+        let before_preview = snapshot()?;
         let preview = query(&server, &prune[..5])?;
         assert_eq!(preview["dry_run"], true);
         assert_eq!(preview["candidates"][0]["status"], "Eligible");
+        assert_eq!(preview["pruned"], json!([]));
+        assert_eq!(snapshot()?, before_preview);
         assert!(tree.exists());
         let (approval, result) = review_command(&server, &prune, true)?;
         assert_eq!(approval["arguments"][2], item["branch"]);

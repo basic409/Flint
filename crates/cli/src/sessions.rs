@@ -13,7 +13,7 @@ use std::{
     io::Write,
 };
 
-fn chat_number(id: &str) -> Option<u32> {
+pub(super) fn chat_number(id: &str) -> Option<u32> {
     positive(id.strip_prefix("chat-")?)
 }
 

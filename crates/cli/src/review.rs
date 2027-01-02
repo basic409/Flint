@@ -13,20 +13,21 @@ fn operand(value: &str) -> Option<String> {
         .then(|| value.to_owned())
 }
 
-pub(super) fn session_id(value: &str) -> Option<String> {
-    positive(value.strip_prefix("chat-")?)?;
+fn session_id(value: &str) -> Option<String> {
+    super::sessions::chat_number(value)?;
     Some(value.into())
 }
 
-pub(super) fn turn_id(value: &str) -> Option<String> {
-    if value.len() > 96
-        || !value
+pub(super) fn valid_turn_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 96
+        && value
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
-    {
-        return None;
-    }
-    operand(value)
+}
+
+fn turn_id(value: &str) -> Option<String> {
+    (valid_turn_id(value) && !value.starts_with('-')).then(|| value.into())
 }
 
 // Match the owner's supported ref syntax. Only the owner checks repository state.
@@ -238,7 +239,7 @@ fn destination(target: &str) -> bool {
         && path.split('/').all(component)
 }
 
-fn object_id(value: &str) -> bool {
+pub(super) fn object_id(value: &str) -> bool {
     matches!(value.len(), 40 | 64) && value.bytes().all(|c| c.is_ascii_hexdigit())
 }
 
@@ -509,6 +510,12 @@ fn resolve(
     let result = match exchange(&resolve) {
         Ok(reply) => reply,
         Err(e @ LocalIpcError::Backend(_)) => return Err(e.into()),
+        Err(LocalIpcError::Closed | LocalIpcError::Io(_)) if approved => {
+            return Err(super::failure(
+                super::OFFLINE,
+                "服务连接中断，审批结果未确认，请核对实际状态，勿重复提交",
+            ));
+        }
         Err(_) if approved => return Err("审批结果未确认，请核对实际状态，勿重复提交".into()),
         Err(e) => return Err(e.into()),
     };

@@ -68,20 +68,22 @@ For example, run `flint sessions export chat-1 --format json --output conversati
 
 ### Worktrees and project memory
 
-These commands print a table by default. Add `--json` for one JSON object on stdout. Use `--workspace` with a numeric ID from `flint workspaces` or the exact registered root path, for example `--workspace .` at the project root. Without it, Flint searches from the current directory up to the nearest registered root. An unmatched workspace returns 4.
+These commands print a table by default. Add `--json` for one JSON object on stdout on success. For `list` and `prune`, `--workspace` accepts a numeric ID from `flint workspaces` or a relative or absolute path to the registered root. Use `--workspace .` at the project root. Only omitting the flag searches upwards for the nearest registered workspace. A missing or unmatched path returns 4.
 
 | Command | Result |
 | --- | --- |
-| `flint worktrees list [--workspace ID\|PATH] [--json]` | All managed checkouts, their branches and merge status against the local default branch. Each `worktrees[]` entry has a `worktree_id` and `stats` with `dirty_files`, `insertions`, `deletions`, `ahead` and `behind`. If counts are unavailable, `stats` is `null`. |
+| `flint worktrees list [--workspace ID\|PATH] [--json]` | Each managed checkout in `worktrees[]` has `worktree_id`, `branch`, `active` and `merge_check` against the local default branch. The `stats` object contains `head`, `dirty_files`, `insertions`, `deletions`, `ahead` and `behind`. If counts are unavailable, `stats` is `null`. |
 | `flint worktrees preflight <WORKTREE_ID> [--json]` | Read-only merge forecast with `target_branch`, `target_head`, `merge_check` and exact relative paths in `conflicts`. |
 | `flint worktrees prune [--workspace ID\|PATH] [--apply] [--json]` | Preview all `candidates` and their protection status. Only `--apply` requests removal. The `pruned` array lists confirmed removals by branch. |
-| `flint memory list [--workspace ID\|PATH] [--json]` | Read saved project notes including disabled entries. Each `memories[]` entry contains only `id`, redacted `title`, `pinned` and `enabled`. The table clips titles after 48 Unicode characters. JSON keeps the complete sanitized title. |
+| `flint memory list [--workspace ID\|PATH] [--json]` | Include disabled notes. Each `memories[]` entry contains only `id`, redacted `title`, `pinned` and `enabled`. The table clips titles after 48 Unicode characters. JSON keeps the complete sanitized title. Note bodies are always omitted. An empty list returns 0 with just the table header or an empty array in `memories`. |
 
-Copy a `worktree_id` from the list, for example `flint worktrees preflight 1:chat-2:edit --json`. It identifies the workspace, session and turn, so the command works from any directory. A retained checkout with a deleted chat has a `null` ID and cannot be preflighted.
+Copy a `worktree_id` from the list, for example `flint worktrees preflight 1:chat-2:edit --json`. It identifies the workspace, session and turn, so the command works from any directory. A deleted chat or a masked turn ID yields `null` in the list. Both commands show up to 48 characters of the target branch in the table. Their JSON includes the full sanitized `target_branch` and full `target_head` commit ID.
 
 The forecast includes staged, unstaged and non-ignored untracked files in the task checkout and compares them with the committed local target. It excludes edits in the primary checkout. Line counts (`+N -M`) start at the merge base. Ahead and behind count only commits. A completed forecast exits 0 even with conflicts. Scripts should check `merge_check` for `Clean`, `Conflicts` or `Unavailable`. A clean forecast does not authorize a merge.
 
-Run `flint worktrees prune --workspace 1` to preview. With `--apply`, Flint previews again, discloses each `Eligible` checkout on stderr and approves it individually on the same daemon connection. The daemon rechecks eligibility and keeps branches and commits. `Active`, `Dirty`, `Incomplete`, `Locked` and `Unverified` checkouts are skipped. A failed or unconfirmed approval stops the batch with a nonzero exit. Earlier removals stand. Inspect a new preview before retrying.
+Run `flint worktrees prune --workspace 1` for a read-only preview (`dry_run: true`). **`--apply` authorizes removal without a prompt, including in scripts.** Flint repeats the preview, discloses each `Eligible` checkout on stderr and approves it individually on the same daemon connection. The daemon rechecks eligibility and keeps branches and commits. Flint skips `Active`, `Dirty`, `Incomplete`, `Locked` and `Unverified` checkouts.
+
+A rejected or unconfirmed approval stops the batch. Rejection returns 1 and a lost connection returns 3. Flint reports the number of confirmed removals on stderr and emits no partial JSON on stdout. Earlier removals stand. Inspect a new preview before retrying.
 
 ### Sending, streaming and metering
 

@@ -68,7 +68,7 @@ flint · 本地诊断和统计，其他操作连接当前用户的 flint-daemon
   flint worktrees preflight WORKTREE_ID [--json]
                                             用列表中的 ID 只读预检合入默认分支的冲突
   flint worktrees prune [--workspace ID|PATH] [--apply] [--json]
-                                            默认预览，--apply 逐棵审批回收，保留分支和提交
+                                            默认只读预览，--apply 逐棵批准回收，不再提示，保留分支和提交
   flint memory list [--workspace ID|PATH] [--json]
                                             查看项目记忆的脱敏标题、置顶和启用状态
   flint sessions [--archived] [--before N]  会话和工作区
@@ -1077,7 +1077,10 @@ fn report_message(error: &(dyn std::error::Error + 'static)) -> String {
     message.as_str().unwrap_or_default().to_owned()
 }
 
-fn diagnostic(error: &(dyn std::error::Error + 'static), reporting: bool) -> (u8, String) {
+fn diagnostic(
+    error: &(dyn std::error::Error + 'static),
+    message: fn(&(dyn std::error::Error + 'static)) -> String,
+) -> (u8, String) {
     if let Some(err) = error.downcast_ref::<CliError>() {
         return (err.code, err.message.clone());
     }
@@ -1118,14 +1121,7 @@ fn diagnostic(error: &(dyn std::error::Error + 'static), reporting: bool) -> (u8
         }
         _ => {}
     }
-    (
-        1,
-        if reporting {
-            report_message(error)
-        } else {
-            error.to_string()
-        },
-    )
+    (1, message(error))
 }
 
 fn dispatch(
@@ -1153,20 +1149,20 @@ fn dispatch(
         let _ = writeln!(err, "参数无效。请运行 flint --help");
         return ExitCode::from(ARGUMENT);
     };
-    let reporting = matches!(
-        action,
+    let message = match action {
         Action::Usage(_)
-            | Action::Stats { .. }
-            | Action::Doctor { .. }
-            | Action::Export(_)
-            | Action::List(_)
-            | Action::Project(_)
-            | Action::Show { .. }
-    );
+        | Action::Stats { .. }
+        | Action::Doctor { .. }
+        | Action::Export(_)
+        | Action::List(_)
+        | Action::Show { .. } => report_message,
+        Action::Project(_) => project::message,
+        _ => |error: &(dyn std::error::Error + 'static)| error.to_string(),
+    };
     match execute(action, out, err) {
         Ok(code) => code,
         Err(error) => {
-            let (code, message) = diagnostic(error.as_ref(), reporting);
+            let (code, message) = diagnostic(error.as_ref(), message);
             let _ = writeln!(err, "flint: {message}");
             ExitCode::from(code)
         }

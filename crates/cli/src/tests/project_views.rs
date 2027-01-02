@@ -1,6 +1,9 @@
 //! Adversarial IPC frames that a healthy desktop owner would never send.
 use super::*;
-use flint_protocol::{PruneCandidate, PruneStatus, WorkspaceMemory};
+use flint_protocol::{
+    BackendError, MergeCheck, PruneCandidate, PruneStatus, Workspace, WorkspaceMemory,
+    WorkspaceWorktree, WorktreeStats,
+};
 
 fn options<'a>(args: &[&'a str]) -> project::Options<'a> {
     project::parse(args).expect("project command")
@@ -25,7 +28,7 @@ fn redacts_a_complete_memory_title_before_clipping_in_either_format() -> Result<
                     memories: vec![WorkspaceMemory {
                         id: 3,
                         title: format!("{}{}", "界".repeat(47), concat!("api", "\u{200b}", "_key")),
-                        content: "never print this".into(),
+                        content: "never print this".repeat(4096),
                         pinned: false,
                         enabled: true,
                         updated_at: WireU64(0),
@@ -43,12 +46,116 @@ fn redacts_a_complete_memory_title_before_clipping_in_either_format() -> Result<
     Ok(())
 }
 
+#[test]
+fn implicit_memory_uses_nearest_root_but_relative_selectors_are_exact() -> Result<()> {
+    let here = env::current_dir()?.canonicalize()?;
+    let parent = here.parent().ok_or("parent directory")?;
+    let root = |workspace_id, path: &Path| Workspace {
+        workspace_id,
+        root_path: path.display().to_string(),
+        name: "project".into(),
+        alias: None,
+        cli: None,
+    };
+    for (selector, expected) in [(None, 2), (Some("."), 2), (Some(".."), 1)] {
+        let mut args = vec!["memory", "list", "--json"];
+        if let Some(path) = selector {
+            args.extend(["--workspace", path]);
+        }
+        let mut out = Vec::new();
+        project::run(
+            |command| match command {
+                Command::Sessions { .. } => Ok(Reply::Sessions {
+                    sessions: vec![],
+                    settings: Default::default(),
+                    next_before: None,
+                    workspaces: Some(vec![root(2, &here), root(1, parent)]),
+                }),
+                Command::ListWorkspaceMemories { workspace_id } if *workspace_id == expected => {
+                    Ok(Reply::WorkspaceMemories {
+                        workspace_id: expected,
+                        memories: vec![],
+                    })
+                }
+                _ => panic!("wrong workspace"),
+            },
+            options(&args),
+            &mut out,
+            &mut io::sink(),
+        )?;
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out)?,
+            json!({"workspace_id":expected,"memories":[]})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn inventory_keeps_git_ids_exact_and_never_suggests_a_shortened_turn() -> Result<()> {
+    let mut out = Vec::new();
+    let tree = |turn: &str, n| WorkspaceWorktree {
+        branch: format!("flint/task-{n:024x}"),
+        base_commit: "a".repeat(64),
+        session_id: Some("chat-1".into()),
+        turn_id: Some(turn.into()),
+        title: None,
+        active: true,
+        stats: Some(WorktreeStats {
+            head: "b".repeat(64),
+            dirty_files: 0,
+            insertions: 0,
+            deletions: 0,
+            ahead: 0,
+            behind: 0,
+        }),
+        merge_check: MergeCheck::Clean,
+    };
+    project::run(
+        |_| {
+            Ok(Reply::WorkspaceWorktrees {
+                workspace_id: 1,
+                target_branch: "main".into(),
+                target_head: "c".repeat(64),
+                worktrees: vec![tree("-edit", 1), tree(&"d".repeat(64), 2)],
+                next_after: None,
+            })
+        },
+        options(&["worktrees", "list", "--workspace", "1", "--json"]),
+        &mut out,
+        &mut io::sink(),
+    )?;
+    let data: Value = serde_json::from_slice(&out)?;
+    assert_eq!(data["target_head"], "c".repeat(64));
+    let rows = &data["worktrees"];
+    assert_eq!(rows[0]["stats"]["head"], "b".repeat(64));
+    assert_eq!(rows[0]["active"], true);
+    let id = rows[0]["worktree_id"].as_str().ok_or("id")?;
+    assert_eq!(id, "1:chat-1:-edit");
+    assert!(project::parse(&["worktrees", "preflight", id]).is_some());
+    assert!(rows[1]["worktree_id"].is_null());
+    Ok(())
+}
+
 fn candidate(n: u32, status: PruneStatus) -> PruneCandidate {
     PruneCandidate {
         branch: format!("flint/task-{n:024x}"),
         session_id: Some("chat-1".into()),
         turn_id: Some("edit".into()),
         status,
+    }
+}
+
+fn approval(root: &Path, request_id: String, session: &str, turn: &str, branch: &str) -> Reply {
+    Reply::GitApproval {
+        request_id,
+        operation: "git_discard".into(),
+        target: root.join(branch.replace('/', "-")).display().to_string(),
+        arguments: vec![session.into(), turn.into(), branch.into(), "a".repeat(40)],
+        impact: "remove checkout".into(),
+        risk: "irreversible".into(),
+        expires_at_ms: WireU64(u64::MAX),
+        commits: vec![],
     }
 }
 
@@ -62,8 +169,8 @@ const APPLY: &[&str] = &[
 ];
 
 #[test]
-fn stalled_or_cross_workspace_prune_pages_never_reach_approval() {
-    for second_id in [1, 2] {
+fn stalled_cross_workspace_or_malformed_prune_pages_never_reach_approval() {
+    for case in ["stalled", "workspace", "owner"] {
         let mut calls = 0;
         let mut out = Vec::new();
         let result = project::run(
@@ -90,11 +197,17 @@ fn stalled_or_cross_workspace_prune_pages_never_reach_approval() {
                     })
                 } else {
                     assert_eq!(after.as_ref(), Some(&row.branch));
+                    let mut invalid = candidate(2, PruneStatus::Eligible);
+                    invalid.turn_id = None;
                     Ok(Reply::WorktreePrunePreview {
-                        workspace_id: second_id,
+                        workspace_id: if case == "workspace" { 2 } else { 1 },
                         dry_run: true,
-                        candidates: vec![],
-                        next_after: (second_id == 1).then_some(row.branch),
+                        candidates: if case == "owner" {
+                            vec![invalid]
+                        } else {
+                            vec![]
+                        },
+                        next_after: (case == "stalled").then_some(row.branch),
                     })
                 }
             },
@@ -111,7 +224,7 @@ fn stalled_or_cross_workspace_prune_pages_never_reach_approval() {
 fn prune_skips_protected_entries_and_denies_a_changed_approval_once() -> Result<()> {
     let eligible = candidate(2, PruneStatus::Eligible);
     let branch = &eligible.branch;
-    let path = env::current_dir()?.join(branch.replace('/', "-"));
+    let root = env::current_dir()?;
     let mut calls = 0;
     let mut out = Vec::new();
     let mut err = Vec::new();
@@ -156,21 +269,13 @@ fn prune_skips_protected_entries_and_denies_a_changed_approval_once() -> Result<
                         branch: Some(b),
                         after: None,
                     },
-                ) if b == branch => Ok(Reply::GitApproval {
-                    request_id: "ticket".into(),
-                    operation: "git_discard".into(),
-                    target: path.display().to_string(),
-                    arguments: vec![
-                        "chat-1".into(),
-                        "different-turn".into(),
-                        b.clone(),
-                        "a".repeat(40),
-                    ],
-                    impact: "remove checkout".into(),
-                    risk: "irreversible".into(),
-                    expires_at_ms: WireU64(u64::MAX),
-                    commits: vec![],
-                }),
+                ) if b == branch => Ok(approval(
+                    &root,
+                    "ticket".into(),
+                    "chat-1",
+                    "different-turn",
+                    b,
+                )),
                 (
                     4,
                     Command::ResolveGit {
@@ -188,5 +293,95 @@ fn prune_skips_protected_entries_and_denies_a_changed_approval_once() -> Result<
     assert_eq!(calls, 4);
     assert!(result.is_err() && out.is_empty());
     assert!(String::from_utf8(err)?.contains("已停止"));
+    Ok(())
+}
+
+#[test]
+fn partial_prune_reports_confirmed_count_and_stops_on_rejection_or_disconnect() -> Result<()> {
+    let root = env::current_dir()?;
+    let dirty = "工作树含未提交、未跟踪或忽略文件，不能回收";
+    for (code, expected) in [(1, dirty), (3, "勿重复提交")] {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut calls = 0;
+        let status = crate::dispatch(APPLY, &mut out, &mut err, |action, out, err| {
+            let Action::Project(options) = action else {
+                panic!("project")
+            };
+            project::run(
+                |command| {
+                    calls += 1;
+                    let eligible = |n| candidate(n, PruneStatus::Eligible);
+                    match command {
+                        Command::PruneStaleWorktrees {
+                            dry_run: Some(true),
+                            ..
+                        } if calls == 1 => {
+                            let mut retained = eligible(3);
+                            retained.session_id = None;
+                            retained.turn_id = None;
+                            Ok(Reply::WorktreePrunePreview {
+                                workspace_id: 1,
+                                dry_run: true,
+                                candidates: vec![
+                                    candidate(1, PruneStatus::Active),
+                                    candidate(2, PruneStatus::Dirty),
+                                    retained,
+                                    eligible(4),
+                                    eligible(5),
+                                ],
+                                next_after: None,
+                            })
+                        }
+                        Command::PruneStaleWorktrees {
+                            dry_run: Some(false),
+                            branch: Some(b),
+                            after: None,
+                            ..
+                        } if matches!(calls, 2 | 4) => {
+                            let (session, turn) = if calls == 2 {
+                                assert_eq!(b, &eligible(3).branch);
+                                ("workspace-1", b.as_str())
+                            } else {
+                                assert_eq!(b, &eligible(4).branch);
+                                ("chat-1", "edit")
+                            };
+                            Ok(approval(&root, format!("ticket-{calls}"), session, turn, b))
+                        }
+                        Command::ResolveGit {
+                            request_id,
+                            approved: true,
+                        } if matches!(calls, 3 | 5) => {
+                            assert_eq!(request_id, &format!("ticket-{}", calls - 1));
+                            if calls == 3 {
+                                Ok(Reply::GitResult {
+                                    operation: "git_discard".into(),
+                                    head: "a".repeat(40),
+                                    compare_url: None,
+                                })
+                            } else if code == 1 {
+                                Err(LocalIpcError::Backend(BackendError::Rejected {
+                                    reason: dirty.into(),
+                                }))
+                            } else {
+                                Err(LocalIpcError::Closed)
+                            }
+                        }
+                        _ => panic!("protected checkout, retry or extra approval"),
+                    }
+                },
+                options,
+                out,
+                err,
+            )?;
+            Ok(ExitCode::SUCCESS)
+        });
+        assert_eq!(status, ExitCode::from(code));
+        assert_eq!(calls, 5);
+        assert!(out.is_empty());
+        let err = String::from_utf8(err)?;
+        assert!(err.contains("已确认回收 1 棵") && err.contains(expected));
+        assert!(!err.contains("导出"));
+    }
     Ok(())
 }

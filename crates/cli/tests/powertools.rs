@@ -105,6 +105,20 @@ fn memory_views_resolve_roots_omit_bodies_and_leave_notes_intact() -> Result {
     fs::create_dir_all(&child)?;
     let path = root.to_str().expect("UTF-8");
     invoke(endpoint, &["add-workspace", path], 0);
+    let empty = invoke(endpoint, &["memory", "list", "--workspace", path], 0);
+    assert_eq!(empty.trim_end(), "ID\tPINNED\tENABLED\tTITLE");
+    let absent = root.join("absent");
+    let message = invoke(
+        endpoint,
+        &[
+            "memory",
+            "list",
+            "--workspace",
+            absent.to_str().expect("UTF-8"),
+        ],
+        4,
+    );
+    assert!(message.contains("flint workspaces") && !message.contains(path));
     let mut client = LocalHistoryClient::connect(endpoint)?;
     let title = "界🛠".repeat(30);
     let body = "仅供项目使用的正文";
@@ -168,6 +182,19 @@ fn project_views_do_not_guess_an_unrelated_workspace_or_prune_unmanaged_files() 
     fs::write(&file, "keep")?;
     invoke(endpoint, &["add-workspace", path], 0);
     invoke(endpoint, &["worktrees", "prune", "--apply"], 4);
+    let child = repo.join("src");
+    fs::create_dir(&child)?;
+    invoke(
+        endpoint,
+        &[
+            "worktrees",
+            "prune",
+            "--workspace",
+            child.to_str().expect("child"),
+            "--apply",
+        ],
+        4,
+    );
     let list = invoke(
         endpoint,
         &["worktrees", "list", "--workspace", path, "--json"],
@@ -407,6 +434,8 @@ fn disconnected_commands_keep_stdout_clean_and_doctor_reports_all_checks() -> Re
         &["sessions", "list", "--json"],
         &["sessions", "show", "cha", "--json"],
         &["sessions", "export", "chat-1", "--format", "json"],
+        &["memory", "list", "--workspace", "1", "--json"],
+        &["worktrees", "prune", "--workspace", "1", "--apply"],
     ] {
         let message = invoke(&endpoint, args, 3);
         assert!(message.contains("flint-daemon desktop-serve"));

@@ -203,7 +203,10 @@ check() {
 }
 check '--strict' doctor --json
 check 'list preflight prune' worktrees
+check '--workspace --json' worktrees list
+check '--json' worktrees preflight 1:chat-2:t
 check '--apply --json' worktrees prune --workspace 3
+check 'list' memory
 check '--workspace' memory list --json
 check '--json' sessions show chat-1
 check 'md txt markdown json' sessions export chat-1 --format
@@ -229,7 +232,11 @@ function check
     return 0
 end
 check 'flint doctor --json --' --strict --json
+check 'flint worktrees pr' preflight list
+check 'flint worktrees list --' --workspace --apply
+check 'flint worktrees preflight 1:chat-2:t --' --json --workspace
 check 'flint worktrees prune --json --' --apply --json
+check 'flint memory ' list prune
 check 'flint memory list --' --workspace --apply
 check 'flint sessions show chat-1 --' --json --limit
 check 'flint sessions export chat-1 --format m' md txt
