@@ -78,7 +78,7 @@ final class DaemonTransport {
     }
   }
 
-  Future<HistoryPipe> _open() async {
+  Future<HistoryPipe> _open({void Function(HistoryPipe)? onOpening}) async {
     if (_disposed) throw const PipeDisconnected();
     final pipes = _pipes;
     void track(HistoryPipe pipe) {
@@ -101,9 +101,14 @@ final class DaemonTransport {
     try {
       pipe = await connectProfile(
         profile,
-        onOpening: track,
+        onOpening: (opening) {
+          track(opening);
+          if (!opening.isClosed) onOpening?.call(opening);
+        },
         unixHost: unixHost,
       );
+    } on PipeOpeningCancelled {
+      rethrow;
     } on PipeDisconnected catch (error) {
       // Local commands each open a new handle. Only a failed open signals
       // daemon loss. A lost acknowledgement can be reconciled immediately
@@ -178,7 +183,7 @@ final class DaemonTransport {
     throw const PipeDisconnected();
   }
 
-  Future<HistoryPipe> openPipe() async {
+  Future<HistoryPipe> openPipe({void Function(HistoryPipe)? onOpening}) async {
     // Disconnect clears the control channel before notifying listeners. A
     // synchronous listener may still see 'connected' during that transition.
     if (status.phase != ConnectionPhase.connected ||
@@ -186,7 +191,7 @@ final class DaemonTransport {
             _control?.isClosed != false)) {
       throw const PipeDisconnected();
     }
-    return _open();
+    return _open(onOpening: onOpening);
   }
 
   Future<DesktopReply> _send(DesktopCommand request) async {

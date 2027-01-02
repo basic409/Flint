@@ -259,6 +259,54 @@ void main() {
     expect(hung.killed, isTrue);
   });
 
+  testWidgets('the clipboard deadline includes startup and owns a late child', (
+    tester,
+  ) async {
+    final starting = Completer<Process>();
+    final clipboard = UnixClipboard(start: (_, _) => starting.future);
+    final read = clipboard.readPng(TargetPlatform.macOS);
+    await tester.pump(const Duration(seconds: 2));
+    expect(await read, isNull);
+    final lateChild = _Child(const Stream.empty(), Completer<int>().future);
+    starting.complete(lateChild);
+    await tester.pump();
+    expect(lateChild.killed, isTrue);
+  });
+
+  testWidgets('timeout releases helper streams even after the process exits', (
+    tester,
+  ) async {
+    final output = StreamController<List<int>>();
+    addTearDown(output.close);
+    final child = _Child(output.stream, Future.value(0));
+    final clipboard = UnixClipboard(start: (_, _) async => child);
+    final read = clipboard.readPng(TargetPlatform.macOS);
+    await tester.pump();
+    expect(output.hasListener, isTrue);
+    await tester.pump(const Duration(seconds: 2));
+    expect(await read, isNull);
+    expect(output.hasListener, isFalse);
+    expect(child.killed, isFalse);
+  });
+
+  testWidgets('a closed window discards pending workspace and PNG results', (
+    tester,
+  ) async {
+    final window = UnixWindow(platform: TargetPlatform.linux);
+    final picker = Completer<String>();
+    final clipboard = Completer<Uint8List>();
+    messenger.setMockMethodCallHandler(channel, (call) {
+      return call.method == 'pickWorkspace' ? picker.future : clipboard.future;
+    });
+    final path = window.pickWorkspace();
+    final png = window.readClipboardPng();
+    window.dispose();
+    picker.complete('/tmp/project');
+    clipboard.complete(_png);
+    expect(await path, isNull);
+    expect(await png, isNull);
+  });
+
   test('single instance fails open without a trusted private store', () async {
     final instance = UnixDesktopInstance.acquire(
       home: 'relative',

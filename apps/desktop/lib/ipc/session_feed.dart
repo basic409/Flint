@@ -11,8 +11,17 @@ final class SessionFeed {
 
   final String endpoint;
   final HistoryPipeOpener? openPipe;
-  Future<HistoryPipe> connect({void Function(HistoryPipe)? onOpening}) =>
-      openPipe?.call() ?? HistoryPipe.connect(endpoint, onOpening: onOpening);
+  Future<HistoryPipe> connect({void Function(HistoryPipe)? onOpening}) {
+    final open = openPipe;
+    if (open == null) {
+      return HistoryPipe.connect(endpoint, onOpening: onOpening);
+    }
+    if (open is CancellableHistoryPipeOpener) {
+      return open(onOpening: onOpening);
+    }
+    return open();
+  }
+
   SessionCursor _cursor;
   SessionCursor get cursor => _cursor;
   HistoryPipe? _active;

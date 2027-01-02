@@ -17,6 +17,12 @@ base class PipeDisconnected implements Exception {
   String toString() => '与后台服务的连接已断开，请重试。';
 }
 
+/// Closing an opening subscription is local to its owner. It does not
+/// indicate that other connections to the same daemon should be torn down.
+final class PipeOpeningCancelled extends PipeDisconnected {
+  const PipeOpeningCancelled();
+}
+
 final class DesktopDaemonMismatch extends PipeDisconnected {
   const DesktopDaemonMismatch();
 
@@ -39,13 +45,16 @@ final class DesktopDaemonPermissionDenied extends PipeDisconnected {
 }
 
 typedef HistoryPipeOpener = Future<HistoryPipe> Function();
+typedef CancellableHistoryPipeOpener = Future<HistoryPipe> Function({
+  void Function(HistoryPipe)? onOpening,
+});
 
 const int maxIpcFrameBytes = 16 * 1024 * 1024;
 const int maxIpcRequestBytes = 1024;
 const int maxDesktopIpcRequestBytes = 400 * 1024;
 // DomainSocket::validate rejects 100 bytes and above on both Unix targets.
 const int maxUnixEndpointBytes = 99;
-const _ioTimeout = Duration(seconds: 5);
+const ipcIoTimeout = Duration(seconds: 5);
 
 Uint8List encodeLengthFrame(
   List<int> payload, {
@@ -64,6 +73,10 @@ Uint8List encodeLengthFrame(
   return frame;
 }
 
+final class _TruncatedFrame extends FormatException {
+  const _TruncatedFrame() : super('Truncated frame');
+}
+
 final class LengthFrameDecoder {
   LengthFrameDecoder({this.maxBytes = maxIpcFrameBytes}) : _response = false {
     _validateFrameBudget(maxBytes);
@@ -74,58 +87,73 @@ final class LengthFrameDecoder {
   final bool _response;
   final int maxBytes;
   final Uint8List _header = Uint8List(4);
-  int _headerLength = 0;
-  int? _expectedLength;
-  int _payloadLength = 0;
+  int _offset = 0;
   Uint8List? _payload;
 
   List<Uint8List> add(Iterable<int> chunk, {bool singleFrame = false}) {
     final frames = <Uint8List>[];
-    for (final byte in chunk) {
-      if (byte < 0 || byte > 255) {
-        throw const FormatException('Invalid frame byte');
-      }
-      if (_expectedLength == null) {
-        if (singleFrame && frames.isNotEmpty) {
-          throw const FormatException('Unexpected response frame');
+    if (chunk is Uint8List) {
+      read(chunk, frames.add, maxFrames: singleFrame ? 1 : null);
+    } else {
+      // Do not materialize a lazy input before validating its length prefix.
+      final input = Uint8List(1);
+      for (final byte in chunk) {
+        if (byte < 0 || byte > 255) {
+          throw const FormatException('Invalid frame byte');
         }
-        _header[_headerLength++] = byte;
-        if (_headerLength == _header.length) {
-          _headerLength = 0;
-          final length = _response
-              ? historyFrameLength(_header)
-              : ByteData.sublistView(_header).getUint32(0, Endian.big);
-          if (length == 0 || length > maxBytes) {
-            throw const FormatException('Invalid frame length');
-          }
-          _expectedLength = length;
-          _payloadLength = 0;
-          _payload = Uint8List(length);
-        }
-        continue;
-      }
-
-      _payload![_payloadLength++] = byte;
-      if (_payloadLength == _expectedLength) {
-        frames.add(_payload!);
-        _expectedLength = null;
-        _payloadLength = 0;
-        _payload = null;
+        input[0] = byte;
+        read(
+          input,
+          frames.add,
+          maxFrames: singleFrame ? 1 - frames.length : null,
+        );
       }
     }
     return frames;
   }
 
+  /// Deliver in wire order so a bad later frame cannot undo an earlier reply.
+  /// Only requests already outstanding can authorize bytes in this chunk.
+  void read(Uint8List chunk, void Function(Uint8List) emit, {int? maxFrames}) {
+    var start = 0;
+    while (start < chunk.length) {
+      if (maxFrames != null && maxFrames <= 0) {
+        throw const FormatException('Unexpected response frame');
+      }
+      final target = _payload ?? _header;
+      final count = (chunk.length - start).clamp(0, target.length - _offset);
+      target.setRange(_offset, _offset + count, chunk, start);
+      start += count;
+      _offset += count;
+      if (_offset < target.length) return;
+      _offset = 0;
+      if (_payload == null) {
+        final length = _response
+            ? historyFrameLength(_header)
+            : ByteData.sublistView(_header).getUint32(0, Endian.big);
+        if (length == 0 || length > maxBytes) {
+          throw const FormatException('Invalid frame length');
+        }
+        _payload = Uint8List(length);
+        continue;
+      }
+      _payload = null;
+      if (maxFrames != null) maxFrames--;
+      if (maxFrames == 0 && start < chunk.length) {
+        throw const FormatException('Unexpected response frame');
+      }
+      emit(target);
+    }
+  }
+
   void finish() {
-    if (_headerLength != 0 || _expectedLength != null) {
-      throw const FormatException('Truncated frame');
+    if (_offset != 0 || _payload != null) {
+      throw const _TruncatedFrame();
     }
   }
 
   void reset() {
-    _headerLength = 0;
-    _expectedLength = null;
-    _payloadLength = 0;
+    _offset = 0;
     _payload = null;
   }
 }
@@ -224,11 +252,14 @@ abstract base class HistoryPipe {
         if (first case (SendPort cancel,)) {
           opening = _NativeHistoryPipe(replies, cancel);
           onOpening?.call(opening);
-          if (opening.isClosed) throw const PipeDisconnected();
+          if (opening.isClosed) throw const PipeOpeningCancelled();
           continue;
         }
+        // An isolate exit delivers null, not a stream done event.
+        if (first == null) throw const PipeDisconnected();
         if (first is SendPort) {
           final pipe = opening ?? _NativeHistoryPipe(replies);
+          if (pipe.isClosed) throw const PipeOpeningCancelled();
           pipe._requests = first;
           return pipe;
         }
@@ -239,7 +270,8 @@ abstract base class HistoryPipe {
           throw StateError('History worker failed to start');
         }
       }
-      throw const PipeDisconnected();
+      // The owner cancelled the reply iterator while waiting for the dial.
+      throw const PipeOpeningCancelled();
     } catch (_) {
       await opening?.close();
       port.close();
@@ -452,6 +484,10 @@ void _serve((String, SendPort, UnixSocketHost?) init) async {
     }
   } on PipeDisconnected catch (error) {
     output.send(error);
+  } on _TruncatedFrame {
+    // EOF mid-reply loses the connection, just like a short native read or
+    // loopback EOF. Resume subscriptions only from their accepted cursor.
+    output.send(const PipeDisconnected());
   } on FormatException {
     output.send(const FormatException('Invalid history frame'));
   } finally {
@@ -497,7 +533,7 @@ final class UnixSocketPipe implements _HistoryTransport {
       await Future.wait<void>([
         reply.future,
         _write(request),
-      ], eagerError: true).timeout(_ioTimeout);
+      ], eagerError: true).timeout(ipcIoTimeout);
       return decodeIpcResponse(request, await reply.future);
     } on FormatException catch (error) {
       _fail(error);
@@ -580,14 +616,19 @@ Object decodeIpcResponse(Object request, Uint8List payload) {
     throw const FormatException('Invalid response length');
   }
   if (payload.first > 1) throw const FormatException('Unknown frame status');
-  final value = jsonDecode(utf8.decode(Uint8List.sublistView(payload, 1)));
-  if (payload.first == 1) return BackendError.fromJson(value);
-  return switch (request) {
-    DesktopCommand() => DesktopReply.fromJson(value),
-    HistoryQuery() => HistoryPage.fromJson(value),
-    Subscribe() || EventQuery() => EventPage.fromJson(value),
-    _ => throw const FormatException('Unknown request type'),
-  };
+  try {
+    final value = jsonDecode(utf8.decode(Uint8List.sublistView(payload, 1)));
+    if (payload.first == 1) return BackendError.fromJson(value);
+    return switch (request) {
+      DesktopCommand() => DesktopReply.fromJson(value),
+      HistoryQuery() => HistoryPage.fromJson(value),
+      Subscribe() || EventQuery() => EventPage.fromJson(value),
+      _ => throw const FormatException('Unknown request type'),
+    };
+  } on FormatException {
+    // UTF-8 and JSON parsers can attach the original response to the error.
+    throw const FormatException('Invalid history frame');
+  }
 }
 
 final class _WindowsPipe implements _HistoryTransport {

@@ -70,7 +70,7 @@ final class UnixSocketConnection {
         _connect(path),
         _cancelled.future.then<Socket>((_) => throw const PipeDisconnected()),
       ]).timeout(
-        _ioTimeout,
+        ipcIoTimeout,
         onTimeout: () {
           cancel();
           throw const PipeDisconnected();
@@ -107,11 +107,12 @@ final class UnixSocketConnection {
 
   void _checkPermissions(String path) {
     const denied = DesktopDaemonPermissionDenied();
-    final parent = path.substring(0, path.lastIndexOf('/'));
-    _checkPrivateDirectory(parent, _host);
+    final separator = path.lastIndexOf('/');
+    final parent = _checkPrivateDirectory(path.substring(0, separator), _host);
     const socketMode = 0x180; // 0600
     if (_type(path, _host) != FileSystemEntityType.unixDomainSock ||
-        _host.mode(path) != socketMode) {
+        _host.mode(path) != socketMode ||
+        _host.resolve(path) != '$parent${path.substring(separator)}') {
       throw denied;
     }
   }
@@ -121,7 +122,11 @@ final class UnixSocketConnection {
 /// canonical, private store as the IPC socket.
 String validateUnixPrivateDirectory(String directory) {
   validateUnixEndpoint(directory);
-  return _checkPrivateDirectory(directory, const UnixSocketHost());
+  try {
+    return _checkPrivateDirectory(directory, const UnixSocketHost());
+  } on FileSystemException catch (error) {
+    throw _unixFileError(error.osError?.errorCode);
+  }
 }
 
 String _checkPrivateDirectory(String parent, UnixSocketHost host) {

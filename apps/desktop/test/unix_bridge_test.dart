@@ -71,6 +71,14 @@ class _LateHost extends _Host {
   Future<ConnectionTask<Socket>> startConnect(String path) => task.future;
 }
 
+class _DeniedHost extends _Host {
+  _DeniedHost() : super(0);
+
+  @override
+  String resolve(String path) =>
+      throw FileSystemException('stat', path, const OSError('access', 13));
+}
+
 class _Socket extends Fake implements Socket {
   int destroys = 0;
   @override
@@ -177,7 +185,9 @@ void main() {
       _Host(0)..resolved['/tmp/.flint'] = '/elsewhere',
       _Host(0)..types[path] = FileSystemEntityType.link,
       _Host(0)..types[path] = FileSystemEntityType.file,
-      _Host(0)..modes[path] = 0x580,
+      _Host(0)..resolved[path] = '/elsewhere/history.sock',
+      for (final mode in [0x100, 0x181, 0x184, 0x1a0, 0x1c0, 0x580])
+        _Host(0)..modes[path] = mode,
       _Host(0)..modes['/tmp/.flint'] = 0x1ed,
     ]) {
       await expectLater(UnixSocketConnection(host).open(path), denied);
@@ -192,6 +202,43 @@ void main() {
     expect(const DesktopDaemonMissing().toString(), contains('已启动'));
     expect(const DesktopDaemonPermissionDenied().toString(), contains('权限'));
     expect(const PipeDisconnected().toString(), contains('断开'));
+  });
+
+  test('filesystem failures expose a fixed message without the path', () async {
+    final host = _DeniedHost();
+    await expectLater(
+      UnixSocketConnection(host).open(path),
+      throwsA(
+        isA<DesktopDaemonPermissionDenied>().having(
+          (error) => error.toString(),
+          'message',
+          isNot(contains('/tmp')),
+        ),
+      ),
+    );
+    expect(host.starts, 0);
+  });
+
+  testWidgets('dial timeout cancels once and discards a late socket', (
+    tester,
+  ) async {
+    final host = _LateHost();
+    final socket = _Socket();
+    final delivery = Completer<Socket>();
+    var cancellations = 0;
+    host.task.complete(
+      ConnectionTask.fromSocket(delivery.future, () => cancellations++),
+    );
+    final dial = UnixSocketConnection(host);
+    final result = expectLater(dial.open(path), disconnected);
+    await tester.pump();
+    await tester.pump(ipcIoTimeout);
+    await result;
+    dial.cancel();
+    expect(cancellations, 1);
+    delivery.complete(socket);
+    await tester.pump();
+    expect(socket.destroys, 1);
   });
 
   test(
@@ -234,7 +281,8 @@ void main() {
     final host = _Host(server.port, isMacOS: true)
       ..types['/tmp'] = FileSystemEntityType.link
       ..resolved['/tmp'] = '/private/tmp'
-      ..resolved['/tmp/.flint'] = '/private/tmp/.flint';
+      ..resolved['/tmp/.flint'] = '/private/tmp/.flint'
+      ..resolved[path] = '/private$path';
     final pipe = await DaemonTransport.connectProfile(
       DaemonEndpointProfile.local,
       unixHost: host,
@@ -294,7 +342,7 @@ void main() {
     },
   );
 
-  test('a dropped subscription resumes at the last accepted cursor', () async {
+  test('partial EOF resumes at the last accepted cursor', () async {
     final requests = <Map<String, dynamic>>[];
     final transport = await _bridge((peer, request) {
       requests.add(request);
@@ -307,7 +355,8 @@ void main() {
             testFrame(EventPage(head: WireU64('1'), events: [_event(1)])),
           );
         case 3:
-          peer.destroy();
+          peer.add([...testHeader(12), 0, 123]);
+          unawaited(peer.close());
         case 5:
           peer.add(
             testFrame(
@@ -391,6 +440,53 @@ void main() {
         await Future<void>.delayed(const Duration(milliseconds: 10));
       }
       expect(server.peers, isEmpty);
+    },
+  );
+
+  test(
+    'closing an opening profile feed leaves the daemon connection active',
+    () async {
+      final ready = Completer<void>();
+      late DaemonTransport transport;
+      transport = await _bridge(
+        (peer, request) => peer.add(testFrame(_catalog)),
+        onChanged: () {
+          if (transport.status.phase == ConnectionPhase.connected) {
+            ready.complete();
+          }
+        },
+      );
+      transport.supervisor.reconnectNow();
+      await ready.future.timeout(ipcIoTimeout);
+      late SessionFeed feed;
+      late HistoryPipe opening;
+      feed = SessionFeed(
+        HistoryPipe.desktop,
+        const SessionCursor(sessionId: 's'),
+        openPipe: ({void Function(HistoryPipe)? onOpening}) =>
+            transport.openPipe(
+              onOpening: (pipe) {
+                opening = pipe;
+                onOpening?.call(pipe);
+                unawaited(feed.close());
+                expect(pipe.isClosed, isTrue);
+              },
+            ),
+      );
+      addTearDown(feed.close);
+      await feed
+          .follow(
+            synchronize: (_) => fail('Closed feed synchronized'),
+            accept: (_) => fail('Closed feed received data'),
+            disconnected: () => fail('Closed feed scheduled a retry'),
+          )
+          .timeout(ipcIoTimeout);
+      expect(opening.isClosed, isTrue);
+      expect(transport.status.phase, ConnectionPhase.connected);
+      expect(
+        await transport.command(const DesktopCommandSessions()),
+        isA<DesktopReplySessions>(),
+      );
     },
   );
 

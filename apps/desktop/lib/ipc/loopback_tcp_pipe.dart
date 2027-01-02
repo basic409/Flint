@@ -12,15 +12,12 @@ import 'remote_profiles.dart';
 final class LoopbackTcpPipe extends HistoryPipe {
   LoopbackTcpPipe._();
 
-  static const _timeout = Duration(seconds: 5);
   ConnectionTask<Socket>? _connecting;
   Socket? _socket;
   StreamSubscription<Uint8List>? _input;
   final _pending = Queue<({Object request, Completer<Object> reply})>();
   Timer? _deadline;
-  final _header = Uint8List(4);
-  Uint8List? _body;
-  int _offset = 0;
+  final _decoder = LengthFrameDecoder.history();
 
   static Future<LoopbackTcpPipe> connect(
     DaemonEndpointProfile profile, {
@@ -33,7 +30,7 @@ final class LoopbackTcpPipe extends HistoryPipe {
       if (pipe.isClosed) throw const PipeDisconnected();
       // Own the deadline so teardown cancels it even while startConnect is
       // still waiting to return a cancellable task. _open owns late delivery.
-      pipe._deadline = Timer(_timeout, pipe.close);
+      pipe._deadline = Timer(ipcIoTimeout, pipe.close);
       await Future.any([pipe._open(address, profile.port!), pipe.done]);
       if (pipe.isClosed) throw const PipeDisconnected();
       pipe._deadline?.cancel();
@@ -81,7 +78,7 @@ final class LoopbackTcpPipe extends HistoryPipe {
 
     final reply = Completer<Object>();
     _pending.add((request: message, reply: reply));
-    _deadline ??= Timer(_timeout, close);
+    _deadline ??= Timer(ipcIoTimeout, close);
     try {
       // Enqueue and write atomically with respect to other callers.
       socket.add(frame);
@@ -92,54 +89,29 @@ final class LoopbackTcpPipe extends HistoryPipe {
   }
 
   void _read(Uint8List chunk) {
-    var start = 0;
-    while (!isClosed && start < chunk.length) {
-      if (_pending.isEmpty) {
-        unawaited(close());
-        return;
+    if (isClosed) return;
+    try {
+      _decoder.read(chunk, _respond, maxFrames: _pending.length);
+    } on Object {
+      if (_pending.isNotEmpty) {
+        _pending.removeFirst().reply.completeError(
+          const FormatException('Invalid history frame'),
+        );
       }
-      final target = _body ?? _header;
-      final count = (chunk.length - start).clamp(0, target.length - _offset);
-      target.setRange(_offset, _offset + count, chunk, start);
-      start += count;
-      _offset += count;
-      if (_offset < target.length) return;
-      _offset = 0;
-      if (_body == null) {
-        try {
-          _body = Uint8List(historyFrameLength(_header));
-        } on FormatException {
-          _invalidFrame();
-          return;
-        }
-        continue;
-      }
-
-      _body = null;
-      final head = _pending.first;
-      final Object result;
-      try {
-        result = decodeIpcResponse(head.request, target);
-      } on Object {
-        _invalidFrame();
-        return;
-      }
-      _pending.removeFirst();
-      _deadline?.cancel();
-      _deadline = _pending.isEmpty ? null : Timer(_timeout, close);
-      if (result is BackendError) {
-        head.reply.completeError(result);
-      } else {
-        head.reply.complete(result);
-      }
+      unawaited(close());
     }
   }
 
-  void _invalidFrame() {
-    _pending.removeFirst().reply.completeError(
-      const FormatException('Invalid history frame'),
-    );
-    unawaited(close());
+  void _respond(Uint8List payload) {
+    final result = decodeIpcResponse(_pending.first.request, payload);
+    final head = _pending.removeFirst();
+    _deadline?.cancel();
+    _deadline = _pending.isEmpty ? null : Timer(ipcIoTimeout, close);
+    if (result is BackendError) {
+      head.reply.completeError(result);
+    } else {
+      head.reply.complete(result);
+    }
   }
 
   @override
@@ -148,7 +120,7 @@ final class LoopbackTcpPipe extends HistoryPipe {
     _deadline = null;
     _connecting?.cancel();
     _connecting = null;
-    _body = null;
+    _decoder.reset();
     while (_pending.isNotEmpty) {
       _pending.removeFirst().reply.completeError(const PipeDisconnected());
     }

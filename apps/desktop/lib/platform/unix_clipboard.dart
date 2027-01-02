@@ -94,31 +94,62 @@ final class UnixClipboard {
 
   Future<Uint8List?> _read(String executable, List<String> args) async {
     Process? child;
-    try {
-      final process = child = await _start(executable, args);
+    StreamSubscription<void>? output;
+    StreamSubscription<List<int>>? errors;
+    var finished = false;
+
+    Future<Uint8List?> run() async {
+      final process = await _start(executable, args);
+      // Process.start can complete after this read has already timed out.
+      if (finished) {
+        _kill(process);
+        return null;
+      }
+      child = process;
       final buffer = BytesBuilder(copy: false);
+      output = process.stdout
+          .map<void>((chunk) {
+            if (chunk.length > maxClipboardPngBytes - buffer.length) {
+              throw const FormatException('剪贴板图片超过 10 MiB 上限。');
+            }
+            buffer.add(chunk);
+          })
+          .listen(null);
+      errors = process.stderr.listen(null);
       await Future.wait<void>([
         process.stdin.close(),
-        process.stderr.drain<void>(),
-        process.stdout.forEach((chunk) {
-          if (chunk.length > maxClipboardPngBytes - buffer.length) {
-            throw const FormatException('剪贴板图片超过 10 MiB 上限。');
-          }
-          buffer.add(chunk);
-        }),
+        output!.asFuture<void>(),
+        errors!.asFuture<void>(),
         process.exitCode.then((code) {
           child = null;
           if (code != 0) throw ProcessException(executable, args, '', code);
         }),
-      ], eagerError: true).timeout(const Duration(seconds: 2));
+      ], eagerError: true);
       return clipboardPng(buffer.takeBytes());
+    }
+
+    try {
+      return await run().timeout(const Duration(seconds: 2));
     } on Exception {
       // Missing utility, no graphical session, empty clipboard or timeout.
       return null;
     } on UnsupportedError {
       return null;
     } finally {
+      finished = true;
+      _kill(child);
+      output?.cancel().ignore();
+      errors?.cancel().ignore();
+    }
+  }
+
+  static void _kill(Process? child) {
+    try {
       child?.kill(ProcessSignal.sigkill);
+    } on ProcessException {
+      // The helper may have already exited.
+    } on UnsupportedError {
+      // Optional process support can disappear during shutdown.
     }
   }
 }

@@ -29,7 +29,8 @@ final class UnixWindow with WidgetsBindingObserver {
 
   Future<String?> pickWorkspace() async {
     final path = await _optional('pickWorkspace');
-    if (path is! String ||
+    if (_disposed ||
+        path is! String ||
         !path.startsWith('/') ||
         path.contains(RegExp(r'[\x00-\x1f\x7f-\x9f]')) ||
         path != '/' &&
@@ -41,8 +42,10 @@ final class UnixWindow with WidgetsBindingObserver {
 
   Future<Uint8List?> readClipboardPng() async {
     final result = await _optional('readClipboardImage');
-    if (result != null || _disposed) return clipboardPng(result);
-    return _clipboard.readPng(_platform);
+    if (_disposed) return null;
+    if (result != null) return clipboardPng(result);
+    final png = await _clipboard.readPng(_platform);
+    return _disposed ? null : png;
   }
 
   /// Register with Flutter's existing dispatcher. Do not replace its handler.
