@@ -11,6 +11,10 @@ use std::{
 
 pub mod ask;
 pub mod codex;
+pub mod process_group;
+pub mod sandbox;
+pub use process_group::SandboxCapability;
+pub use sandbox::{SandboxConfig, SandboxMode, SandboxPlan};
 
 #[cfg(unix)]
 mod posix;
