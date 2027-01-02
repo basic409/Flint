@@ -19,6 +19,15 @@ String _string(Object? value) =>
     ? value
     : _invalid('Unicode text');
 
+final _invalidPluginChar = RegExp(r'[^a-zA-Z0-9_-]');
+String _pluginDirName(Object? value) =>
+    value is String &&
+        value.isNotEmpty &&
+        value.length <= 64 &&
+        !_invalidPluginChar.hasMatch(value)
+    ? value
+    : _invalid('plugin directory ID');
+
 bool _boolean(Object? value) => value is bool ? value : _invalid('bool');
 
 int _u8(Object? value) =>
@@ -2036,9 +2045,20 @@ final class PluginInfo {
     required this.mcp,
   });
   factory PluginInfo.fromJson(Object? value) {
-    final json = _object(value);
+    final json = _object(value, const {
+      'dir_name',
+      'name',
+      'scope',
+      'shadows_global',
+      'enabled',
+      'enabled_override',
+      'hooks',
+      'skills',
+      'rules',
+      'mcp',
+    });
     return PluginInfo(
-      dirName: _string(json['dir_name']),
+      dirName: _pluginDirName(json['dir_name']),
       name: _string(json['name']),
       scope: PluginScope.fromJson(json['scope']),
       shadowsGlobal: _boolean(json['shadows_global']),
@@ -2051,7 +2071,7 @@ final class PluginInfo {
     );
   }
   Map<String, Object?> toJson() => {
-    'dir_name': _string(dirName),
+    'dir_name': _pluginDirName(dirName),
     'name': _string(name),
     'scope': scope.toJson(),
     'shadows_global': _boolean(shadowsGlobal),
@@ -2069,7 +2089,7 @@ final class PluginDiagnostic {
   final String reason;
   const PluginDiagnostic({required this.path, required this.reason});
   factory PluginDiagnostic.fromJson(Object? value) {
-    final json = _object(value);
+    final json = _object(value, const {'path', 'reason'});
     return PluginDiagnostic(
       path: _string(json['path']),
       reason: _string(json['reason']),
@@ -2577,18 +2597,23 @@ final class DesktopCommandListPlugins extends DesktopCommand {
 final class DesktopCommandSetPluginEnabled extends DesktopCommand {
   final String dirName;
   final bool? enabled;
-  const DesktopCommandSetPluginEnabled({required this.dirName, this.enabled});
+  const DesktopCommandSetPluginEnabled({
+    required this.dirName,
+    required this.enabled,
+  });
   factory DesktopCommandSetPluginEnabled._decode(Object? value) {
     final json = _object(value, const {'type', 'dir_name', 'enabled'});
     return DesktopCommandSetPluginEnabled(
-      dirName: _string(json['dir_name']),
-      enabled: _optional(json['enabled'], _boolean),
+      dirName: _pluginDirName(json['dir_name']),
+      enabled: json.containsKey('enabled')
+          ? _optional(json['enabled'], _boolean)
+          : _invalid('enabled'),
     );
   }
   @override
   Map<String, Object?> toJson() => {
     'type': 'SetPluginEnabled',
-    'dir_name': _string(dirName),
+    'dir_name': _pluginDirName(dirName),
     'enabled': _optional(enabled, _boolean),
   };
 }

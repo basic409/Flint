@@ -31,7 +31,7 @@ DesktopReplyPlugins _inventory({bool? enabled, bool global = false}) =>
       diagnostics: const [
         PluginDiagnostic(
           path: '.flint/plugins/broken/plugin.json',
-          reason: 'invalid JSON at line 3, column 2',
+          reason: 'JSON 格式错误，请检查第 3 行、第 2 列。',
         ),
       ],
     );
@@ -44,6 +44,21 @@ Future<void> _open(
 }) async {
   await tester.binding.setSurfaceSize(Size(narrow ? 740 : 1100, 800));
   addTearDown(() => tester.binding.setSurfaceSize(null));
+  await _mount(
+    tester,
+    command,
+    activeId: hasWorkspace ? 7 : null,
+    narrow: narrow,
+  );
+  await _tap(tester, '插件');
+}
+
+Future<void> _mount(
+  WidgetTester tester,
+  Future<DesktopReply> Function(DesktopCommand) command, {
+  required int? activeId,
+  bool narrow = false,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       theme: buildFlintTheme(narrow ? Brightness.dark : Brightness.light),
@@ -56,8 +71,8 @@ Future<void> _open(
             leftWidth: 248,
             rightWidth: 300,
           ),
-          workspaces: hasWorkspace ? _projects : const [],
-          activeWorkspaceId: hasWorkspace ? 7 : null,
+          workspaces: activeId == null ? const [] : _projects,
+          activeWorkspaceId: activeId,
           dark: narrow,
           onToggleTheme: () {},
           onCommand: command,
@@ -68,7 +83,6 @@ Future<void> _open(
     ),
   );
   await tester.pumpAndSettle();
-  await _tap(tester, '插件');
 }
 
 Future<void> _tap(WidgetTester tester, String text) async {
@@ -97,7 +111,7 @@ void main() {
         'Rules 2',
         'MCP 0',
         '.flint/plugins/broken/plugin.json',
-        'invalid JSON at line 3, column 2',
+        'JSON 格式错误，请检查第 3 行、第 2 列。',
       ]) {
         expect(find.text(text), findsOneWidget);
       }
@@ -135,8 +149,16 @@ void main() {
 
       final toggle = find.byType(FlintSwitch);
       expect(tester.widget<FlintSwitch>(toggle).value, isFalse);
+      final refresh = tester.widget<FlintButton>(
+        find.ancestor(of: find.text('刷新'), matching: find.byType(FlintButton)),
+      );
       await tester.tap(toggle);
+      await tester.tap(toggle);
+      // The previous frame's controls can fire before disabled buttons rebuild.
+      refresh.onPressed!();
       await tester.pump();
+      expect(changes, [true]);
+      expect(reads, 1);
       expect(tester.widget<FlintSwitch>(toggle).onChanged, isNull);
       expect(tester.widget<FlintSwitch>(toggle).value, isFalse);
       pending.complete(const DesktopReplyAccepted());
@@ -145,6 +167,7 @@ void main() {
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       expect(tester.widget<FlintSwitch>(toggle).value, isFalse);
+      expect(find.text('恢复默认'), findsOneWidget);
       await tester.tap(toggle);
       await tester.pumpAndSettle();
       await _tap(tester, '恢复默认');
@@ -154,6 +177,82 @@ void main() {
       expect(find.text('恢复默认'), findsNothing);
     },
   );
+
+  testWidgets('ignores stale successes and errors after switching projects', (
+    tester,
+  ) async {
+    final requests = <Completer<DesktopReply>>[];
+    final ids = <int?>[];
+    Future<DesktopReply> command(DesktopCommand cmd) {
+      ids.add((cmd as DesktopCommandListPlugins).workspaceId);
+      requests.add(Completer<DesktopReply>());
+      return requests.last.future;
+    }
+
+    await _open(tester, command);
+    await _mount(tester, command, activeId: 3);
+    await _mount(tester, command, activeId: null);
+    expect(ids, [7, 3, null]);
+    requests[0].complete(_inventory());
+    await tester.pumpAndSettle();
+    expect(find.text('正在读取插件…'), findsOneWidget);
+    expect(find.byType(FlintSwitch), findsNothing);
+    requests[2].complete(_inventory(global: true));
+    await tester.pumpAndSettle();
+    requests[1].completeError(const BackendErrorRejected(reason: '旧请求失败'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('旧请求失败'), findsNothing);
+    expect(find.text('共享样式'), findsOneWidget);
+    expect(find.text('项目样式'), findsNothing);
+  });
+
+  testWidgets(
+    'a new project reads shared overrides only after the write settles',
+    (tester) async {
+      final pending = Completer<DesktopReply>();
+      final ids = <int?>[];
+      Future<DesktopReply> command(DesktopCommand cmd) async {
+        if (cmd is DesktopCommandSetPluginEnabled) return pending.future;
+        ids.add((cmd as DesktopCommandListPlugins).workspaceId);
+        return _inventory(enabled: pending.isCompleted ? true : null);
+      }
+
+      await _open(tester, command);
+      await tester.tap(find.byType(FlintSwitch));
+      await _mount(tester, command, activeId: 3);
+      expect(ids, [7]);
+      expect(find.byType(FlintSwitch), findsNothing);
+      pending.complete(const DesktopReplyAccepted());
+      await tester.pumpAndSettle();
+      expect(ids, [7, 3]);
+      expect(find.text('服务端'), findsOneWidget);
+      expect(
+        tester.widget<FlintSwitch>(find.byType(FlintSwitch)).value,
+        isTrue,
+      );
+      expect(find.text('恢复默认'), findsOneWidget);
+    },
+  );
+
+  testWidgets('a failed reload after saving hides stale controls until retry', (
+    tester,
+  ) async {
+    var reads = 0;
+    await _open(tester, (cmd) async {
+      if (cmd is DesktopCommandSetPluginEnabled) {
+        return const DesktopReplyAccepted();
+      }
+      if (++reads == 2) throw StateError('internal details');
+      return _inventory(enabled: reads == 1 ? null : true);
+    });
+    await tester.tap(find.byType(FlintSwitch));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('偏好已保存'), findsOneWidget);
+    expect(find.textContaining('internal details'), findsNothing);
+    expect(find.byType(FlintSwitch), findsNothing);
+    await _tap(tester, '刷新');
+    expect(find.text('恢复默认'), findsOneWidget);
+  });
 
   testWidgets(
     'global-only mode recovers from errors without claiming a failed write succeeded',

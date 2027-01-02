@@ -18,6 +18,12 @@ String _string(Object? value) => value is String && !_unpairedSurrogate.hasMatch
     ? value
     : _invalid('Unicode text');
 
+final _invalidPluginChar = RegExp(r'[^a-zA-Z0-9_-]');
+String _pluginDirName(Object? value) =>
+    value is String && value.isNotEmpty && value.length <= 64 && !_invalidPluginChar.hasMatch(value)
+        ? value
+        : _invalid('plugin directory ID');
+
 bool _boolean(Object? value) => value is bool ? value : _invalid('bool');
 
 int _u8(Object? value) => value is int && 0 <= value && value <= 255

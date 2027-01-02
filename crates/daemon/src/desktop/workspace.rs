@@ -159,9 +159,17 @@ pub(super) fn list_plugins(owner: &ExecutionWorker, id: Option<u32>) -> Result<D
                         .and_then(|p| issue.path.strip_prefix(p).ok())
                 })
                 .unwrap_or(Path::new("plugins"));
+            // An invalid directory name can itself contain arbitrary text.
+            let path = if issue.reason == "invalid plugin directory name" {
+                path.parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or(path)
+            } else {
+                path
+            };
             PluginDiagnostic {
-                path: path.to_string_lossy().replace('\\', "/"),
-                reason: issue.reason,
+                path: super::redact(&path.to_string_lossy().replace('\\', "/"), &[]),
+                reason: plugin_diagnostic_reason(&issue.reason),
             }
         })
         .collect();
@@ -169,6 +177,45 @@ pub(super) fn list_plugins(owner: &ExecutionWorker, id: Option<u32>) -> Result<D
         plugins,
         diagnostics,
     })
+}
+
+// Never forward raw parser or OS errors. Only numeric JSON locations and
+// known, actionable messages may cross the desktop boundary.
+fn plugin_diagnostic_reason(reason: &str) -> String {
+    let shadowed = reason.strip_suffix(" (global copy remains shadowed)");
+    let reason = shadowed.unwrap_or(reason);
+    let mut message = if let Some((line, column)) = reason
+        .strip_prefix("invalid JSON at line ")
+        .and_then(|s| s.split_once(", column "))
+        && let (Ok(line), Ok(column)) = (line.parse::<usize>(), column.parse::<usize>())
+    {
+        format!("JSON 格式错误，请检查第 {line} 行、第 {column} 列。")
+    } else {
+        match reason {
+            "missing plugin.json" => "缺少 plugin.json，请补充插件清单。",
+            "expected a JSON object" => "插件清单的顶层必须是 JSON 对象。",
+            "disabled must be a boolean" => "disabled 必须是布尔值 true 或 false。",
+            "invalid plugin directory name" => {
+                "目录名只能包含 1–64 个英文字母、数字、短横线或下划线。"
+            }
+            "file exceeds 64 KiB" => "文件超过 64 KiB，请精简内容。",
+            "directory name does not match installed spelling" => "请检查插件目录名的大小写。",
+            "plugin directory exceeds 128 entries" => "目录中最多可有 128 个条目。",
+            "Markdown scan limit reached" => "已达到 Markdown 文件扫描上限。",
+            s if s.starts_with("name must be a nonempty") => {
+                "name 不能为空，也不能包含路径分隔符、冒号或控制字符。"
+            }
+            s if s.ends_with("must be a string without NUL") => {
+                "清单中的文本字段必须是不含空字符的字符串。"
+            }
+            _ => "无法安全读取，请检查文件类型、路径和访问权限。",
+        }
+        .to_owned()
+    };
+    if shadowed.is_some() {
+        message.push_str("同名全局插件仍被工作区覆盖。");
+    }
+    message
 }
 
 pub(super) fn rules(owner: &ExecutionWorker, id: u32) -> Result<Vec<flint_core::PrefixEntry>> {
@@ -265,7 +312,10 @@ mod tests {
         fs::create_dir_all(local.join("skills/check"))?;
         fs::create_dir_all(&broken)?;
         fs::write(global.join("plugin.json"), "{}")?;
-        fs::write(broken.join("plugin.json"), "{")?;
+        fs::write(
+            broken.join("plugin.json"),
+            r#"{"description":"private fixture","#,
+        )?;
         fs::write(
             local.join("plugin.json"),
             r#"{"name":"Style","disabled":true}"#,
@@ -294,13 +344,20 @@ mod tests {
             })
             .is_err()
         );
-        assert!(
-            execute(SetPluginEnabled {
-                dir_name: "../style".into(),
-                enabled: Some(true)
-            })
-            .is_err()
-        );
+        let config = store.join("config.json");
+        let before = fs::read(&config).ok();
+        for dir_name in ["../style", r"..\style", "", "a/b", &"x".repeat(65)] {
+            for enabled in [Some(true), None] {
+                assert!(
+                    execute(SetPluginEnabled {
+                        dir_name: dir_name.into(),
+                        enabled,
+                    })
+                    .is_err()
+                );
+            }
+        }
+        assert_eq!(fs::read(&config).ok(), before);
 
         for enabled in [Some(true), Some(false), None] {
             assert!(matches!(
@@ -332,8 +389,63 @@ mod tests {
             );
             assert_eq!(diagnostics.len(), 1);
             assert_eq!(diagnostics[0].path, ".flint/plugins/broken/plugin.json");
-            assert!(diagnostics[0].reason.contains("invalid JSON"));
+            assert!(
+                diagnostics[0]
+                    .reason
+                    .starts_with("JSON 格式错误，请检查第 1 行、第 ")
+            );
+            assert!(!diagnostics[0].reason.contains("fixture"));
         }
+        desktop.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn plugin_diagnostics_keep_locations_but_never_echo_untrusted_text()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use super::super::Desktop;
+        let temp = tempfile::tempdir()?;
+        let store = temp.path().join("store");
+        let project = temp.path().join("repo");
+        let desktop = Desktop::open(&store)?;
+        let global = store.join("plugins/style");
+        let local = project.join(".flint/plugins/style");
+        fs::create_dir_all(&global)?;
+        fs::create_dir_all(&local)?;
+        fs::create_dir_all(store.join("plugins/invalid fixture"))?;
+        fs::write(global.join("plugin.json"), "{}")?;
+        fs::write(
+            local.join("plugin.json"),
+            r#"{"disabled":"private fixture"}"#,
+        )?;
+        let workspace = add(&desktop.owner.history, &project.to_string_lossy())
+            .map_err(|_| "failed to register plugin workspace")?;
+        let Ok(DesktopReply::Plugins {
+            plugins,
+            diagnostics,
+        }) = list_plugins(&desktop.owner, Some(workspace.workspace_id))
+        else {
+            panic!("expected plugin diagnostics");
+        };
+        assert!(plugins.is_empty());
+        assert_eq!(diagnostics.len(), 2);
+        assert_eq!(diagnostics[0].path, "plugins");
+        assert_eq!(diagnostics[1].path, ".flint/plugins/style/plugin.json");
+        assert!(diagnostics[1].reason.contains("disabled"));
+        assert!(diagnostics[1].reason.contains("同名全局插件仍被工作区覆盖"));
+        for issue in &diagnostics {
+            assert!(!issue.reason.contains("fixture"));
+            assert!(
+                !issue
+                    .reason
+                    .contains(temp.path().to_string_lossy().as_ref())
+            );
+        }
+        let unexpected = format!("invalid JSON at line 3, column 2: {}", store.display());
+        assert_eq!(
+            plugin_diagnostic_reason(&unexpected),
+            plugin_diagnostic_reason("unknown")
+        );
         desktop.shutdown()?;
         Ok(())
     }

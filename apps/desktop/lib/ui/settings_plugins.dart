@@ -15,11 +15,14 @@ class _PluginsSection extends StatefulWidget {
   State<_PluginsSection> createState() => _PluginsSectionState();
 }
 
+enum _PluginAction { read, write }
+
 class _PluginsSectionState extends State<_PluginsSection> {
   int? _workspaceId;
   DesktopReplyPlugins? _inventory;
   String? _error;
-  bool _busy = false;
+  _PluginAction? _pending;
+  bool get _busy => _pending != null;
   int _request = 0;
 
   @override
@@ -47,9 +50,12 @@ class _PluginsSectionState extends State<_PluginsSection> {
   }
 
   Future<void> _refresh([DesktopCommandSetPluginEnabled? change]) async {
+    // Overrides are shared across workspaces. Keep the write alive when the
+    // selection changes and let its readback use the latest workspace ID.
+    if (_pending == _PluginAction.write) return;
     final request = ++_request;
     setState(() {
-      _busy = true;
+      _pending = change == null ? _PluginAction.read : _PluginAction.write;
       _error = null;
     });
     var saved = false;
@@ -61,6 +67,7 @@ class _PluginsSectionState extends State<_PluginsSection> {
           throw StateError('Unexpected reply');
         }
         saved = true;
+        _pending = _PluginAction.read;
       }
       // Re-read even after a reset. The selected manifest determines the default.
       final result = await widget.onCommand(
@@ -71,7 +78,9 @@ class _PluginsSectionState extends State<_PluginsSection> {
       _inventory = result;
     } on Object catch (error) {
       if (!mounted || request != _request) return;
-      if (saved || change == null) _inventory = null;
+      if (saved || change == null || error is! BackendErrorRejected) {
+        _inventory = null;
+      }
       final reason = error is BackendErrorRejected
           ? error.reason
           : '请检查服务连接后刷新。';
@@ -81,12 +90,14 @@ class _PluginsSectionState extends State<_PluginsSection> {
           ? '未能确认插件状态。$reason'
           : '无法加载插件列表。$reason';
     } finally {
-      if (mounted && request == _request) setState(() => _busy = false);
+      if (mounted && request == _request) {
+        setState(() => _pending = null);
+      }
     }
   }
 
   void _change(PluginInfo plugin, bool? enabled) {
-    if (_busy) return;
+    if (_busy || _inventory?.plugins.contains(plugin) != true) return;
     unawaited(
       _refresh(
         DesktopCommandSetPluginEnabled(

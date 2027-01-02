@@ -115,6 +115,25 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     for workspace_id in [Some(7), None] {
         cases.valid::<DesktopCommand>(json!({"type":"ListPlugins","workspace_id":workspace_id}))?;
     }
+    cases.valid::<DesktopCommand>(json!({"type":"ListPlugins"}))?;
+    for invalid in [
+        json!({"type":"ListPlugins","workspace_id":-1}),
+        json!({"type":"ListPlugins","path":"."}),
+        json!({"type":"SetPluginEnabled","dir_name":"style"}),
+        json!({"type":"SetPluginEnabled","enabled":true}),
+        json!({"type":"SetPluginEnabled","dir_name":"style","enabled":"false"}),
+        json!({"type":"SetPluginEnabled","dir_name":"style","enabled":true,"workspace_id":7}),
+    ] {
+        cases.invalid::<DesktopCommand>(invalid);
+    }
+    for dir in ["", "../style", r"a\b", ".", "a\n", "插件", &"a".repeat(65)] {
+        cases.invalid::<DesktopCommand>(
+            json!({"type":"SetPluginEnabled","dir_name":dir,"enabled":null}),
+        );
+    }
+    cases.valid::<DesktopCommand>(
+        json!({"type":"SetPluginEnabled","dir_name":"A_9-".repeat(16),"enabled":false}),
+    )?;
     for enabled in [Some(true), Some(false), None] {
         cases.valid::<DesktopCommand>(
             json!({"type":"SetPluginEnabled","dir_name":"style","enabled":enabled}),
