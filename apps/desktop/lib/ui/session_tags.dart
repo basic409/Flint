@@ -88,6 +88,8 @@ class _FlintSessionTagsDialogState extends State<FlintSessionTagsDialog> {
       elevation: 0,
       scrollable: true,
       backgroundColor: p.popover,
+      surfaceTintColor: Colors.transparent,
+      shape: p.popoverShape(16),
       title: Text('会话标签', style: FlintText.style(size: 16, color: p.fg)),
       content: SizedBox(
         width: 360,
@@ -103,10 +105,12 @@ class _FlintSessionTagsDialogState extends State<FlintSessionTagsDialog> {
                   InputChip(
                     side: BorderSide.none,
                     backgroundColor: p.surface,
+                    deleteIconColor: p.muted,
                     label: Text(
                       tag,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(size: 13, color: p.fg),
                     ),
                     onDeleted: () => setState(() => _tags.remove(tag)),
                   ),
@@ -125,6 +129,7 @@ class _FlintSessionTagsDialogState extends State<FlintSessionTagsDialog> {
                   style: FlintText.style(size: 14, color: p.fg),
                   decoration: InputDecoration(
                     errorText: _error,
+                    errorStyle: FlintText.style(size: 12, color: p.fg),
                     hintText: '输入标签后按 Enter',
                     filled: true,
                     fillColor: p.surface,

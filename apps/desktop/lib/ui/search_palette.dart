@@ -287,7 +287,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                   padding: const EdgeInsets.all(12),
                   child: Text(
                     _error!,
-                    style: FlintText.style(size: 13, color: p.dangerFg),
+                    style: FlintText.style(size: 13, color: p.fg),
                   ),
                 )
               else if (_loading)
@@ -399,7 +399,8 @@ class _SearchHitTile extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: AnimatedContainer(
-            duration: FlintMotion.fast,
+            duration: FlintMotion.resolve(context, FlintMotion.fast),
+            curve: FlintMotion.easeOut,
             margin: const EdgeInsets.only(bottom: 4),
             padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
             decoration: BoxDecoration(
@@ -518,7 +519,8 @@ class _CommandTile extends StatelessWidget {
           behavior: HitTestBehavior.opaque,
           onTap: onTap,
           child: AnimatedContainer(
-            duration: FlintMotion.fast,
+            duration: FlintMotion.resolve(context, FlintMotion.fast),
+            curve: FlintMotion.easeOut,
             margin: const EdgeInsets.only(bottom: 4),
             height: 36,
             padding: const EdgeInsets.symmetric(horizontal: 10),

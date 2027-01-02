@@ -9,9 +9,9 @@ use flint_core::{
     ProviderFormat, chat_endpoint,
 };
 use flint_protocol::{
-    AgentBackend, AgentMode, BackendControl, BackendError, ByokFormat, CompactionState,
-    DesktopCommand, DesktopReply, DesktopSettings, ModelConfig, ModelRef, ModelRole,
-    ProviderConfig, RemoteModel, SessionUsageTotals, StartTask, UsageEntry, WireU64,
+    AgentBackend, AgentMode, BackendControl, BackendError, BudgetSummary, ByokFormat,
+    CompactionState, DesktopCommand, DesktopReply, DesktopSettings, ModelConfig, ModelRef,
+    ModelRole, ProviderConfig, RemoteModel, SessionUsageTotals, StartTask, UsageEntry, WireU64,
 };
 use flint_storage::{CliAdapter, History, StoredText, UsageScope, VerifiedBlob};
 use std::{
@@ -35,7 +35,7 @@ mod presets;
 mod snapshots;
 #[cfg(windows)]
 pub(crate) mod updater;
-pub(crate) use export::redact;
+pub(crate) use export::{redact, session_mask};
 pub(crate) use mcp::{Registrations, mcp_filter};
 mod workspace;
 
@@ -606,6 +606,12 @@ fn routes(
     })
 }
 
+struct LastBudget {
+    chat: Option<u32>,
+    revision: (i64, i64, i64),
+    summary: BudgetSummary,
+}
+
 pub(crate) struct Desktop {
     #[cfg(windows)]
     updater: updater::Updater,
@@ -619,6 +625,7 @@ pub(crate) struct Desktop {
     terminals: VecDeque<(String, String, flint_cli_host::Terminal)>,
     runtime: Runtime,
     page_blob: Option<VerifiedBlob>,
+    last_budget: Option<LastBudget>,
 }
 
 pub(crate) struct Probe {
@@ -697,6 +704,7 @@ impl Desktop {
             compactions: compaction::Jobs::default(),
             terminals: VecDeque::new(),
             page_blob: None,
+            last_budget: None,
             runtime: Builder::new_current_thread()
                 .enable_all()
                 .max_blocking_threads(2)
@@ -790,6 +798,42 @@ impl Desktop {
         Ok(id)
     }
 
+    fn budget_summary(
+        &mut self,
+        session: Option<&str>,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<BudgetSummary> {
+        if cancelled() {
+            return Err(unavailable(()));
+        }
+        let db = &self.owner.history;
+        let revision = db.budget_revision().map_err(unavailable)?;
+        let chat = session.map(|s| self.chat_id(s)).transpose()?;
+        if let Some(last) = &self.last_budget
+            && last.chat == chat
+            && last.revision == revision
+        {
+            return Ok(last.summary);
+        }
+        let summary = db
+            .budget_summary(session, &cancelled)
+            .map_err(unavailable)?;
+        if db.budget_revision().map_err(unavailable)? != revision {
+            // A WAL commit or UTC rollover raced the cursor. Refresh the
+            // caller's snapshot once, without caching or starving busy stores.
+            if let Some(id) = session {
+                self.chat_id(id)?;
+            }
+            return db.budget_summary(session, cancelled).map_err(unavailable);
+        }
+        self.last_budget = Some(LastBudget {
+            chat,
+            revision,
+            summary,
+        });
+        Ok(summary)
+    }
+
     fn read_artifact(
         &mut self,
         session: &str,
@@ -806,11 +850,11 @@ impl Desktop {
             .ok_or_else(|| rejected("此轮次中没有该结果"))?;
         let invalid = || rejected("无效的 UTF-8 字节偏移");
         let start = u64::from(offset);
-        let (mut data, total) = match body {
+        let (text, total) = match body {
             StoredText::Inline(text) => {
                 let value = text.as_str();
                 let tail = value.get(offset as usize..).ok_or_else(invalid)?;
-                (tail.as_bytes().to_vec(), value.len() as u64)
+                (tail.to_owned(), value.len() as u64)
             }
             StoredText::External { hash, bytes, .. } => {
                 if start >= bytes || bytes > u64::from(u32::MAX) {
@@ -830,24 +874,32 @@ impl Desktop {
                     .as_mut()
                     .filter(|blob| blob.len() == bytes)
                     .ok_or_else(|| rejected("结果长度校验失败"))?;
-                (blob.read_range(start, PAGE).map_err(unavailable)?, bytes)
+                let data = blob.read_range(start, PAGE).map_err(unavailable)?;
+                let text = match String::from_utf8(data) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let utf8 = error.utf8_error();
+                        if utf8.error_len().is_some()
+                            || start + error.as_bytes().len() as u64 >= bytes
+                        {
+                            return Err(invalid());
+                        }
+                        // A code point may straddle two pages. Retry only the
+                        // complete prefix, retaining the original allocation.
+                        let mut data = error.into_bytes();
+                        data.truncate(utf8.valid_up_to());
+                        String::from_utf8(data).map_err(|_| invalid())?
+                    }
+                };
+                (text, bytes)
             }
         };
-        if let Err(error) = std::str::from_utf8(&data) {
-            if error.error_len().is_some() || start + data.len() as u64 >= total {
-                return Err(invalid());
-            }
-            data.truncate(error.valid_up_to());
-        }
-        let end = start + data.len() as u64;
+        let end = start + text.len() as u64;
         let next_offset = (end < total).then_some(end as u32);
         if next_offset.is_none() {
             self.page_blob = None;
         }
-        Ok(DesktopReply::ArtifactPage {
-            text: String::from_utf8(data).map_err(|_| invalid())?,
-            next_offset,
-        })
+        Ok(DesktopReply::ArtifactPage { text, next_offset })
     }
 
     fn update(&mut self, command: DesktopCommand) -> Result<DesktopReply> {
@@ -1236,12 +1288,7 @@ impl Desktop {
                 Ok(DesktopReply::Accepted {})
             }
             DesktopCommand::GetBudgetSummary { session_id } => {
-                if let Some(id) = &session_id {
-                    self.chat_id(id)?;
-                }
-                let summary = db
-                    .budget_summary(session_id.as_deref(), cancelled)
-                    .map_err(unavailable)?;
+                let summary = self.budget_summary(session_id.as_deref(), cancelled)?;
                 Ok(DesktopReply::BudgetSummary {
                     session_id,
                     summary,
@@ -1570,13 +1617,9 @@ impl Desktop {
                         tags.retain(|tag| clean.as_ref().is_some_and(|clean| clean(tag) == *tag));
                     }
                 }
-                let mut workspaces = db.workspaces().map_err(unavailable)?;
-                let registered = db.cli_workspaces().map_err(unavailable)?;
-                for project in &mut workspaces {
-                    if registered.contains(&project.workspace_id) {
-                        project.cli = Some(cli_capabilities());
-                    }
-                }
+                let workspaces = db
+                    .desktop_workspaces(cli_capabilities)
+                    .map_err(unavailable)?;
                 Ok(DesktopReply::Sessions {
                     sessions,
                     next_before,
@@ -1888,6 +1931,185 @@ impl Desktop {
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn budget_does_not_publish_a_cancelled_empty_read() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        let query = DesktopCommand::GetBudgetSummary { session_id: None };
+        assert!(desktop.execute(query, || true).is_err());
+        assert!(desktop.last_budget.is_none());
+        desktop.shutdown()
+    }
+
+    #[test]
+    fn budget_refreshes_a_commit_during_the_scan_and_preserves_decimal_carry()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        desktop.owner.history.create_chat()?;
+        let tx = desktop.owner.history.begin()?;
+        tx.add_turn("chat-1", 1, "q", "a")?;
+        for (id, amount) in [
+            ("a", "0.0000004999999999999999999999"),
+            ("b", "0.0000000000000000000000000001"),
+        ] {
+            let usage = serde_json::from_value(serde_json::json!({
+                "request_id":id,"provider":"local","model":"m","role":"Executor",
+                "confidence":"Reported","cost":{"confidence":"Estimated","source":"test",
+                    "price_version":"1","currency":"USD","display_currency":"USD",
+                    "exchange_rate":"1","multiplier":"1","original_cost":amount,"display_cost":amount}
+            }))?;
+            tx.upsert_usage("chat-1", "t", 1, &usage)?;
+        }
+        tx.commit()?;
+        let writer = rusqlite::Connection::open(temp.path().join("history.sqlite3"))?;
+        let query = || DesktopCommand::GetBudgetSummary {
+            session_id: Some("chat-1".into()),
+        };
+        // The second poll always occurs with the WAL read cursor open.
+        let polls = Cell::new(0);
+        let reply = desktop.execute(query(), || {
+            polls.set(polls.get() + 1);
+            if polls.get() == 2 {
+                writer.execute(
+                    "UPDATE usage_snapshots SET snapshot_json=json_set(snapshot_json,
+                        '$.cost.display_cost','1.0000004999999999999999999999') WHERE request_id='a'",
+                    [],
+                ).expect("concurrent commit");
+            }
+            false
+        });
+        let Ok(DesktopReply::BudgetSummary { summary, .. }) = reply else {
+            panic!("expected budget")
+        };
+        assert_eq!(summary.session_usd_micros, WireU64(1_000_001));
+        assert!(!summary.session_has_unknown_cost);
+        for _ in 0..2 {
+            let Ok(DesktopReply::BudgetSummary { summary: hit, .. }) =
+                desktop.execute(query(), || false)
+            else {
+                panic!("expected budget")
+            };
+            assert_eq!(hit, summary);
+        }
+        desktop.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn budget_rechecks_local_writes_day_changes_and_session_access()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use flint_protocol::{BudgetConfig, Usage};
+        use flint_storage::AskOutcome;
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        for project in ["first", "second"] {
+            let db = &desktop.owner.history;
+            let workspace = db.add_workspace(project, project)?;
+            db.create_chat_in(Some(workspace.workspace_id))?;
+        }
+        let query = |id: &str| DesktopCommand::GetBudgetSummary {
+            session_id: Some(id.into()),
+        };
+        let read = |desktop: &mut Desktop, id| {
+            let Ok(DesktopReply::BudgetSummary { summary, .. }) =
+                desktop.execute(query(id), || false)
+            else {
+                panic!("unexpected budget reply")
+            };
+            summary
+        };
+        let empty = read(&mut desktop, "chat-1");
+        let mut usage: Usage = serde_json::from_value(serde_json::json!({
+            "request_id":"first","provider":"local","model":"m","role":"Executor","confidence":"Unknown"
+        }))?;
+        let now = crate::now_ms()?;
+        desktop
+            .owner
+            .history
+            .start_ask("chat-1", "t", 1, "q", &usage, now)?
+            .finish(AskOutcome::Failed, now)?;
+        assert!(desktop.execute(query("chat-1"), || true).is_err());
+        let failed = read(&mut desktop, "chat-1");
+        assert!(failed.session_has_unknown_cost && failed.daily_has_unknown_cost);
+        let last = desktop.last_budget.as_mut().expect("cached");
+        last.revision.2 -= 86400;
+        last.summary = empty;
+        assert_eq!(read(&mut desktop, "chat-1"), failed);
+
+        usage.request_id = "second".into();
+        let mut task = desktop
+            .owner
+            .history
+            .start_ask("chat-2", "t2", 1, "q", &usage, now)?;
+        let mut reported = usage.clone();
+        reported.cost = Some(serde_json::from_value(serde_json::json!({
+            "confidence":"Estimated","source":"test","price_version":"1",
+            "currency":"USD","display_currency":"USD","exchange_rate":"1","multiplier":"1",
+            "original_cost":"0.05","display_cost":"0.05"
+        }))?);
+        task.record_usage(&reported)?;
+        task.finish(AskOutcome::Cancelled, now)?;
+        let first = read(&mut desktop, "chat-1");
+        assert_eq!(first.daily_usd_micros, WireU64(50_000));
+        assert_eq!(first.session_usd_micros, WireU64(0));
+        let second = read(&mut desktop, "chat-2");
+        assert_eq!(second.session_usd_micros, WireU64(50_000));
+        assert!(second.daily_has_unknown_cost && !second.session_has_unknown_cost);
+        let budget = BudgetConfig {
+            daily_budget_usd_micros: Some(40_000),
+            ..BudgetConfig::default()
+        };
+        let prior = desktop.last_budget.as_ref().expect("cached").revision;
+        assert!(
+            desktop
+                .execute(DesktopCommand::SetBudgetConfig { budget }, || false)
+                .is_ok()
+        );
+        assert_eq!(read(&mut desktop, "chat-2"), second);
+        assert_ne!(
+            desktop.last_budget.as_ref().expect("refreshed").revision,
+            prior
+        );
+        desktop.owner.history.delete_session(1)?;
+        assert!(matches!(
+            desktop.execute(query("chat-1"), || false),
+            Err(BackendError::Rejected { .. })
+        ));
+        assert_eq!(
+            read(&mut desktop, "chat-2"),
+            BudgetSummary {
+                daily_has_unknown_cost: false,
+                ..second
+            }
+        );
+        desktop.owner.history.delete_session(2)?;
+        assert_eq!(desktop.budget_summary(None, || false), Ok(empty));
+        desktop.shutdown()?;
+        Ok(())
+    }
+
+    #[test]
+    fn session_previews_hide_text_if_provider_keys_cannot_be_checked() -> crate::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut desktop = Desktop::open(temp.path())?;
+        let db = &mut desktop.owner.history;
+        assert_eq!(session_mask(db)("ordinary".into()), "ordinary");
+        let mut settings = db.desktop_settings()?;
+        settings.providers.push(ProviderConfig {
+            id: "fixture".into(),
+            name: "fixture".into(),
+            enabled: false,
+            format: ByokFormat::OpenAiCompatible,
+            base_url: String::new(),
+        });
+        // No corresponding record, so the test never needs a system keyring.
+        db.save_desktop_settings(&settings, None)?;
+        assert_eq!(session_mask(db)("unchecked".into()), "[redacted]");
+        desktop.shutdown()?;
+        Ok(())
+    }
 
     #[test]
     fn reporting_does_not_revoke_disconnected_approvals() -> crate::Result<()> {

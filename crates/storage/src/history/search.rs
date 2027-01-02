@@ -146,13 +146,24 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
             tag TEXT NOT NULL CHECK(length(trim(tag)) > 0 AND length(tag) <= 24),
             PRIMARY KEY(session_id, tag)
          ) STRICT;
-         CREATE INDEX IF NOT EXISTS session_tags_by_tag ON session_tags(tag, session_id);
-         CREATE TRIGGER IF NOT EXISTS desktop_session_tags_delete AFTER DELETE ON desktop_sessions
-         BEGIN DELETE FROM session_tags WHERE session_id='chat-'||OLD.id; END;
-         DELETE FROM session_tags WHERE NOT EXISTS (
-            SELECT 1 FROM desktop_sessions s WHERE s.id=cast(substr(session_id,6) AS INTEGER)
-            AND session_id='chat-'||s.id);",
+         CREATE INDEX IF NOT EXISTS session_tags_by_tag ON session_tags(tag, session_id);",
     )?;
+    // Only a catalog missing the delete trigger needs an orphan sweep.
+    // Ordinary startup must not walk every tag while holding the writer lock.
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+            WHERE type='trigger' AND name='desktop_session_tags_delete')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        tx.execute_batch(
+            "CREATE TRIGGER desktop_session_tags_delete AFTER DELETE ON desktop_sessions
+             BEGIN DELETE FROM session_tags WHERE session_id='chat-'||OLD.id; END;
+             DELETE FROM session_tags WHERE NOT EXISTS (
+                SELECT 1 FROM desktop_sessions s WHERE s.id=cast(substr(session_id,6) AS INTEGER)
+                AND session_id='chat-'||s.id);",
+        )?;
+    }
     // A missing trigger or an old view can break ordinary catalog writes.
     // Disconnect those hooks now, leaving any large DROP and backfill to
     // the verifier. Never walk the transcript during catalog bootstrap.
@@ -1241,6 +1252,24 @@ mod tests {
                 .iter()
                 .all(|h| h.snippet.contains("\x02alpha\x03"))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn restoring_the_tag_trigger_cleans_up_missed_deletions() -> Result<()> {
+        let (_temp, db) = tagged_db()?;
+        db.set_session_tags("chat-1", &["keep".into()])?;
+        db.db.execute_batch(
+            "DROP TRIGGER desktop_session_tags_delete;
+             INSERT INTO session_tags VALUES('chat-3','orphan');",
+        )?;
+        db.init_desktop()?;
+        assert_eq!(db.list_all_tags(None)?, ["keep"]);
+        db.delete_session(1)?;
+        let count: u32 = db
+            .db
+            .query_row("SELECT count(*) FROM session_tags", [], |r| r.get(0))?;
+        assert_eq!(count, 0);
         Ok(())
     }
 

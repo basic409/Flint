@@ -1,8 +1,13 @@
 use crate::sse::{SseDecoder, SseError, SseFrame};
-use flint_protocol::{Confidence, ModelRole, Usage};
+use flint_protocol::{Confidence, ModelRole, ReasoningEffort, Usage};
 use serde_json::Value;
+use std::sync::OnceLock;
 use thiserror::Error;
+use tokio::sync::broadcast;
+mod health;
 mod streams;
+
+static HEALTH: OnceLock<broadcast::Sender<(ProviderFormat, Value)>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderFormat {
@@ -123,11 +128,13 @@ pub struct ByokSseDecoder {
     format: ProviderFormat,
     metadata: StreamMetadata,
     usage: UsageState,
+    health: health::PassiveHealthObserver,
     gemini_candidates: Option<u32>,
     calls: crate::conversation::Fragments,
     finish_reason: Option<String>,
+    output_started: bool,
     cancelled: bool,
-    terminal: bool,
+    pub(crate) terminal: bool,
 }
 
 impl ByokSseDecoder {
@@ -137,12 +144,38 @@ impl ByokSseDecoder {
             format,
             metadata,
             usage: UsageState::default(),
+            health: Default::default(),
             gemini_candidates: None,
             calls: Default::default(),
             finish_reason: None,
+            output_started: false,
             cancelled: false,
             terminal: false,
         }
+    }
+
+    /// Supply the actual request setting, never an effort claimed by a response.
+    /// Without it the decoder makes no inference about reasoning depth.
+    pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
+        self.health.set_effort(effort);
+        self
+    }
+
+    /// Subscribe before decoding to receive anonymous, process-local diagnostics
+    /// for completed streams. Each contains a signal name and only the observed
+    /// number or allowlisted model families where applicable.
+    ///
+    /// - `TopPMismatch` compares a reported probability with the reference
+    ///   value of 1 (tolerance 1e-6). Flint leaves sampling to the provider.
+    /// - `ModelSubstituted` compares known families and tiers, ignoring snapshots.
+    /// - `ReasoningCollapsed` requires high or xhigh effort, at least 500 output
+    ///   tokens and an explicit zero in the final reasoning breakdown.
+    ///
+    /// Treat these as hints. Providers can omit metadata or use different defaults.
+    /// No history is retained for new subscribers. Slow consumers may lag and
+    /// lose signals without delaying SSE delivery or triggering a retry.
+    pub fn subscribe_health() -> broadcast::Receiver<(ProviderFormat, Value)> {
+        HEALTH.get_or_init(|| broadcast::channel(64).0).subscribe()
     }
 
     pub fn push(&mut self, chunk: &[u8]) -> Result<Vec<ProviderEvent>, ByokError> {
@@ -155,16 +188,26 @@ impl ByokSseDecoder {
     }
 
     pub fn finish(&mut self) -> Result<Vec<ProviderEvent>, ByokError> {
+        let events = self.finish_frames()?;
+        if !self.terminal {
+            return Err(ByokError::Incomplete);
+        }
+        Ok(events)
+    }
+
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started || self.framing.has_pending_data()
+    }
+
+    // Let the HTTP consumer drain a final usage frame before reporting
+    // a missing terminal event, even when the last blank line was lost.
+    pub(crate) fn finish_frames(&mut self) -> Result<Vec<ProviderEvent>, ByokError> {
         self.ensure_active()?;
         if self.terminal {
             return Ok(Vec::new());
         }
         let frames = self.framing.finish()?;
-        let events = self.decode_frames(frames)?;
-        if !self.terminal {
-            return Err(ByokError::Incomplete);
-        }
-        Ok(events)
+        self.decode_frames(frames)
     }
 
     pub fn cancel(&mut self) {
@@ -200,6 +243,11 @@ impl ByokSseDecoder {
         if let Some(round) = self.calls.finish(self.format, reason.as_deref())? {
             events.push(ProviderEvent::ToolRound(round));
         }
+        if let Some(channel) = HEALTH.get() {
+            for diagnostic in self.health.diagnostics(&self.usage) {
+                let _ = channel.send((self.format, diagnostic));
+            }
+        }
         events.push(ProviderEvent::Finished { reason });
         Ok(events)
     }
@@ -213,14 +261,34 @@ impl ByokSseDecoder {
         }
         let value: Value = serde_json::from_str(&frame.data)
             .map_err(|error| ByokError::Json(error.to_string()))?;
-        match self.format {
+        if HEALTH.get().is_some() {
+            self.health
+                .observe(self.format, &self.metadata.model, &value);
+        }
+        let decoded = match self.format {
             ProviderFormat::OpenAiCompatible => self.decode_openai(frame.event.as_deref(), &value),
             ProviderFormat::OpenAiResponses => {
                 self.decode_responses(frame.event.as_deref(), &value)
             }
             ProviderFormat::Gemini => self.decode_gemini(&value),
             ProviderFormat::Anthropic => self.decode_anthropic(frame.event.as_deref(), &value),
+        };
+        // Tool arguments and other output can be buffered inside the decoder
+        // long before a public event exists. Only a standalone error or a
+        // heartbeat can still precede a safe replay.
+        if !self.output_started {
+            let error_only = matches!(decoded.as_deref(), Ok([ProviderEvent::Error { .. }]))
+                && value["usage"].is_null()
+                && value["delta"].is_null()
+                && value["choices"].as_array().is_none_or(Vec::is_empty)
+                && value["response"]["usage"].is_null()
+                && value["response"]["output"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty);
+            let heartbeat = self.format == ProviderFormat::Anthropic && value["type"] == "ping";
+            self.output_started = !error_only && !heartbeat;
         }
+        decoded
     }
 
     fn decode_openai(
@@ -228,9 +296,6 @@ impl ByokSseDecoder {
         event: Option<&str>,
         value: &Value,
     ) -> Result<Vec<ProviderEvent>, ByokError> {
-        if let Some(error) = provider_error(value) {
-            return Ok(vec![error]);
-        }
         let mut events = Vec::new();
         if let Some(usage) = value.get("usage").filter(|u| !u.is_null()) {
             if !usage.is_object() {
@@ -240,6 +305,10 @@ impl ByokSseDecoder {
             events.push(ProviderEvent::Usage(Box::new(
                 self.usage.snapshot(&self.metadata),
             )));
+        }
+        if let Some(error) = provider_error(value) {
+            events.push(error);
+            return Ok(events);
         }
         let choices = value
             .get("choices")
@@ -346,6 +415,7 @@ impl ByokSseDecoder {
     }
 
     fn apply_openai_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
+        self.health.observe_usage(self.format, usage);
         if let Some(input) = optional_u32(usage, "prompt_tokens")? {
             self.usage.input_tokens = Some(input);
         }
@@ -371,6 +441,7 @@ impl ByokSseDecoder {
     }
 
     fn apply_anthropic_usage(&mut self, usage: &Value) -> Result<(), ByokError> {
+        self.health.observe_usage(self.format, usage);
         if let Some(value) = optional_u32(usage, "input_tokens")? {
             self.usage.uncached_tokens = Some(value);
         }
@@ -404,12 +475,7 @@ fn optional_u32(value: &Value, key: &str) -> Result<Option<u32>, ByokError> {
 
 fn provider_error(value: &Value) -> Option<ProviderEvent> {
     let error = value.get("error")?;
-    let code = error
-        .get("type")
-        .or_else(|| error.get("code"))
-        .and_then(Value::as_str)
-        .unwrap_or("provider_error")
-        .to_owned();
+    let code = error_code(error).unwrap_or("provider_error").to_owned();
     let message = error
         .get("message")
         .and_then(Value::as_str)
@@ -424,4 +490,26 @@ fn provider_error(value: &Value) -> Option<ProviderEvent> {
         message,
         retryable,
     })
+}
+
+fn error_code(error: &Value) -> Option<&str> {
+    let code = error["code"].as_str();
+    let kind = error["type"].as_str();
+    // Some gateways wrap a permanent cause in a generic transient category.
+    [code, kind]
+        .into_iter()
+        .flatten()
+        .find(|cause| {
+            matches!(
+                *cause,
+                "context_length_exceeded"
+                    | "insufficient_quota"
+                    | "invalid_request_error"
+                    | "authentication_error"
+                    | "permission_error"
+                    | "not_found_error"
+            )
+        })
+        .or(code)
+        .or(kind)
 }

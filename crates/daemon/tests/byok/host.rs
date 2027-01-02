@@ -73,6 +73,109 @@ async fn collect(stream: EventStream) -> Vec<EventDelta> {
 }
 
 #[tokio::test]
+async fn passive_health_never_changes_dispatch_billing_or_replay() -> Test {
+    check_passive_health(false).await?;
+    check_passive_health(true).await
+}
+
+async fn check_passive_health(transient_error: bool) -> Test {
+    use flint_core::ByokSseDecoder;
+    use flint_protocol::ReasoningEffort;
+    use serde_json::{Value, json};
+
+    let dir = tempfile::tempdir()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let mut route = config(format!("http://{}/stream", listener.local_addr()?));
+    route.model = "gpt-5".into();
+    route.reasoning_effort = Some(ReasoningEffort::High);
+    route.pricing = Some(pricing_for(&route.model));
+    let worker = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().expect("chat request");
+        let original = read_request(&mut socket);
+        let request: Value = serde_json::from_slice(&original).expect("body");
+        assert_eq!(request["reasoning_effort"], "high");
+        assert!(request.get("top_p").is_none());
+        let reply = |socket: &mut std::net::TcpStream, body: &str| {
+            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                .expect("send stream");
+        };
+        if transient_error {
+            // An error before output permits a retry and contributes no signals.
+            reply(
+                &mut socket,
+                "data: {\"error\":{\"code\":\"server_error\"},\"model\":\"gpt-5-nano\",\"top_p\":0.2}\n\n",
+            );
+            drop(socket);
+            (socket, _) = listener.accept().expect("retry");
+            assert_eq!(read_request(&mut socket), original);
+        }
+        // A gateway can echo sensitive data even in a plausible model ID.
+        let delta = json!({"model":format!("gpt-5-mini-{}", credential()), "top_p":0.75,
+            "choices":[{"delta":{"content":"回答"}}]});
+        let usage = json!({"choices":[],"usage":{"prompt_tokens":10,
+            "prompt_tokens_details":{"cached_tokens":0},"completion_tokens":500,
+            "completion_tokens_details":{"reasoning_tokens":0}}});
+        let body = format!("data: {delta}\n\ndata: {usage}\n\ndata: [DONE]\n\n");
+        reply(&mut socket, &body);
+        listener
+    });
+    let mut signals = ByokSseDecoder::subscribe_health();
+    let host = ByokAskBackend::open(dir.path(), "对话", route).await?;
+    let events = collect(host.start(ask("health")).await.expect("start")).await;
+    let replay = host.subscribe(cursor(0)).await.expect("replay");
+    host.shutdown().await?;
+    assert_eq!(events.len(), 4);
+    assert!(matches!(
+        events[3].payload,
+        Payload::TaskStateChanged {
+            state: TaskState::Completed
+        }
+    ));
+    let listener = worker.join().expect("fixture");
+    listener.set_nonblocking(true)?;
+    assert_eq!(
+        listener.accept().expect_err("extra request").kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+
+    assert_eq!(events, collect(replay).await);
+    assert!(matches!(&events[1].payload, Payload::TextDelta { text } if text == "回答"));
+    let Payload::UsageUpdated { usage } = &events[2].payload else {
+        panic!("missing usage")
+    };
+    assert_eq!(usage.model, "gpt-5");
+    assert_eq!(usage.output_tokens, Some(500));
+    assert_eq!(usage.reasoning_tokens, Some(0));
+    let cost = usage.cost.as_ref().expect("requested model's price");
+    assert_eq!(cost.original_cost.as_deref(), Some("0.00202"));
+    assert_eq!(cost.display_cost.as_deref(), Some("0.021210"));
+    let ledger =
+        History::read_only(dir.path())?.usage_page(UsageScope::Session("对话"), None, 5)?;
+    assert_eq!(ledger.len(), 1);
+    assert_eq!(ledger[0].usage, **usage);
+    let chat = ProviderFormat::OpenAiCompatible;
+    assert_eq!(
+        signals.try_recv()?,
+        (chat, json!({"signal":"TopPMismatch","observed":0.75}))
+    );
+    assert_eq!(
+        signals.try_recv()?,
+        (
+            chat,
+            json!({
+                "signal":"ModelSubstituted","requested":"gpt-5","returned":"gpt-5-mini"
+            })
+        )
+    );
+    assert_eq!(
+        signals.try_recv(),
+        Ok((chat, json!({"signal":"ReasoningCollapsed"})))
+    );
+    assert!(signals.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn restricted_host_rejects_other_modes_sessions_invalid_ids_and_excess_readers() -> Test {
     let dir = tempfile::tempdir()?;
     let unused = || config("http://127.0.0.1:1/unused".into());
@@ -600,6 +703,69 @@ async fn graceful_shutdown_drains_an_admitted_turn_after_reader_disconnect() -> 
 }
 
 #[tokio::test]
+async fn rate_limit_wait_is_woken_by_cancel_or_the_original_deadline() -> Test {
+    for cancel in [true, false] {
+        let dir = tempfile::tempdir()?;
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let mut route = config(format!("http://{}/stream", listener.local_addr()?));
+        if !cancel {
+            // Longer than a 429's default cooldown, shorter than the capped hint.
+            route.timeout = Duration::from_millis(1600);
+        }
+        let host = ByokAskBackend::open(dir.path(), "对话", route).await?;
+        let (ready, response) = tokio::sync::oneshot::channel();
+        let peer = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().expect("first attempt");
+            read_request(&mut socket);
+            let hint = if cancel {
+                "86400"
+            } else {
+                "Thu, 31 Dec 2099 00:00:00 GMT"
+            };
+            write!(socket, "HTTP/1.1 429 Too Many Requests\r\nRetry-After: {hint}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").expect("limited");
+            drop(socket);
+            ready.send(listener).expect("waiting client");
+        });
+        let stream = host.start(ask("limited")).await.expect("start");
+        let listener = timeout(EVENT_WAIT, response).await??;
+        peer.join().expect("provider");
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if cancel {
+            host.control(BackendControl::Cancel {
+                task_id: "limited".into(),
+            })
+            .await
+            .expect("cancel");
+        }
+        let limit_ms = if cancel { 750 } else { 2500 };
+        let events = timeout(Duration::from_millis(limit_ms), collect(stream)).await?;
+        host.shutdown().await?;
+        listener.set_nonblocking(true)?;
+        assert!(matches!(listener.accept(), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
+        let db = History::read_only(dir.path())?;
+        let turn = db.page("对话", None, 1)?.remove(0);
+        assert!(turn.assistant_text.is_empty());
+        if cancel {
+            assert_eq!(turn.ask_state, Some(AskState::Cancelled));
+            assert!(matches!(
+                events.last().map(|e| &e.payload),
+                Some(Payload::TaskStateChanged {
+                    state: TaskState::Cancelled
+                })
+            ));
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e.payload, Payload::Error { .. }))
+            );
+        } else {
+            assert_eq!(turn.ask_state, Some(AskState::TimedOut));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn explicit_shutdown_cancels_stalled_requests_and_replays_one_terminal() -> Test {
     use std::io::{ErrorKind, Read};
 
@@ -826,10 +992,14 @@ async fn failed_recovery_surfaces_a_stream_error_and_reopen_finishes_only_the_in
 }
 
 fn pricing() -> flint_daemon::byok::AskPricing {
+    pricing_for("model")
+}
+
+fn pricing_for(model: &str) -> flint_daemon::byok::AskPricing {
     use flint_core::{CostConversion, EffectivePrice, PriceBook, PricePriority, PriceSnapshot};
     let entry = |priority, effective_from_ms, rate: &str| EffectivePrice {
         provider: "fixture".into(),
-        model: "model".into(),
+        model: model.into(),
         priority,
         effective_from_ms,
         effective_until_ms: None,

@@ -2,13 +2,11 @@ use super::{ByokError, ByokSseDecoder, ProviderEvent, optional_u32};
 use serde_json::Value;
 
 fn classify_error(error: &Value, fallback: &'static str) -> ProviderEvent {
-    let raw = error
-        .get("code")
-        .or_else(|| error.get("type"))
-        .and_then(Value::as_str)
-        .unwrap_or(fallback);
+    let raw = super::error_code(error).unwrap_or(fallback);
     let (code, retryable) = match raw {
-        "rate_limit_exceeded" | "too_many_requests" => ("rate_limit_exceeded", true),
+        "rate_limit_exceeded" | "rate_limit_error" | "too_many_requests" => {
+            ("rate_limit_exceeded", true)
+        }
         "server_error"
         | "upstream_error"
         | "overloaded_error"
@@ -18,11 +16,7 @@ fn classify_error(error: &Value, fallback: &'static str) -> ProviderEvent {
         "context_length_exceeded" => ("context_length_exceeded", false),
         "insufficient_quota" => ("insufficient_quota", false),
         "response.incomplete" | "gemini.incomplete" => (raw, false),
-        "response.failed" | "response.error" => (raw, true),
-        _ => (
-            fallback,
-            matches!(fallback, "response.failed" | "response.error"),
-        ),
+        _ => (fallback, false),
     };
     // Error bodies can echo request headers and prompt text.
     ProviderEvent::Error {
@@ -80,6 +74,7 @@ impl ByokSseDecoder {
                     if !usage.is_object() {
                         return Err(invalid());
                     }
+                    self.health.observe_usage(self.format, usage);
                     self.usage.input_tokens = optional_u32(usage, "input_tokens")?;
                     self.usage.output_tokens = optional_u32(usage, "output_tokens")?;
                     self.usage.cache_read_tokens =
@@ -116,7 +111,7 @@ impl ByokSseDecoder {
                     events.extend(self.terminal_events()?);
                 }
             }
-            "error" => events.push(failure("response.error")),
+            "error" => events.push(classify_error(value, "response.error")),
             _ => {}
         }
         Ok(events)
@@ -128,6 +123,7 @@ impl ByokSseDecoder {
             if !usage.is_object() {
                 return Err(invalid());
             }
+            self.health.observe_usage(self.format, usage);
             let u = &mut self.usage;
             u.input_tokens = optional_u32(usage, "promptTokenCount")?.or(u.input_tokens);
             u.cache_read_tokens =

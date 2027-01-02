@@ -1,13 +1,18 @@
 use crate::{
     ByokError, ByokSseDecoder, PrefixFingerprint, ProviderEvent, ProviderFormat, StreamMetadata,
-    ToolConversation,
+    ToolConversation, retry,
 };
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue, RETRY_AFTER};
 use serde_json::{Value, json};
-use std::{collections::VecDeque, fmt, pin::Pin, sync::Arc};
-use tokio::sync::{Notify, watch};
+use std::{
+    collections::VecDeque,
+    fmt,
+    pin::Pin,
+    time::{Duration, SystemTime},
+};
+use tokio::sync::watch;
 
 mod vision;
 pub use vision::decode_image_chunk;
@@ -115,7 +120,7 @@ impl PreparedStep<'_> {
         cancellation: CancellationToken,
     ) -> Result<ByokEventStream, ByokError> {
         client
-            .send_step(self.request, self.body, cancellation)
+            .send_step(self.request, self.body, cancellation, &mut None)
             .await
     }
 
@@ -126,27 +131,32 @@ impl PreparedStep<'_> {
         client: &ByokClient,
         cancellation: CancellationToken,
     ) -> Result<ByokEventStream, ByokError> {
-        let body = self.body.clone();
-        for delay_ms in [150, 450] {
+        self.open_with_budget(client, cancellation, &mut retry::Budget::default())
+            .await
+    }
+
+    /// Reuse the exact bytes admitted for this step, even across early EOFs.
+    pub async fn open_with_budget(
+        &self,
+        client: &ByokClient,
+        cancellation: CancellationToken,
+        budget: &mut retry::Budget,
+    ) -> Result<ByokEventStream, ByokError> {
+        loop {
+            let mut hint = None;
             match client
-                .send_step(self.request, body.clone(), cancellation.clone())
+                .send_step(
+                    self.request,
+                    self.body.clone(),
+                    cancellation.clone(),
+                    &mut hint,
+                )
                 .await
             {
-                Err(
-                    ByokError::Transport
-                    | ByokError::HttpStatus {
-                        retryable: true, ..
-                    },
-                ) => {
-                    tokio::select! {
-                        _ = cancellation.cancelled() => return Err(ByokError::Cancelled),
-                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
-                    }
-                }
-                result => return result,
+                Err(error) => budget.wait(error, hint, &cancellation).await?,
+                Ok(stream) => return Ok(stream),
             }
         }
-        client.send_step(self.request, body, cancellation).await
     }
 }
 
@@ -393,7 +403,6 @@ impl ChatRequest {
 #[derive(Clone)]
 pub struct CancellationToken {
     sender: watch::Sender<bool>,
-    wake: Arc<Notify>,
     native: crate::NativeToolCancellationToken,
 }
 
@@ -402,7 +411,6 @@ impl CancellationToken {
         let (sender, _) = watch::channel(false);
         Self {
             sender,
-            wake: Arc::new(Notify::new()),
             native: Default::default(),
         }
     }
@@ -410,7 +418,6 @@ impl CancellationToken {
     pub fn cancel(&self) {
         self.native.cancel();
         self.sender.send_replace(true);
-        self.wake.notify_waiters();
     }
 
     pub fn native(&self) -> &crate::NativeToolCancellationToken {
@@ -421,19 +428,11 @@ impl CancellationToken {
         *self.sender.borrow()
     }
 
-    async fn cancelled(&self) {
+    pub(crate) async fn cancelled(&self) {
+        // wait_for checks the current value too, including cancellation
+        // between the last synchronous check and subscription.
         let mut receiver = self.sender.subscribe();
-        if *receiver.borrow() {
-            return;
-        }
-        let notified = self.wake.notified();
-        tokio::pin!(notified);
-        tokio::select! {
-            result = receiver.changed() => {
-                let _ = result;
-            }
-            _ = &mut notified => (),
-        }
+        let _ = receiver.wait_for(|&cancelled| cancelled).await;
     }
 }
 
@@ -452,6 +451,7 @@ impl ByokClient {
     pub fn new() -> Result<Self, ByokError> {
         reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
             .build()
             .map(|client| Self { client })
             .map_err(|_| ByokError::Transport)
@@ -528,7 +528,7 @@ impl ByokClient {
             let code = status.as_u16();
             return Err(ByokError::HttpStatus {
                 status: code,
-                retryable: code == 408 || code == 409 || code == 429 || code >= 500,
+                retryable: retry::transient_status(code),
             });
         }
         let mut body = Vec::new();
@@ -568,7 +568,8 @@ impl ByokClient {
         }
         let body = serde_json::to_vec(&request.payload()?)
             .map_err(|_| ByokError::InvalidField("payload".into()))?;
-        self.send_step(request, body.into(), cancellation).await
+        self.send_step(request, body.into(), cancellation, &mut None)
+            .await
     }
 
     async fn send_step(
@@ -576,6 +577,7 @@ impl ByokClient {
         request: &ChatRequest,
         body: Bytes,
         cancellation: CancellationToken,
+        retry_after: &mut Option<Duration>,
     ) -> Result<ByokEventStream, ByokError> {
         if cancellation.is_cancelled() {
             return Err(ByokError::Cancelled);
@@ -601,14 +603,22 @@ impl ByokClient {
             .body(body);
         let builder = Self::authenticated(builder, request.format, &request.api_key)?;
         let response = tokio::select! {
-            result = builder.send() => result.map_err(|_| ByokError::Transport)?,
+            biased;
             _ = cancellation.cancelled() => return Err(ByokError::Cancelled),
+            result = builder.send() => result.map_err(|_| ByokError::Transport)?,
         };
         if !response.status().is_success() {
             let status = response.status().as_u16();
+            if matches!(status, 429 | 503) {
+                *retry_after = response
+                    .headers()
+                    .get(RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| retry::retry_after(value, SystemTime::now()));
+            }
             return Err(ByokError::HttpStatus {
                 status,
-                retryable: status == 408 || status == 409 || status == 429 || status >= 500,
+                retryable: retry::transient_status(status),
             });
         }
         let stream = response.bytes_stream();
@@ -622,10 +632,11 @@ impl ByokClient {
                     model: request.model.clone(),
                     role: request.role.clone(),
                 },
-            ),
+            )
+            .with_reasoning_effort(request.reasoning_effort),
             cancellation,
             pending: VecDeque::new(),
-            done: false,
+            eof: false,
         })
     }
 }
@@ -784,16 +795,24 @@ pub struct ByokEventStream {
     decoder: ByokSseDecoder,
     cancellation: CancellationToken,
     pending: VecDeque<ProviderEvent>,
-    done: bool,
+    eof: bool,
 }
 
 impl ByokEventStream {
+    /// Includes output still buffered in SSE framing or tool assembly.
+    pub fn output_started(&self) -> bool {
+        self.decoder.output_started()
+    }
+
     pub async fn next_event(&mut self) -> Result<Option<ProviderEvent>, ByokError> {
         if let Some(event) = self.pending.pop_front() {
             return Ok(Some(event));
         }
-        if self.done {
+        if self.decoder.terminal {
             return Ok(None);
+        }
+        if self.eof {
+            return Err(ByokError::Incomplete);
         }
         loop {
             if self.cancellation.is_cancelled() {
@@ -808,10 +827,14 @@ impl ByokEventStream {
                 }
             };
             let Some(chunk) = next else {
-                let events = self.decoder.finish()?;
+                self.eof = true;
+                let events = self.decoder.finish_frames()?;
                 self.push_events(events)?;
-                self.done = true;
-                return Ok(self.pending.pop_front());
+                return self
+                    .pending
+                    .pop_front()
+                    .map(Some)
+                    .ok_or(ByokError::Incomplete);
             };
             let chunk = chunk.map_err(|_| ByokError::Transport)?;
             let events = self.decoder.push(&chunk)?;
@@ -826,12 +849,6 @@ impl ByokEventStream {
         if self.pending.len().saturating_add(events.len()) > MAX_PENDING_EVENTS {
             return Err(ByokError::EventBurst);
         }
-        self.done |= events.iter().any(|event| {
-            matches!(
-                event,
-                ProviderEvent::Finished { .. } | ProviderEvent::Error { .. }
-            )
-        });
         self.pending.extend(events);
         Ok(())
     }
@@ -1078,9 +1095,11 @@ mod tests {
 
     #[test]
     fn status_retry_policy_is_explicit_and_bounded() {
-        for status in [408, 409, 429, 500, 503] {
-            assert!(status == 408 || status == 409 || status == 429 || status >= 500);
+        for status in 100..=599 {
+            assert_eq!(
+                retry::transient_status(status),
+                [408, 429, 500, 502, 503, 504].contains(&status)
+            );
         }
-        assert!(!(400..=407).contains(&429));
     }
 }

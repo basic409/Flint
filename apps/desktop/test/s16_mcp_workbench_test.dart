@@ -7,6 +7,8 @@ import 'package:flint/ui/tokens.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'visual_matchers.dart';
+
 const _server = McpServer(
   id: 'docs',
   program: 'docs',
@@ -158,8 +160,7 @@ void main() {
             expect(decoration.boxShadow ?? [], isEmpty);
             expect(decoration.gradient, isNull);
             if (decoration.color case final color?) {
-              expect(color.r, color.g);
-              expect(color.g, color.b);
+              expect(color, isCoolNeutral);
             }
           }
         }
@@ -167,8 +168,7 @@ void main() {
           find.descendant(of: row, matching: find.byType(Text)),
         )) {
           if (text.style?.color case final color?) {
-            expect(color.r, color.g);
-            expect(color.g, color.b);
+            expect(color, isCoolNeutral);
           }
         }
 

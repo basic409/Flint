@@ -1,11 +1,11 @@
 //! Workspace BYOK tool loop, owned by the session's dedicated blocking worker.
-use super::{AskConfig, Meter};
+use super::{AskConfig, Meter, stream};
 use crate::{ExecutionError, Result, now_ms};
 use flint_core::{
     ByokClient, ByokError, CancellationToken, ChatRequest, CheckCommand, CheckResult, HookLimits,
     HookOutcome, ModelCall, NativeToolContext, NativeToolError, NativeToolResult, NativeTools,
-    PermissionReason, ProviderEvent, StopHook, StopHookRunContext, StopHookRunIdentity,
-    StopHookRunner, ToolConversation, cache_write_pays_off,
+    PermissionReason, StopHook, StopHookRunContext, StopHookRunIdentity, StopHookRunner,
+    ToolConversation, cache_write_pays_off,
 };
 use flint_protocol::{AgentMode, ModelRole, Payload, StartTask, StepState, TaskState};
 use flint_storage::{AskOutcome, AskWriter, History, PermissionRevocation, StoredText};
@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::sync::watch;
 
+mod loop_guard;
 mod mcp;
 mod orchestration;
 mod output;
@@ -139,6 +140,7 @@ impl<'a> Workspace<'a> {
 }
 
 pub(super) struct Turn<'a> {
+    pub loop_guard: loop_guard::LoopGuard,
     pub output: &'a Arc<flint_cli_host::Capture>,
     pub allowance: super::summary::Allowance,
     pub workspace: Workspace<'a>,
@@ -459,11 +461,17 @@ pub(super) fn run(
     let result = closed.and(result);
     seal()?;
     let outcome = match &result {
-        Ok(answer) if turn.cancellation.is_cancelled() => {
-            let _ = answer;
+        Ok(_) | Err(ExecutionError::Byok(_)) if turn.cancellation.is_cancelled() => {
             AskOutcome::Cancelled
         }
         Ok(answer) => AskOutcome::Answered(answer),
+        Err(ExecutionError::Byok(ByokError::BudgetExceeded)) if turn.loop_guard.blocked => {
+            AskOutcome::FailedWith {
+                message: "连续三次相同的工具调用未取得进展，已阻止重复调用。请检查参数或调整任务。"
+                    .into(),
+                retryable: false,
+            }
+        }
         Err(error) => super::super::failure_outcome(error),
     };
     turn.writer.finish(outcome, now_ms()?)?;
@@ -679,131 +687,29 @@ impl Turn<'_> {
                 &prepared.route,
                 prepared.prefix.sections(),
             )?;
-            let end = tokio::time::Instant::from_std(deadline);
-            let mut step_text = String::new();
             // After a write or with a required preset, a completion claim is
             // provisional until the host has actually verified this revision.
             let staged = verification.configured() || edited || !failed_operations.is_empty();
-            let answer_start = answer.len();
-            let mut last_usage = None;
-            let mut attempt = 0_u8;
-            let (round, finish_reason) = loop {
-                let mut stream = runtime
-                    .block_on(async {
-                        tokio::time::timeout_at(
-                            end,
-                            prepared.open_with_retry(self.client, self.cancellation.clone()),
-                        )
-                        .await
-                    })
-                    .map_err(|_| ByokError::TimedOut)??;
-                step_text.clear();
-                let mut round = None;
-                let mut finish_reason: Option<String> = None;
-                let mut step_published_text = false;
-                let step_result: Result<()> = loop {
-                    let event = match runtime
-                        .block_on(async { tokio::time::timeout_at(end, stream.next_event()).await })
-                    {
-                        Ok(Ok(Some(event))) => event,
-                        Ok(Ok(None)) => break Err(ByokError::Incomplete.into()),
-                        Ok(Err(error)) => break Err(error.into()),
-                        Err(_) => break Err(ByokError::TimedOut.into()),
-                    };
-                    match event {
-                        ProviderEvent::TextDelta(text) => {
-                            bytes = bytes.saturating_add(text.len());
-                            if bytes > super::super::MAX_OUTPUT_BYTES {
-                                break Err(ByokError::EventBurst.into());
-                            }
-                            if delegated || staged {
-                                step_text.push_str(&text);
-                            } else {
-                                step_published_text = true;
-                                answer.push_str(&text);
-                                self.writer.record_workflow(&Payload::TextDelta { text })?;
-                                self.notify.send_replace(None);
-                            }
-                        }
-                        ProviderEvent::ThinkingDelta(text) => {
-                            bytes = bytes.saturating_add(text.len());
-                            if bytes > super::super::MAX_OUTPUT_BYTES {
-                                break Err(ByokError::EventBurst.into());
-                            }
-                            self.writer
-                                .record_workflow(&Payload::ThinkingDelta { text })?;
-                            self.notify.send_replace(None);
-                        }
-                        ProviderEvent::Usage(mut usage) => {
-                            meter.measure(&mut usage)?;
-                            if step == 0 {
-                                self.writer.record_usage(&usage)?;
-                            } else {
-                                self.writer.record_step_usage(&usage)?;
-                            }
-                            last_usage = Some(usage);
-                            self.notify.send_replace(None);
-                        }
-                        ProviderEvent::ToolRound(turn) => round = Some(turn),
-                        ProviderEvent::Finished { reason } => {
-                            finish_reason = reason;
-                            break Ok(());
-                        }
-                        ProviderEvent::Error {
-                            code, retryable, ..
-                        } => {
-                            let transient = retryable
-                                || matches!(
-                                    code.as_str(),
-                                    "server_error"
-                                        | "upstream_error"
-                                        | "overloaded_error"
-                                        | "rate_limit_exceeded"
-                                        | "response.failed"
-                                        | "response.error"
-                                );
-                            break Err(ByokError::ProviderError {
-                                code,
-                                retryable: transient,
-                            }
-                            .into());
-                        }
-                    }
-                };
-                match step_result {
-                    Ok(()) => break (round, finish_reason),
-                    Err(ExecutionError::Byok(
-                        ByokError::Incomplete
-                        | ByokError::Transport
-                        | ByokError::HttpStatus {
-                            retryable: true, ..
-                        }
-                        | ByokError::ProviderError {
-                            retryable: true, ..
-                        },
-                    )) if !step_published_text && last_usage.is_none() && attempt < 2 => {
-                        let delay_ms = if attempt == 0 { 800 } else { 2000 };
-                        attempt += 1;
-                        let waited = runtime.block_on(async {
-                            tokio::time::timeout_at(
-                                end,
-                                tokio::time::sleep(Duration::from_millis(delay_ms)),
-                            )
-                            .await
-                        });
-                        if self.cancellation.is_cancelled() {
-                            return Err(ByokError::Cancelled.into());
-                        }
-                        if waited.is_err() {
-                            return Err(ByokError::TimedOut.into());
-                        }
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            };
             let request_bytes = prepared.bytes();
-            drop(prepared);
+            let stream::Completion {
+                text: mut step_text,
+                round,
+                usage: last_usage,
+                finish_reason,
+            } = stream::Step {
+                client: self.client,
+                cancellation: &self.cancellation,
+                deadline: tokio::time::Instant::from_std(deadline),
+                writer: &mut self.writer,
+                notify: self.notify,
+                meter,
+                first: step == 0,
+                staged: delegated || staged,
+            }
+            .run(&runtime, prepared, &mut bytes)?;
+            if !delegated && !staged {
+                answer.push_str(&step_text);
+            }
             let transcript = match work {
                 Some(child) => &mut child.step.transcript,
                 None => &mut conversation,
@@ -814,8 +720,6 @@ impl Turn<'_> {
                     length_continuations += 1;
                     let partial = if !step_text.trim().is_empty() {
                         brief(&step_text)
-                    } else if !answer[answer_start..].trim().is_empty() {
-                        brief(&answer[answer_start..])
                     } else {
                         "(output truncated at token limit)".into()
                     };
@@ -961,6 +865,7 @@ impl Turn<'_> {
                         stats,
                         verification.configured(),
                     )?);
+                    self.loop_guard = Default::default();
                     continue;
                 }
                 let stage = if let Some(previous) = review.take() {
@@ -976,7 +881,7 @@ impl Turn<'_> {
                 } else {
                     VerificationStage::Execution
                 };
-                if answer[answer_start..].trim().is_empty() && step_text.trim().is_empty() {
+                if step_text.trim().is_empty() {
                     if empty_nudges < 1 && ordinal > 0 {
                         empty_nudges += 1;
                         conversation.append_revision(
@@ -1040,6 +945,7 @@ impl Turn<'_> {
                 if step + 2 >= step_limit {
                     return Err(ByokError::BudgetExceeded.into());
                 }
+                let key = self.loop_guard.check(call)?;
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
                 let assignment = orchestration::Assignment::validate(
@@ -1059,7 +965,11 @@ impl Turn<'_> {
                     Err(reason) => {
                         self.writer.record_tool_result(&id, false, reason)?;
                         self.notify.send_replace(None);
-                        conversation.append(round, vec![(false, reason.into())])?;
+                        let mut feedback = reason.to_owned();
+                        if self.loop_guard.observe(key, &call.name, false, reason) {
+                            feedback.push_str(loop_guard::CORRECTION);
+                        }
+                        conversation.append(round, vec![(false, feedback)])?;
                         continue;
                     }
                 };
@@ -1072,11 +982,13 @@ impl Turn<'_> {
                     &mut delegations,
                     assignment,
                 )?);
+                self.loop_guard = Default::default();
                 continue;
             }
             let mut summaries = Vec::new();
             let mut results = Vec::with_capacity(round.calls.len());
             for call in &round.calls {
+                let key = self.loop_guard.check(call)?;
                 ordinal += 1;
                 let id = format!("tool-{ordinal}");
                 let peer = peers.find(&call.name).filter(|_| match work.as_ref() {
@@ -1200,7 +1112,8 @@ impl Turn<'_> {
                     }
                 }
                 let stored = self.writer.record_tool_result(&id, success, &output)?;
-                let model_output = if let StoredText::External {
+                let warn = self.loop_guard.observe(key, &call.name, success, &output);
+                let mut model_output = if let StoredText::External {
                     hash,
                     bytes,
                     preview,
@@ -1232,6 +1145,9 @@ impl Turn<'_> {
                 } else {
                     output
                 };
+                if warn {
+                    model_output.push_str(loop_guard::CORRECTION);
+                }
                 results.push((success, model_output));
                 self.notify.send_replace(None);
             }

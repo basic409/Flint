@@ -113,15 +113,16 @@ abstract final class FlintMotion {
       MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
 
   static const Duration instant = Duration.zero;
+  static const Duration press = Duration(milliseconds: 100);
   static const Duration fast = Duration(milliseconds: 120);
   static const Duration normal = Duration(milliseconds: 190);
   static const Duration close = Duration(milliseconds: 160);
   static const Duration accordionOpen = Duration(milliseconds: 220);
   static const Duration accordionClose = Duration(milliseconds: 170);
   static const Duration checkDraw = Duration(milliseconds: 220);
-  static const Duration menuOpen = Duration(milliseconds: 180);
+  static const Duration menuOpen = Duration(milliseconds: 170);
   static const Duration menuClose = Duration(milliseconds: 145);
-  static const Duration overlayOpen = Duration(milliseconds: 200);
+  static const Duration overlayOpen = Duration(milliseconds: 190);
   static const Duration overlayClose = Duration(milliseconds: 160);
 
   static const Curve easeOut = Curves.easeOutCubic;
@@ -129,10 +130,10 @@ abstract final class FlintMotion {
   static const Curve easeExit = Curves.easeOutQuad;
   static const Curve easeDrawer = Curves.easeOutCubic;
 
-  static const SpringDescription drawerSpring = SpringDescription(
+  static final drawerSpring = SpringDescription.withDampingRatio(
     mass: 1,
     stiffness: 320,
-    damping: 34,
+    ratio: 1,
   );
   static const SpringDescription accordionOpenSpring = SpringDescription(
     mass: 1,
@@ -174,11 +175,6 @@ abstract final class FlintMotion {
     stiffness: 520,
     damping: 46,
   );
-  static const SpringDescription pressSpring = SpringDescription(
-    mass: 1,
-    stiffness: 650,
-    damping: 48,
-  );
   static const Tolerance springTolerance = Tolerance(
     distance: 0.001,
     velocity: 0.005,
@@ -191,7 +187,15 @@ double snapToPixel(BuildContext context, double value) {
   return (value * dpr).roundToDouble() / dpr;
 }
 
-/// Monochrome surfaces. Diff signs and contrasting tones distinguish changes.
+/// The prompt, assistant and input share one reading column, even with both
+/// side panes open.
+abstract final class FlintColumn {
+  static const double inset = 20;
+  static const double width = 780;
+  static const constraints = BoxConstraints(maxWidth: width + inset * 2);
+}
+
+/// Cool neutrals for chrome, with separate review and risk colors.
 @immutable
 class FlintPalette extends ThemeExtension<FlintPalette> {
   const FlintPalette({
@@ -210,7 +214,7 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     required this.divider,
     Color? accent,
     Color? onAccent,
-    this.accentSurface = const Color(0xFFD2D2D2),
+    required this.accentSurface,
     required this.diffAddBg,
     required this.diffAddFg,
     required this.diffDelBg,
@@ -234,13 +238,20 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color fg;
   final Color muted;
   final Color divider;
+
+  Border get hairline => Border.all(color: divider);
+
+  RoundedRectangleBorder popoverShape(double radius) => RoundedRectangleBorder(
+    borderRadius: BorderRadius.circular(radius),
+    side: BorderSide(color: divider),
+  );
   final Color accent;
   final Color onAccent;
   final Color accentSurface;
 
   // The primary fill is the text tone, so mix toward its contrasting label.
-  Color get accentHover => Color.lerp(accent, onAccent, 0.12)!;
-  Color get accentPressed => Color.lerp(accent, onAccent, 0.24)!;
+  Color get accentHover => Color.lerp(accent, onAccent, 0.08)!;
+  Color get accentPressed => Color.lerp(accent, onAccent, 0.15)!;
 
   final Color diffAddBg;
   final Color diffAddFg;
@@ -251,50 +262,51 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color dangerFg;
 
   static const light = FlintPalette(
-    bg: Color(0xFFF6F6F6),
-    sidebar: Color(0xFFEEEEEE),
-    surface: Color(0xFFECECEC),
-    elevated: Color(0xFFE4E4E4),
+    bg: Color(0xFFFFFFFF),
+    sidebar: Color(0xFFF7F7F8),
+    surface: Color(0xFFF3F3F5),
+    elevated: Color(0xFFEBEBEF),
     popover: Color(0xFFFFFFFF),
-    popoverHover: Color(0xFFF0F0F0),
-    popoverActive: Color(0xFFE3E3E3),
-    hover: Color(0xFFE0E0E0),
-    active: Color(0xFFD6D6D6),
-    pressed: Color(0xFFCCCCCC),
-    fg: Color(0xFF141414),
-    muted: Color(0xFF4F4F4F),
-    divider: Color(0xFFE5E5E5),
-    diffAddBg: Color(0xFFEBEBEB),
-    diffAddFg: Color(0xFF373737),
-    diffDelBg: Color(0xFFDADADA),
-    diffDelFg: Color(0xFF101010),
-    diffHunkBg: Color(0xFFF0F0F0),
-    dangerBg: Color(0xFFCECECE),
-    dangerFg: Color(0xFF080808),
+    popoverHover: Color(0xFFF1F1F4),
+    popoverActive: Color(0xFFE5E5EB),
+    hover: Color(0xFFEAEAEE),
+    active: Color(0xFFE6E6EB),
+    pressed: Color(0xFFE0E0E6),
+    fg: Color(0xFF141416),
+    muted: Color(0xFF63636B),
+    accentSurface: Color(0xFFE2E2E9),
+    diffAddBg: Color(0xFFECFDF3),
+    diffAddFg: Color(0xFF067647),
+    diffDelBg: Color(0xFFFEF3F2),
+    diffDelFg: Color(0xFFB42318),
+    diffHunkBg: Color(0xFFF3F3F5),
+    dangerBg: Color(0xFFFEF2F2),
+    dangerFg: Color(0xFFB42318),
+    divider: Color.fromRGBO(0, 0, 0, 0.08),
   );
 
   static const dark = FlintPalette(
-    bg: Color(0xFF121212),
-    sidebar: Color(0xFF181818),
-    surface: Color(0xFF1E1E1E),
-    elevated: Color(0xFF252525),
-    popover: Color(0xFF2A2A2A),
-    popoverHover: Color(0xFF383838),
-    popoverActive: Color(0xFF454545),
-    hover: Color(0xFF2F2F2F),
-    active: Color(0xFF3A3A3A),
-    pressed: Color(0xFF464646),
-    fg: Color(0xFFF0F0F0),
-    muted: Color(0xFFBBBBBB),
-    divider: Color(0xFF272727),
-    accentSurface: Color(0xFF424242),
-    diffAddBg: Color(0xFF292929),
-    diffAddFg: Color(0xFFCCCCCC),
-    diffDelBg: Color(0xFF3B3B3B),
-    diffDelFg: Color(0xFFFFFFFF),
-    diffHunkBg: Color(0xFF232323),
-    dangerBg: Color(0xFF494949),
-    dangerFg: Color(0xFFFAFAFA),
+    bg: Color(0xFF101012),
+    sidebar: Color(0xFF161618),
+    surface: Color(0xFF1C1C1F),
+    elevated: Color(0xFF242428),
+    popover: Color(0xFF1E1E22),
+    popoverHover: Color(0xFF2A2A30),
+    popoverActive: Color(0xFF323238),
+    hover: Color(0xFF28282D),
+    active: Color(0xFF2D2D33),
+    pressed: Color(0xFF323238),
+    fg: Color(0xFFF2F2F5),
+    muted: Color(0xFF9A9AA3),
+    accentSurface: Color(0xFF303037),
+    diffAddBg: Color(0xFF12281E),
+    diffAddFg: Color(0xFF6EE7B7),
+    diffDelBg: Color(0xFF2C161A),
+    diffDelFg: Color(0xFFFCA5A5),
+    diffHunkBg: Color(0xFF1C1C1F),
+    dangerBg: Color(0xFF2B1519),
+    dangerFg: Color(0xFFF87171),
+    divider: Color.fromRGBO(255, 255, 255, 0.09),
   );
 
   static FlintPalette of(BuildContext context) {
@@ -394,11 +406,15 @@ ThemeData buildFlintTheme(Brightness brightness) {
     shadowColor: Colors.transparent,
     visualDensity: VisualDensity.standard,
     materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+    textButtonTheme: const TextButtonThemeData(
+      style: ButtonStyle(animationDuration: FlintMotion.press),
+    ),
     tooltipTheme: TooltipThemeData(
       waitDuration: const Duration(milliseconds: 480),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: p.popover,
+        border: p.hairline,
         borderRadius: BorderRadius.circular(8),
       ),
       textStyle: FlintText.style(size: 12, color: p.fg),

@@ -30,6 +30,7 @@ SessionSearchHit _hit(
 
 Future<void> _mount(
   WidgetTester tester, {
+  Brightness brightness = Brightness.light,
   Future<List<SessionSearchHit>?> Function(String, int?, String?, bool)?
   onSearch,
   List<String> tags = const ['项目', '调试'],
@@ -39,7 +40,7 @@ Future<void> _mount(
 }) async {
   await tester.pumpWidget(
     MaterialApp(
-      theme: buildFlintTheme(Brightness.light),
+      theme: buildFlintTheme(brightness),
       home: Scaffold(
         body: FlintSearchPalette(
           activeWorkspace: workspace,
@@ -65,6 +66,48 @@ Future<void> _chooseTag(WidgetTester tester, String tag) async {
 void main() {
   final input = find.byKey(const ValueKey('search-palette-input'));
   const debounce = Duration(milliseconds: 180);
+
+  for (final brightness in Brightness.values) {
+    testWidgets('search and tag overlays use the $brightness palette', (
+      tester,
+    ) async {
+      final p = brightness == Brightness.dark
+          ? FlintPalette.dark
+          : FlintPalette.light;
+      await _mount(
+        tester,
+        brightness: brightness,
+        onSearch: (_, _, _, _) async =>
+            throw const BackendErrorRejected(reason: '无效搜索词'),
+      );
+      final surfaces = tester.widgetList<Material>(
+        find.ancestor(of: input, matching: find.byType(Material)),
+      );
+      expect(
+        surfaces.any(
+          (m) => m.color == p.popover && m.shape == p.popoverShape(16),
+        ),
+        isTrue,
+      );
+      expect(find.byType(FlintSessionTagFilter), findsOneWidget);
+      await tester.enterText(input, '*');
+      await tester.pump(debounce);
+      expect(tester.widget<Text>(find.text('无效搜索词')).style?.color, p.fg);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildFlintTheme(brightness),
+          home: const Scaffold(body: FlintSessionTagsDialog(initial: ['项目'])),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final editor = tester.widget<AlertDialog>(find.byType(AlertDialog));
+      expect(editor.backgroundColor, p.popover);
+      expect(editor.shape, p.popoverShape(16));
+      expect(editor.elevation, 0);
+      expect(tester.widget<Text>(find.text('项目')).style?.color, p.fg);
+    });
+  }
 
   testWidgets(
     'keyboard focus, selection semantics and archived state follow navigation',

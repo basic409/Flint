@@ -1,7 +1,7 @@
 //! Scoped history or the dedicated desktop store. One bounded worker owns
 //! SQLite and serialization outside the IPC runtime.
-use crate::desktop::{Desktop, chat_number};
-use crate::reports::ReportQuery;
+use crate::desktop::{Desktop, chat_number, session_mask};
+use crate::reports::{ReportChange, ReportPage, ReportQuery, ReportTurn};
 use crate::{ExecutionError, Result};
 use flint_protocol::{
     ArtifactKind, BackendError, BlobRef, DesktopCommand, DesktopReply, EventPage, EventQuery,
@@ -207,6 +207,15 @@ impl SessionHistory {
                                 |desktop| match query {
                                     ReportQuery::Doctor {} => {
                                         crate::ipc::encode_page(&env!("CARGO_PKG_VERSION"))
+                                    }
+                                    ReportQuery::SessionCatalog {
+                                        before,
+                                        archived,
+                                        workspace,
+                                    } => catalog_report(db?, before, archived, workspace),
+                                    ReportQuery::SessionTurns { query } => turns_report(db?, query),
+                                    ReportQuery::SessionChanges { session_id, before } => {
+                                        changes_report(db?, session_id, before)
                                     }
                                     ReportQuery::ExportWithThinking { session_id, cursor } => {
                                         let page = desktop.export_session(
@@ -464,6 +473,91 @@ fn event_page(db: &History, query: EventQuery) -> std::result::Result<EventPage,
         head: WireU64(head),
         events,
     })
+}
+
+fn catalog_report(
+    db: &History,
+    before: Option<u32>,
+    archived: bool,
+    workspace: Option<u32>,
+) -> Response {
+    if let Some(id) = workspace
+        && db.workspace(id).map_err(|_| unavailable())?.is_none()
+    {
+        return Err(BackendError::Rejected {
+            reason: "工作区不存在".into(),
+        });
+    }
+    let (mut items, next_before) = db
+        .chat_sessions_in(before, archived)
+        .map_err(|_| unavailable())?;
+    if let Some(id) = workspace {
+        items.retain(|chat| chat.workspace_id == Some(id));
+    }
+    let mask = session_mask(db);
+    for chat in &mut items {
+        chat.model = None;
+        // CLI previews do not display tags or run the desktop tag redactor.
+        chat.tags = None;
+        chat.label = mask(std::mem::take(&mut chat.label));
+    }
+    crate::ipc::encode_page(&ReportPage { items, next_before })
+}
+
+fn check_report_session(
+    db: &History,
+    session: &str,
+    before: Option<u32>,
+) -> std::result::Result<(), BackendError> {
+    let id = chat_number(session).ok_or_else(rejected)?;
+    if before == Some(0) {
+        return Err(rejected());
+    }
+    if !db.has_chat(id).map_err(|_| unavailable())? {
+        return Err(BackendError::Rejected {
+            reason: "会话不存在".into(),
+        });
+    }
+    Ok(())
+}
+
+fn turns_report(db: &History, query: HistoryQuery) -> Response {
+    check_report_session(db, &query.session_id, query.before)?;
+    if !(1..=20).contains(&query.limit) {
+        return Err(rejected());
+    }
+    let HistoryPage {
+        session_id,
+        turns,
+        next_before,
+    } = page(db, query)?;
+    let mask = session_mask(db);
+    let items = turns
+        .into_iter()
+        .map(|turn| ReportTurn {
+            number: turn.number,
+            state: turn.ask_state,
+            user: mask(turn.user_text),
+            assistant: mask(turn.assistant_text),
+            artifacts: turn.artifacts.len(),
+        })
+        .collect();
+    crate::ipc::encode_page(&(session_id, ReportPage { items, next_before }))
+}
+
+fn changes_report(db: &History, session_id: String, before: Option<u32>) -> Response {
+    check_report_session(db, &session_id, before)?;
+    let (files, next_before) = db.changes(&session_id, before).map_err(|_| unavailable())?;
+    let mask = session_mask(db);
+    let items = files
+        .into_iter()
+        .map(|file| ReportChange {
+            number: file.number,
+            path: mask(file.path),
+            undone: file.undone,
+        })
+        .collect();
+    crate::ipc::encode_page(&(session_id, ReportPage { items, next_before }))
 }
 
 fn page(db: &History, query: HistoryQuery) -> std::result::Result<HistoryPage, BackendError> {

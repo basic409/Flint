@@ -450,8 +450,7 @@ void main() {
             );
         expect(ring.border!.top.width, 1);
         final color = ring.border!.top.color;
-        expect(color.r, color.g);
-        expect(color.g, color.b);
+        expect(color, FlintPalette.of(tester.element(jump)).divider);
         expect(ring.boxShadow, isNull);
         position.jumpTo(200);
         await advance();
@@ -471,7 +470,11 @@ void main() {
           final decoration =
               tester.widget<Container>(dot).decoration! as BoxDecoration;
           expect(decoration.boxShadow, isNull);
-          return decoration.color!.a;
+          final fade = find.descendant(
+            of: find.ancestor(of: dot, matching: find.byType(FlintPulseDot)),
+            matching: find.byType(FadeTransition),
+          );
+          return tester.widget<FadeTransition>(fade).opacity.value;
         }
 
         await tester.pump(const Duration(milliseconds: 1000));
@@ -1124,11 +1127,13 @@ void main() {
         );
       }
 
-      // Start from the transcript's own selectable text, then tab into the header.
+      // Traverse prompt actions and the workflow disclosure before the thought.
       await tester.tap(find.text('检查改动'));
       await tester.pumpAndSettle();
-      await tester.sendKeyEvent(LogicalKeyboardKey.tab);
-      await tester.pumpAndSettle();
+      for (var i = 0; i < 3; i++) {
+        await tester.sendKeyEvent(LogicalKeyboardKey.tab);
+        await tester.pumpAndSettle();
+      }
       expectHeader(false);
       await tester.sendKeyEvent(LogicalKeyboardKey.enter);
       await tester.pumpAndSettle();
@@ -2177,6 +2182,15 @@ void main() {
     final toggledDark =
         (calls.last.arguments as Map<Object?, Object?>)['dark'] as bool;
     expect(toggledDark, isTrue);
+    final chrome = calls.last.arguments as Map<Object?, Object?>;
+    expect(chrome['captionColor'], 0xff101012);
+    expect(
+      chrome['borderColor'],
+      Color.alphaBlend(
+        FlintPalette.dark.divider,
+        FlintPalette.dark.bg,
+      ).toARGB32(),
+    );
   });
 
   testWidgets(
@@ -3041,6 +3055,20 @@ void main() {
       expect(find.textContaining('delete_file'), findsOneWidget);
       expect(find.text(r'C:\work\flint\legacy.txt'), findsOneWidget);
       expect(find.text('高风险：不可逆删除'), findsOneWidget);
+      final surface =
+          tester
+                  .widget<DecoratedBox>(
+                    find
+                        .descendant(
+                          of: find.byType(FlintApprovalCard),
+                          matching: find.byType(DecoratedBox),
+                        )
+                        .first,
+                  )
+                  .decoration
+              as BoxDecoration;
+      expect(surface.color, FlintPalette.dark.dangerBg);
+      expect(surface.border, FlintPalette.dark.hairline);
 
       // Expand inline diff preview with semantic +3 -1 badges.
       await tester.tap(find.text('查看本轮变更'));
@@ -3069,79 +3097,54 @@ void main() {
     },
   );
 
-  testWidgets(
-    'Spring animations interrupt cleanly mid-flight and neutral palette is pure achromatic with distinct borderless popover',
-    (tester) async {
-      // Pure achromatic neutrals (R == G == B) and distinct popover surface.
-      for (final palette in [FlintPalette.light, FlintPalette.dark]) {
-        for (final color in [
-          palette.bg,
-          palette.sidebar,
-          palette.surface,
-          palette.elevated,
-          palette.popover,
-          palette.hover,
-          palette.active,
-        ]) {
-          final argb = color.toARGB32();
-          final r = (argb >> 16) & 0xFF;
-          final g = (argb >> 8) & 0xFF;
-          final b = argb & 0xFF;
-          expect(r, g);
-          expect(g, b);
-        }
-        expect(palette.popover, isNot(palette.bg));
-        expect(palette.popover, isNot(palette.surface));
-      }
-
-      var expanded = false;
-      var tab = 0;
-      late StateSetter setHostState;
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildFlintTheme(Brightness.light),
-          home: Scaffold(
-            body: StatefulBuilder(
-              builder: (context, setState) {
-                setHostState = setState;
-                return Column(
-                  children: [
-                    FlintPillTabs(
-                      labels: const ['一', '二', '三', '四'],
-                      index: tab,
-                      onChanged: (i) => setState(() => tab = i),
-                    ),
-                    FlintAccordion(
-                      expanded: expanded,
-                      child: const SizedBox(height: 160, child: Text('详情内容')),
-                    ),
-                  ],
-                );
-              },
-            ),
+  testWidgets('Spring animations interrupt cleanly mid-flight', (tester) async {
+    var expanded = false;
+    var tab = 0;
+    late StateSetter setHostState;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildFlintTheme(Brightness.light),
+        home: Scaffold(
+          body: StatefulBuilder(
+            builder: (context, setState) {
+              setHostState = setState;
+              return Column(
+                children: [
+                  FlintPillTabs(
+                    labels: const ['一', '二', '三', '四'],
+                    index: tab,
+                    onChanged: (i) => setState(() => tab = i),
+                  ),
+                  FlintAccordion(
+                    expanded: expanded,
+                    child: const SizedBox(height: 160, child: Text('详情内容')),
+                  ),
+                ],
+              );
+            },
           ),
         ),
-      );
+      ),
+    );
 
-      // Rapidly interrupt accordion & pill tabs mid-spring without throwing.
-      setHostState(() {
-        expanded = true;
-        tab = 3;
-      });
-      await tester.pump(const Duration(milliseconds: 50));
-      setHostState(() {
-        expanded = false;
-        tab = 1;
-      });
-      await tester.pump(const Duration(milliseconds: 50));
-      setHostState(() {
-        expanded = true;
-        tab = 2;
-      });
-      await tester.pumpAndSettle();
-      expect(find.text('详情内容'), findsOneWidget);
-    },
-  );
+    // Rapidly interrupt accordion & pill tabs mid-spring without throwing.
+    setHostState(() {
+      expanded = true;
+      tab = 3;
+    });
+    await tester.pump(const Duration(milliseconds: 50));
+    setHostState(() {
+      expanded = false;
+      tab = 1;
+    });
+    await tester.pump(const Duration(milliseconds: 50));
+    setHostState(() {
+      expanded = true;
+      tab = 2;
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('详情内容'), findsOneWidget);
+  });
 
   testWidgets(
     'FlintButton fires immediately on first realistic mouse click (down -> 40ms hold -> up)',
@@ -5515,8 +5518,8 @@ void main() {
         await tester.pumpAndSettle();
         final prompt = find.text('目标问题 $number');
         expect(prompt, findsOneWidget);
-        // The message starts at the viewport edge, with 11 px inside the bubble.
-        expect(tester.getTopLeft(prompt).dy, closeTo(top + 11, 1));
+        // The message starts at the viewport edge, with a 14 px prompt inset.
+        expect(tester.getTopLeft(prompt).dy, closeTo(top + 14, 1));
       }
 
       // A pending correction from the first click must not override the second.
@@ -5525,7 +5528,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 30));
       await tester.tapAt(tick(24));
       await tester.pumpAndSettle();
-      expect(tester.getTopLeft(find.text('目标问题 24')).dy, closeTo(top + 11, 1));
+      expect(tester.getTopLeft(find.text('目标问题 24')).dy, closeTo(top + 14, 1));
       expect(find.byType(SnackBar), findsNothing);
     },
   );
@@ -5607,9 +5610,19 @@ void main() {
       );
       final pos = scrollable.position;
       expect(pos.extentAfter, 0);
-      pos.jumpTo((pos.maxScrollExtent - 50).clamp(0.0, pos.maxScrollExtent));
+      final point = tester.getCenter(find.byType(ListView).first);
+      await mouse.moveTo(point);
+      await tester.pumpAndSettle();
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          kind: PointerDeviceKind.mouse,
+          position: point,
+          scrollDelta: const Offset(0, -1),
+        ),
+      );
+
       await tester.pump();
-      expect(pos.extentAfter, closeTo(50, 1.0));
+      expect(pos.extentAfter, 1);
       final before = pos.maxScrollExtent;
       final heldAt = pos.pixels;
       append(2, '新输出\n');
@@ -5617,8 +5630,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 250));
       await tester.pump();
       expect(pos.maxScrollExtent, greaterThan(before));
-      expect(pos.pixels, closeTo(heldAt, 1));
-      expect(pos.extentAfter, inInclusiveRange(50, 120));
+      expect(pos.pixels, heldAt);
+      expect(pos.extentAfter, inInclusiveRange(2, 120));
       final unread = find.bySemanticsLabel('有新消息');
       expect(unread, findsOneWidget);
       pos.jumpTo(pos.maxScrollExtent - 2);

@@ -53,7 +53,7 @@ class FlintSessionSearchDialog extends StatelessWidget {
               constraints: const BoxConstraints(maxWidth: 620, maxHeight: 520),
               child: Material(
                 color: p.popover,
-                borderRadius: BorderRadius.circular(16),
+                shape: p.popoverShape(16),
                 clipBehavior: Clip.antiAlias,
                 child: Column(
                   mainAxisSize: MainAxisSize.min,

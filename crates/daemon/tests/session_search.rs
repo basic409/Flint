@@ -161,6 +161,10 @@ fn searches_and_tags_survive_restart_and_follow_session_lifecycle() -> Test {
         matches!(client.command(&Command::Sessions {archived: Some(true), before: None})?,
         Reply::Sessions {sessions,..} if sessions.iter().any(|s| s.session_id==id && s.tags.as_ref().is_some_and(|tags| tags == &["项目 A"])))
     );
+    let preview = client.report_sessions(None, true, workspace_id)?;
+    assert_eq!(preview.items.len(), 1);
+    assert_eq!(preview.items[0].session_id, id);
+    assert!(preview.items[0].tags.is_none());
     let search = |query: &str| Command::SearchSessions {
         query: query.into(),
         workspace_id,
