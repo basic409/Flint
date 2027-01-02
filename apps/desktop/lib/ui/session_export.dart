@@ -552,13 +552,11 @@ class _ExportDialogState extends State<_ExportDialog> {
         child: Material(
           elevation: 0,
           color: p.popover,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(16),
-          ),
+          shape: p.dialogShape,
           child: SizedBox(
             width: 488,
             child: SingleChildScrollView(
-              padding: const EdgeInsets.all(16),
+              padding: const EdgeInsets.all(FlintCorners.dialogInset),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,

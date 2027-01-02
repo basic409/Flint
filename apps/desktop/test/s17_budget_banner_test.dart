@@ -338,8 +338,11 @@ void main() {
         final dialog = tester.widget<Dialog>(find.byType(Dialog));
         expect(dialog.elevation, 0);
         expect(
-          (dialog.shape as RoundedRectangleBorder).side.style,
-          BorderStyle.none,
+          (dialog.shape as RoundedRectangleBorder).side,
+          BorderSide(
+            color: FlintPalette.of(tester.element(find.byType(Dialog)))
+                .hairline,
+          ),
         );
         _expectFlat(tester, find.byType(FlintNextTurnBudgetDialog));
         if (action == 'Escape') {

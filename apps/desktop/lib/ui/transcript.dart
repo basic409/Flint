@@ -120,7 +120,6 @@ enum _JumpState { hidden, visible, unread }
 class _FlintTranscriptState extends State<FlintTranscript> {
   static const _jumpThreshold = 120.0;
   static const _bottomTolerance = 1.0;
-  static const _columnWidth = 800.0;
   final _scroll = ScrollController();
   bool _autoJump = false;
   int _streamRevision = 0;
@@ -536,8 +535,8 @@ class _FlintTranscriptState extends State<FlintTranscript> {
           builder: (context, viewport) {
             final showRuler = count >= 2 && viewport.maxWidth >= 680;
             final inset = math.max(
-              showRuler ? 40.0 : 16.0,
-              (viewport.maxWidth - _columnWidth) / 2,
+              showRuler ? 40.0 : FlintColumn.gutter,
+              (viewport.maxWidth - FlintColumn.width) / 2,
             );
             final entries = <_RulerEntry>[
               if (showRuler)
@@ -575,9 +574,16 @@ class _FlintTranscriptState extends State<FlintTranscript> {
                           top: top,
                           child: Material(
                             color: palette.popover,
-                            borderRadius: BorderRadius.circular(12),
+                            shape: RoundedRectangleBorder(
+                              side: BorderSide(color: palette.hairline),
+                              borderRadius: BorderRadius.circular(
+                                FlintCorners.tight,
+                              ),
+                            ),
                             child: Padding(
-                              padding: const EdgeInsets.all(4),
+                              padding: const EdgeInsets.all(
+                                FlintCorners.tightInset,
+                              ),
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 spacing: FlintButtonSize.toolbarGap,
@@ -4043,13 +4049,14 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
             req.operation.contains('remove'));
 
     return SelectionContainer.disabled(
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: highRisk ? p.dangerBg : p.surface,
-          borderRadius: BorderRadius.circular(FlintButtonSize.radius + 14),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
+      child: FlintHairline(
+        radius: FlintCorners.card,
+        child: Container(
+          decoration: BoxDecoration(
+            color: highRisk ? p.dangerBg : p.surface,
+            borderRadius: BorderRadius.circular(FlintCorners.card),
+          ),
+          padding: const EdgeInsets.all(FlintCorners.cardInset),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             spacing: 10,
@@ -4070,6 +4077,10 @@ class _FlintApprovalCardState extends State<FlintApprovalCard> {
                         'cli_prepare' => '准备工作树 · 第一步',
                         'cli_review' => '启动工作树审阅 · 第二步',
                         'cli_codex' => '启动 Codex 本机问答 · 第二步',
+                        'read_file' => '允许读取文件吗？',
+                        'write_file' => '允许写入文件吗？',
+                        'edit_file' => '允许编辑文件吗？',
+                        'delete_file' => '允许删除文件吗？',
                         _ => '需要单次审批 · ${req.operation}',
                       },
                       style: FlintText.style(

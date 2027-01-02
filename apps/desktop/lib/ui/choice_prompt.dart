@@ -260,17 +260,16 @@ class _FlintDecisionCardState extends State<FlintDecisionCard> {
       color: p.fg,
       height: 1.45,
     );
-    return Focus(
-      focusNode: _focus,
-      onKeyEvent: _onKey,
-      child: FlintFocusRing(
+    return FlintHairline(
+      radius: FlintCorners.card,
+      child: Focus(
         focusNode: _focus,
-        radius: 12,
+        onKeyEvent: _onKey,
         child: Container(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.all(FlintCorners.cardInset),
           decoration: BoxDecoration(
             color: p.popover,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(FlintCorners.card),
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -341,7 +340,7 @@ class _FlintDecisionCardState extends State<FlintDecisionCard> {
                   padding: const EdgeInsets.all(12),
                   decoration: BoxDecoration(
                     color: p.surface,
-                    borderRadius: BorderRadius.circular(8),
+                    borderRadius: BorderRadius.circular(FlintButtonSize.radius),
                   ),
                   child: Text(
                     '风险提示 · $risk',
@@ -448,97 +447,106 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
         widget.onDismiss();
         return KeyEventResult.handled;
       },
-      child: Container(
-        key: const ValueKey('ai-choice-popup'),
-        margin: const EdgeInsets.only(bottom: 8),
-        constraints: BoxConstraints(maxHeight: maxHeight),
-        decoration: BoxDecoration(
-          color: p.popover,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          spacing: 8,
-          children: [
-            Flexible(
-              child: SingleChildScrollView(
-                primary: false,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  spacing: 8,
-                  children: [
-                    Row(
+      child: Padding(
+        padding: const EdgeInsets.only(bottom: 8),
+        child: FlintHairline(
+          radius: FlintCorners.card,
+          child: Container(
+            key: const ValueKey('ai-choice-popup'),
+            constraints: BoxConstraints(maxHeight: maxHeight),
+            decoration: BoxDecoration(
+              color: p.popover,
+              borderRadius: BorderRadius.circular(FlintCorners.card),
+            ),
+            padding: const EdgeInsets.all(FlintCorners.cardInset),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              spacing: 8,
+              children: [
+                Flexible(
+                  child: SingleChildScrollView(
+                    primary: false,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       spacing: 8,
                       children: [
-                        FlintIcon(FlintGlyph.spark, size: 16, color: p.fg),
-                        Expanded(
-                          child: Semantics(
-                            header: true,
-                            child: Text(
-                              widget.choice.prompt,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: FontWeight.w600,
-                                color: p.fg,
+                        Row(
+                          spacing: 8,
+                          children: [
+                            FlintIcon(FlintGlyph.spark, size: 16, color: p.fg),
+                            Expanded(
+                              child: Semantics(
+                                header: true,
+                                child: Text(
+                                  widget.choice.prompt,
+                                  style: FlintText.style(
+                                    size: 14,
+                                    weight: FontWeight.w600,
+                                    color: p.fg,
+                                  ),
+                                ),
                               ),
                             ),
+                            Text(
+                              multi ? '可多选' : '点选即发',
+                              style: FlintText.style(size: 12, color: p.muted),
+                            ),
+                            FlintButton(
+                              key: const ValueKey('ai-choice-dismiss'),
+                              icon: FlintGlyph.close,
+                              tooltip: '收起选项 (Esc)',
+                              onPressed: widget.onDismiss,
+                            ),
+                          ],
+                        ),
+                        for (final option in widget.choice.options)
+                          _ChoiceOptionRow(
+                            key: ValueKey('ai-choice-opt-${option.key}'),
+                            option: option,
+                            autofocus: option == widget.choice.options.first,
+                            checked: multi
+                                ? _picked.contains(option.key)
+                                : null,
+                            onTap: () => _choose(option),
+                            onFill: () => widget.onFill(option.replyText),
+                            onConfirm: multi && _picked.isNotEmpty
+                                ? _sendSelectedMultiple
+                                : null,
                           ),
-                        ),
-                        Text(
-                          multi ? '可多选' : '点选即发',
-                          style: FlintText.style(size: 12, color: p.muted),
-                        ),
-                        FlintButton(
-                          key: const ValueKey('ai-choice-dismiss'),
-                          icon: FlintGlyph.close,
-                          tooltip: '收起选项 (Esc)',
-                          onPressed: widget.onDismiss,
-                        ),
                       ],
                     ),
-                    for (final option in widget.choice.options)
-                      _ChoiceOptionRow(
-                        key: ValueKey('ai-choice-opt-${option.key}'),
-                        option: option,
-                        autofocus: option == widget.choice.options.first,
-                        checked: multi ? _picked.contains(option.key) : null,
-                        onTap: () => _choose(option),
-                        onFill: () => widget.onFill(option.replyText),
-                        onConfirm: multi && _picked.isNotEmpty
-                            ? _sendSelectedMultiple
-                            : null,
-                      ),
-                  ],
-                ),
-              ),
-            ),
-            if (multi)
-              Wrap(
-                alignment: WrapAlignment.end,
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  if (_picked.isNotEmpty)
-                    FlintButton(
-                      label: '清空',
-                      tonal: true,
-                      onPressed: () => setState(_picked.clear),
-                    ),
-                  FlintButton(
-                    key: const ValueKey('ai-choice-send-multi'),
-                    label: _picked.isEmpty
-                        ? '请选择至少一项'
-                        : '发送已选 (${_picked.length})',
-                    primary: true,
-                    tooltip: '发送已选 (Enter)',
-                    onPressed: _picked.isEmpty ? null : _sendSelectedMultiple,
                   ),
-                ],
-              ),
-          ],
+                ),
+                if (multi)
+                  Wrap(
+                    alignment: WrapAlignment.end,
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      if (_picked.isNotEmpty)
+                        FlintButton(
+                          label: '清空',
+                          tonal: true,
+                          onPressed: () => setState(_picked.clear),
+                        ),
+                      FlintButton(
+                        key: const ValueKey('ai-choice-send-multi'),
+                        label: _picked.isEmpty
+                            ? '请选择至少一项'
+                            : '发送已选 (${_picked.length})',
+                        primary: true,
+                        tooltip: '发送已选 (Enter)',
+                        onPressed: _picked.isEmpty
+                            ? null
+                            : _sendSelectedMultiple,
+                      ),
+                    ],
+                  ),
+              ],
+            ),
+          ),
         ),
       ),
     );
@@ -587,12 +595,16 @@ class _ChoiceOptionRow extends StatelessWidget {
                   autofocus: autofocus,
                   onPressed: onTap,
                   style: ButtonStyle(
+                    animationDuration: FlintMotion.instant,
+                    minimumSize: const WidgetStatePropertyAll(Size(0, 36)),
                     padding: const WidgetStatePropertyAll(
                       EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                     ),
                     shape: WidgetStatePropertyAll(
                       RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(8),
+                        borderRadius: BorderRadius.circular(
+                          FlintButtonSize.radius,
+                        ),
                       ),
                     ),
                     backgroundColor: WidgetStateProperty.resolveWith((states) {
@@ -665,7 +677,8 @@ class _ChoiceOptionRow extends StatelessWidget {
         if (checked == null)
           FlintButton(
             label: '填入',
-            size: FlintButtonSize.compact,
+            size: FlintButtonSize.standard,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
             tooltip: '填入输入框补充说明',
             tonal: true,
             onPressed: onFill,
