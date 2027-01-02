@@ -12,7 +12,7 @@ The Flutter desktop and `flint` CLI share a per-user Rust daemon. The clients pr
 flowchart TB
   subgraph Clients["Clients"]
     direction LR
-    UI["<b>Flutter Desktop</b><br/>Windows x64"]
+    UI["<b>Flutter Desktop</b><br/>Windows x64<br/>Linux · macOS (development)"]
     CLI["<b>flint CLI</b><br/>Win · Linux · macOS"]
   end
 
@@ -54,11 +54,11 @@ flowchart TB
 | [CLI host](../crates/cli-host) | ConPTY and POSIX PTY process handling with bounded output |
 | [Daemon](../crates/daemon) | Sessions, scheduling, approvals, worktrees, credential access, local IPC and Windows updates |
 | [CLI](../crates/cli) | Command parsing, service requests, streams and exports |
-| [Desktop](../apps/desktop) | Flutter UI, local client and Windows shell integration |
+| [Desktop](../apps/desktop) | Flutter UI, local client, Windows shell integration and [Linux GTK and macOS AppKit runners](CROSS_PLATFORM_BUILD.md) |
 
 ## Request lifecycle
 
-1. Start the Windows app or run `flint-daemon desktop-serve`. Windows restricts the named pipe to the user's SID. Unix uses a socket with mode `0600` in a private `0700` directory. These client connections use no TCP listener.
+1. Start the desktop app or run `flint-daemon desktop-serve`. The app connects to the local service and starts the bundled daemon if needed. Windows restricts the named pipe to the user's SID. On Linux and macOS, the desktop app and CLI share the Unix domain socket `~/.flint/history.sock` (mode `0600`) in a private directory (mode `0700`). These client connections use no TCP listener.
 2. The [dispatcher](../crates/daemon/src/desktop.rs) checks the session, selected engine and saved policy. It accepts one active generation per session and up to four concurrent generations across sessions. A chat without a workspace is read-only.
 3. The daemon resolves the enabled model and credential, assembles context and calls the [configured provider](PROTOCOLS.md). For orchestration, the planner delegates explicit file scopes. The executor works within the turn policy and the delegated scope.
 4. [Permission checks](../crates/core/src/permission.rs) evaluate the operation and resolved targets. Flint’s built-in editing tools use a separate worktree in a Git repository. Invalid repository boundaries, including subfolders of a repository, block direct editing. A standalone non-Git folder is edited in place. See [approval and undo limits](SECURITY.md).
@@ -68,7 +68,9 @@ flowchart TB
 
 SQLite in WAL mode holds session history, events, checkpoints, snapshot references and cost records. Large tool results and diffs can live in BLAKE3-addressed blobs. Recent-history queries can read summaries without loading each blob.
 
-With minimize-to-tray enabled, closing the window leaves the service running. Full exit can stop active tasks. On restart, interrupted work and pending approvals need review. Check [history](CLI.md#sending-streaming-and-metering) and [changes](CLI.md#approvals-diffs-and-rollback) before continuing. Keep the database and blobs together when [backing up](USER_GUIDE.md#updates-and-backups).
+On Windows, closing the window with minimize-to-tray enabled leaves the service running. On Linux and macOS, closing the main window requests a full exit. Closing a history-only window leaves the service running. Flint checks for active tasks and asks for confirmation before stopping them. The daemon drains work and checkpoints the SQLite WAL before shutdown.
+
+On restart, interrupted work and pending approvals need review. Check [history](CLI.md#sending-streaming-and-metering) and [changes](CLI.md#approvals-diffs-and-rollback) before continuing. Keep the database and blobs together when [backing up](USER_GUIDE.md#updates-and-backups).
 
 ## Verification
 

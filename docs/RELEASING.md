@@ -61,7 +61,7 @@ python packaging/render-manifests.py --version 1.2.3-rc.1 \
 ruby -c dist/manifests/homebrew/flint.rb
 ```
 
-The dry run writes nothing. For the example above, use the combined checksums
+The `--dry-run` option checks the manifests without writing files. For the example above, use the combined checksums
 for `1.2.3-rc.1`. Each line contains 64 hexadecimal digits, two spaces and a
 top-level filename. The renderer also accepts the binary marker (a space and
 `*`) and an optional `./` prefix. It reads the digests from the list, so verify
