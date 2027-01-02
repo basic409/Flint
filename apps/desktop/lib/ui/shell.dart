@@ -392,7 +392,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   final _selecting = <String>{};
   final _needsSync = <String>{};
   final _selectionErrors = <String, String>{};
-  bool get _changing => _selecting.contains(_selectedSessionId);
+  bool _savingRoute = false;
+  bool get _changing => _savingRoute || _selecting.contains(_selectedSessionId);
   bool get _sendingHere => _sending.contains(_selectedSessionId);
   final _followUps = Expando<FollowUps>();
   bool get _selectionBlocked =>
@@ -758,6 +759,26 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     unawaited(_loadSessionTags());
     unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
     if (_local) _updates.check();
+  }
+
+  void _updateSettings(DesktopSettings next) {
+    final previousExecutor = _settings.routing.executorCli;
+    _settings = next;
+    _clearUnavailableEngines();
+    if (next.plannerName == null ||
+        (previousExecutor != null && next.executorName == null)) {
+      _plannerSessions.clear();
+    }
+    if (next.resolveModel(_draftModel) == null) {
+      _draftModel = null;
+    }
+    if (_draftEngineId == previousExecutor &&
+        previousExecutor != null &&
+        previousExecutor != next.routing.executorCli) {
+      _draftCli = false;
+      _draftEngineId = null;
+    }
+    _applyDraftDefaults();
   }
 
   void _applyDraftDefaults() {
@@ -1663,6 +1684,59 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       setState(() => _draftApprovalMode = mode);
     } else {
       unawaited(_confirmSelection(meta, mode: mode));
+    }
+  }
+
+  // Save both defaults in one request. A chat's explicit API executor
+  // takes precedence over the default and must follow the new pair.
+  Future<void> _applyRouting(RoleRouting routing) async {
+    if (_selectionBlocked) return;
+    final id = _selectedSessionId;
+    _restoreComposer();
+    setState(() {
+      _savingRoute = true;
+      _sendError = null;
+    });
+    try {
+      final reply = await _exec(DesktopCommandSetRouting(routing: routing));
+      if (!mounted) return;
+      if (reply is! DesktopReplySettings) throw const FormatException();
+      _updateSettings(reply.settings);
+      // A switch while saving must never activate the pair in another chat.
+      if (_selectedSessionId != id ||
+          _activeController?.generating.value != null ||
+          _needsSync.contains(id)) {
+        return;
+      }
+      final executor = _settings.routing.executor;
+      final meta = _activeMeta;
+      if (meta == null) {
+        _draftCli = false;
+        _draftEngineId = null;
+        _draftModel = executor;
+        _setPlanner(null, true);
+        return;
+      }
+      final model = meta.model;
+      final changeModel =
+          executor != null &&
+          (meta.cli == true ||
+              executor.providerId != model?.providerId ||
+              executor.modelId != model?.modelId ||
+              executor.reasoningEffort != model?.reasoningEffort);
+      if (changeModel || !_orchestrating) {
+        await _confirmSelection(
+          meta,
+          model: changeModel ? executor : null,
+          planner: _orchestrating ? null : true,
+        );
+      }
+    } on Object {
+      if (mounted && id == _selectedSessionId) {
+        _sendError = '未能应用组合，请检查引擎设置后重试';
+      }
+    } finally {
+      if (mounted) setState(() => _savingRoute = false);
     }
   }
 
@@ -2860,28 +2934,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
                             if (!mounted) return;
-                            setState(() {
-                              final previousExecutor =
-                                  _settings.routing.executorCli;
-                              _settings = next;
-                              _clearUnavailableEngines();
-                              if (next.plannerName == null ||
-                                  (previousExecutor != null &&
-                                      next.executorName == null)) {
-                                _plannerSessions.clear();
-                              }
-                              if (next.resolveModel(_draftModel) == null) {
-                                _draftModel = null;
-                              }
-                              if (_draftEngineId == previousExecutor &&
-                                  previousExecutor != null &&
-                                  previousExecutor !=
-                                      next.routing.executorCli) {
-                                _draftCli = false;
-                                _draftEngineId = null;
-                              }
-                              _applyDraftDefaults();
-                            });
+                            setState(() => _updateSettings(next));
                           },
                           onClose: _closeSettings,
                         ),
@@ -3465,6 +3518,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
             settings: _settings,
             session: activeCtrl,
             orchestrating: _orchestrating,
+            selectedModel: _activeModel,
             bottomPadding: _composerHeight.value + 16,
             onReload: () {
               final meta = _activeMeta;
@@ -3671,6 +3725,7 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
               cliEngineId: _activeEngineId,
               onSelectEngine: (id) => unawaited(_select(null, engineId: id)),
               onToggleOrchestration: _togglePlanner,
+              onApplyRouting: _applyRouting,
               onOpenRouting: () => _openSettings(page: SettingsPage.routing),
               onOpenSettings: _openSettings,
               onSelectWorkspace: _activeMeta == null

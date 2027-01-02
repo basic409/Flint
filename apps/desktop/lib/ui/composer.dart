@@ -12,6 +12,7 @@ import '../usage_summary.dart';
 import 'budget_banner.dart';
 import 'follow_up_tray.dart';
 import 'image_lightbox.dart';
+import 'orchestration_handoff.dart';
 import 'primitives.dart';
 import 'prompt_snippets.dart';
 import 'sent_images.dart';
@@ -111,6 +112,7 @@ class FlintComposer extends StatefulWidget {
     required this.onToggleOrchestration,
     required this.onOpenSettings,
     this.onOpenRouting,
+    this.onApplyRouting,
     this.onSelectWorkspace,
     this.onAddWorkspace,
     this.attachedImages = const [],
@@ -158,6 +160,7 @@ class FlintComposer extends StatefulWidget {
   final ValueChanged<bool> onToggleOrchestration;
   final VoidCallback onOpenSettings;
   final VoidCallback? onOpenRouting;
+  final ValueChanged<RoleRouting>? onApplyRouting;
   final ValueChanged<Workspace?>? onSelectWorkspace;
   final VoidCallback? onAddWorkspace;
   final List<PendingImage> attachedImages;
@@ -501,30 +504,54 @@ class _FlintComposerState extends State<FlintComposer> {
   }
 
   @override
-  Widget build(BuildContext context) => ListenableBuilder(
-    listenable: Listenable.merge([
-      widget.session?.generating,
-      widget.session?.compactionFeedback,
-    ]),
-    builder: (context, _) => _buildComposer(context),
+  Widget build(BuildContext context) => Theme(
+    data: orchestrationTheme(context, widget.orchestrating),
+    child: ListenableBuilder(
+      listenable: Listenable.merge([
+        widget.session?.generating,
+        widget.session?.compactionFeedback,
+      ]),
+      builder: (context, _) => _buildComposer(context),
+    ),
   );
+
+  void _applyPair(EnginePair pair) {
+    if (_locked) return;
+    final apply = widget.onApplyRouting;
+    if (apply == null) {
+      (widget.onOpenRouting ?? widget.onOpenSettings)();
+      return;
+    }
+    final current = widget.settings.routing;
+    apply(
+      RoleRouting(
+        planner: pair.planner.model,
+        plannerCli: pair.planner.cli,
+        executor: pair.executor.model,
+        executorCli: pair.executor.cli,
+        summarizer: current.summarizer,
+        summarizerCli: current.summarizerCli,
+      ),
+    );
+  }
 
   Widget _buildComposer(BuildContext context) {
     final p = FlintPalette.of(context);
-    final models = widget.settings.availableModels.toList();
-    final routing = widget.settings.routing;
-    final activePlanner = widget.settings.resolveModel(routing.planner);
-    final plannerName = widget.settings.plannerName;
+    final settings = widget.settings;
+    final models = settings.availableModels.toList();
+    final routing = settings.routing;
+    final activePlanner = settings.resolveModel(routing.planner);
+    final plannerName = settings.plannerName;
     final executor = widget.selectedModel ?? routing.executor;
-    final currentConfig = widget.settings.resolveModel(executor);
-    final localExecutor = widget.settings.resolveCli(routing.executorCli);
+    final currentConfig = settings.resolveModel(executor);
+    final localExecutor = settings.resolveCli(routing.executorCli);
     final executorName = localExecutor?.name ?? currentConfig?.displayName;
     final executorLabel = executorName ?? '未选执行模型';
     final crossEngine = routing.plannerCli != null || localExecutor != null;
     final hasPlannerOption = plannerName != null || models.isNotEmpty;
 
     final choices = <_ModelChoice>[];
-    final profiles = widget.settings.cliEngines.where((p) => p.enabled);
+    final profiles = settings.cliEngines.where((p) => p.enabled);
     final activeEngine = profiles
         .where((p) => p.id == widget.cliEngineId)
         .firstOrNull;
@@ -555,7 +582,7 @@ class _FlintComposerState extends State<FlintComposer> {
     for (final m in models) {
       final idx = choices.length;
       choices.add((
-        label: widget.settings.displayModel(m),
+        label: settings.displayModel(m),
         select: () => widget.onSelectModel(
           m.matchesRef(widget.selectedModel)
               ? widget.selectedModel!
@@ -866,8 +893,18 @@ class _FlintComposerState extends State<FlintComposer> {
                                   };
                                   return ConstrainedBox(
                                     constraints: BoxConstraints(maxWidth: cap),
-                                    child: FlintPopoverMenu(
+                                    child: FlintRouteMenu(
                                       key: const ValueKey('composer-model'),
+                                      settings: settings,
+                                      selectedModel: widget.selectedModel,
+                                      selectedCli: widget.cliEngineId,
+                                      hasPlanner: hasPlannerOption,
+                                      command: widget.command,
+                                      onApply: _applyPair,
+                                      onSettings: widget.onOpenSettings,
+                                      onRouting:
+                                          widget.onOpenRouting ??
+                                          widget.onOpenSettings,
                                       label: modelLabel,
                                       sectionLabels: headings,
                                       subtitles: {
@@ -890,13 +927,6 @@ class _FlintComposerState extends State<FlintComposer> {
                                           choice.label,
                                       ],
                                       index: selectedIdx,
-                                      above: true,
-                                      compact: true,
-                                      footer: (
-                                        label: '管理模型与厂商…',
-                                        icon: FlintGlyph.settings,
-                                        action: widget.onOpenSettings,
-                                      ),
                                       onSelected: _locked
                                           ? null
                                           : (i) {
