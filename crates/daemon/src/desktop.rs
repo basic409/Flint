@@ -1485,6 +1485,38 @@ impl Desktop {
                         })?;
                 Ok(DesktopReply::SearchResults { results })
             }
+            DesktopCommand::SearchSessions {
+                query,
+                workspace_id,
+                tag,
+                pinned_only,
+                limit,
+            } => {
+                let results = db
+                    .search_sessions(&query, workspace_id, tag.as_deref(), pinned_only, limit)
+                    .map_err(|e| match e {
+                        flint_storage::HistoryError::Invalid(_) => rejected(
+                            "请输入有效搜索词或标签，最多 256 字节，每次返回 1 至 100 条结果",
+                        ),
+                        other => unavailable(other),
+                    })?;
+                Ok(DesktopReply::SessionSearchResults { results })
+            }
+            DesktopCommand::SetSessionTags { session_id, tags } => {
+                self.chat_id(&session_id)?;
+                db.set_session_tags(&session_id, &tags)
+                    .map_err(|e| match e {
+                        flint_storage::HistoryError::Invalid(_) => {
+                            rejected("每个会话最多 8 个标签，每个标签最多 24 个字符")
+                        }
+                        other => unavailable(other),
+                    })?;
+                Ok(DesktopReply::Accepted {})
+            }
+            DesktopCommand::ListSessionTags { workspace_id } => {
+                let tags = db.list_all_tags(workspace_id).map_err(unavailable)?;
+                Ok(DesktopReply::SessionTags { tags })
+            }
             DesktopCommand::RenameSession { session_id, title } => {
                 db.rename_session(self.chat_id(&session_id)?, &title)
                     .map_err(|_| rejected("标题不能为空、包含控制字符或超过 128 字节"))?;

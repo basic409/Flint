@@ -176,9 +176,23 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopCommand>(
         json!({"type":"SearchHistory","query":"检索","workspace_id":7,"limit":20}),
     )?;
+    cases.valid::<DesktopCommand>(json!({
+        "type":"SearchSessions","query":"代码","workspace_id":7,
+        "tag":"项目","pinned_only":true,"limit":20
+    }))?;
+    cases.valid::<DesktopCommand>(json!({
+        "type":"SetSessionTags","session_id":"chat-1","tags":["项目","中文"]
+    }))?;
+    cases.valid::<DesktopCommand>(json!({"type":"ListSessionTags","workspace_id":7}))?;
     cases.valid::<DesktopCommand>(json!({"type":"SearchHistory","query":"检索","limit":20}))?;
     cases.invalid::<DesktopCommand>(json!({"type":"SearchHistory","query":"a","limit":-1}));
     cases.valid::<DesktopReply>(json!({"type":"SearchResults","results":[{"session_id":"chat-1","turn_no":1,"title":"测试","snippet":"全文\u{2}检索\u{3}"}]}))?;
+    cases.valid::<DesktopReply>(json!({"type":"SessionSearchResults","results":[{
+        "session_id":"chat-1","title":"测试","snippet":"全文\u{2}检索\u{3}",
+        "turn_no":1,"match_offset":3,"updated_at":"42","workspace_id":7,
+        "tags":["项目"],"pinned":true,"archived":false
+    }]}))?;
+    cases.valid::<DesktopReply>(json!({"type":"SessionTags","tags":["项目","中文"]}))?;
     for format in ["OpenAiCompatible", "Anthropic", "OpenAiResponses", "Gemini"] {
         cases.valid::<DesktopCommand>(json!({"type":"SaveProvider","provider":{
             "format":format,"id":"p","name":"回环","base_url":"https://example.invalid","enabled":true

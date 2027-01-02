@@ -53,6 +53,113 @@ class FlintShell extends StatefulWidget {
   State<FlintShell> createState() => _FlintShellState();
 }
 
+class _SessionTagsDialog extends StatefulWidget {
+  const _SessionTagsDialog({required this.initial});
+
+  final List<String> initial;
+
+  @override
+  State<_SessionTagsDialog> createState() => _SessionTagsDialogState();
+}
+
+class _SessionTagsDialogState extends State<_SessionTagsDialog> {
+  late final List<String> _tags = [...widget.initial];
+  final _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  String? _error;
+
+  bool _add(String raw) {
+    final tag = raw.trim().replaceAll(RegExp(r'\s+'), ' ');
+    if (tag.isNotEmpty && !_tags.contains(tag)) {
+      if (tag.runes.length > 24 ||
+          _tags.length >= 8 ||
+          RegExp(r'[\x00-\x1f\x7f-\x9f]').hasMatch(tag)) {
+        setState(() => _error = '最多 8 个标签，每个限 24 个可见字符');
+        return false;
+      }
+      _tags.add(tag);
+    }
+    setState(() => _error = null);
+    _controller.clear();
+    return true;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return AlertDialog(
+      elevation: 0,
+      scrollable: true,
+      backgroundColor: p.popover,
+      title: Text('会话标签', style: FlintText.style(size: 16, color: p.fg)),
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final tag in _tags)
+                  InputChip(
+                    label: Text(
+                      tag,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    onDeleted: () => setState(() => _tags.remove(tag)),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              onEditingComplete: () {},
+              style: FlintText.style(size: 14, color: p.fg),
+              decoration: InputDecoration(
+                errorText: _error,
+                hintText: '输入标签后按 Enter',
+                isDense: true,
+              ),
+              onSubmitted: _add,
+            ),
+            Text(
+              '${_tags.length}/8 个标签',
+              style: FlintText.style(size: 12, color: p.muted),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        FlintButton(
+          label: '取消',
+          height: 32,
+          onPressed: () => Navigator.pop(context),
+        ),
+        FlintButton(
+          label: '保存',
+          primary: true,
+          height: 36,
+          onPressed: () {
+            if (_add(_controller.text)) {
+              Navigator.pop(context, List<String>.of(_tags));
+            }
+          },
+        ),
+      ],
+    );
+  }
+}
+
 class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   static const _windowChannel = MethodChannel('flint/window');
   static const _minLeft = 200.0;
@@ -149,6 +256,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool _archivedExpanded = false;
   bool _loadingArchived = false;
   bool _loadingMoreArchived = false;
+  int _tagRevision = 0;
+  List<String> _sessionTags = const [];
+  String? _selectedSessionTag;
 
   bool _renamingTopTitle = false;
   String? _notice;
@@ -510,6 +620,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (_draftWorkspace case final ws?) {
         unawaited(_refreshBranch(ws.workspaceId));
       }
+      unawaited(_loadSessionTags());
       unawaited(_refreshPromptTemplates(_draftWorkspace?.workspaceId));
       _updates.check();
     } on DesktopDaemonMismatch {
@@ -967,6 +1078,52 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
+  Future<void> _loadSessionTags() async {
+    final revision = ++_tagRevision;
+    try {
+      final reply = await _exec(const DesktopCommandListSessionTags());
+      if (!mounted ||
+          revision != _tagRevision ||
+          reply is! DesktopReplySessionTags) {
+        return;
+      }
+      setState(() {
+        _sessionTags = reply.tags;
+        if (!_sessionTags.contains(_selectedSessionTag)) {
+          _selectedSessionTag = null;
+        }
+      });
+    } on Object {
+      // Keep the sidebar usable with a daemon from before the tag API.
+    }
+  }
+
+  Future<void> _editSessionTags(ChatSession session) async {
+    final tags = await showDialog<List<String>>(
+      context: context,
+      builder: (_) => _SessionTagsDialog(initial: session.tags ?? const []),
+    );
+    if (!mounted || tags == null) return;
+    try {
+      final reply = await _exec(
+        DesktopCommandSetSessionTags(sessionId: session.sessionId, tags: tags),
+      );
+      if (reply is! DesktopReplyAccepted) throw const FormatException();
+      await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      await _loadSessionTags();
+      _showNotice('已更新会话标签');
+    } on BackendErrorRejected catch (error) {
+      if (mounted) setState(() => _sendError = error.reason);
+    } on Object {
+      if (mounted) setState(() => _sendError = '更新标签失败，请检查 Daemon 连接');
+    }
+  }
+
+  void _selectSessionTag(String? tag) {
+    if (_selectedSessionTag == tag) return;
+    setState(() => _selectedSessionTag = tag);
+  }
+
   Future<void> _archiveSession(ChatSession s, bool archived) async {
     try {
       await _exec(
@@ -1024,6 +1181,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         setState(() => _showSession(null));
       }
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      await _loadSessionTags();
       _usageChanged();
       _showNotice('已删除会话「${target.label}」');
     } on BackendErrorRejected catch (e) {
@@ -1391,6 +1549,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     mode: mode,
     pinned: current.pinned,
     archived: current.archived,
+    tags: current.tags,
   );
 
   void _updateSelection(
@@ -1859,6 +2018,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                             unawaited(_pinSession(s, pinned)),
                         onArchiveSession: (s, archived) =>
                             unawaited(_archiveSession(s, archived)),
+                        onEditSessionTags: (s) =>
+                            unawaited(_editSessionTags(s)),
+                        availableTags: _sessionTags,
+                        selectedTag: _selectedSessionTag,
+                        onTagSelected: _selectSessionTag,
                         onExportSession: _exportSession,
                         onRequestDeleteSession: (s) =>
                             unawaited(_deleteSessionNow(s)),
@@ -2104,7 +2268,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                   child: FlintSearchPalette(
                     activeWorkspace: activeWs,
                     commands: _quickPaletteCommands(),
-                    onSearch: _searchHistory,
+                    tags: _sessionTags,
+                    onSearch: _searchSessions,
                     onSelectHit: _openSearchHit,
                     onClose: _closeSearchPalette,
                   ),
@@ -2836,21 +3001,28 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     ),
   ];
 
-  Future<List<SearchHit>> _searchHistory(String query, int? workspaceId) async {
+  Future<List<SessionSearchHit>> _searchSessions(
+    String query,
+    int? workspaceId,
+    String? tag,
+    bool pinnedOnly,
+  ) async {
     final reply = await _exec(
-      DesktopCommandSearchHistory(
+      DesktopCommandSearchSessions(
         query: query,
         workspaceId: workspaceId,
+        tag: tag,
+        pinnedOnly: pinnedOnly,
         limit: 25,
       ),
     );
-    if (reply is DesktopReplySearchResults) {
-      return reply.results;
+    if (reply is! DesktopReplySessionSearchResults) {
+      throw const FormatException();
     }
-    return const [];
+    return reply.results;
   }
 
-  void _openSearchHit(SearchHit hit) {
+  void _openSearchHit(SessionSearchHit hit) {
     final existing = _metaFor(hit.sessionId);
     if (existing != null) {
       _selectSession(existing);
@@ -2860,8 +3032,18 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       sessionId: hit.sessionId,
       label: hit.title,
       after: WireU64('0'),
+      workspaceId: hit.workspaceId,
+      tags: hit.tags,
+      pinned: hit.pinned,
+      archived: hit.archived,
     );
-    setState(() => _sessions = [fallback, ..._sessions]);
+    setState(() {
+      if (hit.archived) {
+        _archivedSessions = [fallback, ..._archivedSessions];
+      } else {
+        _sessions = [fallback, ..._sessions];
+      }
+    });
     _selectSession(fallback);
     unawaited(_reconnect(hit.sessionId));
   }

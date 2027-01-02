@@ -768,6 +768,7 @@ impl History {
             label: "新对话".into(),
             after: WireU64(0),
             model: None,
+            tags: None,
         })
     }
 
@@ -805,7 +806,9 @@ impl History {
             "SELECT id, s.title,
              COALESCE((SELECT MIN(sequence)-1 FROM session_events WHERE session_id='chat-'||s.id
                AND turn_no=(SELECT MAX(turn_no) FROM turns WHERE session_id='chat-'||s.id)),0), c.provider_id,c.model_id,c.effort,s.workspace_id,s.mode,
-               EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=s.id),s.pinned,s.planner
+             EXISTS(SELECT 1 FROM desktop_cli_choices WHERE chat=s.id),s.pinned,s.planner,
+             COALESCE((SELECT group_concat(tag,char(31)) FROM session_tags
+                       WHERE session_id='chat-'||s.id),'')
              FROM desktop_sessions s LEFT JOIN desktop_choices c ON c.chat=s.id
              WHERE archived=?1 AND (s.pinned,s.updated_at,s.id)<(?2,?3,?4)
              ORDER BY s.pinned DESC,s.updated_at DESC,s.id DESC LIMIT 51"
@@ -828,6 +831,7 @@ impl History {
                 workspace_id: row.get(6)?,
                 session_id: format!("chat-{id}"),
                 label: row.get(1)?,
+                tags: Some(super::search::decode_tags(&row.get::<_, String>(11)?)),
                 model: match row.get(3)? {
                     Some(provider_id) => Some(ModelRef {
                         provider_id,
