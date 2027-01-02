@@ -7,6 +7,7 @@ import 'package:flint/session_controller.dart';
 import 'package:flint/ui/budget_banner.dart';
 import 'package:flint/ui/composer.dart';
 import 'package:flint/ui/primitives.dart';
+import 'package:flint/ui/prompt_snippets.dart';
 import 'package:flint/ui/settings.dart';
 import 'package:flint/ui/tokens.dart';
 import 'package:flint/ui/transcript.dart';
@@ -54,6 +55,11 @@ Widget _chat(SessionController session, Widget controls) => _host(
   ),
 );
 
+class _EmptySnippetStore extends PromptSnippetStore {
+  @override
+  Future<PromptSnippets> load() async => PromptSnippets([]);
+}
+
 FlintComposer _composer(SessionController session, VoidCallback send) {
   final text = TextEditingController();
   final focus = FocusNode();
@@ -81,6 +87,7 @@ FlintComposer _composer(SessionController session, VoidCallback send) {
     onSelectCli: () {},
     onToggleOrchestration: (_) {},
     onOpenSettings: () {},
+    snippetStore: _EmptySnippetStore(),
     promptTemplates: const [
       PromptTemplate(name: 'first', content: '检查变更'),
       PromptTemplate(name: 'second', content: '总结内容'),
@@ -602,7 +609,7 @@ void main() {
     await tester.enterText(field, '/s');
     await tester.pumpAndSettle();
     await press(LogicalKeyboardKey.escape);
-    expect(find.text('/second'), findsNothing);
+    expect(find.byKey(const ValueKey('slash-tpl-second')), findsNothing);
     expect(composer.controller.text, '/s');
     const preedit = TextEditingValue(
       text: '/c',

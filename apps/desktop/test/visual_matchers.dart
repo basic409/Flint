@@ -29,3 +29,13 @@ final isDesktopCursor = isIn(const [
   SystemMouseCursors.text,
   SystemMouseCursors.resizeColumn,
 ]);
+
+Finder keyboardHighlight(Color color) => find.byWidgetPredicate((widget) {
+  if (widget case DecoratedBox(
+    position: DecorationPosition.foreground,
+    decoration: BoxDecoration(border: final border),
+  )) {
+    return border == Border.all(color: color);
+  }
+  return false;
+});
