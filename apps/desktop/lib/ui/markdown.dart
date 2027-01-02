@@ -1,14 +1,8 @@
-import 'dart:async';
-import 'dart:convert';
-import 'dart:math' as math;
-
-import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import '../markdown_blocks.dart';
-import 'context_menu.dart';
 import 'primitives.dart';
 import 'syntax.dart';
 import 'tokens.dart';
@@ -16,26 +10,6 @@ import 'tokens.dart';
 final _hunkHeaderPattern = RegExp(
   r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@',
 );
-
-/// File headers are metadata only outside a hunk. Lines in the patch can
-/// themselves begin with "++ " or "-- ".
-({int added, int removed})? diffStats(String text) {
-  var added = 0;
-  var removed = 0;
-  var inHunk = false;
-  for (final line in const LineSplitter().convert(text)) {
-    if (line.startsWith('@@')) {
-      inHunk = true;
-    } else if (line.startsWith('diff --git ')) {
-      inHunk = false;
-    } else if (line.startsWith('+') && (inHunk || !line.startsWith('+++ '))) {
-      added++;
-    } else if (line.startsWith('-') && (inHunk || !line.startsWith('--- '))) {
-      removed++;
-    }
-  }
-  return added == 0 && removed == 0 ? null : (added: added, removed: removed);
-}
 
 /// Computes added/removed line counts from a loaded diff body or from the
 /// cumulative hunk header stored in an external blob preview.
@@ -50,7 +24,23 @@ final _hunkHeaderPattern = RegExp(
         HistoryBodyExternal(:final blob) => blob.preview.value,
       };
   if (loadedBody != null || diff.body is HistoryBodyInline) {
-    return diffStats(text);
+    var added = 0;
+    var removed = 0;
+    var isDiff = false;
+    for (final line in text.split('\n')) {
+      if (line.startsWith('@@ ') ||
+          line.startsWith('--- ') ||
+          line.startsWith('+++ ')) {
+        isDiff = true;
+      } else if (line.startsWith('+')) {
+        added++;
+        isDiff = true;
+      } else if (line.startsWith('-')) {
+        removed++;
+        isDiff = true;
+      }
+    }
+    return isDiff ? (added: added, removed: removed) : null;
   }
   for (final line in text.split('\n')) {
     final m = _hunkHeaderPattern.firstMatch(line);
@@ -65,142 +55,42 @@ final _hunkHeaderPattern = RegExp(
   return null;
 }
 
-/// Provides the host's preview action to fences, including those nested in
-/// expanded reasoning and plan notes. Standalone Markdown needs no inspector.
-class FlintCodeScope extends InheritedWidget {
-  const FlintCodeScope({
-    super.key,
-    required this.onOpen,
-    this.onQuote,
-    required super.child,
-  });
-
-  final void Function(String code, String language, String? path)? onOpen;
-  final ValueChanged<String>? onQuote;
-
-  @override
-  bool updateShouldNotify(FlintCodeScope oldWidget) =>
-      onOpen != oldWidget.onOpen || onQuote != oldWidget.onQuote;
-}
-
-class FlintMarkdown extends StatefulWidget {
-  const FlintMarkdown({
-    super.key,
-    required this.text,
-    this.compact = false,
-    this.streaming = false,
-  });
+/// Crisp monochrome Markdown renderer with bordered fenced code blocks,
+/// line numbers, tables, lists, quotes, selection-safe inline code pills,
+/// and animated copy buttons.
+class FlintMarkdown extends StatelessWidget {
+  const FlintMarkdown({super.key, required this.text, this.compact = false});
 
   final String text;
   final bool compact;
-  final bool streaming;
-
-  @override
-  State<FlintMarkdown> createState() => _FlintMarkdownState();
-}
-
-class _FlintMarkdownState extends State<FlintMarkdown> {
-  final _buffer = IncrementalBlockBuffer();
-  final _closed = <Widget>[];
-  int _consumed = 0;
-  int? _fence;
-  final _code = StringBuffer();
-
-  @override
-  void initState() {
-    super.initState();
-    _append(widget.text);
-  }
-
-  @override
-  void didUpdateWidget(FlintMarkdown oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.compact == oldWidget.compact &&
-        widget.streaming == oldWidget.streaming &&
-        widget.text == oldWidget.text) {
-      return;
-    }
-    if (oldWidget.streaming &&
-        widget.compact == oldWidget.compact &&
-        widget.text.startsWith(oldWidget.text)) {
-      _append(widget.text.substring(oldWidget.text.length));
-    } else {
-      _closed.clear();
-      _consumed = 0;
-      _buffer.clear();
-      _code.clear();
-      _fence = null;
-      _append(widget.text);
-    }
-  }
-
-  void _append(String delta) {
-    _buffer.push(delta);
-    if (!widget.streaming) _buffer.finish();
-    while (_consumed < _buffer.frozen.length) {
-      final block = _buffer.frozen[_consumed++];
-      if (block.kind == BlockKind.code) {
-        // The parser bounds active text by chunking long fences. Keep one
-        // header and one exact copy/open target per original fence.
-        if (block.languageStart == _fence) {
-          _closed.removeLast();
-          _code.writeln();
-        } else {
-          _code.clear();
-          _fence = block.languageStart;
-        }
-        _code.write(block.text);
-        while (_consumed < _buffer.frozen.length) {
-          final next = _buffer.frozen[_consumed];
-          if (next.kind != BlockKind.code || next.languageStart != _fence) {
-            break;
-          }
-          _code
-            ..writeln()
-            ..write(next.text);
-          _consumed++;
-        }
-        _closed.add(
-          _CodeBlock(
-            language: block.language,
-            code: _code.toString(),
-            compact: widget.compact,
-          ),
-        );
-      } else {
-        _closed.add(_RichParagraphs(text: block.text, compact: widget.compact));
-      }
-    }
-  }
 
   @override
   Widget build(BuildContext context) {
-    final tail = _buffer.currentActive();
-    if (_closed.isEmpty && tail == null) {
+    final buffer = IncrementalBlockBuffer()..push('$text\n');
+    final blocks = [...buffer.frozen];
+    final tail = buffer.currentActive();
+    if (tail != null && tail.text.trim().isNotEmpty) {
+      blocks.add(tail);
+    }
+    if (blocks.isEmpty) {
       return Text(
-        widget.text,
-        style: widget.compact
-            ? FlintText.body.copyWith(fontSize: 13)
-            : FlintText.body,
+        text,
+        style: compact ? FlintText.body.copyWith(fontSize: 13) : FlintText.body,
       );
     }
-    final continued =
-        tail?.kind == BlockKind.code && tail!.languageStart == _fence;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
-      spacing: widget.compact ? 6 : 10,
+      spacing: compact ? 6 : 10,
       children: [
-        // Reuse the same immutable widget instances across tail deltas.
-        ...(continued ? _closed.take(_closed.length - 1) : _closed),
-        if (tail != null && tail.text.trim().isNotEmpty)
-          if (tail.kind == BlockKind.code)
+        for (final block in blocks)
+          if (block.kind == BlockKind.code)
             _CodeBlock(
-              language: tail.language,
-              code: continued ? '$_code\n${tail.text}' : tail.text,
-              compact: widget.compact,
+              language: block.language,
+              code: block.text,
+              compact: compact,
             )
           else
-            _RichParagraphs(text: tail.text, compact: widget.compact),
+            _RichParagraphs(text: block.text, compact: compact),
       ],
     );
   }
@@ -226,158 +116,99 @@ class _CodeBlock extends StatelessWidget {
         : code;
     final lines = cleanCode.isEmpty ? const [''] : cleanCode.split('\n');
     final lineCount = lines.length;
-    final fontSize = compact ? 12.5 : 13.0;
-    final style = FlintText.code.copyWith(fontSize: fontSize, height: 1.6);
-    final strut = StrutStyle.fromTextStyle(style, forceStrutHeight: true);
-    final gutterWidth =
-        lineCount.toString().length.clamp(2, 10) *
-            MediaQuery.textScalerOf(context).scale(fontSize) +
-        12;
-    final info = parseFenceInfo(language);
-    final scope = context.dependOnInheritedWidgetOfExactType<FlintCodeScope>();
-    final open = scope?.onOpen;
+    final fontSize = compact ? 12.0 : 12.5;
+    final gutterDigits = lineCount.toString().length.clamp(2, 5);
+    final gutterWidth = gutterDigits * 8.0 + 18.0;
+    final label = language.trim().isEmpty ? 'code' : language.trim();
 
-    return FlintContextMenu(
-      items: [
-        FlintContextMenuItem(
-          label: '复制代码',
-          icon: FlintGlyph.copy,
-          onSelected: () => Clipboard.setData(ClipboardData(text: cleanCode)),
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(10),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: dark ? p.bg : p.popover,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: p.divider),
         ),
-        if (scope?.onQuote case final quote?)
-          FlintContextMenuItem(
-            label: '引用代码',
-            icon: FlintGlyph.quote,
-            onSelected: () => quote(cleanCode),
-          ),
-        if (open != null)
-          FlintContextMenuItem(
-            label: '在检查器中打开',
-            icon: FlintGlyph.sidebarRight,
-            onSelected: () => open(cleanCode, info.language, info.path),
-          ),
-      ],
-      child: FlintHairline(
-        radius: FlintCorners.tight,
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(FlintCorners.tight),
-          child: ColoredBox(
-            key: const ValueKey('code-body'),
-            color: p.surface,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                SelectionContainer.disabled(
-                  child: ColoredBox(
-                    key: const ValueKey('code-toolbar'),
-                    color: p.elevated,
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(
-                        12,
-                        FlintCorners.tightInset,
-                        FlintCorners.tightInset,
-                        FlintCorners.tightInset,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: p.surface,
+                border: Border(bottom: BorderSide(color: p.divider)),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 6, 4),
+                child: Row(
+                  spacing: 8,
+                  children: [
+                    Text(
+                      label,
+                      style: FlintText.style(
+                        size: 11.5,
+                        weight: FontWeight.w500,
+                        color: p.fg,
+                        monospace: true,
                       ),
-                      child: Row(
-                        spacing: 8,
-                        children: [
-                          Flexible(
-                            flex: 2,
-                            child: Text(
-                              info.language,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: FlintText.style(
-                                size: 12,
-                                weight: FontWeight.w600,
-                                color: p.fg,
-                                monospace: true,
-                              ),
-                            ),
-                          ),
-                          if (info.path case final path?)
-                            Expanded(
-                              flex: 5,
-                              child: Tooltip(
-                                message: path,
-                                child: Text(
-                                  path,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: FlintText.style(
-                                    size: 12,
-                                    color: p.fg,
-                                    monospace: true,
-                                  ),
-                                ),
-                              ),
-                            )
-                          else
-                            const Spacer(flex: 5),
-                          Text(
-                            '$lineCount 行',
-                            style: FlintText.style(
-                              size: 11.5,
-                              color: p.muted,
-                              monospace: true,
-                            ),
-                          ),
-                          _CopyChip(text: cleanCode),
-                          if (open != null)
-                            FlintButton(
-                              size: FlintButtonSize.compact,
-                              icon: FlintGlyph.sidebarRight,
-                              tooltip: '在检查器中打开',
-                              onPressed: () =>
-                                  open(cleanCode, info.language, info.path),
-                            ),
-                        ],
+                    ),
+                    Text(
+                      '$lineCount 行',
+                      style: FlintText.style(
+                        size: 11,
+                        color: p.muted,
+                        monospace: true,
+                      ),
+                    ),
+                    const Spacer(),
+                    _CopyChip(text: cleanCode),
+                  ],
+                ),
+              ),
+            ),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 10),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SelectionContainer.disabled(
+                    child: Container(
+                      width: gutterWidth,
+                      padding: const EdgeInsets.only(right: 10),
+                      decoration: BoxDecoration(
+                        border: Border(right: BorderSide(color: p.divider)),
+                      ),
+                      child: Text(
+                        [for (var i = 1; i <= lineCount; i++) '$i'].join('\n'),
+                        textAlign: TextAlign.right,
+                        style: FlintText.code.copyWith(
+                          fontSize: fontSize,
+                          height: 1.55,
+                          color: p.muted.withValues(alpha: 0.65),
+                        ),
                       ),
                     ),
                   ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(vertical: 10),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      SelectionContainer.disabled(
-                        child: Container(
-                          width: gutterWidth,
-                          padding: const EdgeInsets.only(right: 10),
-                          child: Text(
-                            [for (var i = 1; i <= lineCount; i++) '$i']
-                                .join('\n'),
-                            textAlign: TextAlign.right,
-                            strutStyle: strut,
-                            style: style.copyWith(color: p.muted),
-                          ),
+                  Expanded(
+                    child: SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Text.rich(
+                        buildHighlightedCodeSpan(
+                          cleanCode,
+                          language: language,
+                          dark: dark,
+                          palette: p,
+                          fontSize: fontSize,
+                          height: 1.55,
                         ),
+                        softWrap: false,
                       ),
-                      Expanded(
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Text.rich(
-                            buildHighlightedCodeSpan(
-                              cleanCode,
-                              language: info.language,
-                              dark: dark,
-                              palette: p,
-                              fontSize: fontSize,
-                              height: 1.6,
-                            ),
-                            strutStyle: strut,
-                            softWrap: false,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -394,31 +225,64 @@ class _CopyChip extends StatefulWidget {
 
 class _CopyChipState extends State<_CopyChip> {
   bool _copied = false;
-  Timer? _reset;
-
-  @override
-  void dispose() {
-    _reset?.cancel();
-    super.dispose();
-  }
+  bool _hovered = false;
 
   Future<void> _copy() async {
     await Clipboard.setData(ClipboardData(text: widget.text));
     if (!mounted) return;
-    _reset?.cancel();
     setState(() => _copied = true);
-    _reset = Timer(const Duration(milliseconds: 1200), () {
-      setState(() => _copied = false);
-    });
+    await Future<void>.delayed(const Duration(milliseconds: 1200));
+    if (mounted) setState(() => _copied = false);
   }
 
   @override
-  Widget build(BuildContext context) => FlintButton(
-    size: FlintButtonSize.compact,
-    icon: _copied ? FlintGlyph.check : FlintGlyph.copy,
-    label: _copied ? '已复制' : '复制',
-    onPressed: _copy,
-  );
+  Widget build(BuildContext context) {
+    final p = FlintPalette.of(context);
+    return SelectionContainer.disabled(
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: _copy,
+          child: AnimatedContainer(
+            duration: FlintMotion.fast,
+            height: FlintButtonSize.compact.height,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            decoration: BoxDecoration(
+              color: _hovered ? p.hover : p.hover.withValues(alpha: 0.0),
+              borderRadius: BorderRadius.circular(7),
+            ),
+            child: AnimatedSwitcher(
+              duration: FlintMotion.fast,
+              transitionBuilder: (child, anim) =>
+                  FadeTransition(opacity: anim, child: child),
+              child: Row(
+                key: ValueKey(_copied),
+                mainAxisSize: MainAxisSize.min,
+                spacing: 5,
+                children: [
+                  FlintIcon(
+                    _copied ? FlintGlyph.check : FlintGlyph.copy,
+                    size: 13,
+                    color: _copied || _hovered ? p.fg : p.muted,
+                  ),
+                  Text(
+                    _copied ? '已复制' : '复制',
+                    style: FlintText.style(
+                      size: 12,
+                      color: _copied || _hovered ? p.fg : p.muted,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _RichParagraphs extends StatelessWidget {
@@ -444,7 +308,15 @@ class _RichParagraphs extends StatelessWidget {
         continue;
       }
       if (trimmed == '---' || trimmed == '***' || trimmed == '___') {
-        widgets.add(const SizedBox(height: 16));
+        widgets.add(
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: ColoredBox(
+              color: p.divider,
+              child: const SizedBox(height: 1),
+            ),
+          ),
+        );
         i++;
         continue;
       }
@@ -513,10 +385,9 @@ class _RichParagraphs extends StatelessWidget {
         widgets.add(
           Container(
             margin: const EdgeInsets.symmetric(vertical: 4),
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            padding: const EdgeInsets.only(left: 12, top: 2, bottom: 2),
             decoration: BoxDecoration(
-              color: p.surface,
-              borderRadius: BorderRadius.circular(8),
+              border: Border(left: BorderSide(color: p.active, width: 2)),
             ),
             child: _inlineText(
               context,
@@ -603,6 +474,7 @@ class _MarkdownTable extends StatelessWidget {
       borderRadius: BorderRadius.circular(8),
       child: Table(
         defaultVerticalAlignment: TableCellVerticalAlignment.middle,
+        border: TableBorder(horizontalInside: BorderSide(color: p.divider)),
         children: [
           TableRow(
             decoration: BoxDecoration(color: p.surface),
@@ -622,9 +494,8 @@ class _MarkdownTable extends StatelessWidget {
                 ),
             ],
           ),
-          for (final (index, row) in rows.indexed)
+          for (final row in rows)
             TableRow(
-              decoration: BoxDecoration(color: index.isEven ? p.bg : p.surface),
               children: [
                 for (var c = 0; c < header.length; c++)
                   Padding(
@@ -680,8 +551,6 @@ List<InlineSpan> _parseInline(
       final end = text.indexOf('`', i + 1);
       if (end > i + 1) {
         flush();
-        // Text selection is painted behind the span, so this inline marker
-        // must leave the selection visible on both themes.
         final dark = Theme.of(context).brightness == Brightness.dark;
         // Narrow no-break spaces keep left/right padding symmetric even before
         // CJK punctuation or line wraps, while keeping selection seamless.
@@ -843,62 +712,70 @@ final class _DiffRow {
   final int? newLine;
 }
 
-typedef _DiffIndex = ({List<_DiffRow> rows, int digits, int columns});
-
-_DiffIndex _indexDiff(({String text, bool includeHeaders}) input) {
+List<_DiffRow> _parseDiffRows(String text, {bool includeHeaders = false}) {
+  final rawLines = text.split('\n');
+  final filtered = [
+    for (final line in rawLines)
+      if (!line.startsWith('--- ') &&
+          !line.startsWith('+++ ') &&
+          !line.startsWith('diff --git '))
+        line,
+  ];
+  final lines = !includeHeaders && filtered.any((l) => l.trim().isNotEmpty)
+      ? filtered
+      : rawLines;
+  // Trim single trailing empty element produced by a final newline.
+  final end = lines.length > 1 && lines.last.isEmpty
+      ? lines.length - 1
+      : lines.length;
   final rows = <_DiffRow>[];
   int? oldCur;
   int? newCur;
-  var maxNum = 99;
-  var columns = 0;
-  for (final line in const LineSplitter().convert(input.text)) {
-    final fileStart = line.startsWith('diff --git ');
-    if (fileStart) oldCur = newCur = null;
-    final header =
-        fileStart ||
-        (oldCur == null &&
-            newCur == null &&
-            (line.startsWith('--- ') || line.startsWith('+++ ')));
-    if (header && !input.includeHeaders) continue;
-    var cells = 0;
-    for (final unit in line.codeUnits) {
-      cells += unit == 9 ? 8 : (unit > 255 ? 2 : 1);
-    }
-    columns = math.max(columns, cells);
+  for (var i = 0; i < end; i++) {
+    final line = lines[i];
     if (line.startsWith('@@')) {
       final m = _hunkHeaderPattern.firstMatch(line);
-      oldCur = int.tryParse(m?[1] ?? '');
-      newCur = int.tryParse(m?[3] ?? '');
+      if (m != null) {
+        oldCur = int.tryParse(m.group(1)!);
+        newCur = int.tryParse(m.group(3)!);
+      }
       rows.add(_DiffRow(kind: _DiffRowKind.hunk, text: line));
       continue;
     }
-    if (header || line.startsWith(r'\ No newline')) {
+    if (line.startsWith('diff --git') ||
+        (oldCur == null && line.startsWith('--- ')) ||
+        (newCur == null && line.startsWith('+++ ')) ||
+        line.startsWith(r'\ No newline')) {
       rows.add(_DiffRow(kind: _DiffRowKind.meta, text: line));
       continue;
     }
-    final added = line.startsWith('+');
-    final removed = line.startsWith('-');
+    if (line.startsWith('+')) {
+      final n = newCur;
+      if (newCur != null) newCur = newCur + 1;
+      rows.add(_DiffRow(kind: _DiffRowKind.added, text: line, newLine: n));
+      continue;
+    }
+    if (line.startsWith('-')) {
+      final o = oldCur;
+      if (oldCur != null) oldCur = oldCur + 1;
+      rows.add(_DiffRow(kind: _DiffRowKind.removed, text: line, oldLine: o));
+      continue;
+    }
+    final o = oldCur;
+    final n = newCur;
+    if (oldCur != null) oldCur = oldCur + 1;
+    if (newCur != null) newCur = newCur + 1;
     rows.add(
-      _DiffRow(
-        kind: added
-            ? _DiffRowKind.added
-            : removed
-            ? _DiffRowKind.removed
-            : _DiffRowKind.context,
-        text: line,
-        oldLine: added ? null : oldCur,
-        newLine: removed ? null : newCur,
-      ),
+      _DiffRow(kind: _DiffRowKind.context, text: line, oldLine: o, newLine: n),
     );
-    if (!added && oldCur != null) maxNum = math.max(maxNum, oldCur++);
-    if (!removed && newCur != null) maxNum = math.max(maxNum, newCur++);
   }
-  return (rows: rows, digits: maxNum.toString().length, columns: columns);
+  return rows;
 }
 
-/// Large patches are indexed once off the UI isolate. A shared horizontal
-/// viewport contains only the vertical list's visible fixed-height rows.
-class FlintDiffView extends StatefulWidget {
+/// Semantic unified diff viewer with two-column old/new line numbers, full-row
+/// background highlights (painted behind text so selection stays visible), and
+/// non-wrapping horizontal scrolling.
+class FlintDiffView extends StatelessWidget {
   const FlintDiffView({
     super.key,
     required this.text,
@@ -913,115 +790,65 @@ class FlintDiffView extends StatefulWidget {
   final bool includeHeaders;
 
   @override
-  State<FlintDiffView> createState() => _FlintDiffViewState();
-}
-
-class _FlintDiffViewState extends State<FlintDiffView> {
-  _DiffIndex? _index;
-  Future<_DiffIndex>? _pending;
-
-  @override
-  void initState() {
-    super.initState();
-    _parse();
-  }
-
-  @override
-  void didUpdateWidget(FlintDiffView oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.text != widget.text ||
-        oldWidget.includeHeaders != widget.includeHeaders) {
-      _parse();
-    }
-  }
-
-  void _parse() {
-    final input = (text: widget.text, includeHeaders: widget.includeHeaders);
-    if (widget.text.length > 32 * 1024) {
-      _index = null;
-      _pending = compute(_indexDiff, input, debugLabel: 'flint-diff');
-    } else {
-      _pending = null;
-      _index = _indexDiff(input);
-    }
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final index = _index;
-    if (index != null) return _viewport(context, index);
-    return FutureBuilder(
-      future: _pending,
-      builder: (context, snapshot) {
-        if (snapshot.connectionState == ConnectionState.done &&
-            snapshot.hasData) {
-          return _viewport(context, snapshot.requireData);
-        }
-        return Padding(
-          padding: const EdgeInsets.all(12),
-          child: Text(
-            snapshot.hasError ? '无法加载差异' : '正在整理差异…',
-            style: FlintText.style(
-              size: 12,
-              color: FlintPalette.of(context).muted,
-            ),
-          ),
-        );
-      },
-    );
-  }
-
-  Widget _viewport(BuildContext context, _DiffIndex index) {
     final p = FlintPalette.of(context);
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final base = FlintText.code.copyWith(
-      fontSize: 12.5,
-      height: 1.6,
+      fontSize: 12,
+      height: 1.5,
       color: p.fg,
     );
-    final gauge = TextPainter(
-      text: TextSpan(text: '0', style: base),
-      textDirection: TextDirection.ltr,
-      textScaler: MediaQuery.textScalerOf(context),
-    )..layout();
-    final cell = gauge.width;
-    final rowHeight = gauge.height.ceilToDouble() + 2;
-    gauge.dispose();
-    final colWidth = index.digits * cell + 12;
-    final gutter = base.copyWith(color: p.muted);
+    final rows = _parseDiffRows(text, includeHeaders: includeHeaders);
+    var maxNum = 99;
+    for (final row in rows) {
+      if (row.oldLine != null && row.oldLine! > maxNum) maxNum = row.oldLine!;
+      if (row.newLine != null && row.newLine! > maxNum) maxNum = row.newLine!;
+    }
+    final colWidth = maxNum.toString().length * 7.5 + 10.0;
+    final gutterStyle = FlintText.code.copyWith(
+      fontSize: 11,
+      height: 1.5,
+      color: p.muted.withValues(alpha: 0.7),
+    );
+
     return ClipRRect(
       borderRadius: BorderRadius.circular(8),
-      child: ColoredBox(
-        color: p.bg,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final height = math.min(
-              widget.maxHeight,
-              rowHeight * index.rows.length,
-            );
-            final width = math.max(
-              constraints.hasBoundedWidth ? constraints.maxWidth : 0.0,
-              index.columns * cell + colWidth * 2 + 24,
-            );
-            return SizedBox(
-              height: height,
-              child: SelectionArea(
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: dark ? p.bg : p.popover,
+          borderRadius: BorderRadius.circular(8),
+          border: Border.all(color: p.divider),
+        ),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final minWidth = constraints.maxWidth.isFinite
+                  ? constraints.maxWidth
+                  : 0.0;
+              return SingleChildScrollView(
+                padding: const EdgeInsets.only(bottom: 6),
                 child: SingleChildScrollView(
-                  primary: false,
                   scrollDirection: Axis.horizontal,
-                  child: SizedBox(
-                    width: width,
-                    child: ListView.builder(
-                      primary: false,
-                      itemExtent: rowHeight,
-                      itemCount: index.rows.length,
-                      itemBuilder: (context, i) =>
-                          _buildRow(index.rows[i], base, gutter, colWidth, p),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minWidth: minWidth),
+                    child: IntrinsicWidth(
+                      child: SelectionArea(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            for (final row in rows)
+                              _buildRow(row, base, gutterStyle, colWidth, p),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
       ),
     );
@@ -1035,17 +862,17 @@ class _FlintDiffViewState extends State<FlintDiffView> {
     FlintPalette p,
   ) {
     final bg = switch (row.kind) {
-      _DiffRowKind.added => widget.monochrome ? p.active : p.diffAddBg,
-      _DiffRowKind.removed => widget.monochrome ? p.surface : p.diffDelBg,
+      _DiffRowKind.added => monochrome ? p.active : p.diffAddBg,
+      _DiffRowKind.removed => monochrome ? p.surface : p.diffDelBg,
       _DiffRowKind.hunk => p.diffHunkBg,
       _DiffRowKind.context || _DiffRowKind.meta => null,
     };
     final style = switch (row.kind) {
       _DiffRowKind.added => base.copyWith(
-        color: widget.monochrome ? p.fg : p.diffAddFg,
+        color: monochrome ? p.fg : p.diffAddFg,
       ),
       _DiffRowKind.removed => base.copyWith(
-        color: widget.monochrome ? p.muted : p.diffDelFg,
+        color: monochrome ? p.muted : p.diffDelFg,
       ),
       _DiffRowKind.hunk => base.copyWith(
         color: p.muted,
@@ -1061,7 +888,7 @@ class _FlintDiffViewState extends State<FlintDiffView> {
     return DecoratedBox(
       decoration: bg != null ? BoxDecoration(color: bg) : const BoxDecoration(),
       child: Row(
-        crossAxisAlignment: CrossAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           SelectionContainer.disabled(
             child: Row(
@@ -1089,14 +916,16 @@ class _FlintDiffViewState extends State<FlintDiffView> {
                     ),
                   ),
                 ),
+                ColoredBox(
+                  color: p.divider,
+                  child: const SizedBox(width: 1, height: 18),
+                ),
               ],
             ),
           ),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              child: Text(row.text, maxLines: 1, softWrap: false, style: style),
-            ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Text(row.text, softWrap: false, style: style),
           ),
         ],
       ),

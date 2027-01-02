@@ -579,11 +579,11 @@ class _FlintConfigTemplateDialogState extends State<FlintConfigTemplateDialog> {
       child: Dialog(
         elevation: 0,
         backgroundColor: p.popover,
-        shape: p.dialogShape,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 540, maxHeight: 560),
           child: Padding(
-            padding: const EdgeInsets.all(FlintCorners.dialogInset),
+            padding: const EdgeInsets.all(20),
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,

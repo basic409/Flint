@@ -717,7 +717,8 @@ void main() {
       );
       await tester.pumpAndSettle();
       final marker = find.byKey(const ValueKey('sidebar-active-pill'));
-      expect(_fillInside(marker, p.active), findsOneWidget);
+      expect(_fillInside(marker, p.accentSurface), findsOneWidget);
+      expect(_fillInside(marker, p.accent), findsOneWidget);
       expect(
         _fillBehind(find.text('新建会话'), dark ? p.elevated : p.popover),
         findsWidgets,
@@ -729,14 +730,11 @@ void main() {
       await mouse.up();
       await tester.pumpAndSettle();
       expect(selected, 'b');
-      expect(tester.widget<Text>(target).style!.fontWeight, FontWeight.w600);
+      expect(tester.widget<Text>(target).style!.color, p.accent);
       expect(_fillBehind(target, p.hover), findsNothing);
       expect(
         tester.getCenter(marker).dy,
-        closeTo(
-          tester.getCenter(find.byKey(const ValueKey('session-row-b'))).dy,
-          1,
-        ),
+        closeTo(tester.getCenter(target).dy, 1),
       );
     });
   }

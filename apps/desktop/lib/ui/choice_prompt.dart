@@ -1,4 +1,3 @@
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'primitives.dart';
@@ -181,205 +180,8 @@ String _cleanPromptHeading(String raw) {
 String _trimTerminalPunctuation(String s) =>
     s.replaceFirst(RegExp(r'[。；;]+$'), '').trim();
 
-/// Keep decisions local to the focused card. In particular a draft in the
-/// composer or an editor in a different pane must never approve a request.
-bool _pressed(KeyEvent event, LogicalKeyboardKey key) =>
-    event is KeyDownEvent &&
-    !event.synthesized &&
-    !editorIsComposing &&
-    SingleActivator(key).accepts(event, HardwareKeyboard.instance);
-
-bool _confirm(KeyEvent event) =>
-    _pressed(event, LogicalKeyboardKey.enter) ||
-    _pressed(event, LogicalKeyboardKey.numpadEnter);
-
-/// Approval details always come from the pending review, never the live draft.
-class FlintDecisionCard extends StatefulWidget {
-  const FlintDecisionCard({
-    super.key,
-    required this.title,
-    required this.details,
-    required this.risk,
-    required this.confirmLabel,
-    required this.onConfirm,
-    required this.onReject,
-    this.disabledReason,
-  });
-
-  final String title;
-  final List<(String, String)> details;
-  final String risk;
-  final String confirmLabel;
-  final VoidCallback? onConfirm;
-  final VoidCallback? onReject;
-  final String? disabledReason;
-
-  @override
-  State<FlintDecisionCard> createState() => _FlintDecisionCardState();
-}
-
-class _FlintDecisionCardState extends State<FlintDecisionCard> {
-  final _focus = FocusNode(debugLabel: 'Pending review');
-
-  @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || ModalRoute.isCurrentOf(context) == false) return;
-      if (focusedEditor == null) _focus.requestFocus();
-    });
-  }
-
-  @override
-  void dispose() {
-    _focus.dispose();
-    super.dispose();
-  }
-
-  KeyEventResult _onKey(FocusNode node, KeyEvent event) {
-    if (_pressed(event, LogicalKeyboardKey.escape)) {
-      widget.onReject?.call();
-      return KeyEventResult.handled;
-    }
-    // Tab moves to individual buttons. Let their own activation win.
-    if (node.hasPrimaryFocus && _confirm(event)) {
-      widget.onConfirm?.call();
-      return KeyEventResult.handled;
-    }
-    return KeyEventResult.ignored;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final p = FlintPalette.of(context);
-    // Older daemons may prefix the human-readable warning with a policy code.
-    final risk = approvalRiskLabel(widget.risk);
-    final code = FlintText.style(
-      size: 12.5,
-      monospace: true,
-      color: p.fg,
-      height: 1.45,
-    );
-    return FlintHairline(
-      radius: FlintCorners.card,
-      child: Focus(
-        focusNode: _focus,
-        onKeyEvent: _onKey,
-        child: Container(
-          padding: const EdgeInsets.all(FlintCorners.cardInset),
-          decoration: BoxDecoration(
-            color: p.popover,
-            borderRadius: BorderRadius.circular(FlintCorners.card),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            spacing: 12,
-            children: [
-              Row(
-                spacing: 8,
-                children: [
-                  FlintIcon(FlintGlyph.shield, size: 16, color: p.fg),
-                  Expanded(
-                    child: Semantics(
-                      header: true,
-                      liveRegion: true,
-                      child: Text(
-                        widget.title,
-                        style: FlintText.style(
-                          size: 15,
-                          weight: FontWeight.w600,
-                          color: p.fg,
-                        ),
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              // Very long argument lists and commit subjects stay selectable
-              // without pushing the risk and decision actions off screen.
-              ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxHeight: (MediaQuery.sizeOf(context).height * 0.4).clamp(
-                    160.0,
-                    360.0,
-                  ),
-                ),
-                child: SingleChildScrollView(
-                  primary: false,
-                  child: SelectionArea(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: 8,
-                      children: [
-                        for (final (label, value) in widget.details)
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            spacing: 8,
-                            children: [
-                              SizedBox(
-                                width: 52,
-                                child: Text(
-                                  label,
-                                  style: FlintText.style(
-                                    size: 12,
-                                    height: 1.5,
-                                    color: p.muted,
-                                  ),
-                                ),
-                              ),
-                              Expanded(child: Text(value, style: code)),
-                            ],
-                          ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-              if (risk.isNotEmpty)
-                Container(
-                  padding: const EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: p.surface,
-                    borderRadius: BorderRadius.circular(FlintButtonSize.radius),
-                  ),
-                  child: Text(
-                    '风险提示 · $risk',
-                    style: FlintText.style(
-                      size: 13,
-                      height: 1.45,
-                      weight: FontWeight.w600,
-                      color: p.fg,
-                    ),
-                  ),
-                ),
-              Wrap(
-                alignment: WrapAlignment.end,
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  FlintButton(
-                    label: '拒绝',
-                    tooltip: '拒绝 (Esc)',
-                    tonal: true,
-                    onPressed: widget.onReject,
-                  ),
-                  FlintButton(
-                    label: widget.confirmLabel,
-                    primary: true,
-                    tooltip: '${widget.confirmLabel} (Enter)',
-                    disabledTooltip: widget.disabledReason,
-                    onPressed: widget.onConfirm,
-                  ),
-                ],
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
+/// Clean, borderless interactive choice popover anchored directly above the
+/// composer whenever the AI asks the user to choose among numbered options.
 class FlintChoicePopupCard extends StatefulWidget {
   const FlintChoicePopupCard({
     super.key,
@@ -419,271 +221,280 @@ class _FlintChoicePopupCardState extends State<FlintChoicePopupCard> {
     widget.onSelect(chosen.join('\n'));
   }
 
-  void _choose(AiChoiceOption option) {
-    if (!widget.choice.allowMultiple) {
-      widget.onSelect(option.replyText);
-      return;
-    }
-    setState(() {
-      if (!_picked.remove(option.key)) _picked.add(option.key);
-    });
-  }
-
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
     final multi = widget.choice.allowMultiple;
-    final maxHeight = (MediaQuery.sizeOf(context).height * 0.44).clamp(
-      144.0,
-      400.0,
-    );
 
-    return Focus(
-      canRequestFocus: false,
-      onKeyEvent: (_, event) {
-        if (!_pressed(event, LogicalKeyboardKey.escape)) {
-          return KeyEventResult.ignored;
-        }
-        widget.onDismiss();
-        return KeyEventResult.handled;
-      },
-      child: Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: FlintHairline(
-          radius: FlintCorners.card,
-          child: Container(
-            key: const ValueKey('ai-choice-popup'),
-            constraints: BoxConstraints(maxHeight: maxHeight),
-            decoration: BoxDecoration(
-              color: p.popover,
-              borderRadius: BorderRadius.circular(FlintCorners.card),
-            ),
-            padding: const EdgeInsets.all(FlintCorners.cardInset),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              spacing: 8,
-              children: [
-                Flexible(
-                  child: SingleChildScrollView(
-                    primary: false,
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      spacing: 8,
-                      children: [
-                        Row(
-                          spacing: 8,
-                          children: [
-                            FlintIcon(FlintGlyph.spark, size: 16, color: p.fg),
-                            Expanded(
-                              child: Semantics(
-                                header: true,
-                                child: Text(
-                                  widget.choice.prompt,
-                                  style: FlintText.style(
-                                    size: 14,
-                                    weight: FontWeight.w600,
-                                    color: p.fg,
-                                  ),
-                                ),
-                              ),
-                            ),
-                            Text(
-                              multi ? '可多选' : '点选即发',
-                              style: FlintText.style(size: 12, color: p.muted),
-                            ),
-                            FlintButton(
-                              key: const ValueKey('ai-choice-dismiss'),
-                              icon: FlintGlyph.close,
-                              tooltip: '收起选项 (Esc)',
-                              onPressed: widget.onDismiss,
-                            ),
-                          ],
-                        ),
-                        for (final option in widget.choice.options)
-                          _ChoiceOptionRow(
-                            key: ValueKey('ai-choice-opt-${option.key}'),
-                            option: option,
-                            autofocus: option == widget.choice.options.first,
-                            checked: multi
-                                ? _picked.contains(option.key)
-                                : null,
-                            onTap: () => _choose(option),
-                            onFill: () => widget.onFill(option.replyText),
-                            onConfirm: multi && _picked.isNotEmpty
-                                ? _sendSelectedMultiple
-                                : null,
-                          ),
-                      ],
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: DecoratedBox(
+        key: const ValueKey('ai-choice-popup'),
+        decoration: BoxDecoration(
+          color: p.popover,
+          borderRadius: BorderRadius.circular(16),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
+              child: Row(
+                spacing: 8,
+                children: [
+                  FlintIcon(FlintGlyph.spark, size: 14, color: p.fg),
+                  Expanded(
+                    child: Text(
+                      widget.choice.prompt,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(
+                        size: 13,
+                        weight: FontWeight.w600,
+                        color: p.fg,
+                      ),
                     ),
                   ),
-                ),
-                if (multi)
-                  Wrap(
-                    alignment: WrapAlignment.end,
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      if (_picked.isNotEmpty)
-                        FlintButton(
-                          label: '清空',
-                          tonal: true,
-                          onPressed: () => setState(_picked.clear),
-                        ),
-                      FlintButton(
-                        key: const ValueKey('ai-choice-send-multi'),
-                        label: _picked.isEmpty
-                            ? '请选择至少一项'
-                            : '发送已选 (${_picked.length})',
-                        primary: true,
-                        tooltip: '发送已选 (Enter)',
-                        onPressed: _picked.isEmpty
-                            ? null
-                            : _sendSelectedMultiple,
-                      ),
-                    ],
+                  Text(
+                    multi ? '可多选' : '点选即发',
+                    style: FlintText.style(size: 11.5, color: p.muted),
                   ),
-              ],
+                  FlintButton(
+                    size: FlintButtonSize.toolbar,
+                    key: const ValueKey('ai-choice-dismiss'),
+                    icon: FlintGlyph.close,
+                    tooltip: '收起选项 (Esc)',
+                    onPressed: widget.onDismiss,
+                  ),
+                ],
+              ),
             ),
-          ),
+            ColoredBox(color: p.divider, child: const SizedBox(height: 1)),
+            Padding(
+              padding: const EdgeInsets.all(6),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                spacing: 2,
+                children: [
+                  for (final opt in widget.choice.options)
+                    _ChoiceOptionRow(
+                      key: ValueKey('ai-choice-opt-${opt.key}'),
+                      option: opt,
+                      multi: multi,
+                      checked: _picked.contains(opt.key),
+                      onTap: () {
+                        if (multi) {
+                          setState(() {
+                            if (!_picked.remove(opt.key)) {
+                              _picked.add(opt.key);
+                            }
+                          });
+                        } else {
+                          widget.onSelect(opt.replyText);
+                        }
+                      },
+                      onFill: () => widget.onFill(opt.replyText),
+                    ),
+                ],
+              ),
+            ),
+            if (multi)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(12, 0, 10, 10),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.end,
+                  spacing: 8,
+                  children: [
+                    if (_picked.isNotEmpty)
+                      FlintButton(
+                        label: '清空',
+                        onPressed: () => setState(_picked.clear),
+                      ),
+                    FlintButton(
+                      key: const ValueKey('ai-choice-send-multi'),
+                      label: _picked.isEmpty
+                          ? '请选择至少一项'
+                          : '发送已选 (${_picked.length})',
+                      primary: _picked.isNotEmpty,
+                      onPressed: _picked.isEmpty ? null : _sendSelectedMultiple,
+                    ),
+                  ],
+                ),
+              ),
+          ],
         ),
       ),
     );
   }
 }
 
-class _ChoiceOptionRow extends StatelessWidget {
+class _ChoiceOptionRow extends StatefulWidget {
   const _ChoiceOptionRow({
     super.key,
     required this.option,
-    required this.autofocus,
+    required this.multi,
     required this.checked,
     required this.onTap,
     required this.onFill,
-    required this.onConfirm,
   });
 
   final AiChoiceOption option;
-  final bool autofocus;
-  final bool? checked;
+  final bool multi;
+  final bool checked;
   final VoidCallback onTap;
   final VoidCallback onFill;
-  final VoidCallback? onConfirm;
+
+  @override
+  State<_ChoiceOptionRow> createState() => _ChoiceOptionRowState();
+}
+
+class _ChoiceOptionRowState extends State<_ChoiceOptionRow> {
+  bool _hovered = false;
+  bool _pressed = false;
+  bool _fillHovered = false;
 
   @override
   Widget build(BuildContext context) {
     final p = FlintPalette.of(context);
-    final selected = checked == true;
-    return Row(
-      spacing: 8,
-      children: [
-        Expanded(
-          child: Focus(
-            canRequestFocus: false,
-            onKeyEvent: (_, event) {
-              if (onConfirm == null || !_confirm(event)) {
-                return KeyEventResult.ignored;
-              }
-              onConfirm!();
-              return KeyEventResult.handled;
-            },
-            child: FlintFocusRing(
-              child: Semantics(
-                checked: checked,
-                child: TextButton(
-                  autofocus: autofocus,
-                  onPressed: onTap,
-                  style: ButtonStyle(
-                    animationDuration: FlintMotion.instant,
-                    minimumSize: const WidgetStatePropertyAll(Size(0, 36)),
-                    padding: const WidgetStatePropertyAll(
-                      EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                    ),
-                    shape: WidgetStatePropertyAll(
-                      RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(
-                          FlintButtonSize.radius,
+    final active = widget.checked || _hovered || _pressed;
+    final bg = _pressed
+        ? p.popoverActive
+        : widget.checked
+        ? p.accentSurface
+        : _hovered
+        ? p.popoverHover
+        : Colors.transparent;
+
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() {
+        _hovered = false;
+        _pressed = false;
+      }),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => setState(() => _pressed = true),
+        onTapUp: (_) => setState(() => _pressed = false),
+        onTapCancel: () => setState(() => _pressed = false),
+        onTap: widget.onTap,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Row(
+            spacing: 10,
+            children: [
+              Container(
+                width: 22,
+                height: 22,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: widget.checked || _hovered ? p.accent : p.surface,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: widget.multi && widget.checked
+                    ? FlintIcon(FlintGlyph.check, size: 12, color: p.onAccent)
+                    : Text(
+                        widget.option.key,
+                        style: FlintText.style(
+                          size: 11.5,
+                          weight: FontWeight.w600,
+                          color: widget.checked || _hovered
+                              ? p.onAccent
+                              : p.muted,
+                          monospace: true,
                         ),
+                      ),
+              ),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  spacing: 2,
+                  children: [
+                    Text(
+                      widget.option.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: FlintText.style(
+                        size: 13.5,
+                        weight: active ? FontWeight.w600 : FontWeight.w500,
+                        color: p.fg,
+                        height: 1.35,
                       ),
                     ),
-                    backgroundColor: WidgetStateProperty.resolveWith((states) {
-                      if (states.contains(WidgetState.pressed)) {
-                        return p.pressed;
-                      }
-                      if (selected) return p.accentSurface;
-                      return states.contains(WidgetState.hovered)
-                          ? p.hover
-                          : p.surface;
-                    }),
-                  ),
-                  child: Row(
-                    spacing: 12,
-                    children: [
-                      SizedBox.square(
-                        dimension: 20,
-                        child: Center(
-                          child: selected
-                              ? FlintIcon(
-                                  FlintGlyph.check,
-                                  size: 14,
-                                  color: p.fg,
-                                )
-                              : Text(
-                                  option.key,
-                                  style: FlintText.style(
-                                    size: 13,
-                                    monospace: true,
-                                    color: p.muted,
-                                  ),
-                                ),
+                    if (widget.option.description case final desc?)
+                      Text(
+                        desc,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: FlintText.style(
+                          size: 12,
+                          color: p.muted,
+                          height: 1.35,
                         ),
                       ),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          spacing: 4,
-                          children: [
-                            Text(
-                              option.title,
-                              style: FlintText.style(
-                                size: 14,
-                                weight: FontWeight.w500,
-                                color: p.fg,
-                                height: 1.35,
-                              ),
-                            ),
-                            if (option.description case final description?)
-                              Text(
-                                description,
-                                style: FlintText.style(
-                                  size: 12,
-                                  monospace: true,
-                                  color: p.muted,
-                                  height: 1.45,
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
-            ),
+              if (!widget.multi)
+                IgnorePointer(
+                  ignoring: !_hovered,
+                  child: AnimatedOpacity(
+                    opacity: _hovered ? 1.0 : 0.0,
+                    duration: FlintMotion.fast,
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      spacing: 4,
+                      children: [
+                        Tooltip(
+                          message: '填入输入框补充说明',
+                          waitDuration: const Duration(milliseconds: 350),
+                          child: MouseRegion(
+                            cursor: SystemMouseCursors.click,
+                            onEnter: (_) => setState(() => _fillHovered = true),
+                            onExit: (_) => setState(() => _fillHovered = false),
+                            child: GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: widget.onFill,
+                              child: Container(
+                                height: FlintButtonSize.compact.height,
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 10,
+                                ),
+                                alignment: Alignment.center,
+                                decoration: BoxDecoration(
+                                  color: _fillHovered
+                                      ? p.popoverActive
+                                      : p.surface,
+                                  borderRadius: BorderRadius.circular(6),
+                                ),
+                                child: Text(
+                                  '填入',
+                                  style: FlintText.style(
+                                    size: 12.5,
+                                    weight: FontWeight.w500,
+                                    color: p.fg,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        FlintIcon(FlintGlyph.arrowUp, size: 14, color: p.fg),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
           ),
         ),
-        if (checked == null)
-          FlintButton(
-            label: '填入',
-            size: FlintButtonSize.standard,
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            tooltip: '填入输入框补充说明',
-            tonal: true,
-            onPressed: onFill,
-          ),
-      ],
+      ),
     );
   }
 }

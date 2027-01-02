@@ -44,10 +44,10 @@ abstract final class FlintText {
   static final TextStyle body = TextStyle(
     fontFamily: ui,
     fontFamilyFallback: fallback,
-    fontSize: 14,
+    fontSize: 15,
     fontWeight: FontWeight.w400,
     fontVariations: _variationsFor(FontWeight.w400),
-    height: 1.58,
+    height: 1.6,
     fontFeatures: const [FontFeature.tabularFigures()],
   );
 
@@ -81,7 +81,7 @@ abstract final class FlintText {
 
 /// Logical pixels, independent of Material's platform density adjustment.
 enum FlintButtonSize {
-  standard(height: 36, minWidth: 72, maxWidth: 320, inset: 14, fontSize: 13),
+  standard(height: 36, minWidth: 72, maxWidth: 320, inset: 14, fontSize: 14),
   toolbar(height: 32, maxWidth: 256, fontSize: 13),
   compact(height: 28, maxWidth: 224, fontSize: 12.5, iconSize: 14);
 
@@ -102,31 +102,9 @@ enum FlintButtonSize {
   final double iconSize;
 
   static const expandedPrimaryHeight = 38.0;
-  static const radius = 6.0;
+  static const radius = 8.0;
   static const toolbarGap = 6.0;
   static const actionGap = 8.0;
-}
-
-/// Each inset is measured from the outer edge to a 6px control. The hairline
-/// paints over the surface and never consumes any of this space.
-abstract final class FlintCorners {
-  static const tightInset = 4.0;
-  static const menuInset = 6.0;
-  static const cardInset = 8.0;
-  static const toolbarInset = 10.0;
-  static const dialogInset = 12.0;
-  static const tight = FlintButtonSize.radius + tightInset;
-  static const menu = FlintButtonSize.radius + menuInset;
-  static const card = FlintButtonSize.radius + cardInset;
-  static const composer = FlintButtonSize.radius + toolbarInset;
-  static const dialog = FlintButtonSize.radius + dialogInset;
-}
-
-/// The conversation, decision prompt and editor share one reading column.
-abstract final class FlintColumn {
-  static const width = 800.0;
-  static const gutter = 16.0;
-  static const frame = BoxConstraints(maxWidth: width + 2 * gutter);
 }
 
 /// Shared motion vocabulary — zero artificial bounce, distinct timing per role.
@@ -135,16 +113,16 @@ abstract final class FlintMotion {
       MediaQuery.disableAnimationsOf(context) ? Duration.zero : duration;
 
   static const Duration instant = Duration.zero;
-  static const Duration fast = Duration(milliseconds: 40);
-  static const Duration normal = Duration(milliseconds: 55);
-  static const Duration close = Duration(milliseconds: 32);
+  static const Duration fast = Duration(milliseconds: 120);
+  static const Duration normal = Duration(milliseconds: 190);
+  static const Duration close = Duration(milliseconds: 160);
   static const Duration accordionOpen = Duration(milliseconds: 220);
   static const Duration accordionClose = Duration(milliseconds: 170);
-  static const Duration checkDraw = fast;
-  static const Duration menuOpen = fast;
-  static const Duration menuClose = close;
-  static const Duration overlayOpen = normal;
-  static const Duration overlayClose = close;
+  static const Duration checkDraw = Duration(milliseconds: 220);
+  static const Duration menuOpen = Duration(milliseconds: 180);
+  static const Duration menuClose = Duration(milliseconds: 145);
+  static const Duration overlayOpen = Duration(milliseconds: 200);
+  static const Duration overlayClose = Duration(milliseconds: 160);
 
   static const Curve easeOut = Curves.easeOutCubic;
   static const Curve easeSnap = Curves.easeOutCubic;
@@ -153,15 +131,57 @@ abstract final class FlintMotion {
 
   static const SpringDescription drawerSpring = SpringDescription(
     mass: 1,
-    stiffness: 324,
-    damping: 36,
+    stiffness: 320,
+    damping: 34,
   );
-  // The sidebar drives its selection with SpringSimulation. A critically
-  // damped 440 rad/s settles a full window's travel within the tab timing.
-  static const SpringDescription pillSpring = SpringDescription(
+  static const SpringDescription accordionOpenSpring = SpringDescription(
     mass: 1,
-    stiffness: 440 * 440,
-    damping: 2 * 440,
+    stiffness: 360,
+    damping: 38,
+  );
+  static const SpringDescription accordionCloseSpring = SpringDescription(
+    mass: 1,
+    stiffness: 480,
+    damping: 44,
+  );
+  static const SpringDescription popoverOpenSpring = SpringDescription(
+    mass: 1,
+    stiffness: 440,
+    damping: 42,
+  );
+  static const SpringDescription popoverCloseSpring = SpringDescription(
+    mass: 1,
+    stiffness: 580,
+    damping: 48,
+  );
+  static const SpringDescription pillSpring = SpringDescription(
+    mass: 0.5,
+    stiffness: 500,
+    damping: 32,
+  );
+  static const SpringDescription switchSpring = SpringDescription(
+    mass: 1,
+    stiffness: 520,
+    damping: 45,
+  );
+  static const SpringDescription overlayOpenSpring = SpringDescription(
+    mass: 1,
+    stiffness: 380,
+    damping: 39,
+  );
+  static const SpringDescription overlayCloseSpring = SpringDescription(
+    mass: 1,
+    stiffness: 520,
+    damping: 46,
+  );
+  static const SpringDescription pressSpring = SpringDescription(
+    mass: 1,
+    stiffness: 650,
+    damping: 48,
+  );
+  static const Tolerance springTolerance = Tolerance(
+    distance: 0.001,
+    velocity: 0.005,
   );
 }
 
@@ -182,8 +202,6 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     required this.popover,
     required this.popoverHover,
     required this.popoverActive,
-    required this.hairline,
-    required this.hairlineFocused,
     required this.hover,
     required this.active,
     required this.pressed,
@@ -210,8 +228,6 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color popover;
   final Color popoverHover;
   final Color popoverActive;
-  final Color hairline;
-  final Color hairlineFocused;
   final Color hover;
   final Color active;
   final Color pressed;
@@ -221,11 +237,6 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color accent;
   final Color onAccent;
   final Color accentSurface;
-
-  RoundedRectangleBorder get dialogShape => RoundedRectangleBorder(
-    borderRadius: BorderRadius.circular(FlintCorners.dialog),
-    side: BorderSide(color: hairline),
-  );
 
   // The primary fill is the text tone, so mix toward its contrasting label.
   Color get accentHover => Color.lerp(accent, onAccent, 0.12)!;
@@ -239,51 +250,44 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
   final Color dangerBg;
   final Color dangerFg;
 
-  // Four workbench planes, spaced by 12 grey levels in either direction.
-  // Popovers sit outside the canvas range, even over an elevated control.
   static const light = FlintPalette(
-    bg: Color(0xFFF2F2F2),
-    sidebar: Color(0xFFE6E6E6),
-    surface: Color(0xFFDADADA),
-    elevated: Color(0xFFCECECE),
+    bg: Color(0xFFF6F6F6),
+    sidebar: Color(0xFFEEEEEE),
+    surface: Color(0xFFECECEC),
+    elevated: Color(0xFFE4E4E4),
     popover: Color(0xFFFFFFFF),
-    popoverHover: Color(0xFFEBEBEB),
-    popoverActive: Color(0xFFD6D6D6),
-    hairline: Color.fromRGBO(0, 0, 0, 0.07),
-    hairlineFocused: Color.fromRGBO(0, 0, 0, 0.14),
-    hover: Color(0xFFC2C2C2),
-    active: Color(0xFFB5B5B5),
-    pressed: Color(0xFFA8A8A8),
+    popoverHover: Color(0xFFF0F0F0),
+    popoverActive: Color(0xFFE3E3E3),
+    hover: Color(0xFFE0E0E0),
+    active: Color(0xFFD6D6D6),
+    pressed: Color(0xFFCCCCCC),
     fg: Color(0xFF141414),
-    muted: Color(0xFF3C3C3C),
-    divider: Color(0xFFD4D4D4),
-    accentSurface: Color(0xFFB0B0B0),
+    muted: Color(0xFF4F4F4F),
+    divider: Color(0xFFE5E5E5),
     diffAddBg: Color(0xFFEBEBEB),
     diffAddFg: Color(0xFF373737),
     diffDelBg: Color(0xFFDADADA),
     diffDelFg: Color(0xFF101010),
     diffHunkBg: Color(0xFFF0F0F0),
-    dangerBg: Color(0xFFBABABA),
+    dangerBg: Color(0xFFCECECE),
     dangerFg: Color(0xFF080808),
   );
 
   static const dark = FlintPalette(
-    bg: Color(0xFF0E0E0E),
-    sidebar: Color(0xFF1A1A1A),
-    surface: Color(0xFF262626),
-    elevated: Color(0xFF323232),
-    popover: Color(0xFF484848),
-    popoverHover: Color(0xFF525252),
-    popoverActive: Color(0xFF5B5B5B),
-    hairline: Color.fromRGBO(255, 255, 255, 0.08),
-    hairlineFocused: Color.fromRGBO(255, 255, 255, 0.16),
-    hover: Color(0xFF3E3E3E),
-    active: Color(0xFF4B4B4B),
-    pressed: Color(0xFF585858),
-    fg: Color(0xFFF4F4F4),
-    muted: Color(0xFFD4D4D4),
-    divider: Color(0xFF303030),
-    accentSurface: Color(0xFF505050),
+    bg: Color(0xFF121212),
+    sidebar: Color(0xFF181818),
+    surface: Color(0xFF1E1E1E),
+    elevated: Color(0xFF252525),
+    popover: Color(0xFF2A2A2A),
+    popoverHover: Color(0xFF383838),
+    popoverActive: Color(0xFF454545),
+    hover: Color(0xFF2F2F2F),
+    active: Color(0xFF3A3A3A),
+    pressed: Color(0xFF464646),
+    fg: Color(0xFFF0F0F0),
+    muted: Color(0xFFBBBBBB),
+    divider: Color(0xFF272727),
+    accentSurface: Color(0xFF424242),
     diffAddBg: Color(0xFF292929),
     diffAddFg: Color(0xFFCCCCCC),
     diffDelBg: Color(0xFF3B3B3B),
@@ -308,8 +312,6 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     Color? popover,
     Color? popoverHover,
     Color? popoverActive,
-    Color? hairline,
-    Color? hairlineFocused,
     Color? hover,
     Color? active,
     Color? pressed,
@@ -334,8 +336,6 @@ class FlintPalette extends ThemeExtension<FlintPalette> {
     popover: popover ?? this.popover,
     popoverHover: popoverHover ?? this.popoverHover,
     popoverActive: popoverActive ?? this.popoverActive,
-    hairline: hairline ?? this.hairline,
-    hairlineFocused: hairlineFocused ?? this.hairlineFocused,
     hover: hover ?? this.hover,
     active: active ?? this.active,
     pressed: pressed ?? this.pressed,
@@ -399,7 +399,7 @@ ThemeData buildFlintTheme(Brightness brightness) {
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
       decoration: BoxDecoration(
         color: p.popover,
-        borderRadius: BorderRadius.circular(FlintButtonSize.radius),
+        borderRadius: BorderRadius.circular(8),
       ),
       textStyle: FlintText.style(size: 12, color: p.fg),
     ),
