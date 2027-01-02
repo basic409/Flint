@@ -522,6 +522,103 @@ fn default_workspace_uses_tools_snapshots_and_shell_on_both_protocols() -> Test 
 }
 
 #[test]
+fn oversized_tool_outputs_keep_both_ends_and_full_artifacts() -> Test {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("project");
+    fs::create_dir(&root)?;
+    let original = format!(
+        "HEAD\n{}MIDDLE\n{}TAIL\n",
+        "汉字𠮷".repeat(9000),
+        "行\n".repeat(400)
+    );
+    fs::write(root.join("large.txt"), &original)?;
+    let single = format!(
+        "START{}HIDDEN{}END",
+        "中🚀".repeat(9000),
+        "🚀文".repeat(9000)
+    );
+    fs::write(root.join("single.txt"), &single)?;
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    let worker = thread::spawn(move || {
+        respond(
+            &listener,
+            &calls(&[
+                ("read_file", json!({"path":"large.txt"})),
+                ("read_lines", json!({"path":"large.txt","max_lines":500})),
+                ("read_file", json!({"path":"large.txt","max_bytes":9})),
+                ("read_file", json!({"path":"single.txt"})),
+            ]),
+        );
+        let body = respond(&listener, &full_body());
+        let tools: Vec<_> = body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .collect();
+        assert_eq!(tools.len(), 4);
+        // The ninth byte starts the next multibyte character.
+        assert_eq!(tools[2]["content"], "HEAD\n汉");
+        let text = tools[3]["content"].as_str().expect("single line");
+        assert!(text.len() < 2400 && text.contains("START中🚀") && text.ends_with("🚀文END"));
+        assert!(text.contains("lines 1-1 and 1-1.") && !text.contains("HIDDEN"));
+        for msg in &tools[..2] {
+            let text = msg["content"].as_str().expect("output");
+            assert!(text.len() < 2400 && text.contains("HEAD") && text.contains("TAIL"));
+            assert!(text.contains("Retained output lines 1-") && !text.contains("MIDDLE"));
+        }
+    });
+    client.command(&send(&session, "large", "读取文件"))?;
+    workflow(
+        &mut client,
+        &mut SessionCursor {
+            session_id: session.clone(),
+            after: None,
+        },
+        completed,
+    )?;
+    worker.join().expect("provider");
+    drop(client);
+    server.shutdown()?;
+
+    let server = LocalHistoryServer::desktop(&temp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let mut numbered = String::new();
+    for (index, line) in original.lines().enumerate() {
+        use std::fmt::Write;
+        writeln!(numbered, "{:>6}: {line}", index + 1)?;
+    }
+    numbered.push_str("[read_lines total_lines=403 start_line=1 max_lines=500 truncated=false]");
+    for (call, expected) in [
+        ("tool-1", original),
+        ("tool-2", numbered),
+        ("tool-4", single),
+    ] {
+        let mut cursor = 0;
+        let mut artifact = String::new();
+        loop {
+            let Reply::ArtifactPage { text, next_offset } =
+                client.command(&read(&session, "large", call, cursor))?
+            else {
+                panic!("artifact")
+            };
+            artifact.push_str(&text);
+            let Some(next) = next_offset else { break };
+            assert!(next > cursor);
+            cursor = next;
+        }
+        assert_eq!(artifact.len(), expected.len(), "{call}");
+        assert!(artifact == expected, "changed artifact: {call}");
+    }
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
 fn trim_only_affects_existing_expansions_in_next_model_request() -> Test {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("项目");
@@ -739,22 +836,57 @@ fn planner_selection_survives_restart_and_tracks_admitted_roles_and_routing() ->
     assert!(selected(&mut client));
     client.command(&select(false))?;
     assert!(!selected(&mut client));
-    let peer = thread::spawn(move || {
-        assert_eq!(respond(&listener, &full_body())["model"], "planner");
-        assert_eq!(respond(&listener, &full_body())["model"], "local");
-    });
     let mut cursor = SessionCursor {
         session_id: id.clone(),
         after: None,
     };
     client.command(&orchestrate(&id, "plan", "inspect"))?;
+    let (mut socket, _) = listener.accept()?;
+    let request: Value = serde_json::from_slice(&read_request(&mut socket))?;
+    assert_eq!(request["model"], "planner");
+    let executor = Command::SelectModel {
+        session_id: id.clone(),
+        model: Some(reference("p", "local")),
+    };
+    for command in [
+        &executor,
+        &select(false),
+        &Command::CompactContext {
+            session_id: id.clone(),
+        },
+    ] {
+        assert!(matches!(
+            client.command(command),
+            Err(LocalIpcError::Backend(BackendError::Rejected { .. }))
+        ));
+    }
+    assert!(selected(&mut client));
+    reply_sse(&mut socket, &full_body());
+    drop(socket);
     workflow(&mut client, &mut cursor, completed)?;
     assert!(selected(&mut client));
     assert!(client.command(&send(&id, "plan", "duplicate")).is_err());
     assert!(selected(&mut client));
+    let peer = thread::spawn(move || {
+        assert_eq!(respond(&listener, &full_body())["model"], "local");
+        assert_eq!(respond(&listener, &full_body())["model"], "local");
+    });
     client.command(&send(&id, "run", "execute"))?;
     workflow(&mut client, &mut cursor, completed)?;
     assert!(!selected(&mut client));
+    // The menu reselects the executor and then explicitly disables planning.
+    // Restart before sending so turn admission cannot mask a lost selection.
+    client.command(&select(true))?;
+    client.command(&executor)?;
+    assert!(selected(&mut client));
+    client.command(&select(false))?;
+    drop(client);
+    server.shutdown()?;
+    let server = LocalHistoryServer::desktop(&store)?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    assert!(!selected(&mut client));
+    client.command(&send(&id, "single", "execute again"))?;
+    workflow(&mut client, &mut cursor, completed)?;
     peer.join().expect("provider");
     client.command(&select(true))?;
     client.command(&route(None))?;

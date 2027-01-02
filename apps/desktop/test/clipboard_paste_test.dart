@@ -113,6 +113,7 @@ class _ImageHandle extends Fake implements RandomAccessFile {
 }
 
 class _Clipboard {
+  List<String> picked = const [];
   String? text = '同一剪贴板的文字';
   Object? image = {'bytes': _png, 'mime': 'image/png'};
   int probes = 0;
@@ -123,6 +124,7 @@ class _Clipboard {
     const window = MethodChannel('flint/window');
     final messenger = tester.binding.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(window, (call) async {
+      if (call.method == 'pickImages') return picked;
       if (call.method != 'readClipboardImage') return null;
       probes++;
       if (image case final PlatformException error) throw error;
@@ -237,6 +239,52 @@ Future<void> _menuPaste(WidgetTester tester) async {
 
 void main() {
   final windows = TargetPlatformVariant.only(TargetPlatform.windows);
+  testWidgets('图片按钮复用文件校验，运行中仍可粘贴文字但不能添加图片', (tester) async {
+    final clip = _Clipboard()..picked = ['selected.png'];
+    await clip.mount(tester);
+    final file = _ImageFile();
+    await IOOverrides.runZoned(() async {
+      await tester.tap(find.byKey(const ValueKey('composer-add-image')));
+      await tester.pumpAndSettle();
+    }, createFile: (_) => file);
+    final composer = _composer(tester);
+    expect(composer.attachedImages.single.name, 'selected.png');
+    expect(file.handle.closed, isTrue);
+    composer.session!.synchronize(
+      const HistoryPage(
+        sessionId: 'a',
+        turns: [
+          HistoryTurn(
+            number: 1,
+            userText: '查看图片',
+            assistantText: '',
+            taskId: 'task',
+            turnId: 'turn',
+            artifacts: [],
+            askState: AskState.streaming,
+          ),
+        ],
+      ),
+    );
+    await tester.pump();
+    await tester.tap(_field);
+    await tester.pump();
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 260));
+    expect(_composer(tester).attachedImages, hasLength(1));
+    expect(find.textContaining('本轮完成后可添加图片'), findsOneWidget);
+    clip.image = null;
+    await tester.sendKeyDownEvent(LogicalKeyboardKey.controlLeft);
+    await tester.sendKeyEvent(LogicalKeyboardKey.keyV);
+    await tester.sendKeyUpEvent(LogicalKeyboardKey.controlLeft);
+    await tester.pump();
+    expect(composer.controller.text, clip.text);
+    expect(clip.commands.whereType<DesktopCommandUploadImage>(), isEmpty);
+  }, variant: windows);
+
   testWidgets(
     'Ctrl+V attaches once, preserves selection and sends exactly that PNG',
     (tester) async {

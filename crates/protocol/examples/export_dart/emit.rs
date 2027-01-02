@@ -109,6 +109,7 @@ impl Codec {
             "String" => Ok(Self::Primitive("String", "_string")),
             "bool" => Ok(Self::Primitive("bool", "_boolean")),
             "f64" => Ok(Self::Primitive("double", "_double")),
+            "u8" => Ok(Self::Primitive("int", "_u8")),
             "u32" => Ok(Self::Primitive("int", "_u32")),
             "i32" => Ok(Self::Primitive("int", "_i32")),
             _ if name.starts_with(char::is_uppercase) => Ok(Self::Model(name)),
@@ -216,25 +217,47 @@ fn record(
                 .ok_or("expected named field")?
                 .to_string(),
         );
-        let codec = Codec::parse(field.ty)?;
+        let codec = match (name, key) {
+            // #[serde(with = "optional_micros")] uses the canonical string codec.
+            ("BudgetConfig", "session_budget_usd_micros" | "daily_budget_usd_micros") => {
+                Codec::Optional(Box::new(Codec::Model("WireU64".into())))
+            }
+            _ => Codec::parse(field.ty)?,
+        };
         writeln!(out, "final {} {ident};", codec.dart_type())?;
-        if !matches!(codec, Codec::Optional(_)) {
-            params.push_str("required ");
-        }
-        write!(params, "this.{ident},")?;
         write!(keys, "'{key}',")?;
-        let mut value = codec.decode(&format!("json['{key}']"));
-        if !field.attrs.default().is_none() && !matches!(codec, Codec::Optional(_)) {
-            let fallback = match &codec {
-                Codec::List(_) => "const []",
-                Codec::Primitive("bool", _) => "false",
-                Codec::Primitive("String", _) => "''",
-                Codec::Model(ty) if ty == "GoalStatus" => "GoalStatus.active",
-                _ => return Err(format!("unsupported default {name}.{key}").into()),
-            };
-            value = format!("json.containsKey('{key}') ? {value} : {fallback}");
+        let decoded = codec.decode(&format!("json['{key}']"));
+        // Match Rust defaults only for absent keys. Explicit null is invalid.
+        let default = match (name, key) {
+            ("DesktopSettings", "budget") => Some("const BudgetConfig()"),
+            ("BudgetConfig", "context_warn_percent") => Some("80"),
+            ("BudgetConfig", "confirm_before_over_budget") => Some("true"),
+            ("DesktopSettings", "compression") => Some("const CompressionConfig()"),
+            ("CompressionConfig", "auto_enabled") => Some("true"),
+            _ if !field.attrs.default().is_none() && !matches!(codec, Codec::Optional(_)) => {
+                match &codec {
+                    Codec::List(_) => Some("const []"),
+                    Codec::Primitive("bool", _) => Some("false"),
+                    Codec::Primitive("String", _) => Some("''"),
+                    Codec::Model(ty) if ty == "GoalStatus" => Some("GoalStatus.active"),
+                    _ => return Err(format!("unsupported default {name}.{key}").into()),
+                }
+            }
+            _ => None,
+        };
+        if let Some(value) = default {
+            write!(params, "this.{ident} = {value},")?;
+            write!(
+                decode,
+                "{ident}: json.containsKey('{key}') ? {decoded} : {value},"
+            )?;
+        } else {
+            if !matches!(codec, Codec::Optional(_)) {
+                params.push_str("required ");
+            }
+            write!(params, "this.{ident},")?;
+            write!(decode, "{ident}: {decoded},")?;
         }
-        write!(decode, "{ident}: {value},")?;
         write!(encode, "'{key}': {},", codec.encode(&ident))?;
     }
     if fields.is_empty() {

@@ -1,5 +1,5 @@
 //! Reopen SQLite read-only. Hash logical records, never SQLite page numbers or file paths.
-use crate::{DB, MANIFEST, Result, SESSION, TURNS, VERSION};
+use crate::{DB, MANIFEST, Result, SESSION, TOOL_BYTES, TURNS, VERSION};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -119,7 +119,7 @@ pub fn inspect(root: &Path, seed: u64) -> Result<Manifest> {
         tool_bytes,
         digest: digest.finalize().to_hex().to_string(),
     };
-    if turns != 2000 || code_blocks != 500 || manifest.diff_files != 50 || tool_bytes != 50_000_000
+    if turns != TURNS || code_blocks != 500 || manifest.diff_files != 50 || tool_bytes != TOOL_BYTES
     {
         return Err(format!("incorrect HeavyDB-v1 counts: {manifest:?}").into());
     }

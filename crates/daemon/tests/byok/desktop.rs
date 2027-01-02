@@ -7,6 +7,8 @@ use flint_protocol::{
 };
 use std::{io::Write, net::TcpListener, thread, time::Duration};
 
+#[path = "desktop/budget.rs"]
+mod budget;
 #[path = "desktop/harness.rs"]
 mod harness;
 #[path = "desktop/images.rs"]
@@ -259,7 +261,8 @@ fn usage_pages_scope_cursors_and_preserve_legacy_snapshots_on_restart() -> Test 
         });
         db.execute("INSERT INTO turns VALUES (?1,?2,'q','a')", (&session, turn))?;
         db.execute(
-            "INSERT INTO usage_snapshots VALUES (?1,?2,?3,'shared',?4,?5)",
+            "INSERT INTO usage_snapshots (sequence,request_id,session_id,task_id,turn_no,snapshot_json)
+             VALUES (?1,?2,?3,'shared',?4,?5)",
             (i64::MAX - offset, request, session, turn, usage.to_string()),
         )?;
     }
@@ -1323,6 +1326,38 @@ fn desktop_probe_returns_only_status_and_rejects_redirects() -> Test {
     }
     peer.join().expect("probe");
     server.shutdown()?;
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn desktop_saves_loopback_provider_on_first_start_and_reopens_store() -> Test {
+    let temp = tempfile::tempdir()?;
+    let store = temp.path().join("Flint");
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let url = format!("http://{}/v1", listener.local_addr()?);
+    for first_start in [true, false] {
+        let server = LocalHistoryServer::desktop(&store)?;
+        let mut client = LocalHistoryClient::connect(server.endpoint())?;
+        let reply = if first_start {
+            client.command(&configure(url.clone(), Some(credential())))?
+        } else {
+            client.command(&Command::Sessions {
+                before: None,
+                archived: None,
+            })?
+        };
+        assert!(!serde_json::to_string(&reply)?.contains(&credential()));
+        let settings = match reply {
+            Reply::Settings { settings } if first_start => settings,
+            Reply::Sessions { settings, .. } if !first_start => settings,
+            _ => panic!("unexpected desktop reply"),
+        };
+        assert_eq!(settings.providers.len(), 1);
+        assert_eq!(settings.providers[0].base_url, url);
+        drop(client);
+        server.shutdown()?;
+    }
     Ok(())
 }
 

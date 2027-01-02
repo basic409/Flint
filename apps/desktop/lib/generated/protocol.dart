@@ -21,6 +21,9 @@ String _string(Object? value) =>
 
 bool _boolean(Object? value) => value is bool ? value : _invalid('bool');
 
+int _u8(Object? value) =>
+    value is int && 0 <= value && value <= 255 ? value : _invalid('u8');
+
 int _u32(Object? value) =>
     value is int && 0 <= value && value <= 0xffffffff ? value : _invalid('u32');
 
@@ -1309,7 +1312,131 @@ final class McpServer {
   };
 }
 
+final class CompressionConfig {
+  final bool autoEnabled;
+  final int? thresholdTokens;
+  final int? thresholdPercent;
+  const CompressionConfig({
+    this.autoEnabled = true,
+    this.thresholdTokens,
+    this.thresholdPercent,
+  });
+  factory CompressionConfig.fromJson(Object? value) {
+    final json = _object(value, const {
+      'auto_enabled',
+      'threshold_tokens',
+      'threshold_percent',
+    });
+    return CompressionConfig(
+      autoEnabled: json.containsKey('auto_enabled')
+          ? _boolean(json['auto_enabled'])
+          : true,
+      thresholdTokens: _optional(json['threshold_tokens'], _u32),
+      thresholdPercent: _optional(json['threshold_percent'], _u8),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'auto_enabled': _boolean(autoEnabled),
+    'threshold_tokens': _optional(thresholdTokens, _u32),
+    'threshold_percent': _optional(thresholdPercent, _u8),
+  };
+}
+
+enum CompactionState {
+  running('Running'),
+  completed('Completed'),
+  partial('Partial'),
+  empty('Empty'),
+  failed('Failed');
+
+  const CompactionState(this._wire);
+  final String _wire;
+  factory CompactionState.fromJson(Object? value) => values.firstWhere(
+    (item) => item._wire == value,
+    orElse: () => _invalid('CompactionState'),
+  );
+  String toJson() => _wire;
+}
+
+final class BudgetConfig {
+  final int contextWarnPercent;
+  final WireU64? sessionBudgetUsdMicros;
+  final WireU64? dailyBudgetUsdMicros;
+  final bool confirmBeforeOverBudget;
+  const BudgetConfig({
+    this.contextWarnPercent = 80,
+    this.sessionBudgetUsdMicros,
+    this.dailyBudgetUsdMicros,
+    this.confirmBeforeOverBudget = true,
+  });
+  factory BudgetConfig.fromJson(Object? value) {
+    final json = _object(value, const {
+      'context_warn_percent',
+      'session_budget_usd_micros',
+      'daily_budget_usd_micros',
+      'confirm_before_over_budget',
+    });
+    return BudgetConfig(
+      contextWarnPercent: json.containsKey('context_warn_percent')
+          ? _u8(json['context_warn_percent'])
+          : 80,
+      sessionBudgetUsdMicros: _optional(
+        json['session_budget_usd_micros'],
+        WireU64.fromJson,
+      ),
+      dailyBudgetUsdMicros: _optional(
+        json['daily_budget_usd_micros'],
+        WireU64.fromJson,
+      ),
+      confirmBeforeOverBudget: json.containsKey('confirm_before_over_budget')
+          ? _boolean(json['confirm_before_over_budget'])
+          : true,
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'context_warn_percent': _u8(contextWarnPercent),
+    'session_budget_usd_micros': sessionBudgetUsdMicros?.toJson(),
+    'daily_budget_usd_micros': dailyBudgetUsdMicros?.toJson(),
+    'confirm_before_over_budget': _boolean(confirmBeforeOverBudget),
+  };
+}
+
+final class BudgetSummary {
+  final WireU64 sessionUsdMicros;
+  final WireU64 dailyUsdMicros;
+  final bool sessionHasUnknownCost;
+  final bool dailyHasUnknownCost;
+  const BudgetSummary({
+    required this.sessionUsdMicros,
+    required this.dailyUsdMicros,
+    required this.sessionHasUnknownCost,
+    required this.dailyHasUnknownCost,
+  });
+  factory BudgetSummary.fromJson(Object? value) {
+    final json = _object(value, const {
+      'session_usd_micros',
+      'daily_usd_micros',
+      'session_has_unknown_cost',
+      'daily_has_unknown_cost',
+    });
+    return BudgetSummary(
+      sessionUsdMicros: WireU64.fromJson(json['session_usd_micros']),
+      dailyUsdMicros: WireU64.fromJson(json['daily_usd_micros']),
+      sessionHasUnknownCost: _boolean(json['session_has_unknown_cost']),
+      dailyHasUnknownCost: _boolean(json['daily_has_unknown_cost']),
+    );
+  }
+  Map<String, Object?> toJson() => {
+    'session_usd_micros': sessionUsdMicros.toJson(),
+    'daily_usd_micros': dailyUsdMicros.toJson(),
+    'session_has_unknown_cost': _boolean(sessionHasUnknownCost),
+    'daily_has_unknown_cost': _boolean(dailyHasUnknownCost),
+  };
+}
+
 final class DesktopSettings {
+  final BudgetConfig budget;
+  final CompressionConfig compression;
   final List<ShortcutBinding>? shortcuts;
   final List<ProviderConfig> providers;
   final List<ModelConfig> models;
@@ -1317,6 +1444,8 @@ final class DesktopSettings {
   final int leftWidth;
   final int rightWidth;
   const DesktopSettings({
+    this.budget = const BudgetConfig(),
+    this.compression = const CompressionConfig(),
     this.shortcuts,
     required this.providers,
     required this.models,
@@ -1326,6 +1455,8 @@ final class DesktopSettings {
   });
   factory DesktopSettings.fromJson(Object? value) {
     final json = _object(value, const {
+      'budget',
+      'compression',
       'shortcuts',
       'providers',
       'models',
@@ -1334,6 +1465,12 @@ final class DesktopSettings {
       'right_width',
     });
     return DesktopSettings(
+      budget: json.containsKey('budget')
+          ? BudgetConfig.fromJson(json['budget'])
+          : const BudgetConfig(),
+      compression: json.containsKey('compression')
+          ? CompressionConfig.fromJson(json['compression'])
+          : const CompressionConfig(),
       shortcuts: _optional(
         json['shortcuts'],
         (v) => _list(v, ShortcutBinding.fromJson),
@@ -1346,6 +1483,8 @@ final class DesktopSettings {
     );
   }
   Map<String, Object?> toJson() => {
+    'budget': budget.toJson(),
+    'compression': compression.toJson(),
     'shortcuts': shortcuts?.map((v) => v.toJson()).toList(growable: false),
     'providers': providers.map((v) => v.toJson()).toList(growable: false),
     'models': models.map((v) => v.toJson()).toList(growable: false),
@@ -1413,8 +1552,8 @@ final class SkillMeta {
     required this.source,
     required this.relativePath,
     required this.enabled,
-    required this.tags,
-    required this.triggers,
+    this.tags = const [],
+    this.triggers = const [],
   });
   factory SkillMeta.fromJson(Object? value) {
     final json = _object(value, const {
@@ -1493,7 +1632,7 @@ final class GoalCriterion {
   const GoalCriterion({
     required this.id,
     required this.text,
-    required this.done,
+    this.done = false,
   });
   factory GoalCriterion.fromJson(Object? value) {
     final json = _object(value, const {'id', 'text', 'done'});
@@ -1516,8 +1655,8 @@ final class SessionGoal {
   final GoalStatus status;
   const SessionGoal({
     required this.objective,
-    required this.criteria,
-    required this.status,
+    this.criteria = const [],
+    this.status = GoalStatus.active,
   });
   factory SessionGoal.fromJson(Object? value) {
     final json = _object(value, const {'objective', 'criteria', 'status'});
@@ -1590,6 +1729,9 @@ sealed class DesktopCommand {
     'SaveModel' => DesktopCommandSaveModel._decode(value),
     'RemoveModel' => DesktopCommandRemoveModel._decode(value),
     'SetRouting' => DesktopCommandSetRouting._decode(value),
+    'SetCompression' => DesktopCommandSetCompression._decode(value),
+    'SetBudgetConfig' => DesktopCommandSetBudgetConfig._decode(value),
+    'GetBudgetSummary' => DesktopCommandGetBudgetSummary._decode(value),
     'SelectModel' => DesktopCommandSelectModel._decode(value),
     'SelectPlanner' => DesktopCommandSelectPlanner._decode(value),
     'SelectCli' => DesktopCommandSelectCli._decode(value),
@@ -1604,6 +1746,8 @@ sealed class DesktopCommand {
     'CheckWorktree' => DesktopCommandCheckWorktree._decode(value),
     'Undo' => DesktopCommandUndo._decode(value),
     'Redo' => DesktopCommandRedo._decode(value),
+    'CompactContext' => DesktopCommandCompactContext._decode(value),
+    'CompactionStatus' => DesktopCommandCompactionStatus._decode(value),
     'TrimTools' => DesktopCommandTrimTools._decode(value),
     'SendCli' => DesktopCommandSendCli._decode(value),
     'UploadImage' => DesktopCommandUploadImage._decode(value),
@@ -1621,7 +1765,7 @@ final class DesktopCommandListWorkspaceFiles extends DesktopCommand {
   final int limit;
   const DesktopCommandListWorkspaceFiles({
     required this.workspaceId,
-    required this.query,
+    this.query = '',
     required this.limit,
   });
   factory DesktopCommandListWorkspaceFiles._decode(Object? value) {
@@ -2508,6 +2652,54 @@ final class DesktopCommandSetRouting extends DesktopCommand {
   };
 }
 
+final class DesktopCommandSetCompression extends DesktopCommand {
+  final CompressionConfig compression;
+  const DesktopCommandSetCompression({required this.compression});
+  factory DesktopCommandSetCompression._decode(Object? value) {
+    final json = _object(value, const {'type', 'compression'});
+    return DesktopCommandSetCompression(
+      compression: CompressionConfig.fromJson(json['compression']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetCompression',
+    'compression': compression.toJson(),
+  };
+}
+
+final class DesktopCommandSetBudgetConfig extends DesktopCommand {
+  final BudgetConfig budget;
+  const DesktopCommandSetBudgetConfig({required this.budget});
+  factory DesktopCommandSetBudgetConfig._decode(Object? value) {
+    final json = _object(value, const {'type', 'budget'});
+    return DesktopCommandSetBudgetConfig(
+      budget: BudgetConfig.fromJson(json['budget']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'SetBudgetConfig',
+    'budget': budget.toJson(),
+  };
+}
+
+final class DesktopCommandGetBudgetSummary extends DesktopCommand {
+  final String? sessionId;
+  const DesktopCommandGetBudgetSummary({this.sessionId});
+  factory DesktopCommandGetBudgetSummary._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandGetBudgetSummary(
+      sessionId: _optional(json['session_id'], _string),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'GetBudgetSummary',
+    'session_id': _optional(sessionId, _string),
+  };
+}
+
 final class DesktopCommandSelectModel extends DesktopCommand {
   final String sessionId;
   final ModelRef? model;
@@ -2813,6 +3005,36 @@ final class DesktopCommandRedo extends DesktopCommand {
     'type': 'Redo',
     'session_id': _string(sessionId),
     'turn_id': _string(turnId),
+  };
+}
+
+final class DesktopCommandCompactContext extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandCompactContext({required this.sessionId});
+  factory DesktopCommandCompactContext._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandCompactContext(sessionId: _string(json['session_id']));
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'CompactContext',
+    'session_id': _string(sessionId),
+  };
+}
+
+final class DesktopCommandCompactionStatus extends DesktopCommand {
+  final String sessionId;
+  const DesktopCommandCompactionStatus({required this.sessionId});
+  factory DesktopCommandCompactionStatus._decode(Object? value) {
+    final json = _object(value, const {'type', 'session_id'});
+    return DesktopCommandCompactionStatus(
+      sessionId: _string(json['session_id']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'CompactionStatus',
+    'session_id': _string(sessionId),
   };
 }
 
@@ -3498,8 +3720,10 @@ sealed class DesktopReply {
         'NoTerminal' => DesktopReplyNoTerminal._decode(value),
         'UsagePage' => DesktopReplyUsagePage._decode(value),
         'UsageTotals' => DesktopReplyUsageTotals._decode(value),
+        'BudgetSummary' => DesktopReplyBudgetSummary._decode(value),
         'Changes' => DesktopReplyChanges._decode(value),
         'WorktreeCheck' => DesktopReplyWorktreeCheck._decode(value),
+        'ContextCompaction' => DesktopReplyContextCompaction._decode(value),
         'Trimmed' => DesktopReplyTrimmed._decode(value),
         'Accepted' => DesktopReplyAccepted._decode(value),
         _ => _invalid('DesktopReply tag'),
@@ -4169,6 +4393,25 @@ final class DesktopReplyUsageTotals extends DesktopReply {
   };
 }
 
+final class DesktopReplyBudgetSummary extends DesktopReply {
+  final String? sessionId;
+  final BudgetSummary summary;
+  const DesktopReplyBudgetSummary({this.sessionId, required this.summary});
+  factory DesktopReplyBudgetSummary._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyBudgetSummary(
+      sessionId: _optional(json['session_id'], _string),
+      summary: BudgetSummary.fromJson(json['summary']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'BudgetSummary',
+    'session_id': _optional(sessionId, _string),
+    'summary': summary.toJson(),
+  };
+}
+
 final class DesktopReplyChanges extends DesktopReply {
   final List<FileChange> files;
   final int? nextBefore;
@@ -4225,6 +4468,22 @@ final class DesktopReplyWorktreeCheck extends DesktopReply {
     'number': _u32(number),
     'worktree': worktree.toJson(),
     'files': files.map((v) => v.toJson()).toList(growable: false),
+  };
+}
+
+final class DesktopReplyContextCompaction extends DesktopReply {
+  final CompactionState state;
+  const DesktopReplyContextCompaction({required this.state});
+  factory DesktopReplyContextCompaction._decode(Object? value) {
+    final json = _object(value);
+    return DesktopReplyContextCompaction(
+      state: CompactionState.fromJson(json['state']),
+    );
+  }
+  @override
+  Map<String, Object?> toJson() => {
+    'type': 'ContextCompaction',
+    'state': state.toJson(),
   };
 }
 

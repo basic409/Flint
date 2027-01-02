@@ -66,30 +66,51 @@ SingleActivator? parseDesktopChord(String chord) {
   );
 }
 
+bool _sameChord(SingleActivator a, SingleActivator b) =>
+    a.trigger == b.trigger &&
+    a.control == b.control &&
+    a.alt == b.alt &&
+    a.shift == b.shift &&
+    a.meta == b.meta;
+
 class DesktopShortcuts {
   DesktopShortcuts(List<ShortcutBinding>? saved) {
-    final overrides = {
-      for (final item in saved ?? const <ShortcutBinding>[])
-        item.action.toLowerCase(): item.chord,
-    };
-    for (final action in FlintShortcut.values) {
-      final chord = overrides[action.action];
-      final activator = chord == null ? null : parseDesktopChord(chord);
-      _labels[action] = activator == null ? action.fallback : chord!;
-      _bindings[action] = activator ?? parseDesktopChord(action.fallback)!;
+    for (final item in saved ?? const <ShortcutBinding>[]) {
+      final name = item.action.toLowerCase();
+      final action = FlintShortcut.values
+          .where((s) => s.action == name)
+          .firstOrNull;
+      if (action == null) continue;
+      final activator = parseDesktopChord(item.chord);
+      if (activator == null) continue;
+
+      // The daemon rejects duplicate saved chords, but a partial CLI override
+      // can claim a default. Give its owner the binding this action vacates.
+      for (final entry in _bindings.entries) {
+        if (_sameChord(entry.value.activator, activator)) {
+          _bindings[entry.key] = _bindings[action]!;
+          break;
+        }
+      }
+      _bindings[action] = (label: item.chord, activator: activator);
     }
   }
 
-  final _labels = <FlintShortcut, String>{};
-  final _bindings = <FlintShortcut, SingleActivator>{};
+  final _bindings = {
+    for (final action in FlintShortcut.values)
+      action: (
+        label: action.fallback,
+        activator: parseDesktopChord(action.fallback)!,
+      ),
+  };
 
-  String operator [](FlintShortcut action) => _labels[action]!;
+  String operator [](FlintShortcut action) => _bindings[action]!.label;
 
   FlintShortcut? match(KeyEvent event) {
     if (event is! KeyDownEvent || event.synthesized) return null;
     final hw = HardwareKeyboard.instance;
     for (final entry in _bindings.entries) {
-      if (entry.value.accepts(event, hw)) return entry.key;
+      if (entry.value.activator.accepts(event, hw)) return entry.key;
     }
     return null;
   }

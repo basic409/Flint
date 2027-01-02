@@ -14,8 +14,17 @@ enum SlashCommand {
 }
 
 class _ComposerMenu extends StatefulWidget {
-  const _ComposerMenu({super.key, required this.composer});
+  const _ComposerMenu({
+    super.key,
+    required this.composer,
+    required this.onCompact,
+    required this.compactDisabledTooltip,
+    required this.modeDisabledTooltip,
+  });
   final FlintComposer composer;
+  final VoidCallback onCompact;
+  final String? compactDisabledTooltip;
+  final String? modeDisabledTooltip;
 
   @override
   State<_ComposerMenu> createState() => _ComposerMenuState();
@@ -181,7 +190,7 @@ class _ComposerMenuState extends State<_ComposerMenu> {
     }
   }
 
-  void _replace(String replacement) {
+  void _replace(String replacement, {bool dismiss = true}) {
     final range = _token;
     final value = composer.controller.value;
     if (range == null || isComposingText(value)) return;
@@ -193,7 +202,7 @@ class _ComposerMenuState extends State<_ComposerMenu> {
           ),
           composing: TextRange.empty,
         );
-    setState(_dismiss);
+    if (dismiss) setState(_dismiss);
     composer.focusNode.requestFocus();
   }
 
@@ -273,6 +282,15 @@ class _ComposerMenuState extends State<_ComposerMenu> {
     final query = composer.controller.text.substring(1).toLowerCase();
     bool matches(String name) => name.toLowerCase().contains(query);
     return [
+      if ('compact'.startsWith(query))
+        (
+          id: 'slash-compact',
+          label: composer.useCli || composer.session?.command == null
+              ? '/compact  请先打开模型会话'
+              : '/compact  压缩上下文',
+          icon: FlintGlyph.bolt,
+          apply: widget.onCompact,
+        ),
       for (final action in SlashCommand.values)
         if (matches(action.token) && composer.onSlash != null)
           (
@@ -282,7 +300,7 @@ class _ComposerMenuState extends State<_ComposerMenu> {
             apply: () => _run(action),
           ),
       for (final template in composer.promptTemplates)
-        if (matches(template.name))
+        if (template.name.toLowerCase() != 'compact' && matches(template.name))
           (
             id: 'slash-tpl-${template.name}',
             label: '/${template.name}',
@@ -306,6 +324,12 @@ class _ComposerMenuState extends State<_ComposerMenu> {
     ];
   }
 
+  String? _disabledReason(String id) {
+    if (id == 'slash-compact') return widget.compactDisabledTooltip;
+    if (_modes || id == 'slash-mode') return widget.modeDisabledTooltip;
+    return null;
+  }
+
   bool handle(LogicalKeyboardKey key) {
     if (_token == null) return false;
     if (key == LogicalKeyboardKey.escape) {
@@ -319,7 +343,14 @@ class _ComposerMenuState extends State<_ComposerMenu> {
         key == LogicalKeyboardKey.tab;
     if (items.isEmpty) return _waiting && choose;
     if (choose) {
-      items[_selected % items.length].apply();
+      final item = items[_selected % items.length];
+      if (_disabledReason(item.id) != null) return true;
+      if (item.id == 'slash-compact' && key == LogicalKeyboardKey.tab) {
+        // Keep the row open so Enter or a click can run the completed command.
+        _replace('/compact', dismiss: false);
+      } else {
+        item.apply();
+      }
       return true;
     }
     if (key != LogicalKeyboardKey.arrowDown &&
@@ -372,6 +403,7 @@ class _ComposerMenuState extends State<_ComposerMenu> {
                     itemCount: items.length,
                     itemBuilder: (context, index) {
                       final item = items[index];
+                      final reason = _disabledReason(item.id);
                       return FlintButton(
                         key: ValueKey(item.id),
                         label: item.label,
@@ -381,7 +413,9 @@ class _ComposerMenuState extends State<_ComposerMenu> {
                         alignment: Alignment.centerLeft,
                         fontSize: 13,
                         height: _height,
-                        onPressed: item.apply,
+                        disabledTooltip: reason,
+                        showLockBadge: reason != null,
+                        onPressed: reason == null ? item.apply : null,
                       );
                     },
                   ),

@@ -7,10 +7,12 @@ import 'package:flutter/physics.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
+import '../budget_monitor.dart';
 import '../generated/protocol.dart';
 import '../ipc/history_pipe.dart';
 import '../ipc/session_feed.dart';
 import '../session_controller.dart';
+import 'budget_banner.dart';
 import 'choice_prompt.dart';
 import 'composer.dart';
 import 'desktop_shortcuts.dart';
@@ -120,7 +122,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     if (next.shortcuts != _currentSettings.shortcuts) {
       _shortcuts = DesktopShortcuts(next.shortcuts);
     }
+    final changed = !_currentSettings.budget.sameAs(next.budget);
     _currentSettings = next;
+    if (changed) {
+      for (final state in _budgets.values) {
+        state.dismissedTurn = null;
+      }
+      _resetBudget();
+    }
   }
 
   DesktopSettings _currentSettings = const DesktopSettings(
@@ -166,8 +175,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   final _draftImages = <String?, List<PendingImage>>{};
   final _draftQuotes = <String?, List<PendingQuote>>{};
   AgentMode _draftApprovalMode = AgentMode.sandboxAuto;
-  final _approvalModes = <String, ({int revision, AgentMode? mode})>{};
-  int _modeRevision = 0;
+  final _selections = <String, ({int revision, ChatSession session})>{};
+  int _selectionRevision = 0;
   int _imageSeq = 0;
   int _quoteSeq = 0;
   final _sending = <String?>{};
@@ -176,6 +185,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   final _selectionErrors = <String, String>{};
   bool get _changing => _selecting.contains(_selectedSessionId);
   bool get _sendingHere => _sending.contains(_selectedSessionId);
+  bool get _selectionBlocked =>
+      _changing ||
+      _sendingHere ||
+      _needsSync.contains(_selectedSessionId) ||
+      _activeController?.generating.value != null ||
+      _activeController?.compacting == true;
   bool get _orchestrating => _plannerSessions.contains(_selectedSessionId);
   String? _sendError;
   String? _lastSendError;
@@ -192,40 +207,109 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   int _templateRequest = 0;
   bool _promptTemplatesLoaded = false;
   final Map<String, SessionController> _controllers = {};
+  final _budgets = <String, FlintSessionBudget>{};
+  BudgetSummary? _budgetSummary;
+  int _budgetRequest = 0;
+  Timer? _budgetRefresh;
+  Timer? _budgetMidnight;
   final List<String> _recentIds = [];
   static const _maxIdleControllers = 2;
 
   Future<DesktopReply> _exec(DesktopCommand cmd) =>
       (widget.command ?? HistoryPipe.command)(cmd);
 
+  bool get _needsBudget =>
+      _showSettings || _settings.budget.appliesTo(_selectedSessionId);
+
+  void _resetBudget() {
+    _budgetRequest++;
+    _budgetSummary = null;
+    _budgetRefresh?.cancel();
+    if (_needsBudget) unawaited(_refreshBudget());
+  }
+
+  // Usage from a background conversation also changes today's spend.
+  void _usageChanged() {
+    if (!mounted || !_needsBudget || _budgetRefresh?.isActive == true) return;
+    _budgetRefresh = Timer(const Duration(milliseconds: 120), () {
+      if (mounted && _needsBudget) unawaited(_refreshBudget());
+    });
+  }
+
+  Future<BudgetSummary?> _refreshBudget({bool beforeSend = false}) async {
+    _budgetRefresh?.cancel();
+    final request = ++_budgetRequest;
+    final id = _selectedSessionId;
+    BudgetSummary? summary;
+    try {
+      summary = await readBudgetSummary(_exec, id);
+    } on Object {
+      if (mounted && request == _budgetRequest && beforeSend) {
+        _showNotice('暂时无法核对预算，本次发送未检查费用上限');
+      }
+    }
+    if (!mounted || id != _selectedSessionId) return null;
+    if (request == _budgetRequest) {
+      setState(() => _budgetSummary = summary);
+    }
+    return summary;
+  }
+
+  void _watchUtcDay() {
+    final now = DateTime.now().toUtc();
+    final next = DateTime.utc(now.year, now.month, now.day + 1);
+    _budgetMidnight = Timer(next.difference(now), () {
+      if (!mounted) return;
+      setState(_resetBudget);
+      _watchUtcDay();
+    });
+  }
+
   AgentMode get _currentApprovalMode {
     final id = _selectedSessionId;
     if (id == null) return _draftApprovalMode;
-    return _approvalModes[id]?.mode ?? AgentMode.sandboxAuto;
+    return _selections[id]?.session.mode ?? AgentMode.sandboxAuto;
   }
 
   Future<DesktopReplySessions> _readSessions(
     DesktopCommandSessions cmd, {
     String? only,
   }) async {
-    final revision = ++_modeRevision;
+    final revision = ++_selectionRevision;
     final reply = await _exec(cmd);
     if (reply is! DesktopReplySessions) throw const FormatException();
     // A read on another pipe may predate a confirmed change or a newer read.
-    for (final session in reply.sessions) {
+    ChatSession reconcile(ChatSession session) {
       final id = session.sessionId;
-      if (only != null && only != id) continue;
-      if ((_approvalModes[id]?.revision ?? 0) < revision) {
-        _approvalModes[id] = (revision: revision, mode: session.mode);
+      if (only != null && only != id) return session;
+      final saved = _selections[id];
+      if (saved != null && saved.revision > revision) {
+        final latest = saved.session;
+        return _withSelection(
+          session,
+          model: latest.model,
+          planner: latest.planner,
+          cli: latest.cli,
+          mode: latest.mode,
+        );
       }
+      _selections[id] = (revision: revision, session: session);
+      return session;
     }
-    return reply;
+
+    return DesktopReplySessions(
+      sessions: reply.sessions.map(reconcile).toList(),
+      settings: reply.settings,
+      workspaces: reply.workspaces,
+      nextBefore: reply.nextBefore,
+    );
   }
 
   @override
   void initState() {
     super.initState();
     _windowChannel.setMethodCallHandler(_handleWindowCall);
+    _watchUtcDay();
     _measureComposer();
     unawaited(_bootstrap());
   }
@@ -241,6 +325,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   @override
   void dispose() {
     _noticeTimer?.cancel();
+    _budgetRefresh?.cancel();
+    _budgetMidnight?.cancel();
     _updates.dispose();
     _windowChannel.setMethodCallHandler(null);
     for (final c in _controllers.values) {
@@ -263,7 +349,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   bool get _hasActiveTasks =>
       _sending.isNotEmpty ||
       _controllers.values.any(
-        (c) => c.generating.value != null || c.pendingCount > 0,
+        (c) => c.generating.value != null || c.compacting || c.pendingCount > 0,
       );
 
   void _syncHideToTray(bool value) {
@@ -418,9 +504,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final ctrl = SessionController(
       meta.label,
       feed,
+      budget: _budgets.putIfAbsent(meta.sessionId, FlintSessionBudget.new),
+      onUsageChanged: _usageChanged,
       command: widget.command ?? HistoryPipe.command,
     );
     ctrl.reviewRevision.addListener(_onControllerReviewChanged);
+    ctrl.compactionFeedback.addListener(_onControllerReviewChanged);
     _controllers[meta.sessionId] = ctrl;
     unawaited(ctrl.follow(onReconnect: () => _reconnect(meta.sessionId)));
     _evictIdleControllers(keepId: meta.sessionId);
@@ -436,7 +525,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (id == keepId || id == _selectedSessionId) continue;
       final ctrl = _controllers[id];
       if (ctrl == null) continue;
-      if (ctrl.generating.value != null || ctrl.pendingCount > 0) continue;
+      if (ctrl.generating.value != null ||
+          ctrl.compacting ||
+          ctrl.pendingCount > 0) {
+        continue;
+      }
       idle.add(id);
     }
     while (idle.length > _maxIdleControllers) {
@@ -444,6 +537,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _recentIds.remove(victim);
       final ctrl = _controllers.remove(victim);
       ctrl?.reviewRevision.removeListener(_onControllerReviewChanged);
+      ctrl?.compactionFeedback.removeListener(_onControllerReviewChanged);
       ctrl?.dispose();
     }
   }
@@ -632,6 +726,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _composerCtrl.value = _drafts.remove(id) ?? TextEditingValue.empty;
     }
     _activeMeta = session;
+    if (old != id) _resetBudget();
     _sendError = _selectionErrors[id];
   }
 
@@ -889,24 +984,34 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   Future<void> _deleteSessionNow(ChatSession target) async {
+    final session = _controllers[target.sessionId];
+    if (session?.generating.value != null ||
+        session?.compacting == true ||
+        _sending.contains(target.sessionId)) {
+      _showNotice('会话仍在处理中，请等待完成后再删除');
+      return;
+    }
     try {
       await _exec(DesktopCommandDeleteSession(sessionId: target.sessionId));
       if (!mounted) return;
       final ctrl = _controllers.remove(target.sessionId);
       ctrl?.reviewRevision.removeListener(_onControllerReviewChanged);
+      ctrl?.compactionFeedback.removeListener(_onControllerReviewChanged);
       ctrl?.dispose();
       _recentIds.remove(target.sessionId);
       _drafts.remove(target.sessionId);
       _draftImages.remove(target.sessionId);
       _draftQuotes.remove(target.sessionId);
       _failedGoalDrafts.remove(target.sessionId);
+      _budgets.remove(target.sessionId);
       _selectionErrors.remove(target.sessionId);
       _plannerSessions.remove(target.sessionId);
-      _approvalModes.remove(target.sessionId);
+      _selections.remove(target.sessionId);
       if (_selectedSessionId == target.sessionId) {
         setState(() => _showSession(null));
       }
       await _refreshSessionCatalog(includeArchived: _archivedExpanded);
+      _usageChanged();
       _showNotice('已删除会话「${target.label}」');
     } on BackendErrorRejected catch (e) {
       if (mounted) setState(() => _sendError = e.reason);
@@ -1038,12 +1143,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   void _selectApprovalMode(AgentMode mode) {
-    if (_activeCli ||
-        _activeWorkspace == null ||
-        _changing ||
-        _sendingHere ||
-        _needsSync.contains(_selectedSessionId) ||
-        _activeController?.generating.value != null) {
+    if (_activeCli || _activeWorkspace == null || _selectionBlocked) {
       return;
     }
     final meta = _activeMeta;
@@ -1055,8 +1155,8 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
   }
 
   void _togglePlanner(bool on) {
-    if (_changing || _sendingHere) return;
-    if (on && _activeCli && _activeModel == null) {
+    if (_selectionBlocked || on == _orchestrating) return;
+    if (on && _activeModel == null) {
       setState(() => _sendError = '请先选择执行模型');
       return;
     }
@@ -1065,7 +1165,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       unawaited(
         _confirmSelection(
           meta,
-          model: on && _activeCli && _settings.routing.executor == null
+          model:
+              on &&
+                  meta.model == null &&
+                  _settings.resolveModel(_settings.routing.executor) == null
               ? _activeModel
               : null,
           planner: on,
@@ -1164,15 +1267,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
 
   /// A null model selects the registered CLI. The menu always reflects the
   /// last confirmed selection, including while a control reply is in flight.
-  Future<void> _select(ModelRef? model) async {
-    if (_changing || _sendingHere || (model == null && !_canUseCli)) return;
-    // EffortPicker and the model menu share this callback.
-    final current = _activeModel;
-    final keepPlanner =
-        _orchestrating &&
-        model != null &&
-        model.providerId == current?.providerId &&
-        model.modelId == current?.modelId;
+  Future<void> _select(ModelRef? model, {bool effortOnly = false}) async {
+    if (_selectionBlocked || (model == null && !_canUseCli)) return;
+    // Selecting the current executor explicitly still exits orchestration.
+    // SelectModel alone updates the executor without changing the planner flag.
+    final keepPlanner = _orchestrating && effortOnly;
     final meta = _activeMeta;
     if (meta == null) {
       setState(() {
@@ -1233,13 +1332,13 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       if (mode != null) {
         await accept(DesktopCommandSelectMode(sessionId: id, mode: mode));
         if (!mounted) return false;
-        _approvalModes[id] = (revision: ++_modeRevision, mode: mode);
         final current = _metaFor(id) ?? meta;
         _updateSelection(
           current,
           current.model,
           _plannerSessions.contains(id),
           cli: current.cli == true,
+          mode: mode,
         );
       }
       return !_needsSync.contains(id);
@@ -1263,28 +1362,43 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     }
   }
 
+  ChatSession _withSelection(
+    ChatSession current, {
+    required ModelRef? model,
+    required bool? planner,
+    required bool? cli,
+    required AgentMode? mode,
+  }) => ChatSession(
+    sessionId: current.sessionId,
+    label: current.label,
+    after: current.after,
+    workspaceId: current.workspaceId,
+    model: model,
+    cli: cli,
+    planner: planner,
+    mode: mode,
+    pinned: current.pinned,
+    archived: current.archived,
+  );
+
   void _updateSelection(
     ChatSession meta,
     ModelRef? model,
     bool planner, {
     bool cli = false,
+    AgentMode? mode,
   }) {
     final id = meta.sessionId;
     final current = _metaFor(id) ?? meta;
-    _replaceSessionMeta(
-      ChatSession(
-        sessionId: id,
-        label: current.label,
-        after: current.after,
-        workspaceId: current.workspaceId,
-        model: model,
-        cli: cli,
-        planner: planner,
-        mode: _approvalModes[id]?.mode,
-        pinned: current.pinned,
-        archived: current.archived,
-      ),
+    final updated = _withSelection(
+      current,
+      model: model,
+      planner: planner,
+      cli: cli,
+      mode: mode ?? _selections[id]?.session.mode ?? current.mode,
     );
+    _selections[id] = (revision: ++_selectionRevision, session: updated);
+    _replaceSessionMeta(updated);
   }
 
   void _replaceSessionMeta(ChatSession updated) {
@@ -1366,6 +1480,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _plannerSessions.remove(null);
       if (_selectedSessionId == null) {
         _activeMeta = meta;
+        _resetBudget();
         _goalEditing = saveFailed;
       } else if (_drafts.remove(null) case final draft?) {
         _drafts[id] = draft;
@@ -1399,10 +1514,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     final text = _composerCtrl.text;
     final prompt = text.trim();
     if (prompt.isEmpty ||
-        _sendingHere ||
-        _changing ||
-        _needsSync.contains(_selectedSessionId) ||
-        _activeController?.generating.value != null ||
+        _selectionBlocked ||
         isComposingText(_composerCtrl.value)) {
       return;
     }
@@ -1424,6 +1536,37 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
       _sendError = null;
     });
     try {
+      final session = _activeController;
+      final budget = _settings.budget;
+      if (!cli && budget.confirmBeforeOverBudget) {
+        final head = session?.head;
+        bool unchanged() =>
+            mounted &&
+            id == _selectedSessionId &&
+            session == _activeController &&
+            session?.head == head &&
+            session?.generating.value == null &&
+            session?.compacting != true &&
+            !_changing &&
+            !_needsSync.contains(id) &&
+            _composerCtrl.text == text &&
+            budget.sameAs(_settings.budget);
+        BudgetSummary? summary;
+        if (budget.appliesTo(id)) {
+          summary = await _refreshBudget(beforeSend: true);
+          if (!mounted || !unchanged()) return;
+        }
+        final alert = session == null
+            ? evaluateBudgetAlert(budget: budget, summary: summary)
+            : session.nextTurnCostAlert(budget, summary);
+        if (alert != null && alert.shouldConfirmNextTurn) {
+          final confirmed = await FlintNextTurnBudgetDialog.show(
+            context: context,
+            alert: alert,
+          );
+          if (!confirmed || !unchanged()) return;
+        }
+      }
       if (id == null) {
         id = await _createDraft();
         if (!mounted || id == null) return;
@@ -1682,6 +1825,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         if (entry.value.generating.value != null) entry.key,
     };
 
+    final runningWorkspaces = {
+      for (final id in runningIds)
+        ?(_metaFor(id) ?? _selections[id]?.session)?.workspaceId,
+    };
+
     return _keyboardScope(
       child: Scaffold(
         backgroundColor: p.bg,
@@ -1724,6 +1872,12 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                         selectedSessionId: _selectedSessionId,
                         pendingSessionIds: pendingIds,
                         runningSessionIds: runningIds,
+                        runningWorkspaceIds: runningWorkspaces,
+                        processingSessionIds: {
+                          ..._sending.whereType<String>(),
+                          for (final entry in _controllers.entries)
+                            if (entry.value.compacting) entry.key,
+                        },
                         searchController: _searchCtrl,
                         searchFocus: _searchFocus,
                         hasMoreSessions: _nextSessionsBefore != null,
@@ -1906,6 +2060,9 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           onSaveDraft: _saveDraftGoal,
                           titleFocus: _goalFocus,
                         ),
+                        workspaceRunning: runningWorkspaces.contains(
+                          activeWs?.workspaceId,
+                        ),
                         toggleShortcut: _shortcuts[FlintShortcut.toggleRight],
                         workspace: activeWs,
                         directWorkspace:
@@ -1973,6 +2130,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           initialPage: _settingsPage,
                           workspaceId: activeWs?.workspaceId,
                           settings: _settings,
+                          budgetSummary: _budgetSummary,
                           dark: widget.dark,
                           onToggleTheme: widget.onToggleTheme,
                           hideToTray: _hideToTray,
@@ -1981,6 +2139,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                           reviewCommand: widget.command,
                           onCommand: _exec,
                           onSettingsUpdated: (next) {
+                            if (!mounted) return;
                             setState(() {
                               _settings = next;
                               if (next.resolveModel(next.routing.planner) ==
@@ -2380,9 +2539,14 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     } else {
       content = ListenableBuilder(
         key: ValueKey(stageKey),
-        listenable: Listenable.merge([activeCtrl, _composerHeight]),
+        listenable: Listenable.merge([
+          activeCtrl,
+          _composerHeight,
+          activeCtrl.compactionFeedback,
+        ]),
         builder: (context, _) {
-          if (activeCtrl.length == 0) {
+          if (activeCtrl.length == 0 &&
+              activeCtrl.compactionFeedback.value == null) {
             if (activeCtrl.status == SessionStatus.connecting) {
               return const SizedBox.expand();
             }
@@ -2401,6 +2565,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           }
           return FlintTranscript(
             session: activeCtrl,
+            orchestrating: _orchestrating,
             bottomPadding: _composerHeight.value + 16,
             onOpenInspector: () => _setRightOpen(true, tab: 2),
             onOpenChanges: () {
@@ -2550,6 +2715,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               controller: _composerCtrl,
               focusNode: _composerFocus,
               settings: _settings,
+              budgetSummary: _budgetSummary,
               workspaces: _workspaces,
               selectedWorkspace: activeWs,
               branch: activeBranch,
@@ -2568,8 +2734,11 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
               onSend: () => unawaited(_send()),
               onStop: busy ? _stopActive : null,
               onSelectModel: (ref) => unawaited(_select(ref)),
+              onSelectEffort: (ref) =>
+                  unawaited(_select(ref, effortOnly: true)),
               onSelectCli: () => unawaited(_select(null)),
               onToggleOrchestration: _togglePlanner,
+              onOpenRouting: () => _openSettings(page: SettingsPage.routing),
               onOpenSettings: _openSettings,
               onSelectWorkspace: _activeMeta == null
                   ? (ws) {
@@ -2585,6 +2754,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
                   : null,
               attachedImages: _draftImages[_selectedSessionId] ?? const [],
               onRemoveImage: _removeImage,
+              onAddImage: _pickImages,
               onPasteImage: _pasteClipboardImages,
               attachedQuotes: _draftQuotes[_selectedSessionId] ?? const [],
               onRemoveQuote: _removeQuote,
@@ -2833,6 +3003,38 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
     return loaded;
   }
 
+  Future<void> _pickImages() async {
+    if (_activeCli || _selectionBlocked) return;
+    final session = _selectedSessionId;
+    final workspace = _activeWorkspace?.workspaceId;
+    bool current() =>
+        mounted &&
+        session == _selectedSessionId &&
+        workspace == _activeWorkspace?.workspaceId &&
+        !_activeCli &&
+        !_selectionBlocked;
+    try {
+      final paths = await _windowChannel.invokeListMethod<String>('pickImages');
+      if (!current() || paths == null || paths.isEmpty) return;
+      final remaining =
+          kMaxVisionImagesPerTurn - (_draftImages[session]?.length ?? 0);
+      if (remaining <= 0) return;
+      final images = await _loadImageFiles(
+        paths.take(remaining).toList(),
+        stillCurrent: current,
+      );
+      if (!current() || images.isEmpty) return;
+      _appendDraftImages(images);
+      if (paths.length > remaining) {
+        _showNotice('每轮最多添加 $kMaxVisionImagesPerTurn 张图片，超出部分已忽略');
+      }
+    } on PlatformException {
+      if (current()) _showNotice('无法选择图片，请重试或粘贴图片');
+    } on MissingPluginException {
+      if (current()) _showNotice('当前环境不支持选择图片，请粘贴图片');
+    }
+  }
+
   String? _clipboardError;
 
   Future<bool> _pasteClipboardImages() async {
@@ -2885,7 +3087,10 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
           rawPaths.isEmpty) {
         return false;
       }
-      if (_sendingHere || _changing) return reject('请稍后再粘贴图片');
+      if (_activeController?.generating.value != null) {
+        return reject(runningHint('添加图片'));
+      }
+      if (_selectionBlocked) return reject('请稍后再粘贴图片');
       final remaining =
           kMaxVisionImagesPerTurn - (_draftImages[session]?.length ?? 0);
       if (remaining <= 0) {
@@ -2914,7 +3119,7 @@ class _FlintShellState extends State<FlintShell> with TickerProviderStateMixin {
         if (paths.isEmpty) return reject('剪贴板图片路径无效');
         final items = await _loadImageFiles(paths, stillCurrent: current);
         if (!current() || items.isEmpty) return true;
-        if (_sendingHere || _changing) return reject('请稍后再粘贴图片');
+        if (_selectionBlocked) return reject('请稍后再粘贴图片');
         _appendDraftImages(items);
         if (items.length == remaining &&
             (rawPaths.length > remaining || result['truncated'] == true)) {
