@@ -4,6 +4,7 @@ mod accounting;
 mod conversation;
 mod http;
 pub mod mcp;
+pub mod memory;
 mod native_tools;
 mod path_guard;
 mod permission;
