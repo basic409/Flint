@@ -4,6 +4,8 @@ mod changes;
 mod desktop;
 mod git;
 mod images;
+mod maintenance;
+pub use maintenance::{BlobPruneReport, DEFAULT_BLOB_GRACE_PERIOD, IntegrityReport};
 mod mcp;
 mod memory;
 pub use mcp::mcp_binding;
@@ -249,10 +251,11 @@ impl History {
     /// Run after joining all desktop writers. SQLite reports a busy checkpoint
     /// as a result row, even when the pragma itself succeeded.
     pub fn checkpoint_wal(&self) -> Result<()> {
+        self.require_writable()?;
         self.stop_search_check();
         let busy: i32 = self
             .db
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
         if busy != 0 {
             return Err(HistoryError::Invalid("WAL checkpoint busy"));
         }
@@ -327,7 +330,9 @@ impl History {
             schema_version,
             search_index: RefCell::default(),
         };
-        history.recover_blobs()?;
+        let recovery = Transaction::new_unchecked(&history.db, TransactionBehavior::Immediate)?;
+        history.recover_blobs(&recovery)?;
+        recovery.commit()?;
         Ok(history)
     }
 
@@ -438,14 +443,19 @@ impl History {
         self.write_batch()
     }
 
-    fn write_batch(&self) -> Result<WriteBatch<'_>> {
+    fn require_writable(&self) -> Result<()> {
         if !self.blobs.writable {
             return Err(
                 io::Error::new(io::ErrorKind::PermissionDenied, "read-only history").into(),
             );
         }
-        self.recover_blobs()?;
+        Ok(())
+    }
+
+    fn write_batch(&self) -> Result<WriteBatch<'_>> {
+        self.require_writable()?;
         let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        self.recover_blobs(&tx)?;
         Ok(WriteBatch {
             tx: Some(tx),
             blobs: &self.blobs,
@@ -453,24 +463,10 @@ impl History {
         })
     }
 
-    fn recover_blobs(&self) -> Result<()> {
+    fn recover_blobs(&self, tx: &Transaction<'_>) -> Result<()> {
+        let mut has_reference = maintenance::owner_lookup(tx);
         self.blobs
-            .recover(|hash| {
-                let sql = if self.db.table_exists(None,"desktop_images").map_err(io::Error::other)? {
-                    "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash=?1) OR EXISTS(SELECT 1 FROM desktop_images WHERE blob_hash=?1)"
-                } else {
-                    "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE blob_hash=?1)"
-                };
-                let referenced: i64 = self
-                    .db
-                    .query_row(
-                        sql,
-                        params![hash.to_hex().as_str()],
-                        |row| row.get(0),
-                    )
-                    .map_err(|error| io::Error::other(error.to_string()))?;
-                Ok(referenced != 0)
-            })
+            .recover(|hash| has_reference(hash).map_err(io::Error::other))
             .map_err(HistoryError::Io)
     }
 

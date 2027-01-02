@@ -94,14 +94,44 @@ impl BlobStore {
     }
 
     pub(crate) fn existing(dir: PathBuf, writable: bool) -> io::Result<Self> {
-        if !fs::symlink_metadata(&dir)?.is_dir() {
-            return Err(io::Error::other("expected a real Blob directory"));
-        }
+        check_directory(&dir)?;
         Ok(Self {
-            dir,
+            dir: dir.canonicalize()?,
             writable,
             pending: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(crate) fn directory(&self) -> io::Result<&Path> {
+        check_directory(&self.dir)?;
+        if self.dir.canonicalize()? != self.dir {
+            return Err(invalid("Blob directory changed"));
+        }
+        Ok(&self.dir)
+    }
+
+    // SQLite serializes catalog changes, but publication happens *before* the
+    // writer transaction. Keep its marker creation + publish atomic with respect
+    // to a sweep, even when reusing an old file whose mtime doesn't change.
+    // Never wait for a SQLite writer while holding this file lock.
+    pub(crate) fn lock_publications(&self) -> io::Result<File> {
+        let dir = self.directory()?;
+        if !regular_file(&dir.with_file_name("history.sqlite3").symlink_metadata()?) {
+            return Err(invalid("expected a regular history database"));
+        }
+        let path = dir.with_file_name("history.sqlite3-blobs.lock");
+        let file = match File::create_new(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if !regular_file(&path.symlink_metadata()?) {
+                    return Err(invalid("invalid Blob publication lock"));
+                }
+                OpenOptions::new().read(true).write(true).open(path)?
+            }
+            Err(e) => return Err(e),
+        };
+        file.lock_exclusive()?;
+        Ok(file)
     }
 
     /// UTF-8 tool output / diff chunks. Small results never touch disk. For large results
@@ -278,25 +308,36 @@ impl BlobStore {
         if !self.writable {
             return Ok(());
         }
+        let _lock = self.lock_publications()?;
+        // Each publisher has a separate marker. An abandoned one never gives
+        // us permission to unlink a file still leased by another publisher.
+        let mut markers = Vec::new();
+        let mut leases = HashMap::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            let Some(hash) = entry.file_name().to_str().and_then(marker_hash_from_name) else {
                 continue;
             };
-            if !name.starts_with(PENDING_PREFIX) || self.is_owned(&path)? {
+            *leases.entry(hash).or_insert(0_usize) += 1;
+            markers.push((entry.path(), hash));
+        }
+        for (path, expected_hash) in markers {
+            if self.is_owned(&path)? {
                 continue;
             }
-            let Some(expected_hash) = marker_hash_from_name(name) else {
-                continue;
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
             };
-            let meta = fs::symlink_metadata(&path)?;
-            if !meta.file_type().is_file() {
+            if !regular_file(&meta) {
                 continue;
             }
             let mut marker = match OpenOptions::new().read(true).write(true).open(&path) {
                 Ok(marker) => marker,
-                Err(error) if lock_is_held(&error) => continue,
+                Err(error) if lock_is_held(&error) || error.kind() == io::ErrorKind::NotFound => {
+                    continue;
+                }
                 Err(error) => return Err(error),
             };
             match marker.try_lock_exclusive() {
@@ -315,17 +356,21 @@ impl BlobStore {
                 drop(marker);
                 continue;
             }
-            if has_reference(hash)? {
+            let count = leases
+                .get_mut(&hash)
+                .ok_or_else(|| invalid("missing Blob marker"))?;
+            *count -= 1;
+            if *count > 0 || has_reference(hash)? {
                 drop(marker);
                 remove_if_present(&path)?;
                 continue;
             }
 
             // The marker was created before this exact content-addressed publication.
-            // Only remove a regular file or a symlink at that exact name; never recurse.
+            // Never unlink links or descend into directories.
             let blob = self.path(hash);
             match fs::symlink_metadata(&blob) {
-                Ok(meta) if meta.file_type().is_file() || meta.file_type().is_symlink() => {
+                Ok(meta) if regular_file(&meta) => {
                     fs::remove_file(&blob)?;
                 }
                 Ok(_) => {
@@ -377,6 +422,18 @@ impl BlobStore {
     }
 
     fn publish(&self, temp: NamedTempFile, hash: Hash) -> io::Result<()> {
+        // Direct BlobStore handles can predate the history. Check at publication,
+        // leaving standalone stores independent of SQLite.
+        let _lock = if self
+            .dir
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("blobs"))
+            && self.dir.with_file_name("history.sqlite3").try_exists()?
+        {
+            Some(self.lock_publications()?)
+        } else {
+            None
+        };
         let marker = self.create_pending(hash)?;
         let publish = match temp.persist_noclobber(self.path(hash)) {
             Ok(_) => Ok(()),
@@ -446,12 +503,19 @@ impl BlobStore {
     /// Called under the catalog writer lock after the last reference was
     /// committed away. A staged publication can still belong to another writer.
     pub(crate) fn remove_unreferenced(&self, hash: Hash) -> io::Result<bool> {
+        let _lock = self.lock_publications()?;
         for entry in fs::read_dir(&self.dir)? {
             if entry?.file_name().to_str().and_then(marker_hash_from_name) == Some(hash) {
                 return Ok(false);
             }
         }
-        remove_if_present(&self.path(hash))?;
+        let path = self.path(hash);
+        match path.symlink_metadata() {
+            Ok(meta) if regular_file(&meta) => remove_if_present(&path)?,
+            Ok(_) => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
         Ok(true)
     }
 
@@ -460,7 +524,30 @@ impl BlobStore {
     }
 }
 
-fn marker_hash_from_name(name: &str) -> Option<Hash> {
+fn check_directory(path: &Path) -> io::Result<()> {
+    let meta = path.symlink_metadata()?;
+    if !meta.is_dir() || is_reparse_point(&meta) {
+        return Err(invalid("expected a real Blob directory"));
+    }
+    Ok(())
+}
+
+pub(crate) fn regular_file(meta: &fs::Metadata) -> bool {
+    meta.is_file() && !is_reparse_point(meta)
+}
+
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
+pub(crate) fn marker_hash_from_name(name: &str) -> Option<Hash> {
     let rest = name.strip_prefix(PENDING_PREFIX)?;
     let hex = rest.split_once('-')?.0;
     if hex.len() != 64 {
