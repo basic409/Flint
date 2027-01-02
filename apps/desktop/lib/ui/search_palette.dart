@@ -43,7 +43,9 @@ class FlintSearchPalette extends StatefulWidget {
   final Workspace? activeWorkspace;
   final List<QuickPaletteCommand> commands;
   final List<String> tags;
-  final Future<List<SessionSearchHit>> Function(
+
+  /// A null response means the local index is still being prepared.
+  final Future<List<SessionSearchHit>?> Function(
     String query,
     int? workspaceId,
     String? tag,
@@ -73,6 +75,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
   int _seq = 0;
   bool _scopeCurrentWorkspace = false;
   bool _loading = false;
+  bool _indexing = false;
   String? _error;
   List<SessionSearchHit> _hits = const [];
   int _selectedIndex = 0;
@@ -143,6 +146,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       _selectedIndex = 0;
       _error = null;
       _hits = const [];
+      _indexing = false;
       _loading = _query.isNotEmpty && !_composing;
     });
     if (!_loading) return;
@@ -162,6 +166,13 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
           : null;
       final hits = await widget.onSearch(query, wsId, _tag, _pinnedOnly);
       if (!mounted || token != _seq) return;
+      if (hits == null) {
+        if (!_indexing) setState(() => _indexing = true);
+        _debounce = Timer(const Duration(milliseconds: 250), () {
+          unawaited(_runSearch(query, token));
+        });
+        return;
+      }
       setState(() {
         _hits = hits;
         _loading = false;
@@ -179,7 +190,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
       setState(() {
         _hits = const [];
         _loading = false;
-        _error = '搜索失败，请确认 Daemon 已连接';
+        _error = '搜索失败，请检查本地服务连接';
       });
     }
   }
@@ -283,7 +294,7 @@ class _FlintSearchPaletteState extends State<FlintSearchPalette> {
                 Padding(
                   padding: const EdgeInsets.all(12),
                   child: Text(
-                    '正在检索…',
+                    _indexing ? '正在准备历史索引…' : '正在检索…',
                     style: FlintText.style(size: 13, color: p.muted),
                   ),
                 )

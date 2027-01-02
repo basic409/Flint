@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../generated/protocol.dart';
 import 'primitives.dart';
+import 'session_tags.dart';
 import 'tokens.dart';
 
 /// Shared search surface for session results and quick commands.
@@ -61,7 +62,7 @@ class FlintSessionSearchDialog extends StatelessWidget {
                     Padding(
                       padding: const EdgeInsets.fromLTRB(16, 12, 12, 10),
                       child: Row(
-                        spacing: 10,
+                        spacing: 8,
                         children: [
                           FlintIcon(
                             FlintGlyph.search,
@@ -75,9 +76,14 @@ class FlintSessionSearchDialog extends StatelessWidget {
                                 key: const ValueKey('search-palette-input'),
                                 controller: controller,
                                 focusNode: focus,
+                                onEditingComplete: () {},
                                 style: FlintText.style(size: 15, color: p.fg),
                                 cursorColor: p.fg,
+                                textAlignVertical: TextAlignVertical.center,
                                 decoration: InputDecoration(
+                                  constraints: BoxConstraints.tightFor(
+                                    height: FlintButtonSize.toolbar.height,
+                                  ),
                                   isDense: true,
                                   border: InputBorder.none,
                                   hintText: '搜索标题、正文、摘要或快捷命令…',
@@ -95,43 +101,36 @@ class FlintSessionSearchDialog extends StatelessWidget {
                           FlintButton(
                             icon: FlintGlyph.close,
                             tooltip: '关闭 (Esc)',
-                            height: 32,
-                            iconSize: 14,
                             onPressed: onClose,
                           ),
                         ],
                       ),
                     ),
-                    SizedBox(
-                      height: 28,
-                      child: ListView(
-                        scrollDirection: Axis.horizontal,
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      child: Wrap(
+                        spacing: FlintButtonSize.toolbarGap,
+                        runSpacing: FlintButtonSize.toolbarGap,
                         children: [
                           if (workspace case final ws?)
-                            Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: FlintButton(
-                                label: currentWorkspaceOnly ? '当前工作区' : '全部工作区',
-                                tooltip: currentWorkspaceOnly
-                                    ? '切换为全部工作区'
-                                    : '仅搜索 ${ws.displayName}',
-                                selected: currentWorkspaceOnly,
-                                height: 28,
-                                fontSize: 12,
-                                onPressed: () => onFilter(
-                                  !currentWorkspaceOnly,
-                                  tag,
-                                  pinnedOnly,
-                                ),
+                            FlintButton(
+                              size: FlintButtonSize.toolbar,
+                              label: currentWorkspaceOnly ? '当前工作区' : '全部工作区',
+                              tooltip: currentWorkspaceOnly
+                                  ? '切换为全部工作区'
+                                  : '仅搜索 ${ws.displayName}',
+                              selected: currentWorkspaceOnly,
+                              onPressed: () => onFilter(
+                                !currentWorkspaceOnly,
+                                tag,
+                                pinnedOnly,
                               ),
                             ),
                           FlintButton(
+                            size: FlintButtonSize.toolbar,
                             label: '仅收藏',
                             icon: FlintGlyph.pin,
                             selected: pinnedOnly,
-                            height: 28,
-                            fontSize: 12,
                             onPressed: () => onFilter(
                               currentWorkspaceOnly,
                               tag,
@@ -139,21 +138,15 @@ class FlintSessionSearchDialog extends StatelessWidget {
                             ),
                           ),
                           if (tags.isNotEmpty)
-                            for (final item in <String?>[null, ...tags])
-                              Padding(
-                                padding: const EdgeInsets.only(left: 6),
-                                child: FlintButton(
-                                  label: item ?? '全部标签',
-                                  selected: tag == item,
-                                  height: 28,
-                                  fontSize: 12,
-                                  onPressed: () => onFilter(
-                                    currentWorkspaceOnly,
-                                    item,
-                                    pinnedOnly,
-                                  ),
-                                ),
+                            FlintSessionTagFilter(
+                              tags: tags,
+                              selected: tag,
+                              onSelected: (item) => onFilter(
+                                currentWorkspaceOnly,
+                                item,
+                                pinnedOnly,
                               ),
+                            ),
                         ],
                       ),
                     ),

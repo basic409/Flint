@@ -192,6 +192,7 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
         "turn_no":1,"match_offset":3,"updated_at":"42","workspace_id":7,
         "tags":["项目"],"pinned":true,"archived":false
     }]}))?;
+    cases.valid::<DesktopReply>(json!({"type":"SearchIndexing"}))?;
     cases.valid::<DesktopReply>(json!({"type":"SessionTags","tags":["项目","中文"]}))?;
     for format in ["OpenAiCompatible", "Anthropic", "OpenAiResponses", "Gemini"] {
         cases.valid::<DesktopCommand>(json!({"type":"SaveProvider","provider":{
@@ -381,6 +382,29 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopReply>(json!({"type":"Settings","settings":settings}))?;
     let server = json!({"id":"calc","workspace_id":1,"program":"/trusted/calculator","arguments":["--stdio"],"read_only":false});
     cases.valid::<DesktopCommand>(json!({"type":"McpServers"}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"InspectMcpServer","id":"calc"}))?;
+    cases.valid::<DesktopCommand>(
+        json!({"type":"SetMcpToolPolicy","server_id":"calc","disabled_tools":["reset"]}),
+    )?;
+    cases.invalid::<DesktopCommand>(json!({"type":"SetMcpToolPolicy","server_id":"calc"}));
+    cases.invalid::<DesktopCommand>(
+        json!({"type":"InspectMcpServer","id":"calc","endpoint":"other"}),
+    );
+    cases.valid::<DesktopReply>(json!({"type":"McpServerHealth","health":{
+        "id":"calc","status":"Online","latency_ms":12,"tool_count":2,"disabled_tools":["reset"],
+        "tools":[{"name":"sum","description":"求和","read_only_hint":true,"enabled":true},
+                 {"name":"reset","enabled":false}]
+    }}))?;
+    for status in ["Offline", "ConfigError", "PendingApproval"] {
+        cases.valid::<DesktopReply>(json!({"type":"McpServerHealth","health":{
+            "id":"calc","status":status,"last_error":"暂时不可用"
+        }}))?;
+    }
+    for latency in [json!(-1), json!(1.5), json!("12")] {
+        cases.invalid::<DesktopReply>(json!({"type":"McpServerHealth","health":{
+            "id":"calc","status":"Online","latency_ms":latency
+        }}));
+    }
     cases.valid::<DesktopCommand>(json!({"type":"RegisterMcp","server":server}))?;
     cases
         .valid::<DesktopCommand>(json!({"type":"ResolveMcp","request_id":"r","approved":false}))?;
@@ -427,6 +451,37 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     let root_path = "/workspace/示例";
     cases.valid::<DesktopCommand>(json!({"type":"AddWorkspace","root_path":root_path}))?;
     cases.valid::<DesktopCommand>(json!({"type":"WorkspaceStatus","workspace_id":7}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"GetWorkspaceRuntimeEnv","workspace_id":7}))?;
+    cases.invalid::<DesktopCommand>(json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7}));
+    cases.invalid::<WorkspaceRuntimeEnv>(json!({"type":"Native","image":"ubuntu"}));
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","read_only_rootfs":null}),
+    );
+    cases.invalid::<DesktopCommand>(json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7,
+               "env":{"type":"Docker","image":"ubuntu","network_disabled":0}}));
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","network_disabled":null}),
+    );
+    cases.invalid::<WorkspaceRuntimeEnv>(
+        json!({"type":"Docker","image":"ubuntu","privileged":true}),
+    );
+    cases.invalid::<WorkspaceRuntimeEnv>(json!({"type":"Wsl2","distro":"Ubuntu","args":[]}));
+    for env in [
+        json!({"type":"Native"}),
+        json!({"type":"Wsl2","distro":"Ubuntu-24.04"}),
+        json!({"type":"Docker","image":"ubuntu"}),
+        json!({"type":"Docker","image":"ubuntu","network_disabled":false}),
+        json!({"type":"Docker","image":"ubuntu","read_only_rootfs":true}),
+        json!({"type":"Docker","image":"ubuntu:24.04","network_disabled":true,"read_only_rootfs":true}),
+    ] {
+        cases.valid::<WorkspaceRuntimeEnv>(env.clone())?;
+        cases.valid::<DesktopCommand>(
+            json!({"type":"SetWorkspaceRuntimeEnv","workspace_id":7,"env":env}),
+        )?;
+        cases.valid::<DesktopReply>(
+            json!({"type":"WorkspaceRuntimeEnv","workspace_id":7,"env":env}),
+        )?;
+    }
     cases.valid::<DesktopCommand>(json!({"type":"SelectCli","session_id":"chat-1"}))?;
     for enabled in [true, false] {
         cases.valid::<DesktopCommand>(
@@ -453,6 +508,31 @@ fn serde_and_dart_agree_on_wire_samples() -> Result<()> {
     cases.valid::<DesktopReply>(json!({"type":"WorkspaceStatus","branch":"feature/a"}))?;
     cases.valid::<DesktopReply>(json!({"type":"WorkspaceStatus","branch":null,"direct":true}))?;
     cases.valid::<DesktopReply>(json!({"type":"Changes","files":[],"next_before":null}))?;
+    cases.valid::<DesktopCommand>(json!({"type":"ListSessionSnapshots","session_id":"chat-1"}))?;
+    for backup in [Some("rollback-1"), None] {
+        cases.valid::<DesktopReply>(
+            json!({"type":"SnapshotRestored","backup_snapshot_id":backup}),
+        )?;
+    }
+    for kind in ["PreviewSnapshotDiff", "RestoreSnapshot"] {
+        cases.valid::<DesktopCommand>(
+            json!({"type":kind,"session_id":"chat-1","snapshot_id":"s"}),
+        )?;
+        cases.invalid::<DesktopCommand>(json!({"type":kind,"snapshot_id":"s"}));
+        cases.invalid::<DesktopCommand>(
+            json!({"type":kind,"session_id":"chat-1","snapshot_id":"s","path":"override"}),
+        );
+    }
+    cases.valid::<DesktopReply>(
+        json!({"type":"SessionSnapshots","truncated":false,"snapshots":[{
+            "session_id":"chat-1","turn_id":"edit","snapshot_id":"s","relative_path":"文件.txt",
+            "created_at_ms":"1720000000000","existed_before":false,"size_bytes":"0"
+        }]}),
+    )?;
+    cases.valid::<DesktopReply>(json!({"type":"SnapshotDiff","preview":{
+        "snapshot_id":"s","relative_path":"文件.txt","unified_diff":"--- a/文件.txt\n+++ /dev/null\n",
+        "has_conflicts_or_drifted":true,"current_exists":true
+    }}))?;
     cases.valid::<DesktopCommand>(
         json!({"type":"CheckWorktree","session_id":"chat-1","turn_id":"edit"}),
     )?;

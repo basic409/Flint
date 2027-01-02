@@ -2,8 +2,10 @@
 //! 32 bits the turn (zero for its title). Only MATCH candidates join the catalog.
 use super::{History, HistoryError, Result, SummaryBatch};
 use flint_protocol::{SearchHit, SessionSearchHit, WireU64};
-use rusqlite::{Connection, Transaction, TransactionBehavior, functions::FunctionFlags, params};
-use std::collections::BTreeMap;
+use rusqlite::{
+    Connection, OpenFlags, Transaction, TransactionBehavior, functions::FunctionFlags, params,
+};
+use std::{collections::BTreeMap, thread};
 
 const BREAK: char = '\u{200b}';
 const HIDDEN_TITLE: &str = "已隐藏敏感标题";
@@ -81,31 +83,26 @@ const DOCUMENTS: &str =
             CASE WHEN t.summary IS NULL THEN '' ELSE char(10) || flint_words(t.summary) END
      FROM desktop_sessions s JOIN desktop_search_turns t ON t.session_id='chat-'||s.id";
 
-fn index_is_current(tx: &Transaction<'_>) -> Result<bool> {
-    let fts: bool = tx.query_row(
+fn virtual_index(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='desktop_fts'
          AND sql LIKE 'CREATE VIRTUAL TABLE % USING fts5(%')",
         [],
         |r| r.get(0),
-    )?;
-    if !fts {
-        return Ok(false);
-    }
-    // FTS5 needs its format version even to drop an index. Bootstrap a
-    // missing config from this SQLite build only for the duration of DROP.
-    if !tx.table_exists(None, "desktop_fts_config")?
-        || !tx.query_row(
+    )?)
+}
+
+fn has_version(tx: &Transaction<'_>) -> Result<bool> {
+    Ok(tx.table_exists(None, "desktop_fts_config")?
+        && tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM desktop_fts_config WHERE k='version')",
             [],
             |r| r.get::<_, bool>(0),
-        )?
-    {
-        tx.execute_batch(
-            "CREATE VIRTUAL TABLE temp.empty_fts USING fts5(body);
-             DROP TABLE IF EXISTS desktop_fts_config;
-             CREATE TABLE desktop_fts_config AS SELECT * FROM temp.empty_fts_config;
-             DROP TABLE temp.empty_fts;",
-        )?;
+        )?)
+}
+
+fn schema_ready(tx: &Transaction<'_>) -> Result<bool> {
+    if !virtual_index(tx)? || !has_version(tx)? {
         return Ok(false);
     }
     let complete: bool = tx.query_row(
@@ -119,7 +116,11 @@ fn index_is_current(tx: &Transaction<'_>) -> Result<bool> {
         [],
         |r| r.get(0),
     )?;
-    if !complete {
+    Ok(complete)
+}
+
+fn index_is_current(tx: &Transaction<'_>) -> Result<bool> {
+    if !schema_ready(tx)? {
         return Ok(false);
     }
     let integrity: String =
@@ -152,11 +153,21 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
             SELECT 1 FROM desktop_sessions s WHERE s.id=cast(substr(session_id,6) AS INTEGER)
             AND session_id='chat-'||s.id);",
     )?;
-    if index_is_current(tx)? {
-        return Ok(());
+    // A missing trigger or an old view can break ordinary catalog writes.
+    // Disconnect those hooks now, leaving any large DROP and backfill to
+    // the verifier. Never walk the transcript during catalog bootstrap.
+    if !schema_ready(tx)? {
+        detach(tx)?;
+        if !tx.query_row("SELECT EXISTS(SELECT 1 FROM desktop_sessions)", [], |r| {
+            r.get::<_, bool>(0)
+        })? {
+            rebuild(tx)?;
+        }
     }
-    // Keep the views free of connection-local functions: SQLite reparses
-    // them on ALTER TABLE even on connections without flint_words.
+    Ok(())
+}
+
+fn detach(tx: &Transaction<'_>) -> Result<()> {
     tx.execute_batch(
         "DROP TRIGGER IF EXISTS desktop_index_title;
          DROP TRIGGER IF EXISTS desktop_retitle;
@@ -167,8 +178,26 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
          DROP TRIGGER IF EXISTS desktop_summary_update;
          DROP TRIGGER IF EXISTS desktop_summary_delete;
          DROP VIEW IF EXISTS desktop_search_turns;
-         DROP VIEW IF EXISTS desktop_search_titles;
-         DROP TABLE IF EXISTS desktop_fts;
+         DROP VIEW IF EXISTS desktop_search_titles;",
+    )?;
+    Ok(())
+}
+
+fn rebuild(tx: &Transaction<'_>) -> Result<()> {
+    // FTS5 needs its format version even to drop an index. Bootstrap a
+    // missing config from this SQLite build only for the duration of DROP.
+    if virtual_index(tx)? && !has_version(tx)? {
+        tx.execute_batch(
+            "CREATE VIRTUAL TABLE temp.empty_fts USING fts5(body);
+             DROP TABLE IF EXISTS desktop_fts_config;
+             CREATE TABLE desktop_fts_config AS SELECT * FROM temp.empty_fts_config;
+             DROP TABLE temp.empty_fts;",
+        )?;
+    }
+    // Keep the views free of connection-local functions: SQLite reparses
+    // them on ALTER TABLE even on connections without flint_words.
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS desktop_fts;
          CREATE VIRTUAL TABLE desktop_fts USING fts5(body, tokenize='unicode61');
          CREATE VIEW desktop_search_titles AS
             SELECT s.id,s.title,s.updated_at,s.workspace_id,s.pinned,s.archived,
@@ -251,6 +280,50 @@ pub(super) fn migrate(tx: &Transaction<'_>) -> Result<()> {
     Ok(())
 }
 
+fn repair(db: &Connection) -> Result<()> {
+    // Re-read the sources under the writer lock, including edits committed
+    // since the read snapshot. Never publish a partially populated index.
+    let tx = Transaction::new_unchecked(db, TransactionBehavior::Immediate)?;
+    detach(&tx)?;
+    rebuild(&tx)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn verify(db: &Connection) -> Result<()> {
+    // A healthy catalog needs only a WAL read snapshot. Do not hold the
+    // writer lock across FTS5 integrity_check or source comparison.
+    let tx = db.unchecked_transaction()?;
+    let current = index_is_current(&tx)?;
+    tx.commit()?;
+    if !current {
+        repair(db)?;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) enum Index {
+    #[default]
+    Unchecked,
+    Checking(Check),
+    Ready,
+}
+
+pub(super) struct Check {
+    interrupt: rusqlite::InterruptHandle,
+    worker: Option<thread::JoinHandle<Result<()>>>,
+}
+
+impl Drop for Check {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            self.interrupt.interrupt();
+            let _ = worker.join();
+        }
+    }
+}
+
 // Check unmarked text before clipping a hit. In particular, highlight markers
 // may split a value that only the daemon knows to withhold.
 fn visible_title(
@@ -298,6 +371,61 @@ fn excerpt(text: &str) -> String {
 }
 
 impl History {
+    /// Desktop startup prewarms search on its own connection. The completion
+    /// signal lets IPC wait outside the serialized history command queue.
+    pub fn start_search_check(&self, finished: impl FnOnce() + Send + 'static) -> Result<()> {
+        if !self.blobs.writable {
+            return Err(HistoryError::Invalid("read-only history"));
+        }
+        let mut index = self.search_index.borrow_mut();
+        if !matches!(*index, Index::Unchecked) {
+            return Err(HistoryError::Invalid("search already initialized"));
+        }
+        let path = self
+            .db
+            .path()
+            .ok_or(HistoryError::Invalid("missing history path"))?;
+        let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let interrupt = db.get_interrupt_handle();
+        let worker = thread::Builder::new()
+            .name("flint-search-check".into())
+            .spawn(move || {
+                let result = register(&db).and_then(|_| verify(&db));
+                drop(db);
+                finished();
+                result
+            })?;
+        *index = Index::Checking(Check {
+            interrupt,
+            worker: Some(worker),
+        });
+        Ok(())
+    }
+
+    pub(super) fn stop_search_check(&self) {
+        let mut index = self.search_index.borrow_mut();
+        if matches!(*index, Index::Checking(_)) {
+            *index = Index::Unchecked;
+        }
+    }
+
+    fn ensure_search_index(&self) -> Result<()> {
+        let mut index = self.search_index.borrow_mut();
+        match std::mem::take(&mut *index) {
+            Index::Ready => {}
+            Index::Checking(mut check) => {
+                if let Some(worker) = check.worker.take() {
+                    worker
+                        .join()
+                        .map_err(|_| HistoryError::Invalid("search worker failed"))??;
+                }
+            }
+            Index::Unchecked => verify(&self.db)?,
+        }
+        *index = Index::Ready;
+        Ok(())
+    }
+
     fn search_rows<T>(
         &self,
         sql: &str,
@@ -305,6 +433,7 @@ impl History {
         private: &impl Fn(&str) -> bool,
         hit: impl Fn(&rusqlite::Row<'_>, String) -> rusqlite::Result<T>,
     ) -> Result<Vec<T>> {
+        self.ensure_search_index()?;
         let run = || -> rusqlite::Result<_> {
             let mut statement = self.db.prepare_cached(sql)?;
             let mut rows = statement.query(args)?;
@@ -325,9 +454,7 @@ impl History {
                     e.extended_code.get() == rusqlite::ffi::SQLITE_CORRUPT_VTAB
                 }) || error.to_string().starts_with("no such table: desktop_fts") =>
             {
-                let tx = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-                migrate(&tx)?;
-                tx.commit()?;
+                repair(&self.db)?;
                 Ok(run()?)
             }
             result => Ok(result?),
@@ -659,6 +786,52 @@ mod tests {
     }
 
     #[test]
+    fn catalog_startup_never_projects_turns_and_background_check_repairs_stale_content()
+    -> Result<()> {
+        let (temp, db) = tagged_db()?;
+        db.db
+            .execute_batch("UPDATE desktop_fts SET body='stale' WHERE rowid=(1 << 32) | 1")?;
+        drop(db);
+        let db = History::open(temp.path())?;
+        // A deterministic check of the startup path, independent of disk speed.
+        db.db.remove_function("flint_words", 1)?;
+        db.init_desktop()?;
+        assert_eq!(db.chat_sessions_in(None, false)?.0.len(), 2);
+        let (signal, ready) = std::sync::mpsc::channel();
+        db.start_search_check(move || {
+            let _ = signal.send(thread::current().id());
+        })?;
+        let worker = ready
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("verification finished");
+        assert_ne!(worker, thread::current().id());
+        assert!(
+            db.search_sessions("stale", None, None, false, 5)?
+                .is_empty()
+        );
+        assert_eq!(db.search_history("alpha", None, 1)?.len(), 1);
+        let reader = History::read_only(temp.path())?;
+        assert!(reader.start_search_check(|| {}).is_err());
+        assert_eq!(reader.search_history("alpha", None, 1)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_index_defers_backfill_and_keeps_intervening_writes() -> Result<()> {
+        let (_temp, db) = tagged_db()?;
+        db.db.execute_batch("DROP TABLE desktop_fts")?;
+        db.init_desktop()?;
+        assert!(!db.db.table_exists(None, "desktop_fts")?);
+        db.rename_session(1, "renamed")?;
+        db.start_search_check(|| {})?;
+        assert_eq!(db.search_history("renamed", None, 1)?.len(), 1);
+        assert_eq!(db.search_history("alpha", None, 1)?.len(), 1);
+        db.rename_session(1, "afterwards")?;
+        assert_eq!(db.search_history("afterwards", None, 1)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn live_search_can_repair_a_lost_or_corrupt_virtual_table() -> Result<()> {
         let (_temp, db) = tagged_db()?;
         db.set_session_tags("chat-1", &["project".into()])?;
@@ -807,6 +980,8 @@ mod tests {
                 db.init_desktop()?;
             }
             assert_eq!(db.chat_title(1)?, "hiddenword");
+            // A raw MATCH bypasses the public query's verification barrier.
+            db.ensure_search_index()?;
             assert_eq!(db.db.query_row(
                 "SELECT count(*) FROM desktop_fts WHERE desktop_fts MATCH 'hiddenword OR summaryhidden'",
                 [], |row| row.get::<_, u32>(0),

@@ -123,9 +123,64 @@ pub struct McpServer {
 }
 
 impl McpServer {
+    pub const MAX_DISABLED_TOOLS: usize = 256;
+
+    pub fn valid_id(id: &str) -> bool {
+        !id.is_empty()
+            && id.len() <= 20
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+
+    /// Tool names are case-sensitive identifiers. Keep the exact spelling from
+    /// discovery through policy storage and dispatch, including the wire limit.
+    pub fn valid_tool_name(id: &str, name: &str) -> bool {
+        Self::valid_id(id)
+            && !name.is_empty()
+            && name.len() <= 64 - "mcp__".len() - id.len() - "__".len()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    }
+
     pub fn target(&self) -> &str {
         self.endpoint.as_deref().unwrap_or(&self.program)
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpToolInfo {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    /// The server's declaration, independent of the user's approval.
+    #[serde(default)]
+    pub read_only_hint: bool,
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum McpServerStatus {
+    Online,
+    Offline,
+    ConfigError,
+    PendingApproval,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct McpServerHealth {
+    pub id: String,
+    pub status: McpServerStatus,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub tool_count: u32,
+    #[serde(default)]
+    pub tools: Vec<McpToolInfo>,
+    /// Keep exclusions even when a tool is temporarily absent from tools/list.
+    #[serde(default)]
+    pub disabled_tools: Vec<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
 }
 
 /// With neither threshold specified, retain the original automatic waterline.
@@ -259,6 +314,37 @@ impl Default for DesktopSettings {
     }
 }
 
+fn default_network_disabled() -> bool {
+    true
+}
+
+// Serde ignores extra fields on internally tagged unit variants. Decode the
+// payload as an empty record so Native is as strict as the Dart decoder.
+fn deserialize_native<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Native {}
+    Native::deserialize(deserializer).map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "type", deny_unknown_fields)]
+pub enum WorkspaceRuntimeEnv {
+    #[default]
+    #[serde(deserialize_with = "deserialize_native")]
+    Native,
+    Wsl2 {
+        distro: String,
+    },
+    Docker {
+        image: String,
+        #[serde(default = "default_network_disabled")]
+        network_disabled: bool,
+        #[serde(default)]
+        read_only_rootfs: bool,
+    },
+}
+
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum ExportFormat {
     Markdown,
@@ -297,6 +383,13 @@ pub enum DesktopCommand {
         workspace_id: u32,
     },
     McpServers {},
+    InspectMcpServer {
+        id: String,
+    },
+    SetMcpToolPolicy {
+        server_id: String,
+        disabled_tools: Vec<String>,
+    },
     RegisterMcp {
         server: McpServer,
     },
@@ -431,6 +524,13 @@ pub enum DesktopCommand {
     WorkspaceStatus {
         workspace_id: u32,
     },
+    GetWorkspaceRuntimeEnv {
+        workspace_id: u32,
+    },
+    SetWorkspaceRuntimeEnv {
+        workspace_id: u32,
+        env: WorkspaceRuntimeEnv,
+    },
     SaveProvider {
         provider: ProviderConfig,
         credential: Option<String>,
@@ -512,6 +612,17 @@ pub enum DesktopCommand {
     Changes {
         session_id: String,
         before: Option<u32>,
+    },
+    ListSessionSnapshots {
+        session_id: String,
+    },
+    PreviewSnapshotDiff {
+        session_id: String,
+        snapshot_id: String,
+    },
+    RestoreSnapshot {
+        session_id: String,
+        snapshot_id: String,
     },
     /// Read-only check of one recorded checkout. Never take a path from the client.
     CheckWorktree {
@@ -675,6 +786,28 @@ pub struct FileChange {
     pub can_redo: Option<bool>,
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct SnapshotEntry {
+    pub snapshot_id: String,
+    pub session_id: String,
+    pub turn_id: String,
+    pub relative_path: String,
+    pub created_at_ms: WireU64,
+    pub existed_before: bool,
+    pub size_bytes: WireU64,
+}
+
+/// The patch runs from the current file to the saved before-image.
+#[derive(Serialize, Deserialize)]
+pub struct SnapshotDiffPreview {
+    pub snapshot_id: String,
+    pub relative_path: String,
+    pub unified_diff: String,
+    /// Includes existence changes, even for an empty file.
+    pub has_conflicts_or_drifted: bool,
+    pub current_exists: bool,
+}
+
 /// A comparison with the last confirmed native edit, not a Git status or approval.
 #[derive(Serialize, Deserialize)]
 pub struct WorktreeFileCheck {
@@ -751,6 +884,9 @@ pub enum DesktopReply {
     McpServers {
         servers: Vec<McpServer>,
     },
+    McpServerHealth {
+        health: McpServerHealth,
+    },
     McpApproval {
         request_id: String,
         server: McpServer,
@@ -805,6 +941,8 @@ pub enum DesktopReply {
     SessionSearchResults {
         results: Vec<SessionSearchHit>,
     },
+    /// The desktop is still checking or restoring its search index.
+    SearchIndexing {},
     SessionTags {
         tags: Vec<String>,
     },
@@ -835,6 +973,10 @@ pub enum DesktopReply {
         branch: Option<String>,
         /// True only for standalone, non-Git project directories.
         direct: Option<bool>,
+    },
+    WorkspaceRuntimeEnv {
+        workspace_id: u32,
+        env: WorkspaceRuntimeEnv,
     },
     Created {
         session: ChatSession,
@@ -879,6 +1021,17 @@ pub enum DesktopReply {
         next_before: Option<u32>,
         /// Recorded bindings for the turns on this page.
         worktrees: Option<Vec<TurnWorktree>>,
+    },
+    SessionSnapshots {
+        snapshots: Vec<SnapshotEntry>,
+        truncated: bool,
+    },
+    SnapshotDiff {
+        preview: SnapshotDiffPreview,
+    },
+    SnapshotRestored {
+        /// Absent if the file already matched at the point of restore.
+        backup_snapshot_id: Option<String>,
     },
     WorktreeCheck {
         session_id: String,

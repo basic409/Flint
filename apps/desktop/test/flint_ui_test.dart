@@ -2906,13 +2906,25 @@ void main() {
       final widthCmd = commands.whereType<DesktopCommandSetWidths>().last;
       expect(widthCmd.leftWidth, greaterThan(248));
 
-      // Settings overlay opens, switches section cleanly, and keeps compact 34px vertical tabs.
+      // Settings keeps compact 32px rows as more sections are added.
       await tester.tap(find.text('设置'));
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
-      final tabsBox = tester.getRect(find.byType(FlintPillTabs).first);
-      expect(tabsBox.height, lessThan(220));
+      final tabs = find.byType(FlintPillTabs).first;
+      final navigation = tester.widget<FlintPillTabs>(tabs);
+      final labels = navigation.labels;
+      expect(labels, contains('常用提示模板'));
+      expect(labels, containsAll(['工作区运行环境', '预算与上下文', '项目验证']));
+      expect(navigation.itemHeight, FlintButtonSize.compact.height);
+      expect(
+        tester.getSize(tabs).height,
+        lessThanOrEqualTo(
+          FlintButtonSize.compact.height * labels.length +
+              4 * (labels.length - 1) +
+              6,
+        ),
+      );
 
       // Editing an existing provider expands downward directly below its card.
       final providerText = find.text('DeepSeek');
@@ -3689,12 +3701,18 @@ void main() {
     await tester.tap(find.text('保存'));
     await tester.pumpAndSettle();
     expect(tags, ['项目 A', '调试']);
-    expect(row('项目 A'), findsNWidgets(2));
-    await tester.tap(row('项目 A').first);
+    expect(row('#项目 A'), findsOneWidget);
+    expect(row('调试'), findsNothing);
+    expect(find.byTooltip('项目 A · 调试'), findsOneWidget);
+    await tester.tap(row('全部标签'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('项目 A'));
     await tester.pumpAndSettle();
     expect(row('第一条'), findsOneWidget);
     expect(row('第二条'), findsNothing);
-    await tester.tap(row('全部'));
+    await tester.tap(row('项目 A'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('全部标签'));
     await tester.pumpAndSettle();
     expect(row('第二条'), findsOneWidget);
   });

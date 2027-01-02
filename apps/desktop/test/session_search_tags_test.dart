@@ -30,7 +30,7 @@ SessionSearchHit _hit(
 
 Future<void> _mount(
   WidgetTester tester, {
-  Future<List<SessionSearchHit>> Function(String, int?, String?, bool)?
+  Future<List<SessionSearchHit>?> Function(String, int?, String?, bool)?
   onSearch,
   List<String> tags = const ['项目', '调试'],
   ValueChanged<SessionSearchHit>? onSelect,
@@ -53,6 +53,13 @@ Future<void> _mount(
     ),
   );
   await tester.pump();
+}
+
+Future<void> _chooseTag(WidgetTester tester, String tag) async {
+  await tester.tap(find.byType(FlintSessionTagFilter));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text(tag));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -112,11 +119,12 @@ void main() {
     await _mount(tester, onClose: () => closed = true);
     final focus = tester.widget<TextField>(input).focusNode!;
     expect(focus.hasPrimaryFocus, isTrue);
-    for (var i = 0; i < 6; i++) {
+    // Input, close, favorites, and a single tag menu regardless of tag count.
+    for (var i = 0; i < 4; i++) {
       await tester.sendKeyEvent(LogicalKeyboardKey.tab);
       await tester.pump();
+      expect(focus.hasPrimaryFocus, i == 3);
     }
-    expect(focus.hasPrimaryFocus, isTrue);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.sendKeyEvent(LogicalKeyboardKey.tab);
     await tester.pump();
@@ -175,8 +183,7 @@ void main() {
       }
 
       await _mount(tester, tags: ['Dev'], onSearch: search);
-      await tester.tap(find.text('Dev'));
-      await tester.pump();
+      await _chooseTag(tester, 'Dev');
       await tester.enterText(input, '中文');
       await tester.pump(debounce);
       await _mount(tester, tags: ['dev'], onSearch: search);
@@ -356,6 +363,28 @@ void main() {
     },
   );
 
+  testWidgets('index preparation retries only the current committed query', (
+    tester,
+  ) async {
+    final calls = <String>[];
+    await _mount(
+      tester,
+      onSearch: (query, _, _, _) async {
+        calls.add(query);
+        return calls.length < 3 ? null : [_hit('ready')];
+      },
+    );
+    await tester.enterText(input, '旧');
+    await tester.pump(debounce);
+    expect(find.text('正在准备历史索引…'), findsOneWidget);
+    await tester.enterText(input, '新');
+    await tester.pump(debounce);
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(calls, ['旧', '新', '新']);
+    expect(find.text('中文会话'), findsOneWidget);
+    expect(find.text('正在准备历史索引…'), findsNothing);
+  });
+
   testWidgets('renders the session search input', (tester) async {
     await _mount(tester);
     expect(find.byKey(const ValueKey('search-palette-input')), findsOneWidget);
@@ -398,10 +427,17 @@ void main() {
     );
   });
 
-  testWidgets('shows tag filters', (tester) async {
+  testWidgets('keeps tag filters in one menu and returns focus to search', (
+    tester,
+  ) async {
     await _mount(tester);
-    expect(find.text('项目'), findsOneWidget);
+    expect(find.text('项目'), findsNothing);
+    expect(find.text('调试'), findsNothing);
+    expect(find.text('全部标签'), findsOneWidget);
+    await _chooseTag(tester, '调试');
     expect(find.text('调试'), findsOneWidget);
+    expect(tester.widget<TextField>(input).focusNode!.hasPrimaryFocus, isTrue);
+    await _chooseTag(tester, '全部标签');
     expect(find.text('全部标签'), findsOneWidget);
   });
 
@@ -414,7 +450,7 @@ void main() {
         return [_hit('chat-1')];
       },
     );
-    await tester.tap(find.text('项目'));
+    await _chooseTag(tester, '项目');
     await tester.enterText(
       find.byKey(const ValueKey('search-palette-input')),
       '中',
@@ -558,10 +594,11 @@ void main() {
       find.byKey(const ValueKey('search-palette-input')),
       '中',
     );
-    for (final label in ['全部工作区', '项目', '仅收藏']) {
-      await tester.tap(find.text(label));
-      await tester.pump();
-    }
+    await tester.tap(find.text('全部工作区'));
+    await tester.pump();
+    await _chooseTag(tester, '项目');
+    await tester.tap(find.text('仅收藏'));
+    await tester.pump();
     first.complete([_hit('old', title: '旧结果')]);
     await tester.pump(const Duration(milliseconds: 250));
     expect(calls, [(7, null, false), (7, '项目', false), (7, '项目', true)]);

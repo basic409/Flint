@@ -35,3 +35,11 @@ The form splits fixed arguments on whitespace. Keep `--transport stdio` only if 
 Registration checks the endpoint without contacting the server. Another process can later reuse the port. Verify the listener again after a restart or a port change.
 
 Use [`flint mcp list`](CLI.md) to check registered servers. Unsubmitted drafts do not appear in the list.
+
+## Test a connection and limit tools
+
+1. In **设置 → MCP 服务**, check the service ID, scope and target. Choose **测试连接** only for a trusted server. This can start the registered stdio program or contact the loopback SSE endpoint. Flint initializes the connection, lists tools and closes it without invoking a tool. The elapsed time covers discovery.
+2. When the server is online and reports tools, open **工具列表**. Turn off individual tools and wait for the save to finish. Flint stores exclusions by server and tool name, omits them from model discovery and checks them again before dispatch. The selection survives a restart. Re-enabling a tool requires a fresh approval when applicable.
+3. If a save is unconfirmed, test the connection again to reload the saved selection. Repeat the check after a server upgrade because new tool names can appear.
+
+For **待审批**, review the registration first. For **配置错误**, check the bound project, executable and fixed arguments. For **离线** or a timeout, check the listener and the server's startup time. Discovery has a two-second deadline. A successful test confirms discovery only. Check each tool's permissions and effects separately.

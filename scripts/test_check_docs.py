@@ -13,15 +13,22 @@ validate = checker["validate"]
 
 
 class DocumentationTests(unittest.TestCase):
+    to_zh = "[中文](zh-CN/Guide.md)\n"
+    to_en = "[English](../Guide.md)\n"
+
     def setUp(self):
         self.pages = {
-            "docs/Guide.md": "# Guide\n\n## First step\n\n## First step",
-            "docs/zh-CN/Guide.md": "# 使用指南\n\n开始\n----\n\n## 开始\n",
+            "docs/Guide.md": self.to_zh + "# Guide\n\n## First step\n\n## First step",
+            "docs/zh-CN/Guide.md": self.to_en + "# 使用指南\n\n开始\n----\n\n## 开始\n",
         }
 
     def inspect(self, text):
         self.pages["README.md"] = text
-        return validate(set(self.pages) | {"docs", "photo (1).png"}, self.pages)
+        pages = self.pages.copy()
+        if "README.zh-CN.md" in pages:
+            pages["README.md"] = "[中文](README.zh-CN.md)\n" + text
+            pages["README.zh-CN.md"] = "[English](README.md)\n" + pages["README.zh-CN.md"]
+        return validate(set(pages) | {"docs", "photo (1).png"}, pages)
 
     def test_local_targets(self):
         self.pages["docs/Guide.md"] += "\n[中文](zh-CN/Guide.md#开始)\n"
@@ -32,7 +39,7 @@ class DocumentationTests(unittest.TestCase):
             '<a id="top"></a> [explicit](#top)\n[guide]: docs/Guide.md\n'
             '[![two](<photo (1).png>)](docs/Guide.md#guide)'
         )
-        self.assertEqual((errors, pairs, count), ([], 1, 10))
+        self.assertEqual((errors, pairs, count), ([], 1, 12))
 
     def test_missing_translations_in_both_directions(self):
         self.pages["docs/extra/More.md"] = "# More"
@@ -42,6 +49,44 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(len(errors), 2)
         self.assertIn("docs/zh-CN/extra/More.md: missing translation", errors)
         self.assertIn("docs/Other.md: missing translation", errors)
+
+    def test_suffix_layout_and_ambiguous_translation(self):
+        self.pages["docs/More.md"] = "# More\n[中文](More.zh-CN.md#更多)"
+        self.pages["docs/More.zh-CN.md"] = "# 更多\n<a href='More.md#more'>English</a>"
+        self.assertEqual(self.inspect("")[:2], ([], 2))
+        self.pages["docs/zh-CN/More.md"] = "# 更多"
+        self.assertIn("docs/More.md: duplicate translations", self.inspect("")[0])
+        del self.pages["docs/zh-CN/More.md"], self.pages["docs/More.md"]
+        self.assertIn("docs/More.md: missing translation", self.inspect("")[0])
+
+    def test_identical_omissions_and_non_clickable_links_do_not_pass(self):
+        for pattern in ("", "<!-- [link]({}) -->", "![image]({})", "[unused]: {}", "`[link]({})`"):
+            with self.subTest(pattern=pattern):
+                pages = {
+                    "docs/A.md": "# Guide\n" + pattern.format("A.zh-CN.md"),
+                    "docs/A.zh-CN.md": "# 指南\n" + pattern.format("A.md"),
+                }
+                errors, _, _ = validate(set(pages), pages)
+                self.assertEqual(sum("missing translation link" in e for e in errors), 2)
+
+    def test_reference_link_must_be_used_both_ways(self):
+        self.pages["docs/Guide.md"] = "# Guide\n[中文][ZH]\n[zh]: zh-CN/Guide.md"
+        self.pages["docs/zh-CN/Guide.md"] = "# 指南\n[en]: ../Guide.md"
+        self.assertEqual(self.inspect("")[0], [
+            "docs/zh-CN/Guide.md: missing translation link to docs/Guide.md",
+        ])
+        self.pages["docs/zh-CN/Guide.md"] += "\n[en][]"
+        self.assertEqual(self.inspect("")[0], [])
+
+    def test_heading_markup_and_slug_collisions(self):
+        body = (
+            "## **Check** [file](photo%20(1).png) `__flag__` ###\n"
+            "## [中文][ref]\n[ref]: docs/Guide.md\n"
+            "## A\n## A-1\n## A\n## A\n"
+            "[go](#check-file-__flag__) [read](#%E4%B8%AD%E6%96%87) [third](#a-2) [last](#a-3)"
+        )
+        self.assertEqual(self.inspect(body)[0], [])
+        self.assertEqual(self.inspect(body + "\n[bad](#a-4)")[0], ["README.md:9: missing anchor"])
 
     def test_navigation_parity(self):
         self.pages["README.zh-CN.md"] = "| [中文](docs/zh-CN/Guide.md) |"
@@ -61,8 +106,8 @@ class DocumentationTests(unittest.TestCase):
         self.assertEqual(errors, ["README indexes must cover all bilingual guides"])
 
     def test_both_indexes_swap_the_same_two_translations(self):
-        self.pages["docs/More.md"] = "# More"
-        self.pages["docs/zh-CN/More.md"] = "# 更多"
+        self.pages["docs/More.md"] = "# More\n[中文](zh-CN/More.md)"
+        self.pages["docs/zh-CN/More.md"] = "# 更多\n[English](../More.md)"
         index = (
             "| [Guide](docs/Guide.md) | [更多](docs/zh-CN/More.md) |\n"
             "| [More](docs/More.md) | [指南](docs/zh-CN/Guide.md) |"
@@ -83,7 +128,7 @@ class DocumentationTests(unittest.TestCase):
 
     def test_different_heading_levels_or_counts(self):
         for suffix in ("", "\n### 开始"):
-            self.pages["docs/zh-CN/Guide.md"] = "# 使用指南\n\n## 开始" + suffix
+            self.pages["docs/zh-CN/Guide.md"] = self.to_en + "# 使用指南\n\n## 开始" + suffix
             errors, _, _ = self.inspect("")
             self.assertEqual(len(errors), 1)
             self.assertIn("different heading structure", errors[0])
@@ -92,16 +137,17 @@ class DocumentationTests(unittest.TestCase):
         self.pages["docs/Guide.md"] += "\n[Next](#first-step-1)"
         for link in ("", "[下一步](#开始)", "[下一步](../Guide.md#first-step-1)"):
             with self.subTest(link=link):
-                self.pages["docs/zh-CN/Guide.md"] = "# 使用指南\n\n## 开始\n\n## 开始\n" + link
+                self.pages["docs/zh-CN/Guide.md"] = self.to_en + "# 使用指南\n\n## 开始\n\n## 开始\n" + link
                 errors, _, _ = self.inspect("")
                 self.assertEqual(len(errors), 1)
                 self.assertIn("different local navigation", errors[0])
 
     def test_cross_file_navigation_checks_section_and_language(self):
-        self.pages["docs/More.md"] = "# More\n[Next](Guide.md#first-step-1)"
-        self.pages["docs/zh-CN/More.md"] = "# 更多\n[下一步](Guide.md#开始-1)"
+        self.pages["docs/More.md"] = "# More\n[中文](zh-CN/More.md)\n[Next](Guide.md#first-step-1)"
+        switch = "# 更多\n[English](../More.md)\n"
+        self.pages["docs/zh-CN/More.md"] = switch + "[下一步](Guide.md#开始-1)"
         self.assertEqual(self.inspect("")[0], [])
-        self.pages["docs/zh-CN/More.md"] = "# 更多\n[下一步](Guide.md#开始)"
+        self.pages["docs/zh-CN/More.md"] = switch + "[下一步](Guide.md#开始)"
         errors, _, _ = self.inspect("")
         self.assertEqual(len(errors), 1)
         self.assertIn("different local navigation", errors[0])
@@ -128,7 +174,7 @@ class DocumentationTests(unittest.TestCase):
         ):
             with self.subTest(target=target):
                 errors, _, count = self.inspect(f"\n[check]({target})")
-                self.assertEqual(count, 1)
+                self.assertEqual(count, 3)
                 self.assertEqual(len(errors), 1)
                 self.assertTrue(errors[0].startswith("README.md:2:"))
 
@@ -138,7 +184,7 @@ class DocumentationTests(unittest.TestCase):
             r"\[literal](absent) [valid](guide(one(two)).md#session-usage)" "\n"
             r"[outside](../guide(one(two)).md)"
         )
-        self.assertEqual((count, errors), (2, ["README.md:2: link outside repository"]))
+        self.assertEqual((count, errors), (4, ["README.md:2: link outside repository"]))
 
     def test_multiline_and_undefined_references(self):
         errors, _, count = self.inspect(
@@ -148,7 +194,7 @@ class DocumentationTests(unittest.TestCase):
             "![picture][unknown]\n"
             "`[sample][absent]`"
         )
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 4)
         self.assertEqual(errors, [
             "README.md:5: undefined link reference", "README.md:4: link outside repository",
         ])
@@ -157,7 +203,7 @@ class DocumentationTests(unittest.TestCase):
         self.pages["docs/Guide.md"] += "\n`--text` [web](https://example.invalid/a)"
         self.pages["docs/zh-CN/Guide.md"] += "\n`--test` [网页](https://example.invalid/b)"
         errors, _, count = self.inspect("")
-        self.assertEqual(count, 0)
+        self.assertEqual(count, 2)
         self.assertEqual([error.split(": ")[-1] for error in errors],
                          ["different external destinations", "different inline code"])
 
@@ -174,7 +220,7 @@ class DocumentationTests(unittest.TestCase):
         )
         self.pages["README.md"] = text
         errors, _, count = validate(set(self.pages) | {"other", "photo (1).png"}, self.pages)
-        self.assertEqual(count, 7)
+        self.assertEqual(count, 9)
         self.assertEqual(errors, [
             "README.md:5: missing anchor", "README.md:6: link outside repository",
             "README.md:7: missing anchor",
@@ -184,7 +230,7 @@ class DocumentationTests(unittest.TestCase):
         for target in ("Z:/example", "Z%3A%5Cexample", "file:///example"):
             with self.subTest(target=target):
                 errors, _, count = self.inspect(f"[link]({target})")
-                self.assertEqual(count, 1)
+                self.assertEqual(count, 3)
                 self.assertIn("README.md:1: link outside repository", errors)
                 self.assertIn("README.md:1: local absolute path", errors)
 
@@ -194,7 +240,7 @@ class DocumentationTests(unittest.TestCase):
             "`[ignore](missing)` <!-- [also](missing) -->\n"
             "[external](https://example.invalid) [check](#example)"
         )
-        self.assertEqual(count, 1)
+        self.assertEqual(count, 3)
         self.assertEqual(errors, ["README.md:6: missing anchor"])
 
     def test_nested_backticks_and_comments_preserve_line_numbers(self):
@@ -202,14 +248,14 @@ class DocumentationTests(unittest.TestCase):
             "``example `[x](absent)``\n<!--\n# Hidden\n-->\n"
             "[bad](#hidden) [web](//example.invalid/page)"
         )
-        self.assertEqual((count, errors), (1, ["README.md:5: missing anchor"]))
+        self.assertEqual((count, errors), (3, ["README.md:5: missing anchor"]))
 
     def test_examples_cannot_hide_later_links(self):
         errors, _, count = self.inspect(
             "    [example](not-a-link)\n\n`<!--`\n"
             "<!--\n```\n-->\n[check](missing)"
         )
-        self.assertEqual((count, errors), (1, ["README.md:7: missing link target or wrong case"]))
+        self.assertEqual((count, errors), (3, ["README.md:7: missing link target or wrong case"]))
 
     def test_content_checks_cover_code_without_echoing_it(self):
         cases = [
@@ -224,6 +270,18 @@ class DocumentationTests(unittest.TestCase):
             ("admin&#105;" + "strator", "private account name"),
             ("管理" + "员", "private account name"),
             ("4&nbsp;" + "KiB", "internal terminology"),
+            ("L&#x2d;" + "3", "internal terminology"),
+            ("RiskLevel" + "1", "internal terminology"),
+            ("Task" + "State.done", "internal terminology"),
+            ("Desktop" + "ReplyExported", "internal terminology"),
+            ("Awaiting" + "PlanApproval", "internal terminology"),
+            ("三 级" + "审批", "internal terminology"),
+            ("Back" + "log%2Emd", "private document name"),
+            ("Spr" + "int #42", "internal iteration number"),
+            ("aB" * 16 + "\u200b" + "8F" * 16, "full digest"),
+            ("%26%2347%3B" + "Volumes%2Fsample", "local absolute path"),
+            ("//" + "host/c$/example", "local absolute path"),
+            (chr(92) * 2 + "host" + chr(92) + "share", "local absolute path"),
             ("Ｌ" + "３", "internal terminology"),
             ("Z" + ":" + chr(92) + "example", "local absolute path"),
             ("/" + "home" + "/example", "local absolute path"),

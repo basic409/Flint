@@ -8,11 +8,15 @@ mod mcp;
 pub use mcp::mcp_binding;
 mod search;
 mod sessions;
+mod snapshots;
 pub use desktop::CliAdapter;
 pub use images::TurnImage;
+pub use snapshots::SnapshotRow;
 mod summary;
 pub use ask::{AskOutcome, AskState, AskWriter};
-pub use changes::{BeforeImage, ChangeRow, PendingChange, RedoFile, RedoImage, UndoFile};
+pub use changes::{
+    BeforeImage, ChangeRow, PendingChange, RedoFile, RedoImage, UndoFile, snapshot_diff,
+};
 pub use summary::SummaryBatch;
 mod effects;
 pub use effects::{NativeEffect, UnconfirmedNativeEffect};
@@ -236,12 +240,14 @@ pub struct History {
     db: Connection,
     blobs: BlobStore,
     schema_version: u32,
+    search_index: RefCell<search::Index>,
 }
 
 impl History {
     /// Run after joining all desktop writers. SQLite reports a busy checkpoint
     /// as a result row, even when the pragma itself succeeded.
     pub fn checkpoint_wal(&self) -> Result<()> {
+        self.stop_search_check();
         let busy: i32 = self
             .db
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
@@ -317,6 +323,7 @@ impl History {
             db,
             blobs,
             schema_version,
+            search_index: RefCell::default(),
         };
         history.recover_blobs()?;
         Ok(history)
@@ -327,6 +334,7 @@ impl History {
             root.join("history.sqlite3"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        search::register(&db)?;
         Self::from_reader(root, db)
     }
 
@@ -395,6 +403,7 @@ impl History {
             db,
             blobs,
             schema_version: version,
+            search_index: RefCell::default(),
         })
     }
 

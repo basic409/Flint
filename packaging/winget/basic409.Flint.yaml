@@ -31,7 +31,11 @@ ManifestVersion: 1.6.0
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
 PackageIdentifier: basic409.Flint
 PackageVersion: "{{VERSION}}"
-InstallerType: exe
+InstallerType: nullsoft
+Scope: user
+AppsAndFeaturesEntries:
+  - DisplayName: Flint
+    Publisher: Flint
 Installers:
   - Architecture: x64
     InstallerUrl: "https://github.com/basic409/Flint/releases/download/v{{VERSION}}/Flint-v{{VERSION}}-windows-x64-setup.exe"

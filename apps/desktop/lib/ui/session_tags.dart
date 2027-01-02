@@ -12,6 +12,33 @@ String? matchingSessionTag(List<String>? tags, String? selected) {
   return null;
 }
 
+class FlintSessionTagFilter extends StatelessWidget {
+  const FlintSessionTagFilter({
+    super.key,
+    required this.tags,
+    required this.selected,
+    required this.onSelected,
+  });
+
+  final List<String> tags;
+  final String? selected;
+  final ValueChanged<String?>? onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final index = selected == null ? -1 : tags.indexOf(selected!);
+    return FlintPopoverMenu(
+      compact: true,
+      label: index < 0 ? '全部标签' : tags[index],
+      options: ['全部标签', ...tags],
+      index: index + 1,
+      onSelected: onSelected == null
+          ? null
+          : (i) => onSelected!(i == 0 ? null : tags[i - 1]),
+    );
+  }
+}
+
 class FlintSessionTagsDialog extends StatefulWidget {
   const FlintSessionTagsDialog({super.key, required this.initial});
 
@@ -86,21 +113,26 @@ class _FlintSessionTagsDialogState extends State<FlintSessionTagsDialog> {
               ],
             ),
             const SizedBox(height: 10),
-            FlintFocusRing(
-              child: TextField(
-                controller: _controller,
-                autofocus: true,
-                onEditingComplete: () {},
-                style: FlintText.style(size: 14, color: p.fg),
-                decoration: InputDecoration(
-                  errorText: _error,
-                  hintText: '输入标签后按 Enter',
-                  filled: true,
-                  fillColor: p.surface,
-                  border: InputBorder.none,
-                  isDense: true,
+            Focus(
+              onKeyEvent: (_, _) => isComposingText(_controller.value)
+                  ? KeyEventResult.skipRemainingHandlers
+                  : KeyEventResult.ignored,
+              child: FlintFocusRing(
+                child: TextField(
+                  controller: _controller,
+                  autofocus: true,
+                  onEditingComplete: () {},
+                  style: FlintText.style(size: 14, color: p.fg),
+                  decoration: InputDecoration(
+                    errorText: _error,
+                    hintText: '输入标签后按 Enter',
+                    filled: true,
+                    fillColor: p.surface,
+                    border: InputBorder.none,
+                    isDense: true,
+                  ),
+                  onSubmitted: _add,
                 ),
-                onSubmitted: _add,
               ),
             ),
             Text(
@@ -111,15 +143,10 @@ class _FlintSessionTagsDialogState extends State<FlintSessionTagsDialog> {
         ),
       ),
       actions: [
-        FlintButton(
-          label: '取消',
-          height: 32,
-          onPressed: () => Navigator.pop(context),
-        ),
+        FlintButton(label: '取消', onPressed: () => Navigator.pop(context)),
         FlintButton(
           label: '保存',
           primary: true,
-          height: 36,
           onPressed: () {
             if (_add(_controller.text)) {
               Navigator.pop(context, List<String>.of(_tags));

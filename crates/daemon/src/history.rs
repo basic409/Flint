@@ -4,8 +4,8 @@ use crate::desktop::{Desktop, chat_number};
 use crate::reports::ReportQuery;
 use crate::{ExecutionError, Result};
 use flint_protocol::{
-    ArtifactKind, BackendError, BlobRef, EventPage, EventQuery, HistoryArtifact, HistoryBody,
-    HistoryPage, HistoryQuery, HistoryTurn, Subscribe, WireU64,
+    ArtifactKind, BackendError, BlobRef, DesktopCommand, DesktopReply, EventPage, EventQuery,
+    HistoryArtifact, HistoryBody, HistoryPage, HistoryQuery, HistoryTurn, Subscribe, WireU64,
 };
 use flint_storage::{Artifact, History, HistoryError, StoredText, Turn};
 use std::sync::Arc;
@@ -83,6 +83,7 @@ impl Read {
 
 pub struct SessionHistory {
     shutdown_requested: Arc<Notify>,
+    search_ready: Option<tokio::sync::watch::Receiver<bool>>,
     session: Option<String>,
     replay: bool,
     input: mpsc::Sender<Read>,
@@ -129,6 +130,10 @@ impl SessionHistory {
         } else {
             None
         };
+        let search_ready = desktop
+            .as_ref()
+            .map(Desktop::start_search_check)
+            .transpose()?;
         let (input, mut queue) = mpsc::channel::<Read>(1);
         let shutdown_requested = Arc::new(Notify::new());
         let signal = Arc::clone(&shutdown_requested);
@@ -233,6 +238,7 @@ impl SessionHistory {
             })?;
         Ok(Self {
             shutdown_requested,
+            search_ready,
             session: session.map(str::to_owned),
             replay: encode_events.is_some(),
             input,
@@ -326,6 +332,25 @@ impl SessionHistory {
             return response.await.map_err(|_| unavailable())?;
         } else if self.is_desktop() {
             let command = serde_json::from_slice(json).map_err(|_| rejected())?;
+            // Do not occupy the single SQLite command slot while a large
+            // catalog is checked. Older SearchHistory clients keep their
+            // existing response format and IPC deadline.
+            let wait = match command {
+                DesktopCommand::SearchSessions { .. } => Some(Duration::from_millis(400)),
+                DesktopCommand::SearchHistory { .. } => Some(QUERY_TIMEOUT),
+                _ => None,
+            };
+            if let Some(wait) = wait
+                && let Some(mut ready) = self.search_ready.clone()
+                && tokio::time::timeout(wait, ready.wait_for(|done| *done))
+                    .await
+                    .is_err()
+            {
+                if matches!(command, DesktopCommand::SearchSessions { .. }) {
+                    return crate::ipc::encode_page(&DesktopReply::SearchIndexing {});
+                }
+                return Err(unavailable());
+            }
             if let flint_protocol::DesktopCommand::TestProvider { provider_id } = command {
                 // Only key lookup uses the SQLite worker. A slow network cannot stall the journal.
                 let (reply, response) = oneshot::channel();
@@ -497,5 +522,37 @@ pub(crate) fn artifact(record: Artifact) -> HistoryArtifact {
         call_id: record.call_id,
         kind: record.kind,
         body,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn search_preparation_keeps_the_catalog_available() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut history =
+            SessionHistory::bind_with_encoder(root.path(), None, crate::ipc::encode_page, None)?;
+        let (signal, pending) = tokio::sync::watch::channel(false);
+        history.search_ready = Some(pending);
+        let search = br#"{"type":"SearchSessions","query":"needle","limit":1,"pinned_only":false}"#;
+        let sessions = br#"{"type":"Sessions"}"#;
+        let (result, catalog) = tokio::join!(history.query(search), history.query(sessions));
+        assert!(matches!(
+            serde_json::from_slice(&catalog.expect("catalog")[1..]),
+            Ok(DesktopReply::Sessions { .. })
+        ));
+        assert!(matches!(
+            serde_json::from_slice(&result.expect("progress")[1..]),
+            Ok(DesktopReply::SearchIndexing {})
+        ));
+        signal.send_replace(true);
+        let result = history.query(search).await.expect("verified results");
+        assert!(matches!(
+            serde_json::from_slice(&result[1..]),
+            Ok(DesktopReply::SessionSearchResults { .. })
+        ));
+        history.shutdown().await
     }
 }
