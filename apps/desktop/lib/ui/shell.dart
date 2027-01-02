@@ -185,6 +185,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     commandOverride: shell.command == null
         ? null
         : (cmd) => shell.command!(cmd),
+    startDaemon: Platform.isWindows || shell.command != null
+        ? null
+        : _startDaemon,
     onChanged: _connectionChanged,
   );
   HistoryPipeOpener? get _openPipe =>
@@ -250,7 +253,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   bool _showSearchPalette = false;
   bool _hideToTray = true;
   bool _confirmingQuit = false;
-  int _quitActiveTasks = 0;
+  bool _checkingQuit = false;
+  int? _quitActiveTasks;
 
   DesktopShortcuts _shortcuts = DesktopShortcuts(null);
   DesktopSettings get _settings => _currentSettings;
@@ -298,7 +302,12 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
     return switch (_transport.status.reason) {
       DesktopDaemonMismatch() =>
         '检测到另一目录的旧版 Flint 后台仍在运行，请先从右下角系统托盘完全退出旧版 Flint 后点击重试。',
-      DesktopDaemonMissing() => '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。',
+      DesktopDaemonPermissionDenied() =>
+        '无法访问本地服务，请检查 ~/.flint 目录（0700）和 history.sock（0600）的所有者与权限后重试。',
+      DesktopDaemonMissing() =>
+        Platform.isWindows
+            ? '未找到同目录的 flint-daemon.exe，请确认完整解压安装包后点击重试。'
+            : '无法启动同目录的 flint-daemon，请检查安装包和执行权限后重试。',
       UnsupportedError() => 'Unix 套接字目前仅支持连通性检测，请切换到本机服务或环回连接。',
       _ => '无法读取会话，请检查服务版本和连接设置。',
     };
@@ -529,13 +538,32 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   }
 
   Future<void> _handleWindowCall(MethodCall call) async {
-    if (call.method != 'requestQuit' || !mounted || _updates.applying) return;
+    if (call.method != 'requestQuit' ||
+        !mounted ||
+        _updates.applying ||
+        _checkingQuit ||
+        _confirmingQuit) {
+      return;
+    }
+    _checkingQuit = true;
+    try {
+      await _requestQuit();
+    } finally {
+      _checkingQuit = false;
+    }
+  }
+
+  Future<void> _requestQuit() async {
     if (!_local) {
       await _confirmQuit(stopDaemon: false);
       return;
     }
     if (_hasActiveTasks) {
       _promptQuitConfirm(0);
+      return;
+    }
+    if (_transport.status.phase == ConnectionPhase.disconnected) {
+      await _confirmQuit(stopDaemon: false);
       return;
     }
     try {
@@ -546,16 +574,24 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
         _promptQuitConfirm(reply.activeTasks);
         return;
       }
-      // Daemon accepted graceful shutdown and is draining/flushing WAL cleanly.
+      if (reply is! DesktopReplyAccepted) {
+        _promptQuitConfirm(null);
+        return;
+      }
+      await _confirmQuit(stopDaemon: false);
+    } on DesktopDaemonMissing {
       await _confirmQuit(stopDaemon: false);
     } on Object {
-      // Daemon unreachable or already closed; let the host perform fallback cleanup.
-      await _confirmQuit(stopDaemon: true);
+      if (!mounted) return;
+      // A lost acknowledgement tells us nothing about active work. Never
+      // signal a running child without an explicit force-quit decision.
+      _promptQuitConfirm(null);
     }
   }
 
-  void _promptQuitConfirm(int activeTasks) {
+  void _promptQuitConfirm(int? activeTasks) {
     if (_showSettings) _closeSettings();
+    if (_showSearchPalette) _closeSearchPalette();
     setState(() {
       _confirmingQuit = true;
       _quitActiveTasks = activeTasks;
@@ -568,6 +604,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
   }
 
   Future<void> _forceQuitAll() async {
+    if (_checkingQuit || !_confirmingQuit) return;
+    _checkingQuit = true;
+    setState(() => _confirmingQuit = false);
     try {
       await _exec(const DesktopCommandShutdown(force: true))
           .timeout(const Duration(seconds: 2));
@@ -575,10 +614,12 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       // Pipe may close as the daemon finishes forced drain and exits.
     }
     await _confirmQuit(stopDaemon: true);
+    _checkingQuit = false;
   }
 
   Future<void> _confirmQuit({required bool stopDaemon}) async {
-    if (mounted && _confirmingQuit) {
+    if (!mounted) return;
+    if (_confirmingQuit) {
       setState(() => _confirmingQuit = false);
     }
     try {
@@ -587,6 +628,14 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
       });
     } on Object {
       // Native window channel is absent in headless widget tests.
+    }
+  }
+
+  Future<void> _startDaemon() async {
+    try {
+      await _windowChannel.invokeMethod<void>('startDaemon');
+    } on PlatformException {
+      throw const DesktopDaemonMissing();
     }
   }
 
@@ -1238,9 +1287,8 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
           ? await shell.pickWorkspace!()
           : await _windowChannel.invokeMethod<String>('pickWorkspace');
       if (path == null || path.trim().isEmpty || !mounted) return;
-      final reply = await _exec(
-        DesktopCommandAddWorkspace(rootPath: path.trim()),
-      );
+      // A trailing space can be part of the selected directory name on Unix.
+      final reply = await _exec(DesktopCommandAddWorkspace(rootPath: path));
       if (!mounted) return;
       if (reply is DesktopReplyWorkspaceAdded) {
         final ws = reply.workspace;
@@ -2196,7 +2244,9 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                           dark: shell.dark,
                           onToggleTheme: shell.onToggleTheme,
                           hideToTray: _hideToTray,
-                          onToggleHideToTray: _toggleHideToTray,
+                          onToggleHideToTray: Platform.isWindows
+                              ? _toggleHideToTray
+                              : null,
                           workspaces: _workspaces,
                           reviewCommand: _exec,
                           openPipe: _openPipe,
@@ -2521,12 +2571,11 @@ class _WorkbenchState extends State<_Workbench> with TickerProviderStateMixin {
                 spacing: 8,
                 children: [
                   Expanded(
-                    child: Text(
-                      _quitActiveTasks > 0
-                          ? '后台仍有 $_quitActiveTasks 个任务在运行或等待审批，完全退出将停止后台服务。'
-                          : '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
-                      style: FlintText.style(size: 13, color: p.dangerFg),
-                    ),
+                    child: Text(switch (_quitActiveTasks) {
+                      null => '无法确认后台任务状态，完全退出可能中断正在进行的任务。',
+                      0 => '当前仍有任务在运行或等待审批，完全退出将停止后台服务。',
+                      final count => '后台仍有 $count 个任务在运行或等待审批，完全退出将停止后台服务。',
+                    }, style: FlintText.style(size: 13, color: p.dangerFg)),
                   ),
                   FlintButton(
                     label: '继续后台运行',

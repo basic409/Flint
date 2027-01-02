@@ -74,9 +74,7 @@ final class LoopbackTcpPipe extends HistoryPipe {
     final socket = _socket;
     if (isClosed || socket == null) throw const PipeDisconnected();
     final bytes = encodeHistoryRequest(message);
-    final frame = Uint8List(4 + bytes.length);
-    ByteData.sublistView(frame).setUint32(0, bytes.length, Endian.big);
-    frame.setRange(4, frame.length, bytes);
+    final frame = encodeLengthFrame(bytes);
     if (message is DesktopCommandSaveProvider) {
       bytes.fillRange(0, bytes.length, 0);
     }
@@ -121,7 +119,7 @@ final class LoopbackTcpPipe extends HistoryPipe {
       final head = _pending.first;
       final Object result;
       try {
-        result = decodeHistoryResponse(head.request, target);
+        result = decodeIpcResponse(head.request, target);
       } on Object {
         _invalidFrame();
         return;

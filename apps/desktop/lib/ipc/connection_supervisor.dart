@@ -3,7 +3,8 @@ import 'dart:async';
 enum ConnectionPhase { connecting, connected, reconnecting, disconnected }
 
 final class ConnectionStatus {
-  const ConnectionStatus.connecting() : this._(ConnectionPhase.connecting);
+  const ConnectionStatus.connecting({int attempt = 0})
+    : this._(ConnectionPhase.connecting, attempt: attempt);
   const ConnectionStatus.connected() : this._(ConnectionPhase.connected);
   const ConnectionStatus.reconnecting(int attempt, Duration nextRetryIn)
     : this._(
@@ -70,7 +71,7 @@ final class ConnectionSupervisor {
   Future<void> _start(int generation) async {
     if (_disposed || _generation != generation) return;
     _retry = null;
-    _status = const ConnectionStatus.connecting();
+    _status = ConnectionStatus.connecting(attempt: _attempt);
     onChanged();
     if (_generation != generation) return;
     try {

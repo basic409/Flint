@@ -15,6 +15,7 @@ import 'package:flint/ui/git_panel.dart';
 import 'package:flint/ui/remote_daemon_panel.dart';
 import 'package:flint/ui/shell.dart';
 import 'package:flint/ui/tokens.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -452,6 +453,63 @@ void main() {
     ]);
   });
 
+  testWidgets('local bootstrap starts once and automatic retries only read', (
+    tester,
+  ) async {
+    var starts = 0;
+    final commands = <DesktopCommand>[];
+    final transport = DaemonTransport(
+      DaemonEndpointProfile.local,
+      commandOverride: (command) async {
+        commands.add(command);
+        if (commands.length != 3) throw const DesktopDaemonMissing();
+        return _catalog;
+      },
+      startDaemon: () async => starts++,
+      onChanged: () {},
+    );
+    addTearDown(transport.dispose);
+    transport.supervisor.reconnectNow();
+    await tester.pump();
+    expect(starts, 1);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(
+      transport.status.phase,
+      ConnectionPhase.connected,
+      reason: transport.status.reason?.toString(),
+    );
+    expect(commands, hasLength(3));
+    transport.supervisor.connectionLost(const PipeDisconnected());
+    await tester.pump(const Duration(milliseconds: 500));
+    expect(commands, hasLength(4));
+    expect(commands, everyElement(isA<DesktopCommandSessions>()));
+    expect(starts, 1);
+    expect(transport.status.reason, isA<DesktopDaemonMissing>());
+  });
+
+  testWidgets('permission errors and remote failures never start a daemon', (
+    tester,
+  ) async {
+    for (final (profile, error) in [
+      (DaemonEndpointProfile.local, const DesktopDaemonPermissionDenied()),
+      (_profile(1234), const DesktopDaemonMissing()),
+    ]) {
+      var starts = 0;
+      final transport = DaemonTransport(
+        profile,
+        commandOverride: (_) async => throw error,
+        startDaemon: () async => starts++,
+        onChanged: () {},
+      );
+      addTearDown(transport.dispose);
+      transport.supervisor.reconnectNow();
+      await tester.pump();
+      expect(starts, 0);
+      expect(transport.status.phase, ConnectionPhase.disconnected);
+      expect(transport.status.reason, same(error));
+    }
+  });
+
   testWidgets(
     'a manual click at the retry deadline starts only one new attempt',
     (tester) async {
@@ -650,6 +708,51 @@ void main() {
     expect(pipe.isClosed, isTrue);
     expect(pipe.requests, 0);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('quitting a remote workbench leaves both daemons running', (
+    tester,
+  ) async {
+    const channel = MethodChannel('flint/window');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final store = DaemonProfileStore.memory();
+    addTearDown(store.dispose);
+    await store.upsert(_profile(1234));
+    await store.setActive('dev');
+    final commands = <DesktopCommand>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildFlintTheme(Brightness.light),
+        home: FlintShell(
+          profiles: store,
+          dark: false,
+          onToggleTheme: () {},
+          command: (command) async {
+            commands.add(command);
+            return command is DesktopCommandSessions
+                ? _catalog
+                : const DesktopReplyPromptTemplates(templates: []);
+          },
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(commands.first, isA<DesktopCommandSessions>());
+    await messenger.handlePlatformMessage(
+      channel.name,
+      channel.codec.encodeMethodCall(const MethodCall('requestQuit')),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    expect(commands.whereType<DesktopCommandShutdown>(), isEmpty);
+    final quit = calls.singleWhere((call) => call.method == 'confirmQuit');
+    expect(quit.arguments, {'stopDaemon': false});
   });
 
   testWidgets(

@@ -12,11 +12,13 @@ final class DaemonTransport {
   DaemonTransport(
     this.profile, {
     this.commandOverride,
+    this.startDaemon,
     required this.onChanged,
   });
 
   final DaemonEndpointProfile profile;
   final Future<DesktopReply> Function(DesktopCommand)? commandOverride;
+  final Future<void> Function()? startDaemon;
   final void Function() onChanged;
   late final supervisor = ConnectionSupervisor(
     connect: _connect,
@@ -25,7 +27,8 @@ final class DaemonTransport {
         error is BackendErrorUnavailable ||
         (error is PipeDisconnected &&
             error is! DesktopDaemonMismatch &&
-            error is! DesktopDaemonMissing),
+            error is! DesktopDaemonMissing &&
+            error is! DesktopDaemonPermissionDenied),
     onChanged: onChanged,
   );
   ConnectionStatus get status => supervisor.status;
@@ -96,12 +99,42 @@ final class DaemonTransport {
       _control = pipe;
     }
     // Only the read-only session catalog is repeated on reconnect.
-    final reply = await _send(const DesktopCommandSessions());
+    final reply = await _bootstrapSessions();
     if (pipes != _pipes || _control?.isClosed == true) {
       throw const PipeDisconnected();
     }
     if (reply is! DesktopReplySessions) throw const FormatException();
     initialSessions = reply;
+  }
+
+  Future<DesktopReply> _bootstrapSessions() async {
+    const sessions = DesktopCommandSessions();
+    final pipes = _pipes;
+    final start = startDaemon;
+    try {
+      return await _send(sessions);
+    } on DesktopDaemonMissing {
+      // Only initial startup or an explicit retry may launch the bundled
+      // daemon. Automatic reconnects and other commands never start it.
+      if (pipes != _pipes ||
+          profile.kind != DaemonEndpointKind.localDefault ||
+          status.attempt != 0 ||
+          start == null) {
+        rethrow;
+      }
+    }
+    await start();
+    final clock = Stopwatch()..start();
+    while (pipes == _pipes && clock.elapsed < const Duration(seconds: 5)) {
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      if (pipes != _pipes) break;
+      try {
+        return await _send(sessions);
+      } on DesktopDaemonMissing {
+        // The child has not bound its socket yet.
+      }
+    }
+    throw const PipeDisconnected();
   }
 
   Future<HistoryPipe> openPipe() async {
