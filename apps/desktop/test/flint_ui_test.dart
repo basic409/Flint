@@ -22,6 +22,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart' hide StepState;
 
+import 'visual_matchers.dart';
+
 DesktopSettings _sampleSettings({bool withPlanner = true}) => DesktopSettings(
   providers: const [
     ProviderConfig(
@@ -1100,17 +1102,7 @@ void main() {
       void expectHeader(bool expanded) {
         final palette = FlintPalette.of(tester.element(title));
         expect(
-          find.ancestor(
-            of: title,
-            matching: find.byWidgetPredicate(
-              (w) =>
-                  w is DecoratedBox &&
-                  w.position == DecorationPosition.foreground &&
-                  w.decoration is BoxDecoration &&
-                  (w.decoration as BoxDecoration).border ==
-                      Border.all(color: palette.fg),
-            ),
-          ),
+          find.ancestor(of: title, matching: keyboardHighlight(palette.fg)),
           findsOneWidget,
         );
         expect(
@@ -2924,29 +2916,39 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byType(FlintSettings), findsOneWidget);
       expect(find.text('厂商与密钥'), findsWidgets);
-      final tabs = find.byType(FlintPillTabs).first;
-      final navigation = tester.widget<FlintPillTabs>(tabs);
-      final labels = navigation.labels;
+      final tabs = find.descendant(
+        of: find.byType(FlintSettings),
+        matching: find.byWidgetPredicate(
+          (w) => w is FlintPillTabs && w.vertical,
+        ),
+      );
+      final menu = tester.widget<FlintPillTabs>(tabs);
       expect(
-        labels,
+        menu.labels,
         containsAll([
           '编排与路由',
           'MCP 服务',
           '工作区设置',
           '本地 CLI 引擎',
           '预算与上下文',
+          '本地技能',
           '项目验证',
           '常用提示模板',
         ]),
       );
-      expect(navigation.itemHeight, FlintButtonSize.compact.height);
+      expect(menu.itemHeight, FlintButtonSize.compact.height);
+      // Four pixels between rows and three on each outer edge.
       expect(
         tester.getSize(tabs).height,
         lessThanOrEqualTo(
-          FlintButtonSize.compact.height * labels.length +
-              4 * (labels.length - 1) +
+          FlintButtonSize.compact.height * menu.labels.length +
+              4 * (menu.labels.length - 1) +
               6,
         ),
+      );
+      expect(
+        tester.getSize(tabs).height,
+        menu.labels.length * (FlintButtonSize.compact.height + 4) + 2,
       );
 
       // Editing an existing provider expands downward directly below its card.
@@ -4190,7 +4192,7 @@ void main() {
   );
 
   testWidgets(
-    'T8 Git inspector loads branches and remotes, discloses full L3 push approval, resolves on same review session, and reports compareUrl',
+    'T8 Git inspector loads branches and remotes, discloses full push approval, resolves on same review session, and reports compareUrl',
     (tester) async {
       final cmds = <DesktopCommand>[];
       await _pumpShell(tester, (cmd) async {
@@ -4235,7 +4237,7 @@ void main() {
               'abc12345',
             ],
             impact: '推送 1 个本地提交到 origin/main',
-            risk: 'L3 远端写入：将更新远端分支',
+            risk: '远端写入：将更新远端分支',
             expiresAtMs: WireU64('9999999999'),
             commits: const [
               GitCommit(hash: 'abc123456789', subject: 'feat: desktop polish'),
@@ -4261,14 +4263,14 @@ void main() {
       expect(find.text('main'), findsOneWidget);
       expect(find.text('https://github.com/example/flint.git'), findsOneWidget);
 
-      // Expand push form and trigger L3 push approval.
+      // Expand push form and trigger push approval.
       await tester.tap(find.text('推送分支'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('发起推送审批'));
       await tester.pumpAndSettle();
 
       expect(find.text('待审批 · git_push'), findsOneWidget);
-      expect(find.textContaining('L3 远端写入'), findsOneWidget);
+      expect(find.textContaining('远端写入'), findsOneWidget);
       expect(find.textContaining('feat: desktop polish'), findsOneWidget);
 
       // Approve execution -> sends ResolveGit(approved: true) and displays Compare PR copy button.

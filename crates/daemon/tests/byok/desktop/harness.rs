@@ -15,6 +15,9 @@ mod verification;
 #[path = "mcp.rs"]
 mod mcp;
 
+#[path = "s38.rs"]
+mod s38;
+
 #[path = "engines.rs"]
 mod engines;
 
@@ -219,6 +222,7 @@ fn responses_planner_recovers_from_parallel_and_invalid_calls_before_delegating(
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let session = workspace(&mut client, &root, &listener)?;
+    s38::set_goal(&mut client, &session)?;
     let mut config = configure(
         format!("http://{}/v1", listener.local_addr()?),
         Some(credential()),
@@ -248,6 +252,11 @@ fn responses_planner_recovers_from_parallel_and_invalid_calls_before_delegating(
             }
             frames.push(json!({"type":"response.completed","response":{"status":null}}));
             let request = respond(&listener, &stream(frames));
+            assert!(
+                request["instructions"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("- [ ] test 保留记录"))
+            );
             assert_eq!(request["store"], false);
             assert!(!request["input"].to_string().contains("ephemeral"));
             request

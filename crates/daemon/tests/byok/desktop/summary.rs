@@ -31,6 +31,7 @@ fn manual_compaction_is_tool_free_metered_and_keeps_the_original_turn() -> Test 
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let session = workspace(&mut client, &root, &listener)?;
     configure_summary(&mut client)?;
+    super::s38::set_goal(&mut client, &session)?;
     client.command(&Command::SetCompression {
         compression: CompressionConfig {
             auto_enabled: false,
@@ -68,6 +69,7 @@ fn manual_compaction_is_tool_free_metered_and_keeps_the_original_turn() -> Test 
     assert!(body["tools"].is_null());
     let messages = body["messages"].to_string();
     assert!(messages.contains("工程交接单") && messages.contains("只改 src/main.rs"));
+    assert!(messages.contains("- [ ] test 保留记录"));
     assert!(!messages.contains("字段需要隐藏"));
     assert!(matches!(
         client.command(&compact())?,
@@ -120,6 +122,118 @@ fn manual_compaction_is_tool_free_metered_and_keeps_the_original_turn() -> Test 
     assert_eq!(ledger.len(), 2);
     assert_eq!(ledger[0].usage.role, ModelRole::Summarizer);
     assert_eq!(ledger[0].usage.input_tokens, Some(12));
+    drop(client);
+    server.shutdown()?;
+    Ok(())
+}
+
+#[test]
+fn s38_goal_survives_manual_and_auto_compaction_with_truncated_tool_output() -> Test {
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path().join("project");
+    fs::create_dir(&root)?;
+    let padding = "中🚀".repeat(8000);
+    fs::write(
+        root.join("large.txt"),
+        format!("HEAD{padding}MIDDLE{padding}TAIL"),
+    )?;
+    let server = LocalHistoryServer::desktop(&tmp.path().join("store"))?;
+    let mut client = LocalHistoryClient::connect(server.endpoint())?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = workspace(&mut client, &root, &listener)?;
+    configure_summary(&mut client)?;
+    s38::set_goal(&mut client, &session)?;
+    let mut cursor = SessionCursor {
+        session_id: session.clone(),
+        after: None,
+    };
+    let worker = thread::spawn(move || {
+        let read = calls(&[("read_file", json!({"path":"large.txt"}))]);
+        let answer = full_body();
+        let first = respond(&listener, &read);
+        let before = respond(&listener, &answer);
+        let manual = respond(&listener, &answer);
+        let middle = respond(&listener, &answer);
+        let auto = respond(&listener, &answer);
+        let last = respond(&listener, &read);
+        let after = respond(&listener, &answer);
+        for (index, request) in [&first, &before, &manual, &middle, &auto, &last, &after]
+            .into_iter()
+            .enumerate()
+        {
+            let system = &request["messages"][0];
+            assert_eq!(system["role"], "system");
+            let anchor = system["content"].as_str().expect("system prompt");
+            let mark = if index < 3 { "[ ]" } else { "[x]" };
+            assert_eq!(anchor.matches("交付清单").count(), 1);
+            assert_eq!(anchor.matches("test 保留记录").count(), 1);
+            assert!(anchor.contains(&format!("- {mark} test 保留记录")));
+        }
+        for request in [&manual, &auto] {
+            assert_eq!(request["model"], "summary");
+            assert!(request["tools"].is_null());
+        }
+        assert!(middle["messages"].to_string().contains("through #1"));
+        assert!(last["messages"].to_string().contains("through #2"));
+        for request in [&before, &after] {
+            let result = request["messages"]
+                .as_array()
+                .expect("messages")
+                .last()
+                .expect("tool");
+            assert_eq!(result["role"], "tool");
+            let text = result["content"].as_str().expect("excerpt");
+            assert!(text.contains("Retained output lines") && !text.contains("MIDDLE"));
+            assert!(text.contains("\nHEAD中🚀") && text.ends_with("中🚀TAIL"));
+        }
+    });
+    client.command(&send(&session, "first", "读取文件"))?;
+    workflow(&mut client, &mut cursor, completed)?;
+    client.command(&Command::CompactContext {
+        session_id: session.clone(),
+    })?;
+    assert_eq!(
+        await_compaction(&mut client, &session)?,
+        CompactionState::Completed
+    );
+    client.command(&Command::ToggleGoalCriterion {
+        chat_id: session.clone(),
+        criterion_id: "test".into(),
+        done: true,
+    })?;
+    client.command(&send(&session, "middle", "继续"))?;
+    workflow(&mut client, &mut cursor, completed)?;
+    client.command(&Command::SetCompression {
+        compression: CompressionConfig {
+            auto_enabled: true,
+            threshold_tokens: Some(1),
+            threshold_percent: None,
+        },
+    })?;
+    client.command(&send(&session, "last", "重新读取文件"))?;
+    workflow(&mut client, &mut cursor, completed)?;
+    worker.join().expect("provider");
+    let Reply::Exported {
+        mut content,
+        through: 3,
+        next_after: Some(1),
+    } = client.command(&Command::ExportSession {
+        session_id: session.clone(),
+        format: flint_protocol::ExportFormat::Json,
+    })?
+    else {
+        panic!("first export page")
+    };
+    content.push_str("]}");
+    let page: Value = serde_json::from_str(&content)?;
+    assert_eq!(
+        page["goal"],
+        json!({
+            "objective":"交付清单", "status":"active",
+            "criteria":[{"text":"保留记录","done":true}]
+        })
+    );
+    assert_eq!(page["turns"][0]["user"], "读取文件");
     drop(client);
     server.shutdown()?;
     Ok(())
@@ -1093,6 +1207,7 @@ fn incremental_summary_keeps_the_first_constraint_across_one_hundred_turns() -> 
     let mut client = LocalHistoryClient::connect(server.endpoint())?;
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let session = workspace(&mut client, &root, &listener)?;
+    super::s38::set_goal(&mut client, &session)?;
     configure_summary(&mut client)?;
     let worker = thread::spawn(move || {
         let mut count = 0;
@@ -1101,6 +1216,11 @@ fn incremental_summary_keeps_the_first_constraint_across_one_hundred_turns() -> 
         while count < 100 {
             let (mut stream, _) = listener.accept().expect("loopback");
             let body: Value = serde_json::from_slice(&read_request(&mut stream)).expect("request");
+            let system = &body["messages"][0];
+            assert_eq!(system["role"], "system");
+            let anchor = system["content"].as_str().expect("system prompt");
+            assert_eq!(anchor.matches("交付清单").count(), 1);
+            assert_eq!(anchor.matches("- [ ] test 保留记录").count(), 1);
             if body["model"] == "summary" {
                 assert!(body["tools"].is_null());
                 let payload = body["messages"]
