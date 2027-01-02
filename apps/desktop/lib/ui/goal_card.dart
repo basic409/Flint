@@ -346,6 +346,7 @@ class _GoalEditorState extends State<_GoalEditor> {
       );
       return FlintFocusRing(
         child: TextFormField(
+          selectionControls: desktopTextSelectionHandleControls,
           key: ValueKey(key),
           initialValue: initial,
           enabled: !widget.busy,

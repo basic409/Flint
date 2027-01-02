@@ -123,6 +123,7 @@ class _FlintSessionTagsDialogState extends State<FlintSessionTagsDialog> {
                   : KeyEventResult.ignored,
               child: FlintFocusRing(
                 child: TextField(
+                  selectionControls: desktopTextSelectionHandleControls,
                   controller: _controller,
                   autofocus: true,
                   onEditingComplete: () {},

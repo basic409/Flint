@@ -62,9 +62,126 @@ Future<TestGesture> _hover(WidgetTester tester, Finder label) async {
 }
 
 void main() {
+  for (final size in [13.0, 14.0]) {
+    for (final toolbar in [false, true]) {
+      testWidgets('FlintField centers text at ${size}px, toolbar=$toolbar', (
+        tester,
+      ) async {
+        final input = TextEditingController();
+        final focus = FocusNode();
+        addTearDown(input.dispose);
+        addTearDown(focus.dispose);
+        final field = find.byType(FlintField);
+        final editable = find.descendant(
+          of: field,
+          matching: find.byType(EditableText),
+        );
+        final search = find.byType(FlintIcon);
+        final height = toolbar ? 32.0 : 36.0;
+        Future<void> mount({bool withIcons = false}) async {
+          await tester.pumpWidget(
+            _host(
+              Brightness.light,
+              Center(
+                child: SizedBox(
+                  width: 180,
+                  child: FlintField(
+                    controller: input,
+                    focusNode: focus,
+                    fontSize: size,
+                    toolbar: toolbar,
+                    onRail: true,
+                    hint: '搜索会话',
+                    prefix: withIcons ? FlintGlyph.search : null,
+                    clearable: withIcons,
+                  ),
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+
+        void checkCenter(Finder target) {
+          final rect = tester.getRect(field);
+          expect(rect.height, height);
+          expect(
+            (tester.getCenter(target).dy - rect.center.dy).abs(),
+            lessThanOrEqualTo(1.5),
+            reason: '$target must be vertically centered in $rect',
+          );
+        }
+
+        void checkFrame(Color fill) {
+          final decorations = tester
+              .widgetList<DecoratedBox>(
+                find.descendant(of: field, matching: find.byType(DecoratedBox)),
+              )
+              .map((box) => box.decoration)
+              .whereType<BoxDecoration>();
+          expect(decorations.map((d) => d.color).nonNulls, [fill]);
+          final edge = decorations.map((d) => d.border).nonNulls.single;
+          expect(edge.top.width, 1);
+          expect(edge.top.color.a, greaterThan(0));
+          for (final decoration in decorations) {
+            expect(decoration.boxShadow, isNull);
+          }
+        }
+
+        await mount();
+        checkCenter(editable);
+        checkCenter(find.text('搜索会话'));
+        await tester.enterText(field, 'Ctrl+N');
+        await tester.pumpAndSettle();
+        checkCenter(editable);
+        final editor = tester.widget<EditableText>(editable);
+        expect(editor.style.fontSize, size);
+        expect(
+          editor.selectionControls,
+          same(desktopTextSelectionHandleControls),
+        );
+        expect(editor.selectionControls!.getHandleSize(height), Size.zero);
+        expect(editor.showCursor, isTrue);
+
+        focus.unfocus();
+        input.clear();
+        await mount(withIcons: true);
+        checkCenter(search);
+        checkCenter(find.text('搜索会话'));
+        final mouse = await _hover(tester, field);
+        checkFrame(FlintPalette.light.bg);
+        checkCenter(editable);
+        final decoration = tester
+            .widget<TextField>(find.byType(TextField))
+            .decoration!;
+        expect(decoration.isCollapsed, isTrue);
+        expect(decoration.filled, isFalse);
+        expect(decoration.hoverColor, isNull);
+        await tester.tap(search);
+        await tester.pumpAndSettle();
+        expect(focus.hasFocus, isTrue);
+        checkFrame(FlintPalette.light.elevated);
+        await tester.enterText(field, '继续');
+        await tester.pumpAndSettle();
+        checkCenter(editable);
+        final clear = find.byTooltip('清空搜索');
+        checkCenter(clear);
+        await mouse.moveTo(tester.getCenter(clear));
+        await tester.pumpAndSettle();
+        await tester.tap(clear);
+        await tester.pumpAndSettle();
+        expect(input.text, isEmpty);
+        expect(focus.hasFocus, isTrue);
+        checkCenter(editable);
+        checkCenter(find.text('搜索会话'));
+      });
+    }
+  }
+
   test('Desktop motion and critically damped drawer keep their cadence', () {
     expect(
       [
+        FlintMotion.hover,
         FlintMotion.press,
         FlintMotion.fast,
         FlintMotion.normal,
@@ -72,7 +189,7 @@ void main() {
         FlintMotion.menuOpen,
         FlintMotion.overlayOpen,
       ].map((d) => d.inMilliseconds),
-      [100, 120, 190, 160, 170, 190],
+      [140, 120, 120, 190, 160, 170, 190],
     );
     final spring = FlintMotion.drawerSpring;
     expect(spring.stiffness, 320);
@@ -107,14 +224,14 @@ void main() {
     expect(fill(), p.accentHover);
     await mouse.down(bounds.center);
     await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(FlintMotion.press ~/ 2);
     expect(
       fill(),
       Color.lerp(p.accentHover, p.accentPressed, Curves.easeOut.transform(0.5)),
     );
     expect(tester.getRect(button), bounds);
     expect(tester.getRect(label), textBounds);
-    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(FlintMotion.press ~/ 2);
     expect(fill(), p.accentPressed);
     await mouse.up();
     await tester.pumpAndSettle();
@@ -202,6 +319,40 @@ void main() {
         expect(selection.cursorColor, p.fg);
         expect(selection.selectionHandleColor, p.fg);
         expect(selection.selectionColor, p.accentSurface);
+        expect(scheme.surfaceTint, Colors.transparent);
+        expect(scheme.shadow, Colors.transparent);
+        for (final style in [
+          theme.iconButtonTheme.style!,
+          theme.textButtonTheme.style!,
+          theme.elevatedButtonTheme.style!,
+          theme.outlinedButtonTheme.style!,
+          theme.filledButtonTheme.style!,
+        ]) {
+          for (final state in [
+            WidgetState.hovered,
+            WidgetState.focused,
+            WidgetState.pressed,
+          ]) {
+            expect(style.overlayColor!.resolve({state}), Colors.transparent);
+            expect(style.shadowColor!.resolve({state}), Colors.transparent);
+            expect(
+              style.surfaceTintColor!.resolve({state}),
+              Colors.transparent,
+            );
+            expect(style.elevation!.resolve({state}), 0);
+          }
+        }
+        expect(theme.inputDecorationTheme.filled, isFalse);
+        expect(theme.inputDecorationTheme.hoverColor, Colors.transparent);
+        expect(theme.inputDecorationTheme.fillColor, Colors.transparent);
+        expect(theme.inputDecorationTheme.border, InputBorder.none);
+        expect(
+          theme.switchTheme.overlayColor!.resolve({WidgetState.hovered}),
+          Colors.transparent,
+        );
+        expect(theme.popupMenuTheme.elevation, 0);
+        expect(theme.dialogTheme.elevation, 0);
+        expect(theme.dropdownMenuTheme.menuStyle!.elevation!.resolve({}), 0);
         for (final color in [
           p.accent,
           p.onAccent,
@@ -221,7 +372,6 @@ void main() {
           scheme.primaryContainer,
           scheme.onPrimaryContainer,
           scheme.inversePrimary,
-          scheme.surfaceTint,
           scheme.secondary,
           scheme.onSecondary,
           scheme.secondaryContainer,

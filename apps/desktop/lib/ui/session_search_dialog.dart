@@ -73,6 +73,8 @@ class FlintSessionSearchDialog extends StatelessWidget {
                             child: FlintFocusRing(
                               focusNode: focus,
                               child: TextField(
+                                selectionControls:
+                                    desktopTextSelectionHandleControls,
                                 key: const ValueKey('search-palette-input'),
                                 controller: controller,
                                 focusNode: focus,
